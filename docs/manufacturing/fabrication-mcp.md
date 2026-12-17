@@ -61,6 +61,9 @@ deterministically (`A`, `B`, …) and can be customized per board with
 `pcb.set_drill_map_symbols`. Requesting `drill_maps: true` when a configuration
 or recipe sets `drill: false` is refused. The optional Gerber drill and drawing
 outputs are read back through the Manufacturing reader before export succeeds.
+For saved recipes, `fabrication.run.drill_chart_offset_nm` records the effective
+offset (including zero) only when maps are enabled. This per-run option does not
+change the saved recipe hash; the manifest hashes the generated artwork.
 
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a

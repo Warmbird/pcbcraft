@@ -34,6 +34,14 @@ fn holes_vias_and_unconnected_pads_get_one_record_each() {
     let hole = |x_nm, y_nm, diameter_nm| crate::board::definition::CircularNpth { center: Point { x_nm, y_nm }, diameter_nm, machining: Vec::new() };
     let s = drill_fixture(&[hole(5_000_000, 3_000_000, 3_200_000)]);
     let (text, records) = netlist(&s).unwrap();
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["gerber_layers"] = json!([]);
+    configuration["test_netlist"] = json!(true);
+    let params = json!({"configuration":configuration,"drill_maps":true});
+    let mapped = s.export_fabrication(&params).unwrap();
+    assert_eq!(file(&mapped, SUFFIX), text);
+    let package = review::Package::read(s.export_fabrication_archive(&params).unwrap().bytes()).unwrap();
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::DrillMap));
     assert!(text.lines().all(|line| line.len() == 80) && text.ends_with(&format!("999{}\n", " ".repeat(77))));
     assert!(records.iter().all(|record| &*record.net == "N/C" && record.access == 0));
     let board = view(&s);

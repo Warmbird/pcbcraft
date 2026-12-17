@@ -83,6 +83,9 @@ pub struct RunRecord {
     pub recipe: Uuid,
     /// SHA-256 of the compact JSON encoding of that recipe's typed ID and content.
     pub recipe_sha256: String,
+    /// Present only when the run adds drill maps. This per-run setting is not in the recipe hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drill_chart_offset_nm: Option<i64>,
     /// The resolved frame used by both the Gerber and drill writers.
     pub origin: Resolved,
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
@@ -287,6 +290,7 @@ impl CapturedRun {
             revision: self.editor_revision,
             recipe: recipe.id,
             recipe_sha256: format!("{:x}", Sha256::digest(recipe_bytes)),
+            drill_chart_offset_nm: options.drill_maps.then_some(options.drill_chart_offset_nm),
             origin: fabrication.origin,
             drc: self.drc,
             manifest: Manifest::from_outputs(&fabrication.files, true),

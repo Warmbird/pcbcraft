@@ -363,6 +363,17 @@ fn other_board_data_is_named_when_it_differs() {
     assert_eq!(serde_json::to_value(&diff).unwrap()["also_changed"], json!(["rules"]));
 }
 
+#[test]
+fn drill_map_overrides_are_named_without_changing_board_geometry() {
+    let mut session = fixture();
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    edit(&mut session, crate::SET_DRILL_MAP_SYMBOLS, json!({"board":board.board,"symbols":{"pth:300000":"V"}}));
+    let diff = compare(&before, session.project().unwrap(), board, 1).unwrap();
+    assert_eq!(diff.counts, ChangeCounts::default());
+    assert_eq!(diff.also_changed, [BoardData::DrillMapSymbols]);
+}
+
 /// A package chosen for a part that is not placed yet is a difference. Once the part is placed on
 /// one side only, its row accounts for the choice.
 #[test]

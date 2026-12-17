@@ -5092,7 +5092,13 @@ fn saved_recipe_supports_optional_drill_maps() {
             .unwrap();
     };
     set(&mut session, true);
-    let report = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE,"drill_maps":true})).unwrap()["fabrication"].clone();
+    let report =
+        session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE,"drill_maps":true,"drill_chart_offset_mm":2.5})).unwrap()["fabrication"].clone();
+    assert_eq!(report["run"]["drill_chart_offset_nm"], 2_500_000);
+    assert_eq!(report["run"]["files"], report["manifest"]["files"]);
+    let ordinary = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE})).unwrap();
+    assert!(ordinary["fabrication"]["run"].get("drill_chart_offset_nm").is_none());
+    assert_eq!(report["run"]["recipe_sha256"], ordinary["fabrication"]["run"]["recipe_sha256"]);
     let files = report["files"].as_array().unwrap();
     for name in ["maprun-PTH.drl", "maprun-NPTH.drl", "maprun-PTH.gbr", "maprun-NPTH.gbr", "maprun-Drillmap.gbr"] {
         let file = files.iter().find(|file| file["name"] == name).unwrap_or_else(|| panic!("missing {name}"));

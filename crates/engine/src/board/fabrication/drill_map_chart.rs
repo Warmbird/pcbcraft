@@ -27,7 +27,7 @@ const SYMBOL_PATTERN: &str = "^[A-Z][A-Z0-9]{0,2}(?![\\s\\S])";
 const MAX_OVERRIDES: usize = 256;
 const NM_PER_MM: f64 = 1_000_000.0;
 
-/// A stable tool key uses plating and the unrounded diameter, not a file-local tool number.
+/// A stable tool key uses plating and the written XNC diameter, not a file-local tool number.
 fn key(plating: DrillPlating, diameter_nm: i64) -> String {
     let prefix = match plating {
         DrillPlating::Plated => "pth",

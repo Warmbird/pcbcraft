@@ -76,7 +76,10 @@ nanometre coordinates and 0.001 mm rounded tool diameters/widths; they never
 emit deprecated `.AperFunction,Slot`. Tool symbols default to `A`, `B`, … in
 deterministic tool order and can be overridden per board with
 `pcb.set_drill_map_symbols` (keys `pth:<diameter_nm>` / `npth:<diameter_nm>`,
-values 1–3 uppercase ASCII alphanumerics starting with a letter). Exporting with
+values 1–3 uppercase ASCII alphanumerics starting with a letter). Use the written
+XNC tool diameter in nanometres: a 1,000,400 nm via and a 1,000,000 nm plated
+pad drill share `pth:1000000`, but retain distinct Gerber aperture functions.
+Exporting with
 `drill_maps: true` refuses if two active tools map to the same symbol, if two
 hits share exact coordinates, if adjacent hits are too close to separate their
 symbols cleanly, or if a saved recipe disables drill output. Default exports
