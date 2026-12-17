@@ -461,7 +461,8 @@ impl PcbApp {
                 && let Some(view) = self.views.view_mut(id)
             {
                 view.schematic.selection = at.selection;
-                view.camera.center_on(at.at);
+                // A newly opened sheet needs its own uncovered canvas geometry before centering.
+                view.camera.request_center(at.at);
                 if let Some(host) = self.views.owner(id) {
                     ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
                 }
