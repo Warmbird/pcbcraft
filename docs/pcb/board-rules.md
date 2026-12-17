@@ -242,7 +242,7 @@ changed and the board already had authored rules, the bytes are the earlier ones
 record, an empty list keeps that record with its ID; resetting to built-in defaults removes it.
 
 A nonempty `part_spacing` array is stored in the rule record under
-[board format 93](../formats/native-project-storage.md#part-spacing). An empty
+[board format 94](../formats/native-project-storage.md#part-spacing). An empty
 matrix is omitted and does not raise the board format.
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can
