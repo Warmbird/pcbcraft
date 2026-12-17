@@ -44,7 +44,12 @@ leaves no error; removing a sheet symbol leaves the child sheet intact and ERC f
 remaining hierarchical label on that unparented sheet. For a placed sheet, ERC checks component pins
 against the [direction table](erc-pin-conflict-table.md) on each side. Only that boundary
 is cut: other sheet connections and scoped names still count. A child input acts as an
-output facing the child net, and vice versa. The interface is not another physical pin. Up to 64 labels fit on a sheet, with stable slots so removing one does not move
+output facing the child net, and vice versa. The interface is not another physical pin.
+If a global name or another path still joins the two sides, ERC checks the shared net
+once per boundary, against the receiving side (the parent for an input, the child for
+an output). For symmetric directions it uses the parent side once.
+
+Up to 64 labels fit on a sheet, with stable slots so removing one does not move
 neighboring pins.
 
 Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,

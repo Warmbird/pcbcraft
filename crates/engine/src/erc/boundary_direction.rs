@@ -9,7 +9,9 @@
 //!   its child net like a driver and an `output` label reads it.
 //!
 //! The net on each side is the project net with that one boundary cut, so pins reached through
-//! net labels, globals or other sheets still count. A cell that is `warning` or `error` in the
+//! net labels, globals or other sheets still count. If the sides remain connected, check the
+//! shared net once, against the receiving face (the parent face for symmetric directions).
+//! This avoids comparing a driver with its own signal. A cell that is `warning` or `error` in the
 //! table produces one finding with that severity for the pin; an `ok` cell produces nothing.
 //! The rule reads the table it is given, so changing a cell changes the result.
 
@@ -512,11 +514,18 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
 
     for (boundary_idx, pair) in pairs.iter().enumerate() {
         let (parent_v, child_v) = edges[boundary_idx];
+        // A missing endpoint is also a non-bridge, but its opposite side still needs checking.
+        // Only a bypass makes both faces see the same pins, including the signal's own driver.
+        let shared_net = parent_v.is_some() && child_v.is_some() && !forest.is_bridge[boundary_idx];
+        let receiving_side = if pair.direction == Direction::Output { Side::Child } else { Side::Parent };
         let sides = [
             (Side::Parent, parent_v, ConnectionKind::from_sheet_pin(pair.direction), &pair.parent),
             (Side::Child, child_v, ConnectionKind::from_hierarchical_label(pair.direction), &pair.child),
         ];
         for (side, start_vertex, side_kind, boundary_at) in sides {
+            if shared_net && side != receiving_side {
+                continue;
+            }
             let ranges = forest.side_ranges(boundary_idx, start_vertex);
             let mut side_conflicts = 0usize;
             for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {

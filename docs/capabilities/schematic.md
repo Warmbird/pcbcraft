@@ -218,7 +218,8 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
 without a parent placement. The symmetric default
 [pin-type conflict table](../schematic/erc-pin-conflict-table.md) checks component pins against
-each side of a sheet boundary without counting the interface as another physical driver.
+each distinct side of a sheet boundary without counting the interface as another physical driver.
+If another path connects the two sides, ERC checks the shared net once per boundary.
 Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
 duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).

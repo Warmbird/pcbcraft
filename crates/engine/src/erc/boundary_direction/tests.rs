@@ -313,15 +313,41 @@ fn net_labels_and_globals_reach_pins_while_single_cut_isolates_sides() {
     assert_eq!((report.findings[0].name.as_str(), report.findings[0].side, report.findings[0].pin.sheet), ("LOCAL_IN", Side::Child, child));
     assert_eq!((report.findings[1].name.as_str(), report.findings[1].side, report.findings[1].pin.sheet), ("GLOBAL_IN", Side::Child, extra));
 
-    // When a global label bridges parent and child directly around CLEAN, cutting CLEAN alone
-    // leaves both sides connected via the global, so main_drv's output now reaches CLEAN's child side.
+    // A global bypass around CLEAN does not turn main_drv's own signal into a second driver.
+    let before_bypass = report;
     let clean_pin_at = endpoint_position(&s, main, &json!({"sheet_pin": format!("label-{clean}")}));
     let clean_lbl_at = endpoint_position(&s, child, &json!({"label": format!("label-{clean}")}));
     place_net_label(&mut s, main, "BYPASS", "global", clean_pin_at);
     place_net_label(&mut s, child, "BYPASS", "global", clean_lbl_at);
     let report = check(s.project().unwrap(), s.revision());
-    assert_eq!(report.total_findings, 3, "{report:?}");
-    assert_eq!((report.findings[0].name.as_str(), report.findings[0].side, report.findings[0].pin.sheet), ("CLEAN", Side::Child, main));
+    assert_eq!((report.total_findings, report.total_errors), (2, 2));
+    assert_eq!(report.findings, before_bypass.findings);
+}
+
+#[test]
+fn parallel_labels_carry_a_single_driver_without_reporting_it_as_a_conflict() {
+    for direction in ["input", "output"] {
+        let (mut s, main, child) = hierarchy(&[]);
+        let a = add_label(&mut s, child, "A", direction, 0);
+        let b = add_label(&mut s, child, "B", direction, 5_080_000);
+        let parent = |id: u64| json!({"sheet_pin": format!("label-{id}")});
+        let inner = |id: u64| json!({"label": format!("label-{id}")});
+        wire_hierarchy(&mut s, main, parent(a), parent(b));
+        wire_hierarchy(&mut s, child, inner(a), inner(b));
+        let (sheet, endpoint, side) = if direction == "input" { (main, parent(a), Side::Parent) } else { (child, inner(a), Side::Child) };
+        let driver = place(&mut s, sheet, 25_400_000);
+        wire(&mut s, sheet, driver, "1", endpoint);
+        let project = s.project().unwrap();
+        let report = check(project, s.revision());
+        assert_eq!(report.total_findings, 0, "{direction}: {report:?}");
+
+        // The receiving cell still sees the driver exactly once per label.
+        let mut table = ConflictTable::defaults();
+        table.set(ConnectionKind::Pin(ElectricalType::Output), ConnectionKind::Interface(Direction::Input), ConflictSeverity::Warning);
+        let warned = check_with(project, s.revision(), &table);
+        assert_eq!((warned.total_findings, warned.total_errors), (2, 0));
+        assert_eq!((warned.findings[0].side, warned.findings[1].side), (side, side));
+    }
 }
 
 /// Repeated drawings of a shared pin on multiple units of one part produce exactly one finding.

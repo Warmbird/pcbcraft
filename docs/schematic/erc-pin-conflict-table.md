@@ -9,7 +9,9 @@ pairs).
 
 > **Scope and status:** This document describes the default conflict table data
 > model and its documented rationale. Boundary direction ERC uses the defaults to
-> check pins on each side of a placed interface. General per-net ERC evaluation, project-file
+> check pins on each distinct side of a placed interface. If the sides remain connected
+> after cutting the interface, [one check covers the shared net](hierarchical-sheets.md).
+> General per-net ERC evaluation, project-file
 > storage and editing commands, the per-pin "electrical type not set" warning
 > for connected `unspecified` pins and the GUI grid editor remain follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
