@@ -741,8 +741,7 @@ A board set to [Keep layout](../pcb/placement-dimensions.md#keep-layout) stores
 format 89 record, each optional (the solder mask rule, slanted relation witnesses, via stitch
 groups and drawing arcs included), and requires the field. The field has no other value: Least
 movement, the default, is never stored, and every header but this one, [format 91](#code-drawings),
-[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and format 94 refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
-selects.
+[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and format 94 refuses the field. The writer checks for this setting right after codes, before checking for path members.
 Builds whose newest board format is 89 or lower report such a board as saved by a newer
 release. Boards with Least movement keep their format and bytes, and returning to it returns
 the board to the format its other records need.
@@ -1160,7 +1159,7 @@ without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
 feature precedence: a pinned fabrication profile first, then a [matching-group pair member or skew limit](#matching-group-pair-members), then a
-[parallel run limit](#parallel-run-limits), then the
+[parallel run limit](#parallel-run-limits), then a [code drawing](#code-drawings), then the
 [Keep layout setting](#dimension-follow-setting), then a
 [matching-group path member](#matching-group-path-members), then a [solder mask rule](#solder-mask-rules),
 then a slanted witness, then via stitch groups, then
@@ -1587,9 +1586,9 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. The writer uses it only while a component has them, so
-other projects keep their header and bytes, and clearing the last list returns to
-the earlier header. Earlier headers refuse the field, and earlier releases report
+component with alternates. Projects with page references or fabrication profiles
+use formats 78 or 79 respectively, which accept alternates optionally. Otherwise,
+clearing the last list returns to the earlier header. Earlier headers refuse the field, and earlier releases report
 the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
 for the command.

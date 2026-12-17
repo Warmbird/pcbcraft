@@ -133,7 +133,8 @@ board's already-active pin is a strict no-op). Pinning is one command and one un
 never mutates design rules, copper geometry, materials or output recipes, and checks the
 `16 MiB` board document limit before publishing. Both commands require an edit session
 (`SessionScope::Edit`) and an open project with a board. Board pinning and unpinning,
-including a repeated pin, are unavailable on boards with copper arcs or active teardrops.
+including a repeated pin, are unavailable on boards with active teardrops. Copper arcs
+alone do not prevent a pin change.
 
 The desktop prepares profile edits on its snapshot worker. It checks native document size in
 batches and publishes only if the request still has commit authority for the captured board
