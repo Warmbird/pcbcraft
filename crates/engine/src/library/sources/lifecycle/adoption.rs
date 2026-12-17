@@ -156,6 +156,17 @@ impl Assessments {
 
     /// Refuse duplicate targets/addresses, orphaned or duplicate policies and unbounded data before adoption.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_inner(bytes, true)
+    }
+
+    /// Strictly decode canonical pretty-printed bytes already checked against the 4 MiB writer
+    /// bound by `StorageCheck`, avoiding a redundant full re-encode during native reopen checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decode_canonical(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_inner(bytes, false)
+    }
+
+    fn decode_inner(bytes: &[u8], check_canonical_size: bool) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("Project lifecycle data exceeds 4 MiB".into());
         }
@@ -179,8 +190,10 @@ impl Assessments {
                 return Err("An adopted lifecycle policy is duplicated or has no pinned assertion".into());
             }
         }
-        // Check the same bound the writer uses, even when the input was compact.
-        result.encode()?;
+        if check_canonical_size {
+            // Check the same bound the writer uses, even when the input was compact.
+            result.encode()?;
+        }
         Ok(result)
     }
 
@@ -358,7 +371,8 @@ impl std::fmt::Debug for AdoptionJob {
 
 impl AdoptionJob {
     /// Lifecycle `(records, policy_states)` serialized during the most recent `step` call:
-    /// at most `(1, 64)` during `StorageCheck` and `(0, 0)` while `DocumentsEncoder` runs.
+    /// at most `(1, 64)` during `StorageCheck` and `(0, 0)` during `DocumentsEncoder` and
+    /// native completion (which validates the encoded folder without re-encoding lifecycle bytes).
     pub fn last_step_lifecycle_work(&self) -> (usize, usize) {
         (self.last_step_lifecycle_records, self.last_step_lifecycle_states)
     }
@@ -389,8 +403,9 @@ impl AdoptionJob {
     /// native writer in batches of up to 256 encoder units reusing those pre-encoded lifecycle
     /// bytes so aggregate project byte and document counts are checked without re-serializing the
     /// lifecycle document. On native this runs on the adoption worker, including the final
-    /// independent reopen check. The browser advances the same phases incrementally without
-    /// synchronously decoding unchanged documents.
+    /// independent reopen check (which parses and validates the already-canonical lifecycle bytes
+    /// without calling `Assessments::encode`). The browser advances the same phases incrementally
+    /// without synchronously decoding unchanged documents.
     fn check_batch(&mut self) -> Result<bool, String> {
         if let Some(storage) = &mut self.storage {
             let (records, states, finished) = storage.step()?;
@@ -412,7 +427,12 @@ impl AdoptionJob {
             self.last_step_lifecycle_states = after_states - before_states;
             let Some(_encoded) = encoded else { return Ok(false) };
             #[cfg(not(target_arch = "wasm32"))]
-            crate::persistence::decode_documents(&_encoded)?;
+            {
+                let reopened = crate::persistence::decode_documents_with_canonical_lifecycle(&_encoded)?;
+                if reopened.lifecycle() != encoder.project().lifecycle() {
+                    return Err("Reopened project lifecycle data did not match the adopted candidate".into());
+                }
+            }
             self.documents = None;
         }
         Ok(true)

@@ -438,7 +438,7 @@ impl PcbApp {
                 chrome::identity(ui, &edit.reference, &edit.value);
                 if let Some((project, part)) = selected {
                     for row in project.component_lifecycle_findings(part) {
-                        let label = format!("{:?} · {:?}: {}", row.severity, row.revision.kind, row.state);
+                        let label = crate::project_lifecycle::property_finding(project, &row);
                         ui.add(egui::Label::new(&label).truncate()).on_hover_text(label);
                     }
                 }

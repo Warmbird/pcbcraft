@@ -1035,6 +1035,18 @@ pub fn is_document_path(path: &str) -> bool {
 /// 88 to 93 accept the solder mask rule, only formats 89 to 93 accept path members, and only
 /// formats 87 to 93 accept slanted witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
+    decode_documents_inner(documents, true)
+}
+
+/// Strictly decode a project document set whose `library/lifecycle.json` bytes were already
+/// canonically pretty-printed and size-checked by `StorageCheck`, skipping only the redundant
+/// re-encode during native adoption completion.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_documents_with_canonical_lifecycle(documents: &Documents) -> Result<Arc<Project>, String> {
+    decode_documents_inner(documents, false)
+}
+
+fn decode_documents_inner(documents: &Documents, check_canonical_lifecycle_size: bool) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
@@ -1135,7 +1147,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
-            crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
+            #[cfg(not(target_arch = "wasm32"))]
+            let decoded = if check_canonical_lifecycle_size {
+                crate::library::sources::lifecycle::Assessments::decode(bytes)
+            } else {
+                crate::library::sources::lifecycle::Assessments::decode_canonical(bytes)
+            };
+            #[cfg(target_arch = "wasm32")]
+            let decoded = {
+                let _ = check_canonical_lifecycle_size;
+                crate::library::sources::lifecycle::Assessments::decode(bytes)
+            };
+            decoded.map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
         }
         Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
         None => Default::default(),
@@ -3497,6 +3520,12 @@ impl DocumentsEncoder {
     /// constructed with pre-encoded lifecycle bytes).
     pub(crate) fn lifecycle_encode_work(&self) -> (usize, usize) {
         (self.lifecycle_encode_records, self.lifecycle_encode_states)
+    }
+
+    /// Project snapshot retained by this encoder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn project(&self) -> &Arc<Project> {
+        &self.project
     }
 
     /// Advance at most `records` row, nested-row or phase-transition units. The board header

@@ -11,10 +11,44 @@ use std::sync::Arc;
 
 const REPORT_ROWS_PER_FRAME: usize = 64;
 
-pub(super) fn placement_notice(findings: &[PlacedRevisionState]) -> String {
+fn row_status(project: &Project, row: &PlacedRevisionState) -> String {
+    match project.lifecycle().disposition(&row.revision) {
+        Some(disposition) => format!("{disposition:?} (state: {})", row.state),
+        None => format!("state: {}", row.state),
+    }
+}
+
+pub(super) fn property_finding(project: &Project, row: &PlacedRevisionState) -> String {
+    format!("{:?} · {:?}: {}", row.severity, row.revision.kind, row_status(project, row))
+}
+
+fn dialog_finding(project: &Project, row: &PlacedRevisionState) -> String {
+    let key = &row.revision;
+    format!(
+        "{:?} · {}: {} / {:?} {} r{} — {}",
+        row.severity,
+        row.reference,
+        key.library,
+        key.kind,
+        key.id,
+        key.revision,
+        row_status(project, row),
+    )
+}
+
+pub(super) fn placement_notice(project: &Project, findings: &[PlacedRevisionState]) -> String {
     let details = findings
         .iter()
-        .map(|row| format!("{}: {} / {} r{} — {}", row.reference, row.revision.library, row.revision.id, row.revision.revision, row.state))
+        .map(|row| {
+            format!(
+                "{}: {} / {} r{} — {}",
+                row.reference,
+                row.revision.library,
+                row.revision.id,
+                row.revision.revision,
+                row_status(project, row),
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ");
     format!("Lifecycle warning · {details}")
@@ -174,12 +208,9 @@ impl View {
         }
         match pending {
             Pending::Report(mut report, mut warnings) => {
+                let source = &self.source;
                 let (_visits, done) = report.step(REPORT_ROWS_PER_FRAME, |row| {
-                    let key = row.revision;
-                    warnings.push(format!(
-                        "{:?} · {}: {} / {:?} {} r{} — {}",
-                        row.severity, row.reference, key.library, key.kind, key.id, key.revision, row.state
-                    ));
+                    warnings.push(dialog_finding(source, &row));
                 });
                 #[cfg(test)]
                 {
@@ -303,8 +334,12 @@ impl PcbApp {
                 lookup = ui.add_enabled(!stale && !busy, egui::Button::new("Inspect")).clicked();
             });
             if let Some(draft) = &mut view.draft {
+                let status = match draft.policy.as_ref().and_then(|policy| policy.disposition(&draft.assertion.state)) {
+                    Some(disposition) => format!("{disposition:?} (state: {})", draft.assertion.state),
+                    None => format!("unmapped (state: {})", draft.assertion.state),
+                };
                 let target = &draft.assertion.target;
-                let target = format!("{} / {:?} {} r{} — {}", target.library, target.kind, target.id, target.revision, draft.assertion.state);
+                let target = format!("{} / {:?} {} r{} — {status}", target.library, target.kind, target.id, target.revision);
                 ui.add(egui::Label::new(target.as_str()).truncate()).on_hover_text(target.as_str());
                 ui.add(egui::Label::new(draft.assertion.reason.as_str()).truncate()).on_hover_text(draft.assertion.reason.as_str());
                 if let Some(policy) = &mut draft.policy {
@@ -993,5 +1028,187 @@ mod tests {
         click(&mut h, "Close");
         h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before_snapshot, &h.state().session.snapshot().unwrap()));
+    }
+
+    /// When a project policy maps misleading publisher state IDs (such as `"released"` -> Draft
+    /// and `"draft"` -> Obsolete/Warn), Properties, placement notice, and File → Project Lifecycle
+    /// display the adopted project disposition alongside the labeled publisher state ID, both
+    /// online and after offline reopen without the library loaded, while keeping the command API
+    /// `state` field unchanged.
+    #[test]
+    fn editor_lifecycle_renders_project_disposition_for_remapped_states_offline() {
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        h.state_mut().session.apply("project.new", &json!({"create_board":true})).unwrap();
+        h.run();
+
+        let manifest = new_library("lifecycle-remap", "Lifecycle remap", "MIT OR Apache-2.0").unwrap();
+        let native = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+        let symbol = native.item().symbol().unwrap();
+        let part = PartDefinition::read(
+            &json!({"format":"pcbcraft-part/1","library":symbol.library,"id":"remap-part","revision":1,
+            "name":"Remap part","license":"MIT OR Apache-2.0",
+            "source":{"kind":"original","reference":"Lifecycle remap","locator":"Synthetic fixture"},
+            "symbol":{"library":symbol.library,"id":symbol.id,"revision":symbol.revision()},"packages":{}})
+            .to_string(),
+        )
+        .unwrap();
+        let scheme = Reference { library: symbol.library.clone(), id: "custom-lifecycle".into(), revision: 1 };
+        let part_assertion = Assertion {
+            format: lifecycle::FORMAT.into(),
+            address: Reference { library: symbol.library.clone(), id: "part-remap".into(), revision: 1 },
+            target: Key { library: symbol.library.clone(), kind: NativeKind::Part, id: part.id.clone(), revision: part.revision },
+            scheme: scheme.clone(),
+            state: "released".into(),
+            reason: "Publisher ID released mapped to Draft by project policy".into(),
+            provenance: Provenance { publisher: "Lifecycle remap".into() },
+        };
+        let symbol_assertion = Assertion {
+            format: lifecycle::FORMAT.into(),
+            address: Reference { library: symbol.library.clone(), id: "symbol-remap".into(), revision: 1 },
+            target: Key { library: symbol.library.clone(), kind: NativeKind::Symbol, id: symbol.id.clone(), revision: symbol.revision() },
+            scheme: scheme.clone(),
+            state: "draft".into(),
+            reason: "Publisher ID draft mapped to Obsolete/Warn by project policy".into(),
+            provenance: Provenance { publisher: "Lifecycle remap".into() },
+        };
+        let policy = Policy {
+            scheme,
+            states: vec![
+                State {
+                    id: "released".into(),
+                    label: "Internal Draft".into(),
+                    disposition: lifecycle::Disposition::Draft,
+                    on_place: OnPlace::Allow,
+                },
+                State {
+                    id: "draft".into(),
+                    label: "Retired Drawing".into(),
+                    disposition: lifecycle::Disposition::Obsolete,
+                    on_place: OnPlace::Warn,
+                },
+            ],
+        };
+        let mut docs = native.documents().clone();
+        docs.insert("library.json".into(), manifest);
+        docs.insert("parts/remap-part.json".into(), part.encode().unwrap());
+        docs.insert("lifecycle-assertions/part-remap.r1.json".into(), part_assertion.encode().unwrap());
+        docs.insert("lifecycle-assertions/symbol-remap.r1.json".into(), symbol_assertion.encode().unwrap());
+
+        let app = h.state_mut();
+        app.session.execute(LOAD, &json!({"source":"lifecycle-remap","documents":docs})).unwrap();
+        let definition = app.session.libraries().symbol(&symbol.library, &symbol.id, symbol.revision()).unwrap();
+        let selection = Selection {
+            resolved: Arc::new(app.session.libraries().resolve_part(&part.reference()).unwrap().clone()),
+            package: None,
+            manufacturer: None,
+            requirements: Default::default(),
+        };
+        for pin in [&part_assertion, &symbol_assertion] {
+            let rev = app.session.revision();
+            app.session
+                .execute(
+                    lifecycle::ADOPT,
+                    &json!({
+                        "library": pin.address.library,
+                        "assertion": pin.address.id,
+                        "assertion_revision": pin.address.revision,
+                        "digest": pin.digest().unwrap(),
+                        "policy": policy,
+                        "expected_revision": rev,
+                    }),
+                )
+                .unwrap();
+        }
+        h.run();
+
+        // Place the part on the canvas: only the Obsolete/Warn symbol warns in the status bar,
+        // naming the project disposition (Obsolete) alongside the labeled publisher ID (state: draft),
+        // never surfacing the Draft part as a placement warning.
+        let mut placement = Placement::new(definition);
+        placement.part = Some(selection);
+        h.state_mut().begin_template(placement);
+        h.run();
+        let point = h.get_by_label("Schematic canvas").rect().center();
+        click_canvas_at(&mut h, point);
+        let (symbol_id, reference) = {
+            let app = h.state();
+            assert!(app.message.is_none());
+            let (revision, notice) = app.placement_notice.as_ref().expect("obsolete symbol must emit placement notice");
+            assert_eq!(*revision, app.session.revision());
+            assert!(notice.contains("Lifecycle warning"), "unexpected notice: {notice}");
+            assert!(notice.contains("Obsolete (state: draft)"), "notice must show Obsolete disposition: {notice}");
+            assert!(!notice.contains("Draft (state: released)"), "Draft must never appear as a placement warning: {notice}");
+            let project = app.session.project().unwrap();
+            let placed_symbol = project.symbols().next().unwrap();
+            (placed_symbol.id(), project.reference(placed_symbol))
+        };
+        let notice = h.state().placement_notice.as_ref().unwrap().1.clone();
+        h.get_by_label(notice.as_str());
+
+        let expected_part_prop = "Info · Part: Draft (state: released)";
+        let expected_symbol_prop = "Warning · Symbol: Obsolete (state: draft)";
+        let expected_part_dialog = format!(
+            "Info · {reference}: {} / Part {} r{} — Draft (state: released)",
+            part_assertion.target.library, part_assertion.target.id, part_assertion.target.revision
+        );
+        let expected_symbol_dialog = format!(
+            "Warning · {reference}: {} / Symbol {} r{} — Obsolete (state: draft)",
+            symbol_assertion.target.library, symbol_assertion.target.id, symbol_assertion.target.revision
+        );
+
+        // Online inspection: Properties and File → Project Lifecycle both show project dispositions.
+        h.state_mut().properties_open = true;
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id.clone()));
+        h.run();
+        h.get_by_label(expected_part_prop);
+        h.get_by_label(expected_symbol_prop);
+
+        open(&mut h);
+        finish(&mut h);
+        h.get_by_label("2 adopted assessment(s) · 2 lifecycle finding(s)");
+        assert_eq!(view(&h).warnings, vec![expected_part_dialog.clone(), expected_symbol_dialog.clone()]);
+        h.get_by_label(expected_part_dialog.as_str());
+        h.get_by_label(expected_symbol_dialog.as_str());
+        click(&mut h, "Close");
+
+        // Save and reopen offline in a fresh editor harness with no loaded libraries.
+        let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let reopened = decode_documents(&saved).unwrap();
+
+        let mut offline = harness();
+        click(&mut offline, "File");
+        click(&mut offline, "New Project");
+        offline.state_mut().session.open_snapshot(reopened);
+        offline.run();
+        assert!(
+            offline.state().session.libraries().lifecycle_assertion(&part_assertion.address).is_err(),
+            "offline harness must not have the publishing library loaded"
+        );
+
+        // Public command API preserves the raw publisher state field unchanged.
+        let findings_reply = offline.state_mut().session.execute(lifecycle::FINDINGS, &json!({})).unwrap();
+        let findings = findings_reply["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0]["severity"], "info");
+        assert_eq!(findings[0]["state"], "released");
+        assert_eq!(findings[1]["severity"], "warning");
+        assert_eq!(findings[1]["state"], "draft");
+
+        // Offline Properties panel and Project Lifecycle dialog show the adopted project dispositions.
+        offline.state_mut().properties_open = true;
+        offline.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id));
+        offline.run();
+        offline.get_by_label(expected_part_prop);
+        offline.get_by_label(expected_symbol_prop);
+
+        open(&mut offline);
+        finish(&mut offline);
+        offline.get_by_label("2 adopted assessment(s) · 2 lifecycle finding(s)");
+        assert_eq!(view(&offline).warnings, vec![expected_part_dialog.clone(), expected_symbol_dialog.clone()]);
+        offline.get_by_label(expected_part_dialog.as_str());
+        offline.get_by_label(expected_symbol_dialog.as_str());
+        click(&mut offline, "Close");
     }
 }

@@ -1612,22 +1612,23 @@ fn incremental_adoption_encodes_each_lifecycle_record_once_without_full_reencode
 
     let mut job = session.prepare_lifecycle_adoption(request).unwrap();
     let mut step_work = Vec::new();
-    let mut encode_calls_before_final = 0usize;
+    let mut total_full_encode_calls = 0usize;
     let prepared = loop {
         FULL_ENCODE_CALLS.with(|calls| calls.set(0));
         let outcome = job.step().unwrap();
         let full_calls = FULL_ENCODE_CALLS.with(std::cell::Cell::get);
         let (records, states) = job.last_step_lifecycle_work();
+        assert_eq!(full_calls, 0, "no adoption step, including native completion, may re-encode the full lifecycle document");
         assert!(records <= 1, "one incremental step serialized {records} lifecycle records");
         assert!(states <= MAX_STATES, "one incremental step serialized {states} policy states");
         step_work.push((records, states));
+        total_full_encode_calls += full_calls;
         if let Some(prepared) = outcome {
             break prepared;
         }
-        encode_calls_before_final += full_calls;
     };
-    // Neither StorageCheck nor any intermediate DocumentsEncoder step ever calls Assessments::encode.
-    assert_eq!(encode_calls_before_final, 0);
+    // Neither StorageCheck, DocumentsEncoder nor native completion ever calls Assessments::encode.
+    assert_eq!(total_full_encode_calls, 0);
     let total_records: usize = step_work.iter().map(|(records, _)| *records).sum();
     let total_states: usize = step_work.iter().map(|(_, states)| *states).sum();
     assert_eq!(step_work.iter().map(|(records, _)| *records).max(), Some(1));

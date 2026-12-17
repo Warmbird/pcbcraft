@@ -950,8 +950,10 @@ impl PcbApp {
             pcbcraft_engine::board::movement::NudgeBurst::step(state, &mut self.session, id, &params).map(|_| ())
         } else if pcbcraft_engine::library::sources::lifecycle::is_advised_placement(id) {
             self.session.apply_with_placement_findings(id, &params).map(|findings| {
-                if !findings.is_empty() {
-                    self.placement_notice = Some((self.session.revision(), project_lifecycle::placement_notice(&findings)));
+                if !findings.is_empty()
+                    && let Some(project) = self.session.project()
+                {
+                    self.placement_notice = Some((self.session.revision(), project_lifecycle::placement_notice(project, &findings)));
                 }
             })
         } else {
