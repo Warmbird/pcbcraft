@@ -122,8 +122,11 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
 
     // Pin profile into project catalog, then pin exact revision on board with digest check.
     set_profile(&mut session, profile_id, content).unwrap();
+    let before_pin = session.snapshot().unwrap();
     pin_profile(&mut session, board, json!({"profile": profile_id, "revision": 2, "digest": expected_digest})).unwrap();
 
+    let diff = crate::board::diff::compare_all(&before_pin, session.project().unwrap(), before_pin.board_target().unwrap()).unwrap();
+    assert_eq!(diff.also_changed, [crate::board::diff::BoardData::FabricationProfile]);
     let expected_adoption = Adoption { profile: profile_id, revision: 2, digest: expected_digest.clone() };
     assert_eq!(board_view(&session).fabrication_profile(), Some(&expected_adoption));
     assert_eq!(board_view(&session).pinned_fabrication_profile(), Some(&decoded));

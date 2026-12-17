@@ -531,6 +531,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::PlacementDimensions => "placement dimensions",
         BoardData::ReferenceIntent => "reference planes",
         BoardData::AssemblyProfiles => "assembly profiles",
+        BoardData::FabricationProfile => "fabrication profile",
         BoardData::BoardNets => "board-only nets",
         BoardData::AcceptedConnections => "connections taken from the schematic",
         BoardData::PackageChoices => "package choices",

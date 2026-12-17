@@ -10820,13 +10820,12 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) =
-            Self::prepare_core_from_snapshot_with_arc_policy(previous, defer_net_reconciliation, relation_stage, project, false, reconcile)?;
+        let (mut project, highest) = Self::prepare_core_from_snapshot(previous, defer_net_reconciliation, project, reconcile)?;
         let outer = relation_stage == RelationStage::Outer;
         let source = previous.map(Arc::as_ref);
         if outer {
             let prior = source.filter(|p| p.same_document(&project));
-            Self::finalize_relations_with_contacts(prior, &mut project, (revision + 1).max(highest), &RelationInput::default(), None, false, false)?
+            Self::finalize_relations_with_contacts(prior, &mut project, (revision + 1).max(highest), &RelationInput::default(), None, false)?
                 .require_no_decisions()?;
         }
         if !Self::needs_board_size_check_for(source, &project, outer) {
