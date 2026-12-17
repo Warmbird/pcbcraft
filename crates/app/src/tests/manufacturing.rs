@@ -625,15 +625,7 @@ fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
     click(&mut h, "Open Manufacturing beside current view");
     let view = h.state().views.active.id();
     click(&mut h, "Open the last saved fabrication ZIP");
-    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
-    for _ in 0..120 {
-        h.run();
-        if !inspect(h.state())["package"].is_null() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let state = inspect(h.state());
+    let state = wait_for_pane(&mut h, view, |state| !state["package"].is_null());
     let layers = state["package"]["layers"].as_array().unwrap();
     assert!(layers.iter().any(|layer| layer["role"] == "plated_drill"), "{state:#}");
     assert!(layers.iter().any(|layer| layer["role"] == "plated_gerber_drill"), "{state:#}");
