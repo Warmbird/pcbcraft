@@ -57,6 +57,47 @@ fn assert_batched_parity(s: &Session, step_size: usize) -> erc::Report {
     batched
 }
 
+/// Late and missing designators must share a single incremental uniqueness pass, even
+/// when reached through a parameter. Page references must not rebuild Browser order.
+#[test]
+fn cooperative_erc_indexes_nested_expressions_once() {
+    use crate::parameters::{PAGE_BUILDS, REFERENCE_SCANS, SET};
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    for i in 0..32 {
+        resistor(&mut s, sheet, i * 20 * G);
+    }
+    let p = s.project().unwrap();
+    let reference = p.reference(p.symbols().last().unwrap()).to_owned();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":sheet.id(),"name":"Child","x_nm":0,"y_nm":40*G}));
+    apply(&mut s, SET, json!({"scope":"project","name":"LATE","value":format!("${{{reference}:REFERENCE}}-${{#}}-${{##}}")}));
+    let at = point(0, -30 * G);
+    for name in ["${LATE}", "${ABSENT:VALUE}", "P${#}-${##}"] {
+        label(&mut s, sheet, name, "local", at);
+    }
+    let expected = erc::run(s.project().unwrap(), s.revision());
+    let names = &expected.net_names().unwrap().findings[0].names;
+    for name in [format!("{reference}-1-2"), "${ABSENT:VALUE}".into(), "P1-2".into()] {
+        assert!(names.iter().any(|n| n.name == name), "missing {name}: {names:?}");
+    }
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    REFERENCE_SCANS.set(0);
+    PAGE_BUILDS.set(0);
+    loop {
+        let before = REFERENCE_SCANS.get();
+        erc::reset_observed();
+        let done = job.step(1);
+        assert!(erc::observed_count() <= 1);
+        assert!(REFERENCE_SCANS.get() - before <= 1);
+        assert_eq!(PAGE_BUILDS.get(), 0);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(REFERENCE_SCANS.get(), 32);
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&expected).unwrap());
+}
+
 /// Label SDA wired to label I2C_DATA: one warning that lists both names with their sheet,
 /// object and position, and the name connectivity resolved for the net.
 #[test]

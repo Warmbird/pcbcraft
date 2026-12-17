@@ -17,6 +17,8 @@ impl<'a> Expressions<'a> {
         for part in project.components.values() {
             meter.visit().await;
             let part = observe(part);
+            #[cfg(test)]
+            crate::parameters::REFERENCE_SCANS.set(crate::parameters::REFERENCE_SCANS.get() + 1);
             self.references.entry(part.reference()).and_modify(|unique| *unique = None).or_insert(Some(part));
         }
         // Match page_order: first parent in project order, then depth first in sheet

@@ -565,27 +565,46 @@ fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync
     let sheet = s.project().unwrap().sheet_target().id();
     // Add an unnamed bus, a conflicting-label bus, and entries covering off_bus, several_buses,
     // unconnected, unlabeled, not_member, ambiguous, and several_nets.
-    apply(&mut s, DRAW, json!({"points":[point(0, -20 * G), point(20 * G, -20 * G)]}));
     apply(&mut s, DRAW, json!({"points":[point(0, 30 * G), point(20 * G, 30 * G)]}));
     apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"A[0..1]","style":"bus","x_nm":0,"y_nm":30 * G}));
     apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"B[0..1]","style":"bus","x_nm":20 * G,"y_nm":30 * G}));
     // Off bus.
     apply(&mut s, PLACE_ENTRY, json!({"x_nm":0,"y_nm":-40 * G,"direction":"up_right"}));
-    // Unconnected entry on main bus.
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":10 * G,"y_nm":0,"direction":"up_right"}));
-    // Unlabeled wire at entry end.
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":16 * G,"y_nm":0,"direction":"up_right"}));
-    apply(&mut s, DRAW_WIRE, json!({"from":point(16 * G + 2 * G, 2 * G),"to":point(16 * G + 2 * G, 8 * G),"bends":[]}));
-    // Not a member of the bus.
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":24 * G,"y_nm":0,"direction":"up_right"}));
-    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"OTHER","style":"local","x_nm":24 * G + 2 * G,"y_nm":2 * G}));
-    // Ambiguous net carrying two members of the bus (also triggers net_names conflict).
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":30 * G,"y_nm":0,"direction":"up_right"}));
-    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"D0","style":"local","x_nm":30 * G + 2 * G,"y_nm":2 * G}));
-    apply(&mut s, net_labels::ADD, json!({"sheet":sheet,"name":"D1","style":"local","x_nm":30 * G + 2 * G,"y_nm":2 * G}));
-    // Two crossing buses at one entry anchor (several_buses).
-    apply(&mut s, DRAW, json!({"points":[point(36 * G, -6 * G), point(36 * G, 6 * G)]}));
-    apply(&mut s, PLACE_ENTRY, json!({"x_nm":36 * G,"y_nm":0,"direction":"down_right"}));
+    // Up-right entries on the main rail end two grid units above it.
+    let entry = |s: &mut Session, x: i64| {
+        apply(s, PLACE_ENTRY, json!({"x_nm":x * G,"y_nm":-20 * G,"direction":"up_right"}));
+        s.project().unwrap().bus_entries().last().unwrap().wire_end()
+    };
+    entry(&mut s, 10);
+    let end = entry(&mut s, 16);
+    apply(&mut s, DRAW_WIRE, json!({"from":point(end.x_nm,end.y_nm),"to":point(end.x_nm,end.y_nm-6*G),"bends":[]}));
+    let end = entry(&mut s, 24);
+    let aliases: Vec<_> = (0..96).map(|i| format!("OTHER{i:02}")).collect();
+    for name in &aliases {
+        apply(&mut s, net_labels::ADD, json!({"name":name,"style":"local","x_nm":end.x_nm,"y_nm":end.y_nm}));
+    }
+    let end = entry(&mut s, 30);
+    for name in ["D0", "D1"] {
+        apply(&mut s, net_labels::ADD, json!({"name":name,"style":"local","x_nm":end.x_nm,"y_nm":end.y_nm}));
+    }
+    apply(&mut s, DRAW, json!({"points":[point(36 * G, -26 * G), point(36 * G, -14 * G)]}));
+    entry(&mut s, 36);
+    // Two distinct nets cross at the wire end without a junction.
+    let end = entry(&mut s, 50);
+    let (x, y) = (end.x_nm, end.y_nm);
+    apply(&mut s, DRAW_WIRE, json!({"from":point(x-4*G,y),"to":point(x+4*G,y),"bends":[],"auto_heal":false}));
+    apply(&mut s, net_labels::ADD, json!({"name":"D2","style":"local","x_nm":x-4*G,"y_nm":y}));
+    apply(&mut s, DRAW_WIRE, json!({"from":point(x,y-6*G),"to":point(x,y+G),"bends":[],"auto_heal":false}));
+    apply(&mut s, net_labels::ADD, json!({"name":"X","style":"local","x_nm":x,"y_nm":y-6*G}));
+    let expected = s.project().unwrap().check_buses();
+    let names = |rule| &expected.findings.iter().find(|f| f.rule == rule).unwrap_or_else(|| panic!("missing {rule}: {expected:?}")).names;
+    for rule in ["bus_unnamed", "bus_entry_off_bus", "bus_entry_several_buses", "bus_entry_unconnected", "bus_entry_unlabeled"] {
+        assert!(names(rule).is_empty(), "{rule}");
+    }
+    assert_eq!(names("bus_label_conflict").len(), 2);
+    assert_eq!(names("bus_entry_not_member"), &aliases);
+    assert_eq!(names("bus_entry_ambiguous"), &["D0", "D1"]);
+    assert_eq!(names("bus_entry_several_nets"), &["D2", "X"]);
 
     // Reopen as a cold snapshot so the named connectivity graph cache is empty.
     let encoded = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
@@ -622,11 +641,13 @@ fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync
     let mut cold_discard = Session::default();
     cold_discard.open_snapshot(cold_discard_project);
     let mut discarded = cold_discard.prepare_erc(&json!({})).unwrap();
-    for _ in 0..(steps / 2).max(1) {
+    while discarded.progress().stage != erc::BUS.title {
         erc::reset_observed();
         assert!(!discarded.step(1));
         assert!(erc::observed_count() <= 1);
     }
+    assert!(!discarded.step(16));
+    assert_eq!(discarded.progress().stage, erc::BUS.title);
     discarded.discard();
     let mut retire_steps = 0usize;
     loop {
@@ -644,7 +665,26 @@ fn cooperative_erc_job_checks_buses_without_warming_named_graph_and_matches_sync
 
     // Compare against synchronous `erc::run` for byte-identical parity and error-count parity.
     let sync = erc::run(cold.project().unwrap(), cold.revision());
-    assert!(sync.bus().unwrap().total_findings >= 6, "expected multiple bus & entry findings: {:?}", sync.bus().unwrap().findings);
+    assert_eq!(sync.bus().unwrap().total_findings, expected.total_findings);
+    let name_count = expected.findings.iter().map(|f| f.names.len()).sum::<usize>();
+    for stage in [erc::HIERARCHY_PAIRING.title, "Releasing check indexes"] {
+        let mut late = cold_discard.prepare_erc(&json!({})).unwrap();
+        while late.progress().stage != stage {
+            assert!(!late.step(1));
+        }
+        late.discard();
+        erc::RELEASED_BUS_NAMES.set(0);
+        loop {
+            let before = erc::RELEASED_BUS_NAMES.get();
+            let done = late.step(1);
+            assert!(erc::RELEASED_BUS_NAMES.get() - before <= 1);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(erc::RELEASED_BUS_NAMES.get(), name_count, "discard at {stage}");
+        assert!(late.take_report().is_none());
+    }
     assert!(sync.bus().unwrap().total_errors > 0, "expected bus error findings to be counted");
     assert_eq!(cooperative.bus().unwrap().total_errors, sync.bus().unwrap().total_errors);
     assert_eq!(cooperative.total_errors(), sync.total_errors());

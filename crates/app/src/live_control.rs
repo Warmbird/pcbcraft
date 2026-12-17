@@ -4578,6 +4578,19 @@ mod package_completion_tests {
 
         for mode in 0..7 {
             let (mut app, ctx) = fixture();
+            if mode == 0 {
+                use pcbcraft_engine::{buses, net_labels, schematic::GRID_NM as G};
+                let mut edit = |command, mut params: Value| {
+                    params["expected_revision"] = json!(app.session.revision());
+                    app.session.apply(command, &params).unwrap();
+                };
+                edit(buses::DRAW, json!({"points":[{"x_nm":0,"y_nm":0},{"x_nm":10*G,"y_nm":0}]}));
+                edit(net_labels::ADD, json!({"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":0}));
+                edit(buses::PLACE_ENTRY, json!({"x_nm":4*G,"y_nm":0,"direction":"up_right"}));
+                for i in 0..96 {
+                    edit(net_labels::ADD, json!({"name":format!("ALIAS{i}"),"style":"local","x_nm":6*G,"y_nm":-2*G}));
+                }
+            }
             let revision = app.session.revision();
             let before = app.session.snapshot().unwrap();
             let inspected = app.session.inspect();
@@ -4614,6 +4627,11 @@ mod package_completion_tests {
                 assert_eq!(answer["result"]["status"], "current", "mode={mode}: {answer}");
                 assert_eq!(answer["result"]["revision"], expected_revision);
                 assert_eq!(answer["result"]["erc_report"]["rules"][4]["rule"], erc::NET_NAMES.id);
+                if mode == 0 {
+                    let report = app.session.erc_report().unwrap().0;
+                    assert_eq!(report.bus().unwrap().findings[0].names.len(), 96);
+                    assert_eq!(answer["result"], report.current_reply());
+                }
                 assert_eq!(app.session.revision(), expected_revision);
                 assert!(Arc::ptr_eq(&expected_snapshot, &app.session.snapshot().unwrap()));
                 assert_eq!(app.session.inspect(), expected_inspected);
