@@ -277,8 +277,10 @@ impl StorageCheck {
     }
 
     /// Check one exact record and append its canonical pretty bytes nested at array depth 2.
-    fn record<T: Serialize + for<'a> Deserialize<'a> + PartialEq>(&mut self, row: &T) -> Result<(), String> {
+    fn record<T: Serialize + for<'a> Deserialize<'a> + PartialEq>(&mut self, row: &T, count: usize, work: &mut (usize, usize)) -> Result<(), String> {
         let encoded = serde_json::to_vec_pretty(row).map_err(|error| error.to_string())?;
+        // A later round-trip or size rejection does not undo serialization work.
+        *work = (1, count);
         let super::Object(decoded): super::Object<T> = serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
         if &decoded != row {
             return Err("A lifecycle record did not round trip".into());
@@ -303,36 +305,32 @@ impl StorageCheck {
         Ok(())
     }
 
-    /// Encode and check at most one record (or finish one array), returning `(records, states)`
-    /// processed in this step and the finished canonical bytes once both arrays are complete.
-    pub(super) fn step(&mut self) -> Result<(usize, usize, Option<Vec<u8>>), String> {
+    /// Encode at most one record, reporting work even on error. Return bytes after both arrays.
+    pub(super) fn step(&mut self, work: &mut (usize, usize)) -> Result<Option<Vec<u8>>, String> {
         match self.phase {
             0 => {
                 if let Some(row) = self.assertions.next() {
-                    self.record(row.as_ref())?;
-                    Ok((1, 0, None))
+                    self.record(row.as_ref(), 0, work)?;
                 } else {
                     let suffix: &[u8] = if self.first { b"],\n  \"policies\": [" } else { b"\n  ],\n  \"policies\": [" };
                     self.append(suffix)?;
                     self.phase = 1;
                     self.first = true;
-                    Ok((0, 0, None))
                 }
             }
             1 => {
                 if let Some(row) = self.policies.next() {
-                    let states = row.states.len();
-                    self.record(row.as_ref())?;
-                    Ok((1, states, None))
+                    self.record(row.as_ref(), row.states.len(), work)?;
                 } else {
                     let suffix: &[u8] = if self.first { b"]\n}\n" } else { b"\n  ]\n}\n" };
                     self.append(suffix)?;
                     self.phase = 2;
-                    Ok((0, 0, Some(std::mem::take(&mut self.bytes))))
+                    return Ok(Some(std::mem::take(&mut self.bytes)));
                 }
             }
-            _ => Ok((0, 0, None)),
+            _ => {}
         }
+        Ok(None)
     }
 }
 
@@ -346,8 +344,7 @@ pub struct AdoptionJob {
     storage: Option<StorageCheck>,
     next: Option<Arc<Project>>,
     documents: Option<DocumentsEncoder>,
-    last_step_lifecycle_records: usize,
-    last_step_lifecycle_states: usize,
+    lifecycle_work: (usize, usize),
 }
 
 /// A validated adoption, usable only once and bound to its originating session and snapshot.
@@ -374,7 +371,7 @@ impl AdoptionJob {
     /// at most `(1, 64)` during `StorageCheck` and `(0, 0)` during `DocumentsEncoder` and
     /// native completion (which validates the encoded folder without re-encoding lifecycle bytes).
     pub fn last_step_lifecycle_work(&self) -> (usize, usize) {
-        (self.last_step_lifecycle_records, self.last_step_lifecycle_states)
+        self.lifecycle_work
     }
 
     #[cfg(test)]
@@ -384,8 +381,7 @@ impl AdoptionJob {
 
     /// A codec error permanently retires the candidate, even if a caller retries `step`.
     pub fn step(&mut self) -> Result<Option<PreparedAdoption>, CommandError> {
-        self.last_step_lifecycle_records = 0;
-        self.last_step_lifecycle_states = 0;
+        self.lifecycle_work = (0, 0);
         match self.check_batch() {
             Ok(true) => Ok(self.result.take()),
             Ok(false) => Ok(None),
@@ -408,10 +404,7 @@ impl AdoptionJob {
     /// without synchronously decoding unchanged documents.
     fn check_batch(&mut self) -> Result<bool, String> {
         if let Some(storage) = &mut self.storage {
-            let (records, states, finished) = storage.step()?;
-            self.last_step_lifecycle_records = records;
-            self.last_step_lifecycle_states = states;
-            if let Some(lifecycle_bytes) = finished {
+            if let Some(lifecycle_bytes) = storage.step(&mut self.lifecycle_work)? {
                 self.storage = None;
                 if let Some(next) = self.next.take() {
                     self.documents = Some(DocumentsEncoder::with_preencoded_lifecycle(next, lifecycle_bytes));
@@ -423,8 +416,7 @@ impl AdoptionJob {
             let (before_records, before_states) = encoder.lifecycle_encode_work();
             let encoded = encoder.step(256)?;
             let (after_records, after_states) = encoder.lifecycle_encode_work();
-            self.last_step_lifecycle_records = after_records - before_records;
-            self.last_step_lifecycle_states = after_states - before_states;
+            self.lifecycle_work = (after_records - before_records, after_states - before_states);
             let Some(_encoded) = encoded else { return Ok(false) };
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -478,8 +470,7 @@ impl Session {
             storage,
             next,
             documents: None,
-            last_step_lifecycle_records: 0,
-            last_step_lifecycle_states: 0,
+            lifecycle_work: (0, 0),
         })
     }
 

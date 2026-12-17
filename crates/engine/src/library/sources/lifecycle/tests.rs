@@ -773,6 +773,19 @@ fn assessment_and_policy_count_and_size_limits_refuse_cleanly() {
                 assert!(error.to_string().contains("exceeds 4 MiB"), "{error}");
                 assert_eq!(history_state(&size_session), before_history);
                 assert_eq!(encode_documents(size_session.snapshot().unwrap()).unwrap(), before);
+                let mut job = size_session.prepare_lifecycle_adoption(req.clone()).unwrap();
+                let overflow = loop {
+                    match job.step() {
+                        Ok(None) => continue,
+                        Ok(Some(_)) => panic!("oversized adoption returned a candidate"),
+                        Err(error) => break error,
+                    }
+                };
+                assert_eq!(job.last_step_lifecycle_work(), (1, 64));
+                assert!(overflow.to_string().contains("exceeds 4 MiB"));
+                assert!(job.step().unwrap().is_none());
+                assert_eq!(job.last_step_lifecycle_work(), (0, 0));
+                assert_eq!(history_state(&size_session), before_history);
                 assert!(size_session.execute(ADOPT, &req).unwrap_err().to_string().contains("exceeds 4 MiB"));
                 assert_eq!(history_state(&size_session), before_history);
                 assert_eq!(encode_documents(size_session.snapshot().unwrap()).unwrap(), before);
@@ -1582,7 +1595,7 @@ fn incremental_adoption_encodes_each_lifecycle_record_once_without_full_reencode
     let empty_policies = empty_policy_session.snapshot().unwrap().lifecycle().clone();
     let mut check = StorageCheck::new(&empty_policies);
     let incremental_empty = loop {
-        if let (_, _, Some(bytes)) = check.step().unwrap() {
+        if let Some(bytes) = check.step(&mut (0, 0)).unwrap() {
             break bytes;
         }
     };
@@ -1643,7 +1656,7 @@ fn incremental_adoption_encodes_each_lifecycle_record_once_without_full_reencode
     let committed = session.snapshot().unwrap();
     let mut check = StorageCheck::new(committed.lifecycle());
     let preencoded = loop {
-        if let (_, _, Some(bytes)) = check.step().unwrap() {
+        if let Some(bytes) = check.step(&mut (0, 0)).unwrap() {
             break bytes;
         }
     };
