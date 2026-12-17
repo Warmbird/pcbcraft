@@ -20,6 +20,8 @@ pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
 mod documents;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use documents::decode_documents_with_canonical_lifecycle;
 #[cfg(test)]
 pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT,
@@ -27,8 +29,6 @@ pub(crate) use documents::{
     POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
     ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use documents::decode_documents_with_canonical_lifecycle;
 pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 pub mod layout;
 mod part_group_storage;

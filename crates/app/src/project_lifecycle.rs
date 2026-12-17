@@ -24,30 +24,16 @@ pub(super) fn property_finding(project: &Project, row: &PlacedRevisionState) -> 
 
 fn dialog_finding(project: &Project, row: &PlacedRevisionState) -> String {
     let key = &row.revision;
-    format!(
-        "{:?} · {}: {} / {:?} {} r{} — {}",
-        row.severity,
-        row.reference,
-        key.library,
-        key.kind,
-        key.id,
-        key.revision,
-        row_status(project, row),
-    )
+    let status = row_status(project, row);
+    format!("{:?} · {}: {} / {:?} {} r{} — {status}", row.severity, row.reference, key.library, key.kind, key.id, key.revision)
 }
 
 pub(super) fn placement_notice(project: &Project, findings: &[PlacedRevisionState]) -> String {
     let details = findings
         .iter()
         .map(|row| {
-            format!(
-                "{}: {} / {} r{} — {}",
-                row.reference,
-                row.revision.library,
-                row.revision.id,
-                row.revision.revision,
-                row_status(project, row),
-            )
+            let status = row_status(project, row);
+            format!("{}: {} / {} r{} — {status}", row.reference, row.revision.library, row.revision.id, row.revision.revision)
         })
         .collect::<Vec<_>>()
         .join("; ");
@@ -209,9 +195,7 @@ impl View {
         match pending {
             Pending::Report(mut report, mut warnings) => {
                 let source = &self.source;
-                let (_visits, done) = report.step(REPORT_ROWS_PER_FRAME, |row| {
-                    warnings.push(dialog_finding(source, &row));
-                });
+                let (_visits, done) = report.step(REPORT_ROWS_PER_FRAME, |row| warnings.push(dialog_finding(source, &row)));
                 #[cfg(test)]
                 {
                     self.report_visits += _visits;
@@ -1073,21 +1057,13 @@ mod tests {
             reason: "Publisher ID draft mapped to Obsolete/Warn by project policy".into(),
             provenance: Provenance { publisher: "Lifecycle remap".into() },
         };
+        use lifecycle::Disposition;
+
         let policy = Policy {
             scheme,
             states: vec![
-                State {
-                    id: "released".into(),
-                    label: "Internal Draft".into(),
-                    disposition: lifecycle::Disposition::Draft,
-                    on_place: OnPlace::Allow,
-                },
-                State {
-                    id: "draft".into(),
-                    label: "Retired Drawing".into(),
-                    disposition: lifecycle::Disposition::Obsolete,
-                    on_place: OnPlace::Warn,
-                },
+                State { id: "released".into(), label: "Internal Draft".into(), disposition: Disposition::Draft, on_place: OnPlace::Allow },
+                State { id: "draft".into(), label: "Retired Drawing".into(), disposition: Disposition::Obsolete, on_place: OnPlace::Warn },
             ],
         };
         let mut docs = native.documents().clone();
@@ -1141,7 +1117,7 @@ mod tests {
             assert!(notice.contains("Obsolete (state: draft)"), "notice must show Obsolete disposition: {notice}");
             assert!(!notice.contains("Draft (state: released)"), "Draft must never appear as a placement warning: {notice}");
             let project = app.session.project().unwrap();
-            let placed_symbol = project.symbols().next().unwrap();
+            let placed_symbol = project.symbols().first().unwrap();
             (placed_symbol.id(), project.reference(placed_symbol))
         };
         let notice = h.state().placement_notice.as_ref().unwrap().1.clone();
