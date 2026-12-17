@@ -403,11 +403,11 @@ impl CheckJob {
                 self.cursor = (0, 1);
             }
             8 => {
-                for _ in 0..budget {
+                // Row ends and pair visits consume the same batch as the part-spacing walk.
+                let mut remaining = budget;
+                while remaining > 0 && self.cursor.0 < self.courtyards.len() {
+                    remaining -= 1;
                     let (i, j) = self.cursor;
-                    if i >= self.courtyards.len() {
-                        break;
-                    }
                     if j == i + 1
                         && let Some(Ok(keepouts)) = &self.keepouts
                     {
@@ -423,7 +423,7 @@ impl CheckJob {
                         self.found.push(violation);
                     }
                 }
-                if self.cursor.0 < self.courtyards.len() || !self.parts.step(budget, &mut self.found) {
+                if self.cursor.0 < self.courtyards.len() || !self.parts.step(remaining, &mut self.found) {
                     return false;
                 }
             }

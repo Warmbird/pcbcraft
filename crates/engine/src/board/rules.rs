@@ -245,13 +245,40 @@ impl SolderMask {
 }
 
 /// A symmetric spacing rule between two project part groups (possibly the same group).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PartSpacing {
     pub class_a: Uuid,
     pub class_b: Uuid,
     pub same_side_nm: i64,
     pub opposite_side_nm: i64,
+}
+
+// Both command parameters and native rules require named fields, never positional limits.
+impl<'de> Deserialize<'de> for PartSpacing {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "PartSpacing", deny_unknown_fields)]
+        struct Row {
+            class_a: Uuid,
+            class_b: Uuid,
+            same_side_nm: i64,
+            opposite_side_nm: i64,
+        }
+
+        struct NamedRow;
+        impl<'de> serde::de::Visitor<'de> for NamedRow {
+            type Value = PartSpacing;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a part spacing object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<PartSpacing, A::Error> {
+                Row::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        de.deserialize_map(NamedRow)
+    }
 }
 
 pub(crate) fn validate_matrix(rows: &[PartSpacing]) -> Result<(), String> {

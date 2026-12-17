@@ -171,15 +171,19 @@ fn courtyard_art(geometry: Geometry) -> Artwork {
 
 /// Seed two validated definitions, then assign and place one per resistor through commands.
 fn board(a: FootprintDefinition, b: FootprintDefinition) -> Session {
+    board_with_parts(&[a, b])
+}
+
+fn board_with_parts(parts: &[FootprintDefinition]) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let board = session.project().unwrap().board_target().unwrap().board;
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    for x in [0, 20_000_000] {
+    for x in (0..).step_by(20_000_000).take(parts.len()) {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let components: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| format!("component-{}", symbol.component)).collect();
-    for ((component, definition), x) in components.iter().zip([&a, &b]).zip([0, 50_000_000]) {
+    for ((component, definition), x) in components.iter().zip(parts).zip((0..).step_by(50_000_000)) {
         // Assignment retains only used definitions, so each is seeded just before its own assignment.
         let mut project = session.project().unwrap().clone();
         Arc::make_mut(&mut project.board).definitions.insert(definition.key(), Arc::new(definition.clone()));
@@ -278,6 +282,62 @@ fn part_spacing_0402_to_qfn_but_not_0402_to_0402() {
     let second = view(&s).footprints().nth(1).unwrap().component;
     s.apply("part_instances.set_groups", &json!({"part_instance":second,"groups":[chip],"expected_revision":s.revision()})).unwrap();
     assert!(part_spacing_findings(&mut s).is_empty());
+}
+
+#[test]
+fn part_spacing_shares_the_courtyard_batch() {
+    let parts = ["one", "two", "three", "four"].map(|id| definition(id, vec![courtyard_rect(0, 0, 2_000_000, 1_000_000)], Vec::new()));
+    let mut s = board_with_parts(&parts);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply("part_groups.create", &json!({"name":"A","expected_revision":s.revision()})).unwrap();
+    let id = s.project().unwrap().part_groups().groups[0].id;
+    let components: Vec<_> = view(&s).footprints().map(|fp| fp.component).collect();
+    for component in components {
+        s.apply("part_instances.set_groups", &json!({"part_instance":component,"groups":[id],"expected_revision":s.revision()})).unwrap();
+    }
+    s.apply(
+        "pcb.set_rules",
+        &json!({"board":board,"expected_revision":s.revision(),"rules":Rules::default(),
+        "part_spacing":[{"class_a":id,"class_b":id,"same_side_nm":200_000_000,"opposite_side_nm":0}]}),
+    )
+    .unwrap();
+    let expected = s.check_design(&json!({})).unwrap();
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while job.progress().stage != "Courtyards" {
+        assert!(!job.step(10));
+    }
+    assert_eq!(job.progress().total, 6);
+    assert!(!job.step(10)); // Six pairs and four row ends leave no spacing budget.
+    assert_eq!(job.progress().stage, "Courtyards");
+    assert_eq!(job.progress().completed, 6);
+    assert!(!job.step(5));
+    assert_eq!(job.progress().stage, "Courtyards");
+    while !job.step(10) {}
+    let report = job.take_report().unwrap();
+    assert_eq!(report.violations.iter().filter(|v| v.kind == Kind::PartSpacing).count(), 6);
+    assert_eq!(json!(report), expected);
+}
+
+#[test]
+fn part_spacing_requires_named_rows_in_commands_and_native_rules() {
+    let mut s = spacing_board(["A", "B"], 1_500_000, 2_000_000, 500_000);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let groups = &s.project().unwrap().part_groups().groups;
+    let positional = json!([[groups[0].id, groups[1].id, 2_000_000, 500_000]]);
+    let revision = s.revision();
+    let mut saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let request = json!({"board":board,"expected_revision":revision,"rules":Rules::default(),"part_spacing":positional});
+    assert!(s.apply("pcb.set_rules", &request).is_err());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    decode_documents(&saved).unwrap();
+    let path = crate::persistence::project_board_path(&saved[crate::persistence::ENTRY_POINT]).unwrap().unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(document["format"], "pcbcraft-board/94");
+    assert!(document["rules"]["part_spacing"][0].is_object());
+    document["rules"]["part_spacing"] = positional;
+    saved.insert(path, serde_json::to_vec(&document).unwrap());
+    assert!(decode_documents(&saved).is_err());
 }
 
 #[test]
