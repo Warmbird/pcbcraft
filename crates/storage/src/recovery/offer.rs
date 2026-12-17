@@ -213,7 +213,11 @@ pub fn recover(dir: &Path, id: &str) -> Result<(Claim, Recovered), String> {
             Err(error) => return Err(format!("Could not read recovery file {}: {error}", path.display())),
         }
     }
-    Ok((claim, replay(dir, id)?))
+    let mut recovered = replay(dir, id)?;
+    // Keep the replay documents byte-exact. Only the snapshot offered to the editor
+    // needs permanent identities before inspection or an immediate Save As.
+    recovered.project = pcbcraft_engine::persistence::adopt_object_ids(recovered.project)?;
+    Ok((claim, recovered))
 }
 
 /// Delete one abandoned entry without reading its contents or touching a saved project.

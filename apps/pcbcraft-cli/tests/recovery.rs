@@ -99,6 +99,73 @@ fn list_accept_and_discard_preserve_saved_project_bytes() {
     assert!(!run(&store, &["recovery", "accept", &id], None).status.success());
 }
 
+#[test]
+fn recovery_inspects_and_saves_permanent_ids_without_an_edit() {
+    for legacy in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let store = root.join("recovery");
+        let copy = root.join("copy");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Recovered resistor"})).unwrap();
+        let params = json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &params).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let id = new_entry_id(&snapshot);
+        let mut documents = encode_documents(snapshot).unwrap();
+        if legacy {
+            // Reproduce the pre-UUID project/68 snapshot in a recovery/2 entry.
+            for (path, bytes) in &mut documents {
+                let field = if path == "project.json" {
+                    "components"
+                } else if path.starts_with("sheets/") {
+                    "symbols"
+                } else {
+                    continue;
+                };
+                let mut value: Value = serde_json::from_slice(bytes).unwrap();
+                if path == "project.json" {
+                    value["format"] = json!("pcbcraft-project/68");
+                }
+                value[field][0].as_object_mut().unwrap().remove("uuid");
+                *bytes = serde_json::to_vec_pretty(&value).unwrap();
+            }
+        }
+        drop(pcbcraft_storage::recovery::EditJournal::create(&store, &id, documents).unwrap());
+        let source = store.join(format!("{id}.pc"));
+        let journal = store.join(format!("{id}.journal"));
+        let before = std::fs::read(&source).unwrap();
+        let log = std::fs::read(&journal).unwrap();
+        let output = exchange(
+            &store,
+            &["mcp", "--recovery"],
+            [
+                call("execute", json!({"command":"project.recover", "params":{"id":id}})),
+                call("execute", json!({"command":"file.save_as", "params":{"path":copy,"format":"folder"}})),
+            ],
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let result: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let ids = |inspection: &Value| {
+            let project = &inspection["project"];
+            [project["components"][0]["uuid"].clone(), project["schematic"]["symbols"][0]["uuid"].clone()]
+        };
+        let recovered = ids(&result["session"]);
+        assert!(recovered.iter().all(Value::is_string), "{result}");
+        if !legacy {
+            assert_eq!(recovered, ids(&session.inspect()));
+        }
+        assert!(replies[1]["result"]["isError"].is_null(), "{}", replies[1]);
+        let reopened = pcbcraft_storage::open(&copy).unwrap();
+        assert!(reopened.saves_object_ids());
+        session.open_snapshot(reopened);
+        assert_eq!(recovered, ids(&session.inspect()));
+        assert_eq!(std::fs::read(source).unwrap(), before);
+        assert_eq!(std::fs::read(journal).unwrap(), log);
+    }
+}
+
 /// With `PCBCRAFT_MCP_TIMING` set, a recovery session answers exactly as without it, and the
 /// record of each recovery command counts the recovery itself as command execution: with
 /// inspection, the recovered project's inspection is post-edit inspection on top of it, not the
