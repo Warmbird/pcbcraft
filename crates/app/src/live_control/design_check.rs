@@ -68,6 +68,7 @@ impl PcbApp {
                 let progress = job.progress();
                 let response = ticket.progress(progress);
                 self.remote_check.ticketed = Some(TicketedCheck { ticket, owner, source: job.source().clone(), progress, result: None });
+                let job = super::RemoteCheckJob::Design(Box::new(job));
                 self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
                 ctx.request_repaint();
                 return Ok(response);
@@ -128,11 +129,11 @@ impl PcbApp {
         if let Some(done) = queue.poll()
             && check.result.is_none()
         {
-            check.result = Some(
-                done.report
-                    .map_err(|message| snapshot_worker_failure(done.schedule_failure, message))
-                    .and_then(|report| report.map(|report| jobs::completed(&done.source, report)).ok_or_else(jobs::cancelled)),
-            );
+            check.result = Some(match done.report {
+                Ok(Some(super::RemoteCheckReport::Design(report))) => Ok(jobs::completed(&done.source, *report)),
+                Ok(_) => Err(jobs::cancelled()),
+                Err(message) => Err(snapshot_worker_failure(done.schedule_failure, message)),
+            });
         }
         ctx.request_repaint_after(if queue.busy() { Duration::from_millis(8) } else { check.ticket.remaining() });
         true
@@ -186,6 +187,8 @@ mod tests {
                 session_id: 42,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: Arc::new(RequestAuthority::default()),
+                timing: None,
+                warnings: Vec::new(),
             };
             (request, receive)
         };
@@ -246,7 +249,7 @@ mod tests {
         app.start_remote_check(&ctx, second, false);
         let queued = second_reply.try_recv().unwrap();
         assert_eq!(queued["code"], "busy");
-        assert_eq!(queued["error"], "A design check is already running; retry after it completes");
+        assert_eq!(queued["error"], "A board check is already running; retry after it completes");
         let ticketed = live(&mut app, json!({"action":"start"}));
         assert_eq!(ticketed["code"], "busy");
         assert_eq!(ticketed["error"], neutral_busy);
