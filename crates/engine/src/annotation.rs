@@ -374,7 +374,6 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
                     Err(reference) => numbering_errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
                 }
             }
-            }
         } else if let Some((_, range)) = rule
             && !ranges::in_range(part.reference(), prefix, range, children)
         {
