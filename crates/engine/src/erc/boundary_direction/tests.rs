@@ -158,7 +158,7 @@ fn input_label_feeding_only_an_output_is_one_error_and_an_ok_cell_clears_it() {
     let mut table = ConflictTable::defaults();
     table.set(ConnectionKind::Pin(ElectricalType::Output), ConnectionKind::Interface(Direction::Output), ConflictSeverity::Warning);
     let warned = check_with(project, revision, &table);
-    assert_eq!(warned.total_findings, 1);
+    assert_eq!((warned.total_findings, warned.total_errors), (1, 0));
     assert_eq!(warned.findings[0].severity, "warning");
 }
 
@@ -378,6 +378,8 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     assert_eq!(first.total_findings, label_count * driver_count);
     assert_eq!(first.findings.len(), MAX_FINDINGS);
     assert!(first.truncated);
+    assert_eq!(first.total_errors, label_count * driver_count);
+    assert_eq!(erc::RuleResult::BoundaryDirection(first.clone()).total_errors(), first.total_errors);
     // Boundaries 0..8 emit all 30 pins (240 findings); boundary 8 emits the first 16 pins in part ordinal order.
     assert_eq!(first.findings[0].name, "IN_00");
     assert_eq!(first.findings[239].name, "IN_07");

@@ -6,9 +6,11 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -42,16 +44,19 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
-/// The hierarchy pairing rule: unmatched sheet pins and unmatched child hierarchical labels.
-pub const HIERARCHY_PAIRING: Rule =
-    Rule { id: "hierarchy_pairing", title: "Hierarchy sheet pin and child label pairing", evaluate: hierarchy_pairing_rule };
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
 /// The hierarchy boundary direction rule: pins on either side of a sheet boundary against the
 /// boundary's direction, judged through the pin-type conflict table.
 pub const BOUNDARY_DIRECTION: Rule = Rule { id: "boundary_direction", title: "Hierarchy boundary direction", evaluate: boundary_direction_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, HIERARCHY_PAIRING, BOUNDARY_DIRECTION];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, BOUNDARY_DIRECTION];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -63,7 +68,12 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
-/// Evaluate parent sheet pin and child hierarchical label pairing across the project.
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
+/// Report hierarchical labels on sheets without a parent placement across the project.
 fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
@@ -79,9 +89,11 @@ fn boundary_direction_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Hierarchy sheet pin and child label pairing findings.
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
-    /// Hierarchy boundary direction findings.
+    /// Pin conflicts on either side of a sheet boundary.
     BoundaryDirection(boundary_direction::Report),
 }
 
@@ -90,8 +102,20 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
             Self::BoundaryDirection(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::BoundaryDirection(report) => report.total_errors,
         }
     }
 
@@ -99,6 +123,7 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
             Self::BoundaryDirection(report) => report.truncated,
         }
@@ -108,7 +133,15 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
+        }
+    }
+
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::BoundaryDirection(_) => None,
         }
     }
 
@@ -116,7 +149,7 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BoundaryDirection(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::BoundaryDirection(_) => None,
         }
     }
 
@@ -124,7 +157,7 @@ impl RuleResult {
     pub fn boundary_direction(&self) -> Option<&boundary_direction::Report> {
         match self {
             Self::BoundaryDirection(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
         }
     }
 }
@@ -166,9 +199,19 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
     }
 
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.

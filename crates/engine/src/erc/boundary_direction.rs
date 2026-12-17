@@ -95,6 +95,8 @@ pub struct Report {
     pub revision: u64,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// Error count across all findings, including omitted details.
+    pub total_errors: usize,
     pub truncated: bool,
 }
 
@@ -412,7 +414,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
 /// Evaluate boundary directions on `project` with `table`. Read-only; two runs with one table
 /// on one revision produce identical findings in identical order.
 pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Report {
-    let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
+    let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
     let pairs = boundaries(project);
     if pairs.is_empty() {
         return report;
@@ -518,8 +520,13 @@ pub fn check_with(project: &Project, revision: u64, table: &ConflictTable) -> Re
             let ranges = forest.side_ranges(boundary_idx, start_vertex);
             let mut side_conflicts = 0usize;
             for (k, &pin_type) in ConnectionKind::PIN_TYPES.iter().enumerate() {
-                if table.get(ConnectionKind::Pin(pin_type), side_kind) != ConflictSeverity::Ok {
-                    side_conflicts += ranges.count(&prefix, k);
+                let severity = table.get(ConnectionKind::Pin(pin_type), side_kind);
+                if severity != ConflictSeverity::Ok {
+                    let count = ranges.count(&prefix, k);
+                    side_conflicts += count;
+                    if severity == ConflictSeverity::Error {
+                        report.total_errors += count;
+                    }
                 }
             }
             report.total_findings += side_conflicts;
