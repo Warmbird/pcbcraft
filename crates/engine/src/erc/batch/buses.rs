@@ -65,11 +65,13 @@ fn pop_member_nets(vecs: &mut Vec<BTreeMap<usize, Vec<String>>>) -> bool {
     true
 }
 
-fn pop_finding(findings: &mut Vec<buses::Finding>) -> bool {
+pub(super) fn pop_finding(findings: &mut Vec<buses::Finding>) -> bool {
     let Some(last) = findings.last_mut() else {
         return false;
     };
     if last.names.pop().is_some() {
+        #[cfg(test)]
+        crate::erc::RELEASED_BUS_NAMES.set(crate::erc::RELEASED_BUS_NAMES.get() + 1);
         if last.names.is_empty() {
             findings.pop();
         }
@@ -523,14 +525,14 @@ impl BusWork {
             meter.visit().await;
             let label = observe(label);
             if label.style.contact() {
-                let resolved = project.resolved_net_name_on_sheet(target, &label.name).into_owned();
+                let resolved = contacts.expressions.get(target, &label.name).into_owned();
                 self.member_anchors.entry(resolved).or_insert(WireEndpoint::NetLabel(label.id));
             }
         }
         for label in sheet.labels.iter() {
             meter.visit().await;
             let label = observe(label);
-            let resolved = project.resolved_net_name_on_sheet(target, &label.name).into_owned();
+            let resolved = contacts.expressions.get(target, &label.name).into_owned();
             self.member_anchors.entry(resolved).or_insert(WireEndpoint::Label(label.id));
         }
         for symbol in sheet.symbols.iter() {
@@ -542,7 +544,7 @@ impl BusWork {
             let pin = &symbol.unit_definition().pins()[index];
             let Some(pin_number) = PinNumber::new(&pin.number) else { continue };
             let end = WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number));
-            let resolved = project.resolved_net_name_on_sheet(target, component.value()).into_owned();
+            let resolved = contacts.expressions.get(target, component.value()).into_owned();
             self.member_anchors.entry(resolved).or_insert(end);
         }
         for g in 0..group_count {

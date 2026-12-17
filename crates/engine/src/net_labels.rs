@@ -121,6 +121,10 @@ impl Project {
             Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
             None => self.resolve_text(Some(sheet), name),
         };
+        Self::validated_net_name(name, resolved)
+    }
+
+    pub(crate) fn validated_net_name(name: &str, resolved: crate::parameters::Resolved) -> std::borrow::Cow<'_, str> {
         if !resolved.unknown.is_empty()
             || resolved.text.trim().is_empty()
             || resolved.text.trim() != resolved.text

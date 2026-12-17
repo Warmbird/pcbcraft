@@ -290,6 +290,12 @@ pub enum Status {
 }
 
 impl Report {
+    /// Build the current-result command payload. Deferred callers can do this on the
+    /// worker, but must still validate and publish the source before sending the reply.
+    pub fn current_reply(&self) -> Value {
+        json!({"revision": self.revision, "status": Status::Current, "erc_report": self})
+    }
+
     /// Current only for the same project at the same revision. Session revisions never repeat,
     /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {
@@ -412,13 +418,14 @@ impl Session {
 
     /// Publish a completed ERC report atomically only if the captured opening and revision are
     /// still current. Stale or unauthorized sessions refuse without touching kept state.
-    pub fn publish_erc(&mut self, source: &ErcSource, report: Arc<Report>) -> Result<Value, CommandError> {
+    /// Installation alone does not materialize a command reply on the editor thread.
+    pub fn publish_erc(&mut self, source: &ErcSource, report: Arc<Report>) -> Result<(), CommandError> {
         self.authorize_command(RUN)?;
         if !source.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
         self.erc = Some(report);
-        self.erc_reply()
+        Ok(())
     }
 
     /// The latest report of this project and its status against the current revision, if any.
@@ -451,10 +458,13 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => report.current_reply(),
         })
     }
 }
+
+#[cfg(test)]
+thread_local! { pub(crate) static RELEASED_BUS_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 pub(crate) fn reset_observed() {

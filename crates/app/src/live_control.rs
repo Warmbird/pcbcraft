@@ -929,10 +929,29 @@ impl std::fmt::Debug for RemotePackageCompletion {
 struct PendingRemoteErc {
     source: pcbcraft_engine::erc::ErcSource,
     _cancel: CancelOnDrop,
-    result: Receiver<Option<pcbcraft_engine::erc::Report>>,
+    result: Receiver<Option<PreparedErc>>,
     request: Request,
     chat: bool,
     port: u16,
+}
+
+struct PreparedErc {
+    report: Arc<pcbcraft_engine::erc::Report>,
+    reply: Value,
+    #[cfg(test)]
+    serialized_on: thread::ThreadId,
+}
+
+impl PreparedErc {
+    fn new(report: pcbcraft_engine::erc::Report) -> Self {
+        let reply = report.current_reply();
+        Self {
+            report: Arc::new(report),
+            reply,
+            #[cfg(test)]
+            serialized_on: thread::current().id(),
+        }
+    }
 }
 
 /// One deferred ERC run executing off the editor thread so large schematics do not stall live UI
@@ -1720,7 +1739,7 @@ impl PcbApp {
                 let worker_ctx = ctx.clone();
                 let (tx, result) = mpsc::sync_channel(1);
                 match thread::Builder::new().name("pcbcraft-erc-live".to_owned()).spawn(move || {
-                    let outcome = job.run_cancellable(&worker_cancel);
+                    let outcome = job.run_cancellable(&worker_cancel).map(PreparedErc::new);
                     let _ = tx.try_send(outcome);
                     worker_ctx.request_repaint();
                 }) {
@@ -1786,7 +1805,10 @@ impl PcbApp {
                 if !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "ERC request expired or disconnected before publication"));
                 }
-                self.session.publish_erc(&source, Arc::new(report)).map_err(Failure::from)
+                #[cfg(test)]
+                assert_ne!(report.serialized_on, thread::current().id(), "ERC serialization must not run in the editor poll");
+                self.session.publish_erc(&source, report.report)?;
+                Ok(report.reply)
             })
         };
         if result.is_ok() {

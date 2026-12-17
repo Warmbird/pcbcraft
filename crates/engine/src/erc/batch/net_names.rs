@@ -372,7 +372,7 @@ impl NetNamesWork {
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
                 let source = if label.style.global() { net_names::Source::Global } else { net_names::Source::Local };
                 let placement = net_names::Placement { source, sheet: sheet_target, object: label.object_id(), at: label.at };
-                let resolved = project.resolved_net_name_on_sheet(sheet_target, &label.name).into_owned();
+                let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
                 self.anchors.insert(end, (resolved, placement));
             }
             for label in sheet.labels.iter() {
@@ -382,7 +382,7 @@ impl NetNamesWork {
                 self.endpoint_positions.insert(end, label.at);
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
                 self.ensure_node(end);
-                let resolved = project.resolved_net_name_on_sheet(sheet_target, &label.name).into_owned();
+                let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
                 self.endpoint_names.insert(end, (1, resolved.clone()));
                 if let Some(previous) = self.local_names.insert(resolved, end) {
                     self.link(previous, end);
@@ -419,7 +419,7 @@ impl NetNamesWork {
                 if !label.style.contact() {
                     continue;
                 }
-                let resolved = project.resolved_net_name_on_sheet(sheet_target, &label.name);
+                let resolved = contacts.expressions.get(sheet_target, &label.name);
                 self.link_marker(WireEndpoint::NetLabel(label.id), &resolved, label.at, label.style.global(), meter).await;
             }
             for symbol in sheet.symbols.iter() {
@@ -432,7 +432,7 @@ impl NetNamesWork {
                 let Some(pin_number) = PinNumber::new(&pin.number) else { continue };
                 let end = WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number));
                 let at = pin_position(symbol, pin.offset);
-                let resolved = project.resolved_net_name_on_sheet(sheet_target, component.value());
+                let resolved = contacts.expressions.get(sheet_target, component.value());
                 self.anchors.insert(
                     end,
                     (
@@ -737,7 +737,7 @@ impl NetNamesWork {
                     continue;
                 }
                 let end = WireEndpoint::NetLabel(label.id);
-                self.display_named.insert(end, project.resolved_net_name_on_sheet(sheet_target, &label.name).into_owned());
+                self.display_named.insert(end, contacts.expressions.get(sheet_target, &label.name).into_owned());
                 self.display_endpoints.entry(end).or_insert_with(|| {
                     (
                         Anchor { kind: AnchorKind::Label, project: project_id, scope, occurrence: occ_id, object: label.id, terminal: String::new() },
@@ -749,7 +749,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let label = observe(label);
                 let end = WireEndpoint::Label(label.id);
-                self.display_named.insert(end, project.resolved_net_name_on_sheet(sheet_target, &label.name).into_owned());
+                self.display_named.insert(end, contacts.expressions.get(sheet_target, &label.name).into_owned());
                 self.display_endpoints.entry(end).or_insert_with(|| {
                     (
                         Anchor { kind: AnchorKind::Port, project: project_id, scope, occurrence: occ_id, object: label.id, terminal: String::new() },
@@ -769,7 +769,7 @@ impl NetNamesWork {
                     if let Some(pin_number) = PinNumber::new(&pin.number) {
                         self.display_named.insert(
                             WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number)),
-                            project.resolved_net_name_on_sheet(sheet_target, component.value()).into_owned(),
+                            contacts.expressions.get(sheet_target, component.value()).into_owned(),
                         );
                     }
                 }

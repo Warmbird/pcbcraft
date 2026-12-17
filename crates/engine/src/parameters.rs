@@ -625,13 +625,33 @@ impl Project {
     /// Resolve frame text for an output occurrence, using its one-based page number and the
     /// output page count instead of the editor's Browser order.
     pub(crate) fn resolve_text_for_output_page(&self, sheet: SheetTarget, text: &str, page: usize, pages: usize) -> Resolved {
+        self.resolve_page_text(sheet, text, page, pages, |name| self.variable_value(Some(sheet), None, name))
+    }
+
+    /// Use the same recursive resolver and page overrides with an indexed component lookup.
+    pub(crate) fn resolve_indexed_text(
+        &self,
+        sheet: SheetTarget,
+        text: &str,
+        page: usize,
+        references: &BTreeMap<&str, Option<&crate::schematic::PartInstance>>,
+    ) -> Resolved {
+        self.resolve_page_text(sheet, text, page, self.sheets.len(), |name| {
+            if let Some((reference, field)) = name.split_once(':') {
+                return component_variable(references.get(reference).copied().flatten()?, field);
+            }
+            self.variable_value(Some(sheet), None, name)
+        })
+    }
+
+    fn resolve_page_text(&self, sheet: SheetTarget, text: &str, page: usize, pages: usize, variable: impl Fn(&str) -> Option<String>) -> Resolved {
         Self::resolve_text_with(text, &|scope, name| match scope {
             Some(Scope::Instance) if name.eq_ignore_ascii_case("Page") => Some(page.to_string()),
             Some(Scope::Instance) if name.eq_ignore_ascii_case("Pages") => Some(pages.to_string()),
             None if name == "#" => Some(page.to_string()),
             None if name == "##" => Some(pages.to_string()),
             Some(scope) => self.parameter_value(scope, Some(sheet), name),
-            None => self.variable_value(Some(sheet), None, name),
+            None => variable(name),
         })
     }
 

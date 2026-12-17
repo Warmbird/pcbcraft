@@ -1,6 +1,7 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. Every visit to a project-sized collection first acquires one allowance.
 mod buses;
+mod expressions;
 mod net_names;
 
 use super::*;
@@ -98,7 +99,9 @@ impl ErcJob {
     /// a discarded job never yields a report, even if evaluation already reached cleanup.
     pub fn discard(&mut self) {
         self.meter.discard.store(true, Ordering::Relaxed);
-        self.report = None;
+        if let Some(report) = self.report.take() {
+            self.evaluation = Some(Box::pin(retire_rules(report.rules, self.meter.clone())));
+        }
     }
     pub fn run_cancellable(mut self, cancelled: &AtomicBool) -> Option<Report> {
         while !cancelled.load(Ordering::Relaxed) {
@@ -141,6 +144,7 @@ fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Po
 /// not evidence of connection. No full inspector graph, display names or route scans needed.
 #[derive(Default)]
 struct Contacts<'a> {
+    expressions: expressions::Expressions<'a>,
     sheets: BTreeMap<uuid::Uuid, usize>,
     local: BTreeMap<(i64, i64), PinId>,
     by_number: BTreeMap<&'a str, &'a crate::schematic::PinDefinition>,
@@ -192,8 +196,13 @@ impl<'a> Contacts<'a> {
                 meter.visit().await;
                 if label.style.contact() {
                     self.named.insert(position(si, label.at));
-                    self.note_authored(project.resolved_net_name_on_sheet(sheet_target, &label.name));
+                    let name = self.expressions.resolve(project, sheet_target, &label.name, meter).await;
+                    self.note_authored(name);
                 }
+            }
+            for label in sheet.labels.iter() {
+                meter.visit().await;
+                self.expressions.resolve(project, sheet_target, &observe(label).name, meter).await;
             }
             for (i, symbol) in sheet.symbols.iter().enumerate() {
                 meter.visit().await;
@@ -204,7 +213,8 @@ impl<'a> Contacts<'a> {
                     if symbol.definition.power_terminal() == Some(pin.number.as_str()) {
                         self.named.insert(position(si, pin_position(symbol, pin.offset)));
                         if let Some(component) = project.components.get(&symbol.component) {
-                            self.note_authored(project.resolved_net_name_on_sheet(sheet_target, component.value()));
+                            let name = self.expressions.resolve(project, sheet_target, component.value(), meter).await;
+                            self.note_authored(name);
                         }
                     }
                     if symbol.definition.format_version >= 7
@@ -382,6 +392,7 @@ struct Scratch<'a> {
 impl Scratch<'_> {
     fn retire_one(&mut self) -> bool {
         self.index.retire_one()
+            || self.contacts.expressions.retire_one()
             || self.contacts.sheets.pop_first().is_some()
             || self.contacts.local.pop_first().is_some()
             || self.contacts.by_number.pop_first().is_some()
@@ -398,9 +409,8 @@ impl Scratch<'_> {
     }
 }
 
-async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch: &mut Scratch<'a>) -> Report {
+async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch: &mut Scratch<'a>, rules: &mut Vec<RuleRun>) {
     scratch.contacts.build(project, &mut scratch.index, meter).await;
-    let mut rules = Vec::new();
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
@@ -455,18 +465,31 @@ async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch
         };
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
-    let total_findings = rules.iter().map(|r| r.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+}
+
+// The completed bus rule can own net-sized name lists even after all graph scratch is gone.
+async fn retire_rules(mut rules: Vec<RuleRun>, meter: Arc<Meter>) -> Option<Report> {
+    for rule in &mut rules {
+        if let RuleResult::BusCheck(report) = &mut rule.result {
+            while !report.findings.is_empty() {
+                meter.visit().await;
+                buses::pop_finding(&mut report.findings);
+                observe(());
+            }
+        }
+    }
+    None
 }
 
 async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Option<Report> {
     // Keep project-sized indexes outside the interruptible future. Discarding its loop cursors
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
     let mut scratch = Scratch::default();
-    let report = {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch));
-        poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
-    };
+    let mut rules = Vec::new();
+    {
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch, &mut rules));
+        poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(()) } else { work.as_mut().poll(cx) }).await;
+    }
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
@@ -475,6 +498,12 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
         }
         observe(());
     }
+    let report = if meter.discard.load(Ordering::Relaxed) {
+        retire_rules(rules, meter.clone()).await
+    } else {
+        let total_findings = rules.iter().map(|r| r.total_findings).sum();
+        Some(Report { project: project.id(), revision, rules, total_findings })
+    };
     meter.stage.store(3 + RULES.len(), Ordering::Relaxed);
-    if meter.discard.load(Ordering::Relaxed) { None } else { report }
+    report
 }
