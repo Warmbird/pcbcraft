@@ -176,11 +176,7 @@ impl MapChart {
                 let tool = key(plating, *diameter);
                 let symbol = symbols.get(tool.as_str()).ok_or("Missing drill map chart tool")?;
                 for &[a, b] in points {
-                    let center = if a == b {
-                        a
-                    } else {
-                        Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 }
-                    };
+                    let center = if a == b { a } else { Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 } };
                     let output = gerber.frame.to_output(center);
                     hits.push(([output.x_nm, output.y_nm], center, *symbol));
                 }

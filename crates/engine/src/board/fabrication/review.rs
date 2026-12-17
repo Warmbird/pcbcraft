@@ -2,6 +2,7 @@
 pub mod connectivity;
 mod drill;
 mod gerber;
+pub(super) mod test_netlist;
 
 use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, Output, PTH_MACHINING_SUFFIX, via_schedule};
 use crate::schematic::Point;
@@ -18,7 +19,7 @@ const MAX_MARKS: usize = 1_000_000;
 const MAX_COORDINATE: i64 = 9_999_999_999;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CoordinateFrame {
+pub(super) enum CoordinateFrame {
     Legacy,
     Identified(uuid::Uuid),
 }
@@ -87,7 +88,7 @@ impl LayerRole {
             Self::NonPlatedDrill => "Non-plated drill",
             Self::PlatedGerberDrill => "Plated drill (Gerber)",
             Self::NonPlatedGerberDrill => "Non-plated drill (Gerber)",
-            Self::DrillMap => "Drill map",
+            Self::DrillMap => "Drill map drawing",
         }
     }
 }
@@ -166,7 +167,15 @@ pub enum Finding {
     MissingPlatedDrill,
     MissingOutline,
     EmptyOutline,
-    OpenOutline { endpoints: usize, first: Point },
+    OpenOutline {
+        endpoints: usize,
+        first: Point,
+    },
+    /// The test netlist lists holes of a plating the package has no drill file for.
+    UnverifiedNetlistHoles {
+        plated: bool,
+        holes: usize,
+    },
 }
 
 /// The verified member bytes interpreted as a set of co-registered fabrication layers.
@@ -182,7 +191,8 @@ pub struct Package {
 }
 
 impl Package {
-    /// Read and validate the fabrication ZIP, then parse every plot and drill member.
+    /// Read and validate the fabrication ZIP, then parse every plot and drill member. A test
+    /// netlist is checked against the drill files and adds no layer.
     /// Unsupported records, integrity mismatches and conflicting coordinate frames invalidate the package.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_ZIP_BYTES {
@@ -229,6 +239,7 @@ impl Package {
         let mut frame = None;
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
+        let mut netlist = None;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -251,6 +262,16 @@ impl Package {
                 let hits = read_via_protection(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
                 if via_protection.replace((format!("{stem}-PTH.drl"), hits)).is_some() {
                     return Err(format!("{name}: more than one via protection schedule."));
+                }
+                continue;
+            }
+            if name.ends_with(super::test_netlist::SUFFIX) {
+                let (records, netlist_frame) = test_netlist::read(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if *frame.get_or_insert(netlist_frame) != netlist_frame {
+                    return Err(format!("{name}: fabrication layer coordinate frames differ"));
+                }
+                if netlist.replace(records).is_some() {
+                    return Err(format!("{name}: more than one test netlist."));
                 }
                 continue;
             }
@@ -291,8 +312,10 @@ impl Package {
                 return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
         }
+        let unverified = netlist.map_or_else(|| Ok(Vec::new()), |records| test_netlist::require_drill_hits(&records, &layers))?;
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let findings = preflight(&layers, manifest.selected_outputs);
+        let mut findings = preflight(&layers, manifest.selected_outputs);
+        findings.extend(unverified);
         Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
     }
 }
@@ -316,6 +339,8 @@ pub(super) fn check_optional_outputs(outputs: &[Output], selected_outputs: bool)
                 read_machining(&output.contents, &mut budget).map_err(|error| format!("{}: {error}", output.name))?;
             } else if output.name.ends_with(via_schedule::SUFFIX) {
                 read_via_protection(&output.contents, &mut budget).map_err(|error| format!("{}: {error}", output.name))?;
+            } else if output.name.ends_with(super::test_netlist::SUFFIX) {
+                test_netlist::read(&output.contents, &mut budget).map_err(|error| format!("{}: {error}", output.name))?;
             } else {
                 read_layer(&output.name, &output.contents, &mut budget).map_err(|error| format!("{}: {error}", output.name))?;
             }

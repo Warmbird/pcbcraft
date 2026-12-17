@@ -89,10 +89,7 @@ fn unroute_tee_preserves_shared_trunk() {
         .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk.id],"locked":true,"expected_revision":session.revision()}))
         .unwrap();
     session
-        .apply(
-            crate::SET_DRILL_MAP_SYMBOLS,
-            &json!({"board":args["board"],"symbols":{"pth:1000000":"A1"},"expected_revision":session.revision()}),
-        )
+        .apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":args["board"],"symbols":{"pth:1000000":"A1"},"expected_revision":session.revision()}))
         .unwrap();
     trunk.locked = true;
     assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
@@ -434,6 +431,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             stroke_nm: Some(150_000),
             arcs: Vec::new(),
             text: None,
+            code: None,
         })
         .collect();
     let drawing_count = drawing_items.len();

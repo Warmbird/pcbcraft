@@ -1794,6 +1794,61 @@ fn rounded_pad_macros_handle_point_and_line_cores() {
     }
 }
 
+/// A chamfered rectangle with rounded corners is analytic pad material: the writer gives each
+/// land one SMD pad region whose rounded corners are multi-quadrant arcs (§4.10.2 allows G02
+/// and G03 in a region). Manufacturing reads that package back, draws both pads' area within
+/// the arc flattening and credits each pad's copper to its pin; the connectivity check of the
+/// package matches the board, and an export with assembly layers is accepted.
+#[test]
+fn rounded_chamfered_pad_regions_read_back_through_manufacturing() {
+    let (size_nm, rounding_ppm, chamfer_ppm, chamfered) = ([1_200_000, 800_000], 200_000, 250_000, [true, false, false, false]);
+    let shape = PadShape::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered, offset_nm: 0 };
+    // Two such pads on a resistor, placed inside the test outline so no copper is clipped away.
+    let (origin, inside) = (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 });
+    let pads = std::array::from_fn::<_, 2, _>(|_| (shape.clone(), size_nm[0], size_nm[1], 0));
+    let mut s = aperture_fixture_at(&pads, 0, false, origin, inside, None, None);
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let outputs = s.export_fabrication(&json!({})).unwrap();
+    let copper = &outputs.iter().find(|file| file.name.ends_with(TOP_COPPER.0)).unwrap().contents;
+    let pad_region = copper.split("%TA.AperFunction,SMDPad,CuDef*%\nG36*\n").nth(1).and_then(|rest| rest.split("G37*").next()).unwrap();
+    assert!(pad_region.contains("G02*") || pad_region.contains("G03*"), "the fixture writes arcs in a pad region:\n{copper}");
+
+    let package = review::Package::read(&zip(&outputs).unwrap()).unwrap();
+    let top = package.layers.iter().find(|layer| layer.role == review::LayerRole::TopCopper).unwrap();
+    let area: f64 = top
+        .marks
+        .iter()
+        .map(|mark| match mark {
+            review::Mark::Polygon(v) => {
+                v.iter()
+                    .zip(v.iter().cycle().skip(1))
+                    .map(|(a, b)| (a.x_nm as f64) * (b.y_nm as f64) - (a.y_nm as f64) * (b.x_nm as f64))
+                    .sum::<f64>()
+                    .abs()
+                    / 2.
+            }
+            other => panic!("pad regions read back as polygons: {other:?}"),
+        })
+        .sum();
+    let land = pcbcraft_geometry::planar::Regions::chamfered_rectangle(size_nm, rounding_ppm, chamfer_ppm, chamfered).unwrap();
+    let exact = 2. * land.area().unwrap().value_nm2;
+    // Chords within 1 µm of each rounded corner remove at most the land's perimeter times 1 µm.
+    let flattening = 2. * 2. * (size_nm[0] + size_nm[1]) as f64 * 1e3;
+    assert!((area - exact).abs() < flattening, "{area} against {exact}");
+    let pins: Vec<_> = top.pads.iter().map(|pad| (pad.reference.as_str(), pad.pin.as_str(), pad.marks.len())).collect();
+    assert!(matches!(pins[..], [("R1", "1", 1..), ("R1", "2", 1..)]), "{pins:?}");
+
+    let report = view(&s).check_fabrication_connectivity(&zip(&outputs).unwrap());
+    assert_eq!(report.verdict, review::connectivity::Verdict::Match, "{report:#?}");
+    assert!(report.missing_pads.is_empty() && report.incomplete.is_empty(), "{report:#?}");
+    assert_eq!(report.checked.pads, 2);
+
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["assembly_layers"] = json!(true);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(files.iter().any(|file| file.name == "kit-Assembly_Top.gbr"));
+}
+
 /// Assert exact refusal reasons for wrong X2 metadata, unsupported modes, noncanonical
 /// aperture spellings and misordered or structurally unclosed contours.
 #[test]
@@ -3524,6 +3579,31 @@ fn drill_chart_counts_equal_the_drill_file_census() {
     );
 }
 
+/// Hole diameters that differ by less than the 0.001 mm tool resolution, such as a 3.2 mm hole
+/// beside one authored in inches or imported with a few nanometres of conversion error, are
+/// drilled with one tool. Each drill file declares every written size once, and the drill chart
+/// reports one row for it with the size written and every hole it drills.
+#[test]
+fn diameters_that_round_to_one_tool_size_share_one_tool() {
+    use crate::board::definition::CircularNpth;
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new() };
+    // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
+    let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
+    let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
+    let npth = fabrication.files.iter().find(|output| output.name.ends_with("-NPTH.drl")).unwrap();
+    let read = read_xnc(&npth.contents).unwrap();
+    let declared: Vec<_> = read.tools.iter().map(|(tool, size)| (*tool, size.as_str(), read.hits.get(tool).copied().unwrap_or_default())).collect();
+    assert_eq!(declared, [(1, "3.200", 3), (2, "3.201", 1)], "{}", npth.contents);
+    let rows: Vec<_> = fabrication.drill_chart.rows.iter().filter(|row| row.plating == DrillPlating::NonPlated).cloned().collect();
+    assert_eq!(
+        rows,
+        [
+            DrillChartRow { plating: DrillPlating::NonPlated, tool: 1, diameter_nm: 3_200_000, size_mm: "3.200".into(), count: 3 },
+            DrillChartRow { plating: DrillPlating::NonPlated, tool: 2, diameter_nm: 3_201_000, size_mm: "3.201".into(), count: 1 },
+        ]
+    );
+}
+
 /// The outline view encloses exactly the profile the outline Gerber draws, in its output frame,
 /// and states the overall size to 0.01 mm. A cut-out is a contour but does not widen the box;
 /// an open outline line is not the board edge and is left out even when it lies farther out.
@@ -3792,6 +3872,7 @@ fn fabrication_apply_and_execute_share_validation() {
 }
 
 mod connectivity;
+mod test_netlist;
 mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
@@ -4586,7 +4667,7 @@ fn set_symbols(s: &mut Session, symbols: Value) -> Result<u64, CommandError> {
     s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board.board,"expected_revision":s.revision(),"symbols":symbols}))
 }
 
-/// A symbol survives save/reopen and supersedes automatic allocation; only format 88 can store a nonempty map.
+/// A symbol survives save/reopen and supersedes automatic allocation; only format 94 can store a nonempty map.
 #[test]
 fn drill_symbol_override_round_trips() -> Result<(), String> {
     use crate::persistence::{decode_documents, encode_documents};
@@ -4600,7 +4681,7 @@ fn drill_symbol_override_round_trips() -> Result<(), String> {
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
     let saved = encode_documents(s.snapshot().ok_or("No saved snapshot")?)?;
     let saved_board: Value = serde_json::from_slice(&saved[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_board["format"], "pcbcraft-board/88");
+    assert_eq!(saved_board["format"], "pcbcraft-board/94");
     assert_eq!(saved_board["drill_map_symbols"]["npth:3200000"], "H2");
     let reopened = decode_documents(&saved)?;
     assert_eq!(encode_documents(reopened.clone())?, saved);
@@ -4830,7 +4911,7 @@ fn drill_map_distinguishes_as_and_a5_tool_symbols_in_exported_artwork() -> Resul
     Ok(())
 }
 
-/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/88`
+/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/94`
 /// when a board previously cleared its last pad override; plain `/59` boards still return to `/59`.
 #[test]
 fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<(), String> {
@@ -4838,17 +4919,17 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     let mut s = legend_fixture();
     let path = crate::persistence::test_board_path(&encode_documents(s.snapshot().ok_or("No snapshot")?)?);
 
-    // Control: a plain /59 board keeps /59 after saving/reopening /88 and clearing symbols.
+    // Control: a plain /59 board keeps /59 after saving/reopening /94 and clearing symbols.
     let plain_docs = encode_documents(s.snapshot().ok_or("No plain snapshot")?)?;
     let plain_board: Value = serde_json::from_slice(&plain_docs[&path]).map_err(|error| error.to_string())?;
     assert_eq!(plain_board["format"], "pcbcraft-board/59");
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let plain_88 = encode_documents(s.snapshot().ok_or("No /88 snapshot")?)?;
-    let plain_88_board: Value = serde_json::from_slice(&plain_88[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(plain_88_board["format"], "pcbcraft-board/88");
-    assert!(plain_88_board.get("pad_override_format").is_none());
+    let plain_94 = encode_documents(s.snapshot().ok_or("No /94 snapshot")?)?;
+    let plain_94_board: Value = serde_json::from_slice(&plain_94[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_94_board["format"], "pcbcraft-board/94");
+    assert!(plain_94_board.get("pad_override_format").is_none());
     let mut plain_reopened = Session::default();
-    plain_reopened.open_snapshot(decode_documents(&plain_88)?);
+    plain_reopened.open_snapshot(decode_documents(&plain_94)?);
     set_symbols(&mut plain_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
     let plain_cleared = encode_documents(plain_reopened.snapshot().ok_or("No cleared snapshot")?)?;
     let plain_cleared_board: Value = serde_json::from_slice(&plain_cleared[&path]).map_err(|error| error.to_string())?;
@@ -4879,11 +4960,11 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert!(retained_60_board.get("pad_override_format").is_none());
 
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let saved_88 = encode_documents(s.snapshot().ok_or("No retained /88 snapshot")?)?;
-    let saved_88_board: Value = serde_json::from_slice(&saved_88[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_88_board["format"], "pcbcraft-board/88");
-    assert_eq!(saved_88_board["pad_override_format"], true);
-    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /88 size snapshot")?.as_ref())?;
+    let saved_94 = encode_documents(s.snapshot().ok_or("No retained /94 snapshot")?)?;
+    let saved_94_board: Value = serde_json::from_slice(&saved_94[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_94_board["format"], "pcbcraft-board/94");
+    assert_eq!(saved_94_board["pad_override_format"], true);
+    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /94 size snapshot")?.as_ref())?;
 
     // Path 1: clear drill symbols immediately in memory before reopening.
     set_symbols(&mut s, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -4892,9 +4973,9 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_in_memory_board["format"], "pcbcraft-board/60");
     assert!(cleared_in_memory_board.get("pad_override_format").is_none());
 
-    // Path 2: reopen /88, confirm byte-exact round trip, then clear drill symbols.
-    let reopened = decode_documents(&saved_88)?;
-    assert_eq!(encode_documents(reopened.clone())?, saved_88);
+    // Path 2: reopen /94, confirm byte-exact round trip, then clear drill symbols.
+    let reopened = decode_documents(&saved_94)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved_94);
     let mut s_reopened = Session::default();
     s_reopened.open_snapshot(reopened);
     set_symbols(&mut s_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -4902,18 +4983,18 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_after_reopen, cleared_in_memory, "clearing drill symbols after reopen must preserve /60 identically");
 
     // Reader refusals for invalid pad_override_format values and old headers.
-    let mut bad_false = saved_88_board.clone();
+    let mut bad_false = saved_94_board.clone();
     bad_false["pad_override_format"] = json!(false);
-    let mut bad_null = saved_88_board.clone();
+    let mut bad_null = saved_94_board.clone();
     bad_null["pad_override_format"] = Value::Null;
     let mut bad_old_format = retained_60_board;
     bad_old_format["pad_override_format"] = json!(true);
     for (label, invalid_board, expected_error) in [
-        ("false on /88", bad_false, "pad_override_format must be true when present"),
-        ("null on /88", bad_null, "invalid type: null, expected a boolean"),
+        ("false on /94", bad_false, "pad_override_format must be true when present"),
+        ("null on /94", bad_null, "invalid type: null, expected a boolean"),
         ("true on /60", bad_old_format, "pad_override_format is a board format"),
     ] {
-        let mut invalid = saved_88.clone();
+        let mut invalid = saved_94.clone();
         invalid.insert(path.clone(), serde_json::to_vec(&invalid_board).map_err(|error| error.to_string())?);
         let message = decode_documents(&invalid).err().ok_or_else(|| format!("expected refusal for {label}"))?;
         assert!(message.contains(expected_error), "unexpected refusal for {label}: {message}");
@@ -5210,4 +5291,43 @@ fn gerber_drill_maps_cover_routed_slots() {
     assert_eq!(rows.len(), 5);
     assert_eq!(rows.iter().filter(|row| row["plating"] == "plated").map(|row| row["count"].as_u64().unwrap()).sum::<u64>(), 3);
     assert_eq!(rows.iter().filter(|row| row["plating"] == "non_plated").map(|row| row["count"].as_u64().unwrap()).sum::<u64>(), 2);
+}
+
+/// Recipe selection must keep the current drill pair together, in the recipe's output frame.
+#[test]
+fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
+    let mut session = drill_fixture(&[crate::board::definition::CircularNpth {
+        center: Point { x_nm: 3_000_000, y_nm: 5_000_000 },
+        diameter_nm: 3_200_000,
+        machining: Vec::new(),
+    }]);
+    let board = view(&session);
+    let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let recipe = Uuid::from_u128(0x123);
+    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+        "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
+    let run = |session: &mut Session, content: &serde_json::Value| {
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+        session.capture_fabrication_run(recipe, session.revision(), None).unwrap().generate().unwrap()
+    };
+    let with_drill = run(&mut session, &content);
+    assert_eq!(with_drill.record().origin.source, OriginSource::Recipe { recipe });
+    assert_eq!(
+        with_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["captured-Outline.gbr", "captured-PTH.drl", "captured-NPTH.drl"]
+    );
+    let frame_id = same_coordinates_id(with_drill.record().origin);
+    for file in with_drill.files() {
+        assert!(file.contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    }
+    content["drill"] = json!(false);
+    let without_drill = run(&mut session, &content);
+    assert_eq!(without_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(without_drill.files()[0].contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    assert_eq!(
+        without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
+        with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
+    );
 }
