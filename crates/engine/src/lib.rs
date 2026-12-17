@@ -8726,7 +8726,7 @@ impl Session {
         }
         if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
             self.authorize_command(id)?;
-            self.validate_command(id, params)?;
+            self.validate_project_command(id, params)?;
             return library::model_align::execute(self, id, params);
         }
         if id == board::route_length::MEASURE_ROUTES {
