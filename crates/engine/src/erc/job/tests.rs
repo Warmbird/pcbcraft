@@ -155,6 +155,33 @@ fn equal_revision_branches_cannot_exchange_findings() {
     assert!(Arc::ptr_eq(&kept, &a.erc_report().unwrap().0));
 }
 
+/// The worker preserves addressed pin, open wire and hierarchy rows, plus error counts
+/// that are not fields in the public report JSON.
+#[test]
+fn worker_round_trip_preserves_addresses_and_counts() {
+    let mut s = grid(64);
+    let sheet = s.project().unwrap().sheet_target();
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet":sheet.id(),"name":"CLK","direction":"input","x_nm":5_080_000,"y_nm":2_540_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let expected = run(s.project().unwrap(), s.revision());
+    assert!(expected.total_errors() > 0);
+    let mut job = s.erc_job().unwrap();
+    let payload = loop {
+        if let Some(payload) = job.worker_batch().unwrap() {
+            break payload;
+        }
+    };
+    let response = crate::erc::execute_worker(payload.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+    let done = job.worker_completed(&response).unwrap();
+    assert_eq!(done.report().total_errors(), expected.total_errors());
+    assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
+    assert!(!s.accept_erc(done));
+}
+
 /// Capturing a job needs an open project and runs no rule.
 #[test]
 fn capturing_needs_a_project() {

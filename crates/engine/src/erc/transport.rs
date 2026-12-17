@@ -45,6 +45,7 @@ pub(crate) fn labels<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<Label>, D::
 pub(super) enum Capture {
     Documents(Box<DocumentsEncoder>),
     Packing(Box<PackedEncoder>),
+    Encoding { id: Uuid, bytes: Vec<u8>, offset: usize, payload: String },
     Sent(Uuid),
 }
 
@@ -64,10 +65,22 @@ impl Capture {
             Self::Packing(encoder) => {
                 let Some(bytes) = encoder.step()? else { return Ok(None) };
                 let id = crate::fresh_id().map_err(|e| e.to_string())?;
-                *self = Self::Sent(id);
                 let mut payload = format!("erc:{id}:{revision}:");
-                STANDARD.encode_string(bytes, &mut payload);
-                Ok(Some(payload))
+                payload.reserve(bytes.len().div_ceil(3) * 4);
+                *self = Self::Encoding { id, bytes, offset: 0, payload };
+                Ok(None)
+            }
+            Self::Encoding { id, bytes, offset, payload } => {
+                // Keep every non-final chunk on a base64 triplet boundary.
+                let end = (*offset + 48 * 1024).min(bytes.len());
+                STANDARD.encode_string(&bytes[*offset..end], payload);
+                *offset = end;
+                if end < bytes.len() {
+                    return Ok(None);
+                }
+                let request = std::mem::take(payload);
+                *self = Self::Sent(*id);
+                Ok(Some(request))
             }
             Self::Sent(_) => Err("ERC request already dispatched".into()),
         }
