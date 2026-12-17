@@ -178,7 +178,8 @@ pub enum RuleResult {
     HierarchyPairing(hierarchy_pairing::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
-    /// Net-name conflict findings, listing every conflicting authored name and its placements.
+    /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
+    /// finding and 16 placements per name.
     NetNames(net_names::Report),
 }
 

@@ -7,6 +7,14 @@ pub(crate) trait Work: Send + 'static {
     type Source: Clone + Send + 'static;
     #[cfg(any(target_arch = "wasm32", test))]
     const BROWSER_BATCH: usize = 256;
+    /// Jobs with a per-frame record budget must yield even before the time slice expires.
+    #[cfg(target_arch = "wasm32")]
+    const SINGLE_BATCH: bool = false;
+    /// Drain partial indexes incrementally when dropping an active job would stall a frame.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn retire_batch(&mut self, _budget: usize) -> bool {
+        true
+    }
     fn source(&self) -> &Self::Source;
     fn progress(&self) -> CheckProgress;
     fn step(&mut self, budget: usize) -> bool;
@@ -266,7 +274,7 @@ struct Pending<J: Work> {
 pub(crate) struct Queue<J: Work = CheckJob> {
     active: Option<Running<J>>,
     pending: Option<Pending<J>>,
-    #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     use_native: bool,
     pub replaced: u64,
     pub canceled: u64,
@@ -277,7 +285,7 @@ impl<J: Work> Default for Queue<J> {
         Self {
             active: None,
             pending: None,
-            #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             use_native: false,
             replaced: 0,
             canceled: 0,
@@ -293,12 +301,12 @@ impl<J: Work> std::fmt::Debug for Queue<J> {
 }
 impl<J: Work> Queue<J> {
     /// Run queued work on the desktop background worker thread during native tests.
-    #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub fn enable_native_worker(&mut self) {
         self.use_native = true;
     }
     fn start_request(&self, pending: Pending<J>) -> Running<J> {
-        #[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             if self.use_native {
                 Running::Native(Box::new(native::Running::start_at(pending.request, pending.queued_at)))
@@ -306,7 +314,7 @@ impl<J: Work> Queue<J> {
                 Running::Incremental(Box::new(incremental::Running::start_at(pending.request, pending.queued_at)))
             }
         }
-        #[cfg(all(not(target_arch = "wasm32"), not(all(test, feature = "performance-harness"))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
         {
             Running::start_at(pending.request, pending.queued_at)
         }
@@ -381,17 +389,17 @@ impl<J: Work<Source = CheckSource>> Queue<J> {
         self.source().is_some_and(|s| Some(s.target()) == target && s.is_current(session))
     }
 }
-#[cfg(any(target_arch = "wasm32", all(test, not(feature = "performance-harness"))))]
+#[cfg(target_arch = "wasm32")]
 use incremental::Running;
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 use native::Running;
 
-#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 enum Running<J: Work> {
     Incremental(Box<incremental::Running<J>>),
     Native(Box<native::Running<J>>),
 }
-#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<J: Work> Running<J> {
     /// Returns the selected backend's captured source, or `None` after the incremental request is consumed.
     fn source(&self) -> Option<&J::Source> {
@@ -426,7 +434,7 @@ impl<J: Work> Running<J> {
         }
     }
 }
-#[cfg(all(test, feature = "performance-harness", not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn native_test_lock() -> std::sync::MutexGuard<'static, ()> {
     native::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -545,7 +553,9 @@ mod incremental {
             let _ = self.queue_wait_ns.get_or_insert_with(|| duration_ns(batch_start.saturating_duration_since(queued_at)));
 
             let request = self.request.as_mut()?;
-            if !self.canceled && !request.job.step_reporting(J::BROWSER_BATCH, &mut |_| {}) {
+            let done =
+                if self.canceled { request.job.retire_batch(J::BROWSER_BATCH) } else { request.job.step_reporting(J::BROWSER_BATCH, &mut |_| {}) };
+            if !done {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     self.run_ns = self.run_ns.saturating_add(duration_ns(batch_start.elapsed()));
@@ -573,7 +583,7 @@ mod incremental {
                     if let Some(completion) = self.poll_batch() {
                         return Some(completion);
                     }
-                    if checker_now() - began >= 2.0 {
+                    if J::SINGLE_BATCH || checker_now() - began >= 2.0 {
                         return None;
                     }
                 }
@@ -595,6 +605,8 @@ mod incremental {
 
 #[cfg(target_arch = "wasm32")]
 mod browser_worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use native::{occupy_snapshot_workers, wait_for_snapshot_workers};
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
@@ -607,6 +619,23 @@ mod native {
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+    /// Call with the native test lock held, including while detached cancellations drain.
+    #[cfg(test)]
+    pub(crate) fn wait_for_snapshot_workers() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ACTIVE_WORKERS.load(Ordering::Acquire) != 0 {
+            assert!(std::time::Instant::now() < deadline, "snapshot workers did not drain");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Hold both real admission slots for an endpoint saturation test.
+    #[cfg(test)]
+    pub(crate) fn occupy_snapshot_workers() -> impl Sized {
+        wait_for_snapshot_workers();
+        [WorkerSlot::acquire().unwrap(), WorkerSlot::acquire().unwrap()]
+    }
+
     struct WorkerSlot;
     impl WorkerSlot {
         /// Refuse excess work immediately rather than allocating another worker thread.

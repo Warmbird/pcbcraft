@@ -928,8 +928,7 @@ impl std::fmt::Debug for RemotePackageCompletion {
 
 struct PendingRemoteErc {
     source: pcbcraft_engine::erc::ErcSource,
-    _cancel: CancelOnDrop,
-    result: Receiver<Option<PreparedErc>>,
+    queue: jobs::Queue<crate::no_connect::ErcWork<PreparedErc>>,
     request: Request,
     chat: bool,
     port: u16,
@@ -1734,24 +1733,14 @@ impl PcbApp {
         match self.session.prepare_erc(&request.body()["params"]["params"]) {
             Ok(job) => {
                 let source = job.source().clone();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let worker_cancel = Arc::clone(&cancel);
-                let worker_ctx = ctx.clone();
-                let (tx, result) = mpsc::sync_channel(1);
-                match thread::Builder::new().name("pcbcraft-erc-live".to_owned()).spawn(move || {
-                    let outcome = job.run_cancellable(&worker_cancel).map(PreparedErc::new);
-                    let _ = tx.try_send(outcome);
-                    worker_ctx.request_repaint();
-                }) {
-                    Ok(_) => {
-                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
-                        self.remote_erc.pending = Some(PendingRemoteErc { source, _cancel: CancelOnDrop(cancel), result, request, chat, port });
-                        ctx.request_repaint();
-                    }
-                    Err(error) => {
-                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start ERC worker: {error}"))));
-                    }
-                }
+                let mut queue = jobs::Queue::default();
+                #[cfg(test)]
+                queue.enable_native_worker();
+                let job = crate::no_connect::ErcWork::new(job, |job| job.take_report().map(PreparedErc::new));
+                queue.submit(jobs::Request { id: 0, job });
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_erc.pending = Some(PendingRemoteErc { source, queue, request, chat, port });
+                ctx.request_repaint();
             }
             Err(error) => request.answer(Err(error.into())),
         }
@@ -1778,15 +1767,11 @@ impl PcbApp {
             }
             return;
         }
-        let outcome = match self.remote_erc.pending.as_ref().map(|pending| pending.result.try_recv()) {
-            Some(Ok(outcome)) => Ok(outcome),
-            Some(Err(mpsc::TryRecvError::Empty)) => {
-                ctx.request_repaint_after(Duration::from_millis(8));
-                return;
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => Err(Failure::new(ErrorCode::Unavailable, "ERC worker stopped before completing")),
-            None => return,
+        let Some(done) = self.remote_erc.pending.as_mut().and_then(|pending| pending.queue.poll()) else {
+            ctx.request_repaint_after(Duration::from_millis(8));
+            return;
         };
+        let outcome = done.report.map_err(|error| snapshot_worker_failure(done.schedule_failure, error));
         let Some(PendingRemoteErc { source, request, .. }) = self.remote_erc.pending.take() else {
             return;
         };
@@ -4576,8 +4561,10 @@ mod package_completion_tests {
             }
         }
 
-        for mode in 0..7 {
+        let _worker_lock = jobs::native_test_lock();
+        for mode in 0..8 {
             let (mut app, ctx) = fixture();
+            let slots = (mode == 7).then(jobs::occupy_snapshot_workers);
             if mode == 0 {
                 use pcbcraft_engine::{buses, net_labels, schematic::GRID_NM as G};
                 let mut edit = |command, mut params: Value| {
@@ -4640,6 +4627,7 @@ mod package_completion_tests {
                 let expected = match mode {
                     1 => "stale_revision",
                     5 => "unavailable",
+                    7 => "busy",
                     _ => "cancelled",
                 };
                 assert_eq!(answer["code"], expected, "mode={mode}: {answer}");
@@ -4649,6 +4637,8 @@ mod package_completion_tests {
                 assert_eq!(app.session.inspect(), expected_inspected, "mode={mode}: refusal must not alter Undo/Redo history");
             }
             assert!(!app.remote_erc.busy());
+            drop(slots);
+            jobs::wait_for_snapshot_workers();
         }
     }
 }

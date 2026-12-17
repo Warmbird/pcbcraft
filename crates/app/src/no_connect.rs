@@ -1,4 +1,5 @@
 //! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
+use crate::board_drc::jobs;
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell, units};
@@ -23,9 +24,9 @@ pub(super) enum ErcPoll {
 /// background worker thread, while tests and WebAssembly step bounded batches deterministically.
 #[derive(Default)]
 pub(super) struct ErcRunner {
-    pending: Option<erc_runner::Pending>,
-    #[cfg(any(target_arch = "wasm32", test))]
-    retiring: Option<erc_runner::Pending>,
+    queue: jobs::Queue<ErcWork<DialogReport>>,
+    generation: u64,
+    pending: Option<u64>,
     notice: Option<String>,
     #[cfg(test)]
     last_name_details_built: Option<usize>,
@@ -38,6 +39,11 @@ impl std::fmt::Debug for ErcRunner {
 }
 
 impl ErcRunner {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn enable_native_worker(&mut self) {
+        self.queue.enable_native_worker();
+    }
+
     /// Whether an ERC run is currently in flight.
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
@@ -45,7 +51,13 @@ impl ErcRunner {
 
     /// Current stage progress while an ERC run is in flight, without blocking.
     pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
-        self.pending.as_ref().and_then(erc_runner::Pending::progress)
+        let progress = self.queue.progress_for(self.pending?)?;
+        Some(erc::ErcProgress {
+            revision: self.queue.source()?.revision(),
+            stage: progress.stage,
+            completed: progress.completed,
+            total: progress.total,
+        })
     }
 
     /// Notice left by the last cancellation or invalidation, if any.
@@ -61,26 +73,23 @@ impl ErcRunner {
     /// Detach the active run from publication. A desktop worker owns its indexes; the browser
     /// keeps at most one started job for cleanup. Pending replacements are not polled until it drains.
     fn discard(&mut self) -> bool {
-        let Some(pending) = self.pending.take() else { return false };
-        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-        drop(pending);
-        #[cfg(any(target_arch = "wasm32", test))]
-        if self.retiring.is_none() {
-            self.retiring = Some(pending.into_retirement());
+        if self.pending.take().is_none() {
+            return false;
         }
+        self.queue.cancel();
         true
     }
 
     /// Replace any in-flight check (cancelling the older one) with `job`.
-    pub(super) fn start(&mut self, job: erc::ErcJob) -> Result<(), String> {
-        self.discard();
+    pub(super) fn start(&mut self, job: erc::ErcJob) {
         self.notice = None;
         #[cfg(test)]
         {
             self.last_name_details_built = None;
         }
-        self.pending = Some(erc_runner::Pending::start(job)?);
-        Ok(())
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some(self.generation);
+        self.queue.submit(jobs::Request { id: self.generation, job: ErcWork::new(job, DialogReport::take) });
     }
 
     /// Cooperatively cancel any in-flight check without waiting for its worker or publishing.
@@ -93,36 +102,25 @@ impl ErcRunner {
     /// Advance or collect the active check. Stale or canceled runs are discarded without mutating
     /// the session's kept report; only a still-current opening and revision may publish.
     pub(super) fn poll(&mut self, session: &mut Session) -> ErcPoll {
-        if self.pending.as_ref().is_some_and(|pending| !pending.source().is_current(session)) {
+        if self.busy() && self.queue.source().is_some_and(|source| !source.is_current(session)) {
             self.cancel("Schematic changed; check canceled.");
             return ErcPoll::Finished;
         }
-        #[cfg(any(target_arch = "wasm32", test))]
-        if let Some(retiring) = self.retiring.as_mut() {
-            if retiring.job.step(256) {
-                self.retiring = None;
-            }
+        let Some(done) = self.queue.poll() else {
+            return if self.queue.busy() { ErcPoll::Running } else { ErcPoll::Idle };
+        };
+        // A canceled predecessor may already have sent a successful report.
+        if self.pending != Some(done.id) {
             return ErcPoll::Running;
         }
-        if self.pending.is_none() {
-            return ErcPoll::Idle;
-        }
-        let outcome = match self.pending.as_mut().and_then(erc_runner::Pending::poll) {
-            None => return ErcPoll::Running,
-            Some(outcome) => outcome,
-        };
-        let Some(pending) = self.pending.take() else {
-            return ErcPoll::Idle;
-        };
-        #[cfg(test)]
-        let name_details_built = pending.job.name_details_built();
-        match outcome {
-            Ok(Some(report)) => match session.publish_erc(pending.source(), Arc::new(report)) {
+        self.pending = None;
+        match done.report {
+            Ok(Some(output)) => match session.publish_erc(&done.source, Arc::new(output.report)) {
                 Ok(_) => {
                     self.notice = None;
                     #[cfg(test)]
                     {
-                        self.last_name_details_built = Some(name_details_built);
+                        self.last_name_details_built = Some(output.name_details_built);
                     }
                     ErcPoll::Finished
                 }
@@ -145,106 +143,62 @@ impl ErcRunner {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), not(test)))]
-mod erc_runner {
-    use pcbcraft_engine::erc;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
-    };
+struct DialogReport {
+    report: erc::Report,
+    #[cfg(test)]
+    name_details_built: usize,
+}
 
-    pub(super) struct Pending {
-        source: erc::ErcSource,
-        cancel: Arc<AtomicBool>,
-        progress: Arc<Mutex<erc::ErcProgress>>,
-        result: Receiver<Option<erc::Report>>,
-    }
-
-    impl Pending {
-        /// Spawn a cooperative background worker thread to step `job` until completion or cancel.
-        pub(super) fn start(mut job: erc::ErcJob) -> Result<Self, String> {
-            let source = job.source().clone();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let progress = Arc::new(Mutex::new(job.progress()));
-            let (tx, result) = mpsc::sync_channel(1);
-            let (stop, update) = (Arc::clone(&cancel), Arc::clone(&progress));
-            std::thread::Builder::new()
-                .name("pcbcraft-erc".to_owned())
-                .spawn(move || {
-                    let report = loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break None;
-                        }
-                        let done = job.step(256);
-                        if let Ok(mut slot) = update.lock() {
-                            *slot = job.progress();
-                        }
-                        if done {
-                            break (!stop.load(Ordering::Relaxed)).then(|| job.take_report()).flatten();
-                        }
-                    };
-                    let _ = tx.try_send(report);
-                })
-                .map_err(|error| format!("Could not start electrical rules check: {error}"))?;
-            Ok(Self { source, cancel, progress, result })
-        }
-
-        pub(super) fn source(&self) -> &erc::ErcSource {
-            &self.source
-        }
-
-        pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
-            self.progress.try_lock().ok().map(|p| *p)
-        }
-
-        /// Non-blocking check for the desktop worker's completed report or disconnect error.
-        pub(super) fn poll(&mut self) -> Option<Result<Option<erc::Report>, String>> {
-            match self.result.try_recv() {
-                Ok(report) => Some(Ok(report)),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Electrical rules check worker stopped before completing".into())),
-            }
-        }
-    }
-
-    impl Drop for Pending {
-        fn drop(&mut self) {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
+impl DialogReport {
+    fn take(job: &mut erc::ErcJob) -> Option<Self> {
+        Some(Self {
+            #[cfg(test)]
+            name_details_built: job.name_details_built(),
+            report: job.take_report()?,
+        })
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
-mod erc_runner {
-    use pcbcraft_engine::erc;
+/// Both editor and live jobs share snapshot capacity. Finish on the worker so live
+/// serialization never moves back onto the interactive frame.
+pub(super) struct ErcWork<T> {
+    job: erc::ErcJob,
+    finish: fn(&mut erc::ErcJob) -> Option<T>,
+}
 
-    pub(super) struct Pending {
-        pub(super) job: erc::ErcJob,
+impl<T> ErcWork<T> {
+    pub(super) fn new(job: erc::ErcJob, finish: fn(&mut erc::ErcJob) -> Option<T>) -> Self {
+        Self { job, finish }
+    }
+}
+
+impl<T: Send + 'static> jobs::Work for ErcWork<T> {
+    type Output = T;
+    type Source = erc::ErcSource;
+    #[cfg(target_arch = "wasm32")]
+    const SINGLE_BATCH: bool = true;
+
+    fn source(&self) -> &Self::Source {
+        self.job.source()
     }
 
-    impl Pending {
-        pub(super) fn into_retirement(mut self) -> Self {
-            self.job.discard();
-            self
-        }
+    fn progress(&self) -> pcbcraft_engine::board::drc::CheckProgress {
+        let erc::ErcProgress { stage, completed, total, .. } = self.job.progress();
+        pcbcraft_engine::board::drc::CheckProgress { stage, completed, total }
+    }
 
-        pub(super) fn start(job: erc::ErcJob) -> Result<Self, String> {
-            Ok(Self { job })
-        }
+    fn step(&mut self, budget: usize) -> bool {
+        self.job.step(budget)
+    }
 
-        pub(super) fn source(&self) -> &erc::ErcSource {
-            self.job.source()
-        }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn retire_batch(&mut self, budget: usize) -> bool {
+        self.job.discard();
+        self.job.step(budget)
+    }
 
-        pub(super) fn progress(&self) -> Option<erc::ErcProgress> {
-            Some(self.job.progress())
-        }
-
-        /// Advance one bounded 256-item batch on wasm/tests and return the report once done.
-        pub(super) fn poll(&mut self) -> Option<Result<Option<erc::Report>, String>> {
-            if self.job.step(256) { Some(Ok(self.job.take_report())) } else { None }
-        }
+    fn take_output(&mut self) -> Result<Option<T>, String> {
+        Ok((self.finish)(&mut self.job))
     }
 }
 
@@ -803,13 +757,8 @@ impl PcbApp {
         match self.session.prepare_erc(&json!({})) {
             Ok(job) => {
                 self.message = None;
-                match self.erc_runner.start(job) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.message = Some(error);
-                        false
-                    }
-                }
+                self.erc_runner.start(job);
+                true
             }
             Err(error) => {
                 self.message = Some(error.to_string());

@@ -487,9 +487,11 @@ cancels it. If the schematic or the open project changes before the run finishes
 its result is discarded and the dialog shows **Schematic changed; check canceled.**
 A canceled or discarded run never replaces the kept report. Cancel or restart
 detaches the old run immediately. On desktop, the background worker stops and
-frees its own data. In the browser, each poll takes at most 256 metered steps.
-These count pins, wire endpoints and junctions as well as the check's own index
-entries and cleanup. This limits work by step count, not elapsed time.
+frees its own data. Desktop ERC and live MCP share the two snapshot worker slots
+with other checks. If both are busy, retry when a job finishes.
+In the browser, each poll takes at most 256 metered steps. These count pins,
+wire endpoints, junctions, index entries and discarded bus findings. Other capped
+rule results are released at once. This limits work by step count, not elapsed time.
 While a canceled run is draining, browser polls release its partial indexes in
 batches before starting a replacement. Canceling that replacement during cleanup
 frees it immediately.

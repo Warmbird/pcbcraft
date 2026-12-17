@@ -1372,13 +1372,28 @@ fn wide_erc_app(parts: usize) -> PcbApp {
     app
 }
 
+/// The dialog must not start a third snapshot worker or publish on admission failure.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn erc_dialog_shares_snapshot_capacity() {
+    use crate::{board_drc::jobs, no_connect::ErcPoll};
+    let _lock = jobs::native_test_lock();
+    let _slots = jobs::occupy_snapshot_workers();
+    let mut app = wide_erc_app(1);
+    app.erc_runner.enable_native_worker();
+    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
+    assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Error(message) if message.contains("capacity")));
+    assert!(!app.erc_runner.busy());
+    assert!(app.session.erc_report().is_none());
+}
+
 /// Exercise each browser discard entry point after both placement and logical pin indexing.
 #[test]
 fn erc_runner_detaches_populated_jobs_and_drains_before_replacement() {
     use crate::no_connect::ErcPoll;
     let mut app = wide_erc_app(64);
     for action in ["cancel", "stale", "restart"] {
-        app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+        app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
         while app.erc_runner.progress().unwrap().completed < 2 {
             assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Running));
         }
@@ -1391,7 +1406,7 @@ fn erc_runner_detaches_populated_jobs_and_drains_before_replacement() {
             _ => {
                 // The second replacement is still cold: it must not displace the populated retiree.
                 for _ in 0..2 {
-                    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+                    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
                 }
                 app.erc_runner.cancel("Check canceled");
             }
