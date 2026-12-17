@@ -9,6 +9,7 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The fourth checks part footprints against pinned copies, built-ins and active libraries.
 
 use crate::{CommandError, Project, Session, buses, library::sources::Catalog, no_connect};
 use serde::Serialize;
@@ -43,10 +44,6 @@ impl Rule {
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
-/// Check that every board-eligible placed part has an assigned footprint that resolves from
-/// pinned copies, built-in definitions or active libraries.
-pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
-
 
 /// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
 /// member of their bus.
@@ -54,6 +51,10 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
+
+/// Check that every board-eligible placed part has an assigned footprint that resolves from
+/// pinned copies, built-in definitions or active libraries.
+pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, FOOTPRINT];
@@ -271,8 +272,8 @@ pub struct Progress {
     pub total: usize,
 }
 
-/// Resumable, bounded ERC evaluation over one immutable project and catalog snapshot.
-/// Runs every registered rule in registry order and emits bytes identical to [`run`].
+/// Resumable ERC evaluation over one immutable project and catalog snapshot.
+/// Reports every registered rule in registry order and emits bytes identical to [`run`].
 pub struct RunJob {
     source: Source,
     phase: u8,
@@ -302,7 +303,8 @@ impl RunJob {
         Progress { stage, completed, total }
     }
 
-    /// Advance at most `budget` units of work and return `true` once the complete report is ready.
+    /// Advance no-connect or footprint work by `budget` units. The final step also runs the
+    /// synchronous bus and hierarchy checks before returning `true` for the complete report.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
