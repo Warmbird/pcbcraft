@@ -17,7 +17,7 @@
 //! Pins that are on no wired or named net (including bare version-7 stacked pins) are left to the
 //! no-connect rule.
 //!
-//! `shorted_supplies` reports distinct global power-symbol values joined on one net. A
+//! `shorted_supplies` reports distinct sheet-resolved power-symbol names joined on one net. A
 //! declared driver or external source does not make that connection safe.
 //!
 //! Each net is aggregated once, deduplicating logical terminals drawn on several units of one
@@ -300,13 +300,16 @@ pub struct Report {
 /// A logical terminal: the component's ordinal and the pin's index in its definition.
 type PinKey = (u64, usize);
 
+/// Group appearances by logical pin and resolved supply (absent on ordinary inputs).
+type PowerPins = BTreeMap<(PinKey, Option<String>), Vec<Appearance>>;
+
 /// What one net carries, as far as the power checks need to know.
 #[derive(Default)]
 struct NetPower {
     /// Consuming `power_in` pins (power symbol terminals excluded), with their appearances.
-    inputs: BTreeMap<PinKey, Vec<Appearance>>,
+    inputs: PowerPins,
     /// Logical power-symbol pins, separately from their distinct global rail names.
-    symbols: BTreeMap<PinKey, Vec<Appearance>>,
+    symbols: PowerPins,
     names: BTreeSet<String>,
     /// Whether a `power_out` pin or an active external power source supplies the net.
     supplied: bool,
@@ -415,14 +418,15 @@ impl Project {
                     // Ordinary power symbols label a rail without supplying it; exclude the power
                     // symbol's own terminal from consumers so a passive net does not self-flag.
                     if is_power_symbol {
-                        net.names.insert(part.value().to_owned());
-                        net.symbols.entry(key).or_default().push(Appearance { sheet: sheet.target, symbol: symbol.id(), at });
+                        let supply = view.resolved_net_name(part.value()).into_owned();
+                        net.names.insert(supply.clone());
+                        net.symbols.entry((key, Some(supply))).or_default().push(Appearance { sheet: sheet.target, symbol: symbol.id(), at });
                         continue;
                     }
                     match electrical_type {
                         ElectricalType::PowerOut => net.supplied = true,
                         ElectricalType::PowerIn => {
-                            net.inputs.entry(key).or_default().push(Appearance { sheet: sheet.target, symbol: symbol.id(), at });
+                            net.inputs.entry((key, None)).or_default().push(Appearance { sheet: sheet.target, symbol: symbol.id(), at });
                         }
                         _ => {}
                     }
@@ -532,12 +536,12 @@ impl Project {
                 (None, None) => format!("net-index/{net_index}"),
             };
             let net_name = electrical.net_name(net_index);
-            let mut emit = |kind: Kind, severity, pins: BTreeMap<PinKey, Vec<Appearance>>, names, message| {
+            let mut emit = |kind: Kind, severity, pins: PowerPins, names, message| {
                 let total_members = pins.len();
                 let members = pins
                     .into_iter()
                     .take(MAX_FINDING_MEMBERS)
-                    .filter_map(|((component, pin_index), appearances)| self.power_member(component, pin_index, appearances))
+                    .filter_map(|((key, supply), appearances)| self.power_member(key, supply, appearances))
                     .collect::<Vec<_>>();
                 report.findings.push(Finding {
                     key: format!("{RULE_ID}/{}/{scope_key}", kind.as_str()),
@@ -572,7 +576,7 @@ impl Project {
     }
 
     /// Name one logical component pin and every place it is drawn, using its effective pin name.
-    fn power_member(&self, component: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
+    fn power_member(&self, (component, pin_index): PinKey, supply: Option<String>, appearances: Vec<Appearance>) -> Option<Member> {
         let part = self.components.get(&component)?;
         let pin = part.definition.pins().get(pin_index)?;
         let (name, _) = self.effective_pin(part, pin);
@@ -581,7 +585,7 @@ impl Project {
             reference: part.reference().to_owned(),
             terminal: pin.number.clone(),
             name: name.map(str::to_owned),
-            supply: (part.definition.power_terminal() == Some(pin.number.as_str())).then(|| part.value().to_owned()),
+            supply,
             appearances,
         })
     }

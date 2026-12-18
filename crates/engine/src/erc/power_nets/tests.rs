@@ -204,6 +204,61 @@ fn shorted_supplies_name_both_supplies_and_both_symbols() {
 }
 
 #[test]
+fn shorted_supplies_follow_parameter_edits_on_a_wired_pair() {
+    let mut session = project();
+    let set_signal = |session: &mut Session, value: &str| {
+        apply(session, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":value}));
+    };
+    set_signal(&mut session, "VDD");
+    place_power(&mut session, "vcc", "${SIGNAL}", 0);
+    place_power(&mut session, "vcc", "VDD", 25_400_000);
+    connect(&mut session, (0, "1"), (1, "1"));
+    assert_eq!(report(&session).total_findings, 0);
+
+    set_signal(&mut session, "VCC");
+    let changed = report(&session);
+    assert_eq!(changed.total_findings, 1);
+    let finding = &changed.findings[0];
+    assert_eq!(finding.kind, Kind::ShortedSupplies);
+    assert_eq!(finding.names, ["VCC", "VDD"]);
+    assert!(finding.message.contains("VCC, VDD"));
+    assert!(!finding.message.contains("${SIGNAL}"));
+    assert_eq!(finding.members[0].supply.as_deref(), Some("VCC"));
+    assert_eq!(finding.members[1].supply.as_deref(), Some("VDD"));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(report(&session).total_findings, 0);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    let reopened = decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(reopened.check_power_nets(0).findings[0].names, finding.names);
+}
+
+#[test]
+fn shorted_supplies_resolve_the_same_expression_on_each_sheet() {
+    let mut session = project();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Child"}));
+    let sheets = session.project().unwrap().sheets().map(|sheet| sheet.target).collect::<Vec<_>>();
+    for sheet in &sheets {
+        let definition = session.libraries().latest_symbol("power", "vcc").unwrap();
+        apply(
+            &mut session,
+            PLACE_SYMBOL,
+            json!({"sheet":sheet.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),
+                "definition_digest":sources::symbol_digest(&definition).unwrap(),"value":"P${#}","x_nm":0,"y_nm":0}),
+        );
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":sheet.id(),"name":"BRIDGE","style":"global","x_nm":0,"y_nm":0}));
+    }
+    let result = report(&session);
+    assert_eq!(result.error_count, 1);
+    let finding = &result.findings[0];
+    assert_eq!(finding.names, ["P1", "P2"]);
+    assert_eq!(finding.members.len(), 2);
+    for (member, (sheet, name)) in finding.members.iter().zip(sheets.into_iter().zip(["P1", "P2"])) {
+        assert_eq!(member.appearances[0].sheet, sheet);
+        assert_eq!(member.supply.as_deref(), Some(name));
+    }
+}
+
+#[test]
 fn one_supply_name_on_a_net_is_not_a_short() {
     let mut session = project();
     place_power(&mut session, "5v", "+5V", 0);
