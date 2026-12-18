@@ -1584,8 +1584,7 @@ fn prepare_model_align_defers_step_reads_and_invalidates_on_project_or_catalog_c
     // Source invalidation on project revision change and on library catalog mutation.
     let job_for_rev = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_id, "dry_run": true})).unwrap();
     assert!(job_for_rev.source().is_current(&session));
-    let rev = session.revision();
-    session.apply("project.rename", &json!({"name": "Changed", "expected_revision": rev})).unwrap();
+    session.apply("project.rename", &json!({"name": "Changed"})).unwrap();
     assert!(!job_for_rev.source().is_current(&session), "project edit must invalidate captured source");
 
     let job_for_cat = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_id, "dry_run": true})).unwrap();
