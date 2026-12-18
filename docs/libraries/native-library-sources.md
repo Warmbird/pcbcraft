@@ -399,10 +399,14 @@ normal directory contains the native record's UTF-8 text and `{reason, note}`. T
 still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
 line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
 or note at the same source address conflicts just like changing native content.
-Preview surfaces this metadata as `change` (or null if absent). The desktop preview and adoption
-result show up to eight changes per page inside a bounded scrollable viewport, with the full note
-visible in its row.
-It is user-authored metadata, not evidence that the checker was run. The
+Updates shows the publisher's notes oldest first, from just after the placed revision through
+the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
+are listed. A compatibility refusal includes the proposed revision's note beside the reason.
+Preview and Apply return `change` for the target (null if absent) and a zero-based `history`
+index into the report's `publisher_notes` arrays. Instances sharing a target share a history;
+read entries with `revision` greater than that row's `from.revision`. The desktop shows up to
+eight changes per page and eight notes at a time per row, with controls to read the rest.
+These are the publisher's statements, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.
 **Save Library Copy** still saves the draft without running publication checks.
 

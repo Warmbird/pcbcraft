@@ -13,6 +13,19 @@ pub enum Reason {
     Other,
 }
 
+impl Reason {
+    /// Human-readable publisher reason for review and refusal messages.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Specification => "Specification",
+            Self::Customer => "Customer",
+            Self::ObsolescenceSourcing => "Obsolescence / sourcing",
+            Self::ErrorFix => "Error fix",
+            Self::Other => "Other",
+        }
+    }
+}
+
 impl TryFrom<String> for Reason {
     type Error = &'static str;
 

@@ -420,7 +420,7 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
-    h.get_by_label("Change reason: Error fix");
+    h.get_by_label("Publisher note r2 — Error fix");
     h.get_by_label("Correct the shared symbol title");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
@@ -1951,7 +1951,7 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
         clip
     };
     let top_reason_rect = |h: &Harness<'_, PcbApp>| {
-        h.query_all_by_label("Change reason: Error fix")
+        h.query_all_by_label("Publisher note r2 — Error fix")
             .map(|n| n.rect())
             .min_by(|a, b| a.top().total_cmp(&b.top()))
             .expect("at least one change reason label is rendered")

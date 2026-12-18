@@ -422,6 +422,49 @@ fn adoption_keeps_electrical_identity_and_unchanged_board_inputs() {
     assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
 }
 
+/// A skipped revision remains visible even when the intervening revision has no note.
+#[test]
+fn adoption_shares_ordered_publisher_notes_and_explains_refusals() {
+    use crate::library::revision_change::{Change, Reason};
+    for refused in [false, true] {
+        let (mut session, mut documents, key) = fixture(3);
+        place(&mut session, &key);
+        place(&mut session, &key);
+        let mut native: Value = serde_json::from_str(&documents["symbols/later-r3.json"]).unwrap();
+        for revision in [4, 2] {
+            native["revision"] = json!(revision);
+            if refused && revision == 4 {
+                native["reference_prefix"] = json!("ZZ");
+            }
+            let change = Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+            documents.insert(format!("symbols/release-r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+        session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let before = session.snapshot().unwrap();
+        let ids: Vec<_> = before.components().map(|instance| instance.id()).collect();
+        let mut params = json!({"instances":ids,"expected_revision":session.revision()});
+        let result = session.execute(PREVIEW_ADOPTION, &params);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        if refused {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("changes the reference prefix"), "{message}");
+            assert!(message.contains("Publisher note r4 — Error fix: Correction 4"), "{message}");
+            continue;
+        }
+        let preview = result.unwrap();
+        assert_eq!(preview["changes"][0]["history"], 0);
+        assert_eq!(preview["changes"][1]["history"], 0);
+        assert_eq!(
+            preview["publisher_notes"],
+            json!([[{"revision":2,"reason":"error_fix","note":"Correction 2"},{"revision":4,"reason":"error_fix","note":"Correction 4"}]])
+        );
+        params["preview"] = preview["preview"].clone();
+        let result = session.execute(APPLY_ADOPTION, &params).unwrap();
+        assert_eq!(result["publisher_notes"], preview["publisher_notes"]);
+    }
+}
+
 /// A change reason is read from the exact loaded revision and included in its adoption review.
 #[test]
 fn adoption_preview_reports_change_reason_from_the_exact_revision() {

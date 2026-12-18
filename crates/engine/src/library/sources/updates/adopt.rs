@@ -298,7 +298,8 @@ impl AdoptionJob {
         } else {
             None
         };
-        let (candidate, changes, content) = prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
+        let (candidate, changes, notes, content) =
+            prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
         meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
@@ -319,6 +320,7 @@ impl AdoptionJob {
             "applied": self.kind == JobKind::Apply
         });
         report["changes"] = Value::Array(changes);
+        report["publisher_notes"] = Value::Array(notes);
         Ok(PreparedAdoption { job: self, update, report })
     }
 }
@@ -326,11 +328,17 @@ impl AdoptionJob {
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted, if its final project pins disagree, or if the
 /// post-edit project would exceed native save document-count or byte limits.
-async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], meter: &WorkMeter) -> Result<(Arc<Project>, Vec<Value>, String), String> {
+async fn prepare_project(
+    project: &Project,
+    catalog: &Catalog,
+    ids: &[u64],
+    meter: &WorkMeter,
+) -> Result<(Arc<Project>, Vec<Value>, Vec<Value>, String), String> {
     let (inventory, overlay) = project.review_inputs(catalog, meter).await?;
     let catalog = overlay.as_ref();
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
+    let mut histories = BTreeMap::new();
     let mut digest = Sha256::new();
     digest.update(b"[");
     // Many instances usually share a few pinned roots; discover and resolve each exact root once.
@@ -353,7 +361,12 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
                 entry.insert(inspected)
             }
         };
-        let invalid = |reason: &str| format!("{} ({}): {reason}", instance.reference(), instance.id());
+        let invalid = |reason: &str| {
+            let message = format!("{} ({}): {reason}", instance.reference(), instance.id());
+            let Some(latest) = discovery.latest.filter(|latest| latest.revision > key.revision) else { return message };
+            let Some(change) = catalog.item(latest).ok().and_then(|item| item.change()) else { return message };
+            format!("{message} Publisher note r{} — {}: {}", latest.revision, change.reason.label(), change.note)
+        };
         if discovery.status != "Update available" {
             return Err(invalid(
                 discovery.value["diagnostic"].as_str().or_else(|| discovery.value["status"].as_str()).unwrap_or("No update available."),
@@ -413,7 +426,10 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
             (Replacement::Symbol(next), fields)
         };
         let drawing_changed = matches!(&replacement, Replacement::Symbol(next) if drawing_changed(&instance.definition, next));
-        let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
+        let index = histories.len();
+        let (history, earliest) = histories.entry(target).or_insert((index, key.clone()));
+        earliest.revision = earliest.revision.min(key.revision);
+        let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
             "digest":discovery.value["latest_digest"],"fields":fields,"change":loaded.change(),"drawing_changed":drawing_changed});
         if !changes.is_empty() {
             digest.update(b",");
@@ -423,6 +439,25 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
         replacements.insert(id, replacement);
     }
     digest.update(b"]");
+    // Share each history across instances, including those pinned at different revisions.
+    // Only traverse loaded addresses, never the numeric gaps between revision numbers.
+    let mut notes = vec![Value::Null; histories.len()];
+    let index = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
+    for (target, (slot, mut first)) in histories {
+        first.revision += 1;
+        let mut history = Vec::new();
+        for (key, _) in index.range(first..=target.clone()) {
+            meter.charge(1).await;
+            if let Some(change) = catalog.item(key).ok().and_then(|item| item.change()) {
+                meter.charge(1 + change.note.len() / 64).await;
+                let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
+                digest.update(entry.to_string());
+                history.push(entry);
+            }
+        }
+        notes[slot] = Value::Array(history);
+        digest.update(b"]");
+    }
     let content = format!("{:x}", digest.finalize());
 
     // An adoption can only change definitions whose placements, terminal bindings and exact
@@ -484,7 +519,7 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
             break;
         }
     }
-    Ok((candidate, changes, content))
+    Ok((candidate, changes, notes, content))
 }
 
 /// Which part of the definition outside its connections and drawing differs, or `None` when only

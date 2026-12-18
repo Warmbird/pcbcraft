@@ -53,6 +53,7 @@ pub(super) struct Review {
     change_page: usize,
     preview: Option<ChangeView>,
     result: Option<ChangeView>,
+    refusal: Option<String>,
     pending: Option<(PendingKind, PanePreparation)>,
 }
 
@@ -68,6 +69,7 @@ impl Clone for Review {
             selected: self.selected.clone(),
             preview: self.preview.clone(),
             result: self.result.clone(),
+            refusal: self.refusal.clone(),
             change_page: self.change_page,
             pending: None,
         }
@@ -92,6 +94,7 @@ pub(super) fn start_discover(app: &mut PcbApp, ctx: &egui::Context) -> Result<Re
         selected: BTreeSet::new(),
         preview: None,
         result: None,
+        refusal: None,
         change_page: 0,
         pending: Some((PendingKind::Discover, pending)),
     })
@@ -221,6 +224,7 @@ impl Review {
 
     /// Keep the report tied to the revision it describes, and sync views only after an edit.
     fn finish(&mut self, app: &mut PcbApp, ctx: &egui::Context, kind: PendingKind, report: Result<Value, String>) {
+        self.refusal = None;
         match (kind, report) {
             (PendingKind::Discover, Ok(report)) => {
                 if let Some(project) = app.session.snapshot() {
@@ -258,6 +262,7 @@ impl Review {
             }
             (PendingKind::Preview | PendingKind::Apply, Err(error)) => {
                 self.preview = None;
+                self.refusal = Some(error.clone());
                 app.message = Some(error);
             }
         }
@@ -310,6 +315,7 @@ impl Review {
                                 self.selected.remove(&row.id);
                             }
                             self.preview = None;
+                            self.refusal = None;
                         }
                     }
                 },
@@ -319,6 +325,11 @@ impl Review {
             let params = json!({"instances":self.selected,"expected_revision":list_revision});
             self.start(app, ui.ctx(), PendingKind::Preview, params);
             return;
+        }
+        if let Some(reason) = &self.refusal {
+            egui::ScrollArea::vertical().id_salt("library-adoption-refusal").max_height(160.).show(ui, |ui| {
+                ui.label(reason.as_str());
+            });
         }
         let Some(preview) = self.preview.clone() else { return };
         ui.separator();
@@ -401,25 +412,46 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, report: &Value, page: &mut usi
             if row["drawing_changed"] == true {
                 ui.label("Drawing changed; pins and connection points stay the same.");
             }
-            let change = &row["change"];
-            if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
-                let label = match reason {
-                    "specification" => "Specification",
-                    "customer" => "Customer",
-                    "obsolescence_sourcing" => "Obsolescence / sourcing",
-                    "error_fix" => "Error fix",
-                    "other" => "Other",
-                    _ => reason,
-                };
-                ui.label(format!("Change reason: {label}"));
-                ui.label(note);
-            }
+            show_publisher_notes(ui, report, row);
             for field in row["fields"].as_array().into_iter().flatten() {
                 let text = |key: &str| field[key].as_str().unwrap_or_default();
                 ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
             }
         }
     });
+}
+
+/// Rows sharing a target may start at different pins. Page long histories independently.
+fn show_publisher_notes(ui: &mut egui::Ui, report: &Value, row: &Value) {
+    use pcbcraft_engine::library::revision_change::Reason;
+    let Some(slot) = row["history"].as_u64() else { return };
+    let Some(history) = report["publisher_notes"][slot as usize].as_array() else { return };
+    let pinned = row["from"]["revision"].as_u64().unwrap_or_default();
+    let start = history.partition_point(|entry| entry["revision"].as_u64().unwrap_or_default() <= pinned);
+    let notes = &history[start..];
+    let mut offset = 0;
+    if notes.len() > CHANGES_PER_PAGE {
+        let id = ui.make_persistent_id((report["preview"].as_str(), row["part_instance"].as_str()));
+        offset = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or_default();
+        ui.push_id(id, |ui| {
+            ui.horizontal(|ui| {
+                if controls::enabled_button(ui, offset > 0, "Previous notes").clicked() {
+                    offset = offset.saturating_sub(CHANGES_PER_PAGE);
+                }
+                if controls::enabled_button(ui, offset + CHANGES_PER_PAGE < notes.len(), "Next notes").clicked() {
+                    offset += CHANGES_PER_PAGE;
+                }
+                ui.label(format!("Notes {}–{} of {}", offset + 1, (offset + CHANGES_PER_PAGE).min(notes.len()), notes.len()));
+            });
+        });
+        ui.data_mut(|data| data.insert_temp(id, offset));
+    }
+    for entry in notes.iter().skip(offset).take(CHANGES_PER_PAGE) {
+        if let (Ok(reason), Some(note)) = (serde_json::from_value::<Reason>(entry["reason"].clone()), entry["note"].as_str()) {
+            ui.label(format!("Publisher note r{} — {}", entry["revision"], reason.label()));
+            ui.label(note);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +462,27 @@ mod tests {
         kittest::{NodeT, Queryable},
     };
 
+    /// A row never includes notes at or before its own pin, even with a shared history.
+    #[test]
+    fn publisher_notes_start_after_the_placed_revision_and_page_in_order() {
+        let notes: Vec<_> = (2..=11).map(|r| json!({"revision":r,"reason":"customer","note":format!("Request {r}")})).collect();
+        let report = json!({"publisher_notes":[notes]});
+        let row = json!({"history":0,"from":{"revision":2}});
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(900., 800.))
+            .with_context_setup(pcbcraft_chrome::install)
+            .build_ui(move |ui| show_publisher_notes(ui, &report, &row));
+        harness.run();
+        assert!(harness.query_by_label("Request 2").is_none());
+        harness.get_by_label("Publisher note r3 — Customer");
+        harness.get_by_label("Request 10");
+        assert!(harness.query_by_label("Request 11").is_none());
+        harness.get_by_label("Next notes").click();
+        harness.run();
+        harness.get_by_label("Request 11");
+        assert!(harness.query_by_label("Request 3").is_none());
+    }
+
     /// Exercise the shared preview/result renderer at the 4,096-instance limit with full notes
     /// at a standard desktop height, keeping trailing actions inside the viewport.
     #[test]
@@ -438,15 +491,16 @@ mod tests {
         let rows: Vec<_> = (0..4096)
             .map(|i| {
                 json!({"reference":format!("R{i}"),"from":{"revision":1},"to":{"library":"demo","id":"resistor","revision":2},
-                       "change":{"reason":"other","note":note(i)}})
+                       "history":i})
             })
             .collect();
+        let histories: Vec<_> = (0..4096).map(|i| json!([{"revision":2,"reason":"other","note":note(i)}])).collect();
         let mut harness = Harness::builder().with_size(egui::vec2(1600., 900.)).with_context_setup(pcbcraft_chrome::install).build_ui_state(
             |ui, (report, page): &mut (Value, usize)| {
                 show_changes(ui, "library-adoption-preview-rows", report, page);
                 let _ = controls::button(ui, "Apply reviewed updates");
             },
-            (json!({"changes":rows}), 0_usize),
+            (json!({"changes":rows,"publisher_notes":histories}), 0_usize),
         );
         harness.run();
         let started = std::time::Instant::now();
