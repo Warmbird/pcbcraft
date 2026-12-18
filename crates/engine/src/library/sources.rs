@@ -946,6 +946,9 @@ pub struct Item {
     digest: OnceLock<sha2::digest::Output<Sha256>>,
     digest_hex: OnceLock<String>,
     release: Option<(super::revision_change::Change, sha2::digest::Output<Sha256>)>,
+    /// A project's own copy of a pinned revision. It never carries a publisher note, so it
+    /// states nothing about one and is compared with source items by content alone.
+    project_copy: bool,
 }
 impl Item {
     /// Cache the canonical fingerprint as the item is parsed so catalog refreshes can compare
@@ -962,6 +965,7 @@ impl Item {
             digest: OnceLock::from(digest),
             digest_hex: OnceLock::new(),
             release: None,
+            project_copy: false,
         }
     }
     /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
@@ -976,6 +980,7 @@ impl Item {
             digest: OnceLock::new(),
             digest_hex: OnceLock::new(),
             release: None,
+            project_copy: true,
         }
     }
     /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
@@ -2012,13 +2017,16 @@ impl Catalog {
     /// source change. Drop all cached dependency outcomes so missing/conflicting peers can recover.
     fn rebuild_conflicts(&mut self) {
         self.rebuild_assertions();
-        let mut known = BTreeMap::new();
+        // Content must agree everywhere. Publisher notes must agree only between real source
+        // records: a project copy carries no note, so it matches any note on identical content.
+        let mut content = BTreeMap::new();
+        let mut published = BTreeMap::new();
         let mut conflicts: BTreeSet<_> =
             self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, item.source_digest())
-                && previous != item.source_digest()
-            {
+            let differs = content.insert(&item.key, item.digest_bytes()).is_some_and(|previous| previous != item.digest_bytes())
+                || (!item.project_copy && published.insert(&item.key, item.source_digest()).is_some_and(|previous| previous != item.source_digest()));
+            if differs {
                 conflicts.insert(item.key.clone());
             }
         }

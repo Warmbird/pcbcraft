@@ -399,6 +399,8 @@ normal directory contains the native record's UTF-8 text and `{reason, note}`. T
 still validates the enclosed item. Notes are one line of 1–1,024 Unicode scalars: no controls,
 line or paragraph separators, or leading or trailing whitespace or U+FEFF. Changing the reason
 or note at the same source address conflicts just like changing native content.
+A project's own copy of a revision carries no note, so it matches a source record with the
+same content whatever note that record has.
 Updates shows the publisher's notes oldest first, from just after the placed revision through
 the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
 are listed. A compatibility refusal includes the proposed revision's note beside the reason.

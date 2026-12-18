@@ -1952,3 +1952,91 @@ fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revis
     overlay.index.insert(Key { revision: 3, ..local.clone() }, ("external".into(), 0));
     assert_eq!(pins.latest_key(&local, &overlay), Some(&local));
 }
+
+/// A project's own copy of a pinned revision carries no publisher note. Where the project has
+/// local library items, Updates compares its pins through a project overlay: a noted source
+/// record with the same content is not a same-address conflict, before or after adoption.
+/// Different content at that address still is.
+#[test]
+fn noted_revision_pins_match_their_source_in_a_project_overlay() {
+    use crate::library::revision_change::{Change, Reason};
+    let (mut documents, key) = symbols(3);
+    let latest = documents.remove("symbols/later-r3.json").unwrap();
+    let mut middle: Value = serde_json::from_str(&latest).unwrap();
+    middle["revision"] = json!(2);
+    let noted = |revision: u32| Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+    documents.insert("symbols/release-r2.pcrelease.json".into(), noted(2).encode_record(&middle.to_string()).unwrap());
+    documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&latest).unwrap());
+    let project = crate::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Mixed",
+    )
+    .unwrap()
+    .project;
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let middle_key = Key { revision: 2, ..key.clone() };
+    let latest_key = Key { revision: 3, ..key.clone() };
+    place(&mut session, &key);
+    place(&mut session, &middle_key);
+    let imported = Inventory::from_project(&project).unwrap();
+    let symbol = &imported.entries().next().unwrap().item.key;
+    let draft =
+        crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+            .unwrap();
+    session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+    // A local library item makes Updates review pins through the project overlay.
+    assert!(matches!(session.snapshot().unwrap().library_updates(session.libraries()), Ok(std::borrow::Cow::Owned(_))));
+    let statuses = |session: &mut Session| {
+        let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+        let mut rows: Vec<_> = report["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["items"].as_array().unwrap())
+            .filter(|item| item["pinned"]["library"] == key.library)
+            .map(|item| (item["pinned"]["revision"].as_u64().unwrap(), item["status"].as_str().unwrap().to_owned()))
+            .collect();
+        rows.sort();
+        rows
+    };
+    // The noted r2 pin is offered its update instead of being quarantined against its own copy.
+    assert_eq!(statuses(&mut session), [(1, "Update available".to_owned()), (2, "Update available".to_owned())]);
+    let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&key) && !overlay.conflicting(&middle_key) && !overlay.conflicting(&latest_key));
+
+    let snapshot = session.snapshot().unwrap();
+    let instances: Vec<_> =
+        snapshot.components().filter(|component| component.definition.library == key.library).map(|component| component.id()).collect();
+    assert_eq!(instances.len(), 2);
+    let mut params = json!({"instances":instances,"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+    // After adoption the noted r3 pin matches its source, through the report and the overlay.
+    assert_eq!(statuses(&mut session), [(3, "Matches source".to_owned()), (3, "Matches source".to_owned())]);
+    let adopted = session.snapshot().unwrap();
+    let overlay = adopted.library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&latest_key));
+    let pins = Inventory::for_browser(&adopted).unwrap();
+    assert_eq!(pins.status(pins.item(&latest_key).unwrap(), &overlay), "Matches source");
+
+    // A registration whose r3 has different content at the same address still conflicts with
+    // the project's copy, whatever its note says.
+    let mut changed: Value = serde_json::from_str(&latest).unwrap();
+    changed["reference_prefix"] = json!("ZZ");
+    let mut other_documents = documents.clone();
+    other_documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&changed.to_string()).unwrap());
+    let mut other = Session::default();
+    other.apply("project.new", &json!({})).unwrap();
+    other.execute(LOAD, &json!({"source":"demo","documents":other_documents})).unwrap();
+    assert!(!other.libraries().conflicting(&latest_key));
+    let overlay = adopted.library_updates(other.libraries()).unwrap().into_owned();
+    assert!(overlay.conflicting(&latest_key));
+    assert!(!overlay.conflicting(&middle_key));
+}
