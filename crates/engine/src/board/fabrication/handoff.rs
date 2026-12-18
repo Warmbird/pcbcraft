@@ -4,7 +4,7 @@ use super::{Archive, BoardView, Content, Fabrication, FabricationOptions, Manife
 use crate::board::{assembly, view::BoardTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 /// Check results apply only to this logical snapshot, never to a later live revision.
@@ -15,6 +15,8 @@ pub struct Handoff {
     pub fill_generation: Option<u64>,
     pub non_plated_drills: bool,
     pub configuration: Option<Content>,
+    /// Resolved selection, including board-dependent filenames not knowable from layer IDs alone.
+    pub required_members: BTreeSet<String>,
     pub recipe_capture: Option<Value>,
     pub origin: Value,
     pub units: String,
@@ -79,6 +81,7 @@ pub(super) fn package(
         fill_generation,
         non_plated_drills: fabrication.files.iter().any(|file| file.name.ends_with("-NPTH.drl")),
         configuration: content.cloned(),
+        required_members: fabrication.files.iter().map(|file| file.name.clone()).collect(),
         recipe_capture: record.map(|run| {
             json!({
                 "recipe":run.recipe, "recipe_sha256":run.recipe_sha256, "snapshot_id":run.snapshot_id,

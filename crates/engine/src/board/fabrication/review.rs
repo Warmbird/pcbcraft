@@ -335,6 +335,16 @@ impl Package {
                 return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
         }
+        if let Some(source) = &manifest.handoff {
+            if source.configuration.as_ref().is_some_and(|content| content.test_netlist) != netlist.is_some() {
+                return Err("Incomplete drill-map handoff: test netlist disagrees with the captured selection.".into());
+            }
+            if source.required_members.len() != manifest.files.len()
+                || manifest.files.iter().any(|file| !source.required_members.contains(&file.name))
+            {
+                return Err("Incomplete drill-map handoff: files differ from the captured output selection.".into());
+            }
+        }
         let unverified = netlist.map_or_else(|| Ok(Vec::new()), |records| test_netlist::require_drill_hits(&records, &layers))?;
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let mut findings = preflight(&layers, manifest.selected_outputs);

@@ -504,6 +504,18 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     let source = checked.record.manifest.handoff.as_ref().unwrap();
     assert!(source.matches(s.snapshot().unwrap()).unwrap());
     assert_eq!(source.drc_violations, violations);
+    let copper = &checked.files[0];
+    assert!(copper.contents.contains("%TF.FileFunction,Copper,L1,Top"));
+    let netlist = checked.files.iter().find(|file| file.name.ends_with(super::super::test_netlist::SUFFIX)).unwrap();
+    for omitted in [copper, netlist] {
+        let mut files = checked.files.clone();
+        let mut manifest = checked.record.manifest.clone();
+        files.retain(|file| file.name != omitted.name);
+        manifest.files.retain(|file| file.name != omitted.name);
+        let bytes = super::super::zip_manifest(&files, &manifest).unwrap();
+        let error = super::super::review::Package::read(&bytes).unwrap_err();
+        assert!(error.contains("Incomplete"), "{}: {error}", omitted.name);
+    }
     assert!(reference.files.iter().any(|file| file.name.ends_with("-PTH.drl")));
     assert!(reference.files[0].contents.contains("G36*"));
     assert!(reference.files[0].contents.contains("%TF.CreationDate,2000-02-29T12:34:56Z*%"));
