@@ -63,6 +63,7 @@ pub(super) struct State {
     highlighted: Option<Point>,
     tab: usize,
     connectivity: Option<Checked>,
+    source_match: Option<(u64, bool)>,
 }
 
 impl State {
@@ -101,6 +102,7 @@ impl State {
                 )
             })
             .collect();
+        self.source_match = None;
         self.opened = Some(opened);
         self.highlighted = None;
         self.failure = None;
@@ -129,6 +131,8 @@ impl State {
             serde_json::json!({
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
+                "handoff": opened.package.handoff,
+                "assembly": opened.package.assembly.iter().map(|file| &file.name).collect::<Vec<_>>(),
                 "selected_outputs": opened.package.selected_outputs,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({
                     "filename": layer.name, "role": layer.role, "visible": visible, "drill_tools": layer.tools,

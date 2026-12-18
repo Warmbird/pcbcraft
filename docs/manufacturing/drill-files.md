@@ -68,8 +68,24 @@ coordinate frame and integrity manifest:
 - `<stem>-Drillmap.gbr` (`%TF.FileFunction,Drillmap*%`): a positive-polarity
   vector drawing that places a clearance-bounded tool symbol at each hole centre
   and routed slot midpoint and renders a tabular drill legend below the board
-  outline (shifted downward by optional `drill_chart_offset_mm`, range
-  `-100..=100` mm, default `0`).
+  outline or lowest hole/slot endpoint, whichever is lower. The header starts
+  2 mm below that edge plus `drill_chart_offset_mm` (default `0`). Offsets
+  below −1 mm are refused to protect the symbol clearance; maximum 100 mm.
+
+The drill-map handoff also includes per-part and grouped BOMs and a placement
+CSV for Base or the selected `variant` UUID. Assembly tables and optional X3
+layers use that same build and the resolved fabrication origin. Placement is in
+millimetres viewed from above, including bottom rotations. Resolve pending
+Update PCB changes before exporting. Ordinary bare-board exports stay separate.
+
+The manifest's `handoff` records the logical project SHA-256, board, settings,
+symbols, resolved frame and, for saved recipes, capture time and recipe identity.
+ERC and saved-effective-rule DRC run on that snapshot. Counts are current at
+capture, not release approval; the exporter accepts no findings. Manufacturing
+shows the tables and check summary; **Compare source with open project** checks
+whether the logical documents still match. An edit invalidates the comparison.
+Retrying the same capture preserves member bytes and ZIP metadata. A new recipe
+capture may change the timestamp, Gerber creation attributes and affected hashes.
 
 Both `-PTH.gbr` and `-NPTH.gbr` match their corresponding XNC files at exact
 nanometre coordinates and 0.001 mm rounded tool diameters/widths; they never

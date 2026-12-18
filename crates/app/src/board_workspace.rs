@@ -1038,7 +1038,7 @@ impl PcbApp {
                         return;
                     }
                 };
-                draft = Some(DrillMapControls { board: board.target, revision: self.session.revision(), symbols, offset_mm: 0.0 });
+                draft = Some(DrillMapControls { board: board.target, revision: self.session.revision(), symbols, offset_mm: 0.0, variant: None });
             }
             let Some(settings) = &mut draft else { return };
             let label = ui.label("Tool symbols (JSON; empty object restores defaults)");
@@ -1064,12 +1064,25 @@ impl PcbApp {
             }
             ui.separator();
             let offset = ui.label("Legend offset below outline (mm)");
-            ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-100.0..=100.0)).labelled_by(offset.id);
+            ui.add(egui::DragValue::new(&mut settings.offset_mm).speed(0.1).range(-1.0..=100.0)).labelled_by(offset.id);
+            if let Some(project) = self.session.project() {
+                let variants = project.assembly_variants();
+                let selected = variants.iter().find(|variant| Some(variant.id) == settings.variant);
+                egui::ComboBox::from_label("Assembly build").selected_text(selected.map_or("Base", |variant| variant.name.as_str())).show_ui(
+                    ui,
+                    |ui| {
+                        ui.selectable_value(&mut settings.variant, None, "Base");
+                        for variant in variants {
+                            ui.selectable_value(&mut settings.variant, Some(variant.id), &variant.name);
+                        }
+                    },
+                );
+            }
             let export = ui.add_enabled(!crate::IN_BROWSER && !self.fabrication_exports.busy(), egui::Button::new("Export ZIP with drill map"));
             if crate::IN_BROWSER {
                 export.on_disabled_hover_text("Use the desktop editor to export drill maps in a background worker.");
             } else if export.clicked() {
-                self.export_fabrication(ui.ctx(), Some(settings.offset_mm));
+                self.export_fabrication(ui.ctx(), Some((settings.offset_mm, settings.variant)));
                 ui.close();
             }
         });
@@ -1077,16 +1090,16 @@ impl PcbApp {
     }
 
     /// Capture the focused project without cloning the board; on desktop, generate and save
-    /// the ZIP on the worker. `offset_mm` opts in to the drawing and Gerber drill files.
-    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context, offset_mm: Option<f64>) {
+    /// the ZIP on the worker. `map` selects the legend offset and assembly build.
+    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context, map: Option<(f64, Option<uuid::Uuid>)>) {
         if !matches!(self.dialog, Dialog::None) || self.fabrication_exports.busy() || self.files.busy() || self.project_action_pending() {
             return;
         }
         let Some(target) = self.views.active.board.target else { return };
         let Some(project) = self.session.snapshot() else { return };
         self.file_notice = None;
-        let params = match offset_mm {
-            Some(mm) => serde_json::json!({"board": target.board, "drill_maps": true, "drill_chart_offset_mm": mm}),
+        let params = match map {
+            Some((mm, variant)) => serde_json::json!({"board": target.board, "drill_maps": true, "drill_chart_offset_mm": mm, "variant":variant}),
             None => serde_json::json!({"board": target.board}),
         };
         let name = pcbcraft_engine::board::fabrication::archive_name(&project.name);

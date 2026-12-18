@@ -54,7 +54,37 @@ impl PcbApp {
                         if opened.package.selected_outputs {
                             ui.label("Selected outputs");
                         }
-                        ui.label("Source revision unavailable");
+                        if let Some(source) = &opened.package.handoff {
+                            ui.label(format!("Board {} · snapshot {}", source.target.board, source.snapshot_sha256));
+                            ui.label(format!(
+                                "At capture: ERC {} · DRC {} · accepted {}",
+                                source.erc_findings,
+                                source.drc_violations,
+                                source.accepted_findings.len()
+                            ));
+                            if ui.button("Compare source with open project").clicked() {
+                                state.source_match =
+                                    self.session.snapshot().and_then(|project| source.matches(project).ok()).map(|same| (revision, same));
+                            }
+                            ui.label(match state.source_match {
+                                Some((checked, true)) if checked == revision => "Checks match open snapshot",
+                                Some(_) => "Stale for open project — compare again",
+                                None => "Not compared with open project",
+                            });
+                            ui.collapsing("Output settings and checks", |ui| {
+                                ui.monospace(serde_json::to_string_pretty(source).unwrap_or_default());
+                            });
+                            for table in &opened.package.assembly {
+                                ui.collapsing(&table.name, |ui| {
+                                    ui.monospace(table.contents.chars().take(4096).collect::<String>());
+                                    if table.contents.chars().nth(4096).is_some() {
+                                        ui.label("Preview only; see ZIP for full table.");
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.label("Source revision unavailable");
+                        }
                         if reading {
                             ui.label("Opening fabrication ZIP…");
                         }

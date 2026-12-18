@@ -4514,7 +4514,7 @@ fn gerber_drill_maps_match_xnc_hits_and_diameters() {
     assert_eq!(s.revision(), before_rev);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(report["fabrication"]["manifest"], embedded_manifest(&archive));
-    assert_eq!(outputs.len(), default_outputs.len() + optional_suffixes.len());
+    assert_eq!(outputs.len(), default_outputs.len() + optional_suffixes.len() + 3);
     for original in &default_outputs {
         assert!(outputs.contains(original), "changed default artifact {}", original.name);
     }
@@ -5037,6 +5037,84 @@ fn drill_map_at_via_cap_exports_and_reopens() -> Result<(), String> {
     Ok(())
 }
 
+/// Reopen the actual handoff after an edit. Coordinates are viewed from above, even for
+/// the bottom resistor: its first pad is at the placement origin of the footprint.
+#[test]
+fn drill_map_handoff_matches_snapshot_and_bottom_placement() {
+    use review::LayerRole::*;
+    let mut s = legend_fixture();
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Back)).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0}],"closed":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let params = json!({"drill_maps":true,"drill_chart_offset_mm":-0.5});
+    let before = s.snapshot().unwrap();
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    let mut files = s.export_fabrication(&params).unwrap();
+    let mut manifest: Manifest = serde_json::from_value(embedded_manifest(&archive)).unwrap();
+    files.retain(|file| !file.name.ends_with("-Placement.csv"));
+    manifest.files.retain(|file| !file.name.ends_with("-Placement.csv"));
+    assert!(review::Package::read(&zip_manifest(&files, &manifest).unwrap()).unwrap_err().contains("Incomplete"));
+    add_chart_via(&mut s, 0, 300_000).unwrap();
+    let package = review::Package::read(archive.bytes()).unwrap();
+    let source = package.handoff.as_ref().unwrap();
+    assert!(source.matches(before.clone()).unwrap());
+    assert!(!source.matches(s.snapshot().unwrap()).unwrap());
+    assert_eq!(source.drill_chart_offset_nm, -500_000);
+    let board = before.board_view(source.target).unwrap();
+    assert_eq!(source.effective_rules, json!(board.effective_rules()));
+    assert_eq!(source.drc_violations, board.check_design(board.effective_rules().values).total);
+    assert_eq!(source.erc_findings, crate::erc::run(&before, 0).total_findings);
+    assert!(source.accepted_findings.is_empty());
+    assert_eq!(package.assembly.len(), 3);
+    assert!(file(&package.assembly, "-Placement.csv").contains(",29.0000,23.0000,90,bottom,"));
+    assert!(file(&package.assembly, "-BOM.csv").contains("R1,"));
+    let layer = |role| package.layers.iter().find(|layer| layer.role == role).unwrap();
+    let at = Point { x_nm: 29_000_000, y_nm: 23_000_000 };
+    for role in [BottomCopper, BottomMask, PlatedDrill, PlatedGerberDrill] {
+        assert!(layer(role).marks.iter().any(|mark| matches!(mark, review::Mark::Stroke {ends, ..} if *ends == [at, at])), "{role:?}");
+    }
+    let stroke =
+        |role, a, b| layer(role).marks.iter().any(|mark| matches!(mark, review::Mark::Stroke {ends, ..} if *ends == [a,b] || *ends == [b,a]));
+    assert!(stroke(Profile, Point { x_nm: -6_000_000, y_nm: 3_000_000 }, Point { x_nm: 24_000_000, y_nm: 3_000_000 }));
+    assert!(stroke(BottomSilkscreen, Point { x_nm: -1_000_000, y_nm: -2_000_000 }, Point { x_nm: 1_000_000, y_nm: -2_000_000 }));
+}
+
+#[test]
+fn drill_map_rejects_legend_over_hit_and_accepts_clear_offset() {
+    let mut s = legend_fixture();
+    // The old -5 mm setting put the header at (-5, 32) on this 35 mm outline.
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":{"x_nm":-4_700_000,"y_nm":32_500_000},"via_diameter_nm":700_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let export = |mm| s.export_fabrication_archive(&json!({"drill_maps":true,"drill_chart_offset_mm":mm}));
+    assert!(export(-5.0).unwrap_err().to_string().contains("clearance"));
+    assert_eq!(export(-1.0).unwrap(), export(-1.0).unwrap());
+}
+
+#[test]
+fn drill_map_variant_controls_bom_placement_and_x3() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_POPULATION};
+    let mut s = legend_fixture();
+    let id = Uuid::from_u128(999);
+    let component = s.project().unwrap().components().next().unwrap().id();
+    s.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":s.revision()})).unwrap();
+    s.apply(SET_VARIANT_POPULATION, &json!({"variant":id,"population":{component:false},"expected_revision":s.revision()})).unwrap();
+    let mut configuration = full_recipe(&s, "lite");
+    configuration["assembly_layers"] = json!(true);
+    let params = json!({"configuration":configuration,"drill_maps":true,"variant":id});
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    let package = review::Package::read(archive.bytes()).unwrap();
+    assert_eq!(package.handoff.unwrap().variant, Some(id));
+    assert!(file(&package.assembly, "-BOM.csv").contains(",DNP,"));
+    assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 1);
+    assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
+}
+
 /// Re-export immediately after an edit: no stored row count or manual regeneration.
 #[test]
 fn drill_chart_after_edit() -> Result<(), String> {
@@ -5116,10 +5194,14 @@ fn saved_recipe_supports_optional_drill_maps() {
     }
     assert_eq!(report["drill_map_chart"]["rows"].as_array().unwrap().len(), 3);
     let archive = session.export_fabrication_archive(&json!({"recipe":RECIPE,"drill_maps":true})).unwrap();
+    set(&mut session, false);
     let package = review::Package::read(archive.bytes()).unwrap();
     assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::DrillMap));
-
-    set(&mut session, false);
+    let source = package.handoff.unwrap();
+    assert!(!source.matches(session.snapshot().unwrap()).unwrap());
+    assert_eq!(source.snapshot_sha256, report["run"]["snapshot_sha256"]);
+    assert_eq!(source.recipe_capture.unwrap()["recipe_sha256"], report["run"]["recipe_sha256"]);
+    assert_eq!(package.assembly.len(), 3);
     assert!(matches!(
         session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE,"drill_maps":true})),
         Err(CommandError::Unavailable(message)) if message.contains("Drill maps require drill output")

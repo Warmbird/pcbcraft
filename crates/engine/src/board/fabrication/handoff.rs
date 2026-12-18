@@ -59,10 +59,12 @@ pub(super) fn package(
         target: view.target,
         snapshot_sha256,
         configuration: content.cloned(),
-        recipe_capture: record.map(|run| json!({
-            "recipe":run.recipe, "recipe_sha256":run.recipe_sha256, "snapshot_id":run.snapshot_id,
-            "source_revision":run.source_revision, "revision":run.revision, "captured_at_utc":run.captured_at_utc, "prior_drc":run.drc,
-        })),
+        recipe_capture: record.map(|run| {
+            json!({
+                "recipe":run.recipe, "recipe_sha256":run.recipe_sha256, "snapshot_id":run.snapshot_id,
+                "source_revision":run.source_revision, "revision":run.revision, "captured_at_utc":run.captured_at_utc, "prior_drc":run.drc,
+            })
+        }),
         origin: json!(fabrication.origin),
         units: "mm".into(),
         variant: options.variant,

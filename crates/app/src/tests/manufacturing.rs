@@ -620,12 +620,19 @@ fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.clone()))).unwrap();
     h.run();
     assert_eq!(crate::window_commands::inspect_editor(h.state())["last_fabrication_export"], json!(path));
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::SET_DRILL_MAP_SYMBOLS, &json!({"board":target.board,"symbols":{},"expected_revision":revision}))
+        .unwrap();
 
     click(&mut h, "Choose workspace");
     click(&mut h, "Open Manufacturing beside current view");
     let view = h.state().views.active.id();
     click(&mut h, "Open the last saved fabrication ZIP");
     let state = wait_for_pane(&mut h, view, |state| !state["package"].is_null());
+    assert_eq!(state["package"]["handoff"]["symbols"]["pth:356000"], "R2");
+    assert_eq!(state["package"]["handoff"]["drill_chart_offset_nm"], 2_500_000);
+    assert_eq!(state["package"]["assembly"].as_array().unwrap().len(), 3);
     let layers = state["package"]["layers"].as_array().unwrap();
     assert!(layers.iter().any(|layer| layer["role"] == "plated_drill"), "{state:#}");
     assert!(layers.iter().any(|layer| layer["role"] == "plated_gerber_drill"), "{state:#}");

@@ -116,6 +116,7 @@ pub(super) struct DrillMapControls {
     pub revision: u64,
     pub symbols: String,
     pub offset_mm: f64,
+    pub variant: Option<uuid::Uuid>,
 }
 
 impl Exports {

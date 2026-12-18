@@ -1908,7 +1908,7 @@ fn parse_options(params: &Value) -> Result<FabricationOptions, CommandError> {
         })
         .transpose()?
         .unwrap_or_default();
-    let variant = serde_json::from_value(params["variant"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let variant: Option<Uuid> = serde_json::from_value(params["variant"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     if !drill_maps && variant.is_some() {
         return Err(CommandError::InvalidParams("A fabrication variant requires drill_maps for the assembly handoff.".into()));
     }
