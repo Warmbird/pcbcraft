@@ -203,9 +203,12 @@ fn deferred_model_align_runs_off_editor_thread_and_matches_headless() {
     assert_eq!(reads.load(Ordering::SeqCst), 0, "stale deferred alignment must be canceled before STEP read");
 
     // Dry-run alignment without an open project also works through the deferred slot.
-    let mut empty_app = PcbApp::default();
-    empty_app.live_control =
-        Some(LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap());
+    let mut empty_app = PcbApp {
+        live_control: Some(
+            LiveControl::start_with_waits(&ctx, Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(10) }).unwrap(),
+        ),
+        ..Default::default()
+    };
     let dry_params = json!({"point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 500_000}, "normal": [0.0, 0.0, -1.0], "dry_run": true});
     let expected_dry = empty_app.session.execute(ALIGN_FACE, &dry_params).unwrap();
     let dry_body = json!({

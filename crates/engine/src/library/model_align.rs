@@ -419,7 +419,7 @@ struct Bounds3d {
     max_nm: PointNm,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FootprintBounds {
     min_x_nm: i64,
@@ -428,7 +428,7 @@ struct FootprintBounds {
     max_y_nm: i64,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Point2dNm {
     x_nm: i64,
