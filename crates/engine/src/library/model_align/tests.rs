@@ -1693,9 +1693,8 @@ fn align_face_oblique_pick_uses_real_geometry_or_requires_point_nm() {
 
     // 1. Oblique pick with only axis-aligned `model_bounds` and no `point_nm` is refused in both preview and draft.
     let rev = session.revision();
-    let refused_preview = session
-        .execute(ALIGN_FACE, &json!({"face": {"pick": [1.0, 0.0, 1.0]}, "model_bounds": prism_bounds, "dry_run": true}))
-        .unwrap_err();
+    let refused_preview =
+        session.execute(ALIGN_FACE, &json!({"face": {"pick": [1.0, 0.0, 1.0]}, "model_bounds": prism_bounds, "dry_run": true})).unwrap_err();
     assert_eq!(refused_preview.code(), crate::error_codes::ErrorCode::InvalidParams);
     let refused_draft = session
         .execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "model_bounds": prism_bounds, "expected_revision": rev}))
