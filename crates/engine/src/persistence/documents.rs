@@ -914,6 +914,8 @@ struct BoardDocument {
     dimension_follow: Option<crate::board::relations::Follow>,
     #[serde(default, deserialize_with = "present")]
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
+    #[serde(default, deserialize_with = "present")]
+    electrical_targets: Option<Vec<crate::directives::Directive>>,
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
     /// their own format number. Only the reference formats 83 and 84, the curved-drawing
     /// format 85 and the stitch-group format 86 write it explicitly;
@@ -1908,6 +1910,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         BoardDocument {
             format: BOARD_FORMAT.into(),
             reference_intent: None,
+            electrical_targets: None,
             pad_override_format: None,
             relations: None,
             dimension_follow: None,
@@ -3114,6 +3117,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.design_rules = Arc::new(design_rules);
     crate::directives::validate(project_data, &directives).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     project_data.schematic_directives = Arc::new(directives);
+    if let Some(targets) = board.electrical_targets {
+        if targets.is_empty() || project_data.board_target().is_none() {
+            return Err("board.json: electrical targets require a board and a nonempty list".into());
+        }
+        crate::directives::validate_targets(project_data, &targets)?;
+        Arc::make_mut(&mut project_data.board).electrical_targets = Arc::new(targets);
+    }
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3852,6 +3862,7 @@ impl DocumentsEncoder {
                     crate::design_rules::validate(p, &p.design_rules)?;
                     let has_rules = !p.design_rules.is_empty();
                     crate::directives::validate(p, p.schematic_directives())?;
+                    crate::directives::validate_targets(p, &p.board.electrical_targets)?;
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -5876,6 +5887,7 @@ impl BoardRows {
             .saturating_add(board.vias.len().saturating_add(1))
             .saturating_add(list(board.local_nets.rows().len()))
             .saturating_add(intent)
+            .saturating_add(if board.electrical_targets.is_empty() { 0 } else { list(board.electrical_targets.len()) })
             .saturating_add(1)
     }
 
@@ -5969,7 +5981,8 @@ impl BoardRows {
                 bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
                 self.advance();
             }
-            17 => {
+            17 if !board.electrical_targets.is_empty() => self.optional_rows(bytes, b"  \"electrical_targets\": [\n", &board.electrical_targets)?,
+            17 | 18 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);

@@ -8907,6 +8907,9 @@ impl Session {
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    if !p.board.electrical_targets.is_empty() {
+                        value["electrical_targets"] = json!({"status":"UNRESOLVED","directives":p.board.electrical_targets.as_slice()});
+                    }
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }

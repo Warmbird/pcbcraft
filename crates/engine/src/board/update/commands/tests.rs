@@ -29,6 +29,87 @@ fn plan(session: &mut Session) -> Value {
     result["board_update_preview"].clone()
 }
 
+/// Two separate, unnamed connections use the same terminal numbers but different components.
+fn directive_fixture() -> (Session, Value) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let ids = stage_parts(&mut session, 6, true);
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    for pair in symbols.chunks_exact(2) {
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"}}));
+    }
+    edit(&mut session, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
+    let p = session.project().unwrap();
+    let terminals = p.persistent_terminal_nets().unwrap();
+    let net = |i: usize| terminals[&(ids[i], "1".into())];
+    let request = json!({"project":p.id(),"directives":[{"id":Uuid::from_u128(55),"net":net(0),"entries":[
+        {"kind":"class","class":p.net_classes().definitions[0].id},
+        {"kind":"rule","property":"clearance_nm","value_nm":250000,"priority":7},
+        {"kind":"pair","negative":net(2),"name":"Link","gap_nm":150000},
+        {"kind":"reference","net":net(4)},
+        {"kind":"impedance","target_milliohms":100000}
+    ]}]});
+    (session, request)
+}
+
+#[test]
+fn directive_transfer_previews_and_persists_one_scoped_transaction() {
+    let (mut s, request) = directive_fixture();
+    edit(&mut s, crate::directives::SET, request.clone());
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let review = plan(&mut s);
+    assert_eq!(review["can_apply"], true, "{review}");
+    assert!(review["directives"]["messages"].to_string().contains("100000 mΩ UNRESOLVED"));
+    assert!(s.project().unwrap().design_rules().is_empty());
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"]}));
+    let p = s.snapshot().unwrap();
+    let pair = &p.differential_pairs()[0];
+    assert_eq!(json!(pair.positive), request["directives"][0]["net"]);
+    assert_eq!(json!(pair.negative), request["directives"][0]["entries"][2]["negative"]);
+    assert_eq!(p.net_registry.record(pair.positive).unwrap().class_bindings[0].class, p.net_classes().definitions[0].id);
+    assert!(p.net_registry.record(pair.negative).unwrap().class_bindings.is_empty());
+    assert_eq!(p.design_rules()[0].scope.nets, Some(vec![pair.positive]));
+    assert_eq!(p.design_rules()[0].scope.boards, Some(vec![p.board_target().unwrap().board]));
+    assert_eq!(p.design_rules()[0].value_nm, 250_000);
+    let targets = &s.inspect()["project"]["boards"][0]["electrical_targets"];
+    assert_eq!(targets["status"], "UNRESOLVED");
+    assert_eq!(targets["directives"][0]["entries"][2]["target_milliohms"], 100000);
+    let reopened = decode_packed(&encode_packed(p.clone()).unwrap()).unwrap().project;
+    assert_eq!(reopened.board.electrical_targets, p.board.electrical_targets);
+    assert_eq!(reopened.design_rules(), p.design_rules());
+    assert_eq!(reopened.differential_pairs(), p.differential_pairs());
+    let again = plan(&mut s);
+    assert_eq!(again["directives"]["changed"], false);
+    let rev = s.revision();
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":again["plan_token"]}));
+    assert_eq!(s.revision(), rev);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn directive_transfer_only_update_rejects_stale_or_conflicting_review() {
+    let (mut s, mut request) = directive_fixture();
+    let initial = plan(&mut s);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":initial["plan_token"]}));
+    edit(&mut s, crate::directives::SET, request.clone());
+    let stale = plan(&mut s);
+    request["directives"][0]["entries"][1]["value_nm"] = json!(260000);
+    edit(&mut s, crate::directives::SET, request.clone());
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":stale["plan_token"],"expected_revision":s.revision()})).is_err());
+    let current = plan(&mut s);
+    assert_eq!(current["directives"]["changed"], true);
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":current["plan_token"]}));
+    request["directives"][0]["entries"][1]["value_nm"] = json!(270000);
+    edit(&mut s, crate::directives::SET, request);
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false);
+    assert!(blocked["directives"]["conflicts"].to_string().contains("260000"));
+    let before = s.snapshot().unwrap();
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":s.revision()})).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]

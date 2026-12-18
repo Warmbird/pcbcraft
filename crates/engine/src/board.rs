@@ -553,6 +553,8 @@ pub(crate) struct Board {
     pub(crate) ownership: identity::Ownership,
     pub(crate) pad_override_format: bool,
     pub(crate) baseline: Option<Arc<update::Baseline>>,
+    /// Accepted gap, reference and impedance requests, not measured results.
+    pub(crate) electrical_targets: Arc<Vec<crate::directives::Directive>>,
     pub(crate) assignments: BTreeMap<u64, assignment::Assignment>,
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,

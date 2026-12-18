@@ -30,6 +30,8 @@ pub enum Entry {
     Class { class: Uuid },
     /// Requested differential relationship and edge-to-edge separation, not a created pair.
     Pair { negative: Uuid, name: String, gap_nm: i64 },
+    /// Target only; calculation still needs a stackup, reference and geometry.
+    Impedance { target_milliohms: u32 },
     /// Required reference conductor, not evidence of connected or filled copper.
     Reference { net: Uuid },
 }
@@ -98,7 +100,7 @@ impl Directive {
                         || pair.name != *name
                         || !matches!(pair.state, crate::nets::PairState::Active {}))
             }),
-            Entry::Reference { .. } | Entry::Rule { .. } => false,
+            Entry::Reference { .. } | Entry::Rule { .. } | Entry::Impedance { .. } => false,
         })
     }
 
@@ -113,6 +115,7 @@ impl Directive {
         let mut classes = BTreeSet::new();
         let mut pair = None;
         let mut reference = None;
+        let mut impedance = None;
         for entry in &self.entries {
             match entry {
                 Entry::Rule { property, value_nm, .. } => {
@@ -130,6 +133,11 @@ impl Directive {
                     crate::named_catalog::validate_name("pair", name)?;
                     if pair.replace(*negative).is_some() || *negative == self.net || !(1..=Property::ClearanceNm.range().1).contains(gap_nm) {
                         return Err(format!("Invalid pair members, gap or repeated pair in directive {}.", self.id));
+                    }
+                }
+                Entry::Impedance { target_milliohms } => {
+                    if *target_milliohms == 0 || impedance.replace(*target_milliohms).is_some() {
+                        return Err(format!("Repeated or zero impedance target in directive {}.", self.id));
                     }
                 }
                 Entry::Reference { net } => {
@@ -156,6 +164,14 @@ pub(crate) fn validate(project: &Project, directives: &[Directive]) -> Result<()
     Ok(())
 }
 
+/// Board targets retain only requirements without a standalone dimensional rule or membership.
+pub(crate) fn validate_targets(project: &Project, targets: &[Directive]) -> Result<(), String> {
+    if targets.iter().flat_map(|d| &d.entries).any(|entry| matches!(entry, Entry::Rule { .. } | Entry::Class { .. })) {
+        return Err("Unexpected rule or class in board electrical targets.".into());
+    }
+    validate(project, targets)
+}
+
 impl Project {
     /// Authored schematic intent, independent of board update or electrical qualification.
     pub fn schematic_directives(&self) -> &[Directive] {
@@ -178,7 +194,9 @@ pub(crate) fn schema() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","negative","name","gap_nm"],"properties":{
                 "kind":{"const":"pair"},"negative":id,"name":{"type":"string","minLength":1,"maxLength":crate::nets::MAX_PAIR_NAME_CHARS},
                 "gap_nm":{"type":"integer","minimum":1,"maximum":Property::ClearanceNm.range().1}}},
-            {"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{"kind":{"const":"reference"},"net":id}}
+            {"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{"kind":{"const":"reference"},"net":id}},
+            {"type":"object","additionalProperties":false,"required":["kind","target_milliohms"],"properties":{
+                "kind":{"const":"impedance"},"target_milliohms":{"type":"integer","minimum":1,"maximum":u32::MAX}}}
         ]}}}
     }})
 }

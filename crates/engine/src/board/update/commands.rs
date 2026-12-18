@@ -34,6 +34,7 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
+    directives: super::DirectiveReview,
     excluded: BTreeSet<u32>,
     target: PlanTarget,
     remap_choices: Vec<Choice>,
@@ -72,6 +73,9 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets, added nets and promoted nets, in that order.
     pub change_choices: &'a [ChangeChoice],
+    /// Present for schematic requests or previously accepted electrical targets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directives: Option<&'a super::DirectiveReview>,
     /// True when no package choice or placed-pad override blocks the update,
     /// including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
@@ -100,6 +104,7 @@ impl<'a> BoardUpdatePreview<'a> {
             source: &proposed.source,
             changes,
             change_choices,
+            directives: None,
             can_apply: changes.blockers.is_empty(),
             details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
             relation_detail: None,
@@ -173,6 +178,10 @@ impl CachedPlan {
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
         let mut report = BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices);
+        if !self.directives.messages.is_empty() || !self.directives.conflicts.is_empty() {
+            report.directives = Some(&self.directives);
+            report.can_apply &= self.directives.conflicts.is_empty();
+        }
         if let Payload::Checked { prepared, intent_digest } = &self.payload {
             report.relation_detail = (!prepared.disclosure.is_empty()).then_some(&prepared.disclosure);
             report.candidate_digest = prepared.digest.as_deref();
@@ -236,7 +245,7 @@ impl Session {
         Some(json!({"plan_token":plan.base.token,"board":plan.proposed.board,"revision":plan.base.revision,
             "component_changes":plan.changes.components.len(),"removed_nets":plan.changes.removed_nets.len(),
             "added_nets":plan.changes.added_nets.len(),"promoted_nets":plan.changes.promoted_nets.len(),
-            "blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
+            "blockers":plan.changes.blockers,"can_apply":plan.report().can_apply}))
     }
 
     /// Replace the one runtime preview only after its immutable input, complete
@@ -270,7 +279,25 @@ impl Session {
         // The default review covers exactly the GUI's checked, unblocked rows.
         // Keep the report available even if those rows cannot be accepted together:
         // the user can still exclude more changes or resolve a blocker.
-        let (plan_target, payload) = if !excluded.is_empty() || !changes.blockers.is_empty() {
+        let mut directives = super::DirectiveReview::default();
+        let partial = !excluded.is_empty() || !changes.blockers.is_empty();
+        let mut candidate = None;
+        if !snapshot.schematic_directives().is_empty() || !snapshot.board.electrical_targets.is_empty() {
+            if partial {
+                directives.deferred = true;
+                directives.messages.push("Schematic directives deferred until a complete board update.".into());
+            } else {
+                let mut next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+                directives.stage(&snapshot, &proposed, &mut next)?;
+                if directives.changed {
+                    candidate = Some(next);
+                    directives.messages.push("Directives apply together with the complete update; unchecking rows defers them.".into());
+                }
+            }
+        }
+        let (plan_target, payload) = if !directives.conflicts.is_empty() {
+            (PlanTarget::Full, Payload::Blocked(directives.conflicts.join("\n")))
+        } else if partial {
             let selected = selection.baseline(&accepted, &proposed, &changes, &excluded);
             let payload = match &selected {
                 Err(reason) if !excluded.is_empty() => return Err(CommandError::InvalidParams(reason.clone())),
@@ -315,22 +342,29 @@ impl Session {
                 Some(selected) => PlanTarget::Subset(Box::new(selected)),
             };
             (plan_target, payload)
-        } else if changes.is_noop() {
+        } else if changes.is_noop() && candidate.is_none() {
             if !choices.is_empty() {
                 return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
             }
             (PlanTarget::Empty, Payload::NoOp)
-        } else if snapshot.board.relations.is_none() && choices.is_empty() {
+        } else if candidate.is_none() && snapshot.board.relations.is_none() && choices.is_empty() {
             (PlanTarget::Full, Payload::LegacyLazy)
         } else {
             use sha2::{Digest, Sha256};
             let intent = serde_json::to_vec(&json!({"project":target.project,"board":target.board,"source":proposed.source,"choices":&choices}))
                 .map_err(relations::commands::invalid)?;
-            let next = apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+            let next = match candidate {
+                Some(next) => next,
+                None => apply_candidate_for_preview(&snapshot, &accepted, &proposed).map_err(CommandError::InvalidParams)?,
+            };
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
             (PlanTarget::Full, Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, selection, excluded, target: plan_target, remap_choices: choices, payload };
+        let plan =
+            CachedPlan { base, accepted, proposed, changes, selection, directives, excluded, target: plan_target, remap_choices: choices, payload };
+        if !matches!(&plan.payload, Payload::Checked { .. }) && plan.report().directives.is_some() {
+            plan.report().check_bound()?;
+        }
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);

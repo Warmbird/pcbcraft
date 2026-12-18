@@ -31,7 +31,9 @@ pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
 pub(crate) use commands::{CachedPlan, parse_exclude_changes};
 mod selection;
+mod transfer;
 pub use selection::ChangeChoice;
+pub use transfer::DirectiveReview;
 
 /// Persisted accepted-input vocabulary; future shapes require an explicit migration.
 pub const FORMAT: &str = "pcbcraft-board-baseline/1";

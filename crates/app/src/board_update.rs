@@ -209,9 +209,15 @@ impl PcbApp {
         let current_plan = context && source_current && preview.is_some();
         let can_apply = |excluded: &BTreeSet<u32>| {
             current_plan
-                && preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.change_choices.iter().any(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id)))
+                && preview.as_ref().is_some_and(|preview| {
+                    let physical = preview.change_choices.iter().any(|choice| choice.blocked_by.is_none() && !excluded.contains(&choice.id));
+                    if excluded.is_empty()
+                        && let Some(review) = preview.directives
+                    {
+                        return review.conflicts.is_empty() && (physical || review.changed);
+                    }
+                    physical
+                })
         };
         let stale = !context || !source_current || (edit.phase == Phase::Review && !current_plan);
         if stale != edit.stale {
@@ -276,9 +282,10 @@ impl PcbApp {
                             if !preview.changes.is_noop() {
                                 ui.label("Uncheck changes to leave them for later. Related rows are checked together.");
                             }
-                            draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
+                            let current = preview.changes.is_noop() && !preview.directives.is_some_and(|d| d.changed || !d.conflicts.is_empty());
+                            draw_report(ui, &mut edit, &mut action, current, true, &report_scope);
                             if let Some(project) = project.as_ref() {
-                                draw_unplaced(ui, project, &mut action, preview.changes.is_noop());
+                                draw_unplaced(ui, project, &mut action, current);
                             }
                         } else if edit.selection_needs_review {
                             ui.label("Previous unchecked choices cannot carry over. Review again and reselect changes before applying.");
@@ -599,6 +606,15 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             ReportRow::new(form::Kind::Action, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None)
                 .with_choice(choices.next()),
         );
+    }
+    if let Some(review) = preview.directives {
+        for message in &review.conflicts {
+            rows.push(ReportRow::new(form::Kind::Error, message.clone(), [], None));
+        }
+        for message in &review.messages {
+            let kind = if review.deferred || message.contains("UNRESOLVED") { form::Kind::Warning } else { form::Kind::Info };
+            rows.push(ReportRow::new(kind, message.clone(), [], None));
+        }
     }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
