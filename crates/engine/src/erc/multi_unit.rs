@@ -102,7 +102,7 @@ impl SharedPinGraph {
     }
 }
 
-/// Evaluate multi-unit consistency across all sheets of `project`. Read-only and deterministic.
+/// Identify one claimant by its pinned symbol and, when present, selected part and manufacturer/MPN.
 ///
 /// Keep selection identity independent of package and value. Quote free-form manufacturer
 /// fields so different field boundaries cannot produce the same label.
@@ -119,6 +119,8 @@ fn part_label(part: &PartInstance) -> String {
     label
 }
 
+/// Evaluate multi-unit consistency across all sheets of `project`. Read-only and deterministic.
+///
 /// Multi-unit parts sharing a case-sensitive annotated reference must agree on part, value and assigned
 /// footprint. Any multi-unit part or shared reference whose shared logical pin is externally
 /// connected on more than one unit must connect those appearances to the same net.
