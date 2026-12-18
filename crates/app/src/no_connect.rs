@@ -221,6 +221,24 @@ impl Rows {
         if let Some(pairing) = report.hierarchy_pairing() {
             pins.extend(hierarchy_pairing_rows(pairing));
         }
+        if let Some(check) = report.undriven_input() {
+            pins.extend(check.findings.iter().map(|finding| Row {
+                target: None,
+                label: finding.net_name.clone(),
+                summary: Some(format!("No driver for {} input pin(s) (warning)", finding.total_receivers)),
+                positions: finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect(),
+                issue: Some(finding.rule),
+            }));
+        }
+        if let Some(check) = report.multiply_driven() {
+            pins.extend(check.findings.iter().map(|finding| Row {
+                target: None,
+                label: finding.net_name.clone(),
+                summary: Some(format!("{} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str())),
+                positions: finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect(),
+                issue: Some(finding.rule),
+            }));
+        }
         Self { pins, names: report.net_names().map(NetNameIndex::new), sheets }
     }
 
@@ -335,6 +353,7 @@ impl From<&net_names::Placement> for Navigation {
 struct Row {
     target: Option<Attachment>,
     label: String,
+    summary: Option<String>,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
 }
@@ -636,6 +655,7 @@ fn no_connect_rows(project: &Project, erc_report: &erc::Report, report: &Report)
     let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
         let name = component_reference(project, &target.part).unwrap_or(target.part.as_str());
         Row {
+            summary: None,
             target: Some(Attachment::Pin(target.clone())),
             label: format!("{name} pin {}", target.terminal),
             positions: appearances.iter().map(Navigation::from).collect(),
@@ -646,12 +666,14 @@ fn no_connect_rows(project: &Project, erc_report: &erc::Report, report: &Report)
     rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
     rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
     rows.extend(report.wire_findings.iter().map(|finding| Row {
+        summary: None,
         target: Some(Attachment::WireEnd(finding.target.clone())),
         label: "wire end".into(),
         positions: vec![Navigation::from(&finding.appearance)],
         issue: Some(finding.rule),
     }));
     rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
+        summary: None,
         target: Some(Attachment::WireEnd(marker.target.clone())),
         label: "wire end".into(),
         positions: vec![Navigation::from(&marker.appearance)],
@@ -666,6 +688,7 @@ fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
         .findings
         .iter()
         .map(|finding| Row {
+            summary: None,
             target: None,
             label: format!("{} ({})", finding.name, finding.child.sheet.path),
             positions: vec![Navigation::from(&finding.appearance)],
@@ -870,7 +893,9 @@ impl PcbApp {
                     let shown_findings = report.findings.len()
                         + report.wire_findings.len()
                         + erc_report.pin_findings().count()
-                        + pairing.map_or(0, |report| report.findings.len());
+                        + pairing.map_or(0, |report| report.findings.len())
+                        + erc_report.undriven_input().map_or(0, |r| r.findings.len())
+                        + erc_report.multiply_driven().map_or(0, |r| r.findings.len());
                     ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
                 }
                 if let Some(names) = names
@@ -888,10 +913,11 @@ impl PcbApp {
                     let revision = report_revision.unwrap_or_default();
                     let start = range.start.min(rows.len());
                     let end = range.end.min(rows.len());
-                    for (index, Row { target, label, positions, issue }) in (start..end).zip(&rows[start..end]) {
+                    for (index, Row { target, label, summary, positions, issue }) in (start..end).zip(&rows[start..end]) {
                         ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);
-                            let text = format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label));
+                            let text =
+                                format!("{label} · {}", summary.as_deref().unwrap_or_else(|| issue.map_or("Intentionally unconnected", rule_label)));
                             ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(false)).on_hover_text(text);
                             ui.horizontal(|ui| {
                                 let show = input.is_some() && !positions.is_empty();

@@ -148,7 +148,7 @@ pub(super) struct NetNamesWork {
     dfs_ports_out: Vec<WireEndpoint>,
     net_name_scratch: BTreeSet<String>,
     net_names_out: Vec<String>,
-    nets: Vec<Vec<Terminal>>,
+    pub(super) nets: Vec<Vec<Terminal>>,
     interfaces: Vec<Vec<WireEndpoint>>,
     junctions: Vec<Vec<u64>>,
     by_terminal: BTreeMap<Terminal, usize>,
@@ -162,7 +162,7 @@ pub(super) struct NetNamesWork {
     current_network_anchors: BTreeSet<Anchor>,
     current_network_names: BTreeSet<String>,
     groups: Vec<BTreeMap<Anchor, String>>,
-    networks: Vec<Network>,
+    pub(super) networks: Vec<Network>,
     used_numbers: BTreeSet<u32>,
     active_numbers: BTreeMap<Anchor, u32>,
     number_order: BTreeSet<(Option<Anchor>, usize)>,
@@ -178,7 +178,7 @@ pub(super) struct NetNamesWork {
     qualify_sort: BTreeSet<(String, usize)>,
     qualify_ordered: Vec<usize>,
     used_qualified: BTreeSet<String>,
-    display_names: Vec<Option<String>>,
+    pub(super) display_names: Vec<Option<String>>,
     kept: BTreeSet<(String, usize)>,
     detail_counts: BTreeMap<String, usize>,
     detail_uses: DetailUses,
@@ -722,7 +722,10 @@ impl NetNamesWork {
         self.numbered_valid = true;
     }
 
-    async fn assign_display_names(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
+    pub(super) async fn assign_display_names(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
+        if !self.display_names.is_empty() {
+            return;
+        }
         let scope = project.net_scope();
         let project_id = project.id();
         for sheet in project.sheets.iter() {

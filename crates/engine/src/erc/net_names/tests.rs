@@ -151,12 +151,12 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
     let rule_ids: Vec<_> = rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect();
-    assert_eq!(rule_ids, ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names"]);
-    assert_eq!(rules[4]["title"], erc::NET_NAMES.title);
-    assert_eq!(rules[4]["total_findings"], 1);
-    assert_eq!(rules[4]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
-    assert_eq!(rules[4]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
-    assert_eq!(rules[4]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
+    assert_eq!(rule_ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "no_connect_pin_connected", "net_names"]);
+    assert_eq!(rules[6]["title"], erc::NET_NAMES.title);
+    assert_eq!(rules[6]["total_findings"], 1);
+    assert_eq!(rules[6]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
+    assert_eq!(rules[6]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
+    assert_eq!(rules[6]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
     let (report, _) = s.erc_report().unwrap();
     assert_eq!(report.net_names().unwrap().total_findings, 1);
     assert_eq!(names(&s), before);
@@ -248,7 +248,7 @@ fn equal_conflicts_on_two_sheets_have_distinct_keys() {
     let report = s.project().unwrap().check_net_names();
     assert_eq!(report.total_findings, 2);
     let ran = s.execute(RUN, &json!({})).unwrap();
-    let wire_findings = ran["erc_report"]["rules"][4]["result"]["net_names"]["findings"].as_array().unwrap();
+    let wire_findings = ran["erc_report"]["rules"][6]["result"]["net_names"]["findings"].as_array().unwrap();
     let keys = wire_findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys, ["multiple_net_names/Root%3A%3AI2C_DATA", "multiple_net_names/Second%3A%3AI2C_DATA"], "qualified keys escape separators");
     for finding in &report.findings {

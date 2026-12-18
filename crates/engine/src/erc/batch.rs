@@ -1,6 +1,7 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. Every visit to a project-sized collection first acquires one allowance.
 mod buses;
+mod drivers;
 mod expressions;
 mod net_names;
 
@@ -388,6 +389,7 @@ struct Scratch<'a> {
     bus_work: buses::BusWork,
     hierarchy_pairing_work: HierarchyPairingWork,
     net_names_work: net_names::NetNamesWork,
+    drivers: drivers::Drivers,
 }
 impl Scratch<'_> {
     fn retire_one(&mut self) -> bool {
@@ -405,6 +407,7 @@ impl Scratch<'_> {
             || self.contacts.wire_ends.pop_first().is_some()
             || self.bus_work.retire_one()
             || self.hierarchy_pairing_work.retire_one()
+            || self.drivers.retire_one()
             || self.net_names_work.retire_one()
     }
 }
@@ -433,8 +436,9 @@ async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch
                             let _ = scratch.contacts.by_number.pop_first();
                         }
                     }
-                    for pin in part.definition.pins() {
+                    for (order, pin) in part.definition.pins().iter().enumerate() {
                         meter.pin().await;
+                        scratch.drivers.index(part.ordinal, order, &pin.number, project.effective_pin(part, pin).1);
                         project.check_unmarked_pin(part, &scratch.index, &mut report, observe(pin));
                     }
                 }
@@ -443,6 +447,13 @@ async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch
             }
             RuleKind::Bus => RuleResult::BusCheck(scratch.bus_work.evaluate(project, &scratch.contacts, &mut scratch.net_names_work, meter).await),
             RuleKind::HierarchyPairing => RuleResult::HierarchyPairing(scratch.hierarchy_pairing_work.evaluate(project, revision, meter).await),
+            RuleKind::UndrivenInput | RuleKind::MultiplyDriven => {
+                if scratch.drivers.needs_graph(rule.kind) {
+                    scratch.net_names_work.ensure_graph(project, &scratch.contacts, meter).await;
+                    scratch.net_names_work.assign_display_names(project, &scratch.contacts, meter).await;
+                }
+                scratch.drivers.evaluate(project, revision, rule.kind, &scratch.index, &scratch.net_names_work, meter).await
+            }
             RuleKind::ConnectedPin => {
                 let mut findings = Vec::new();
                 let mut total_findings = 0;
@@ -467,9 +478,10 @@ async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch
     }
 }
 
-// The completed bus rule can own net-sized name lists even after all graph scratch is gone.
+// Completed bus and driver rules can own net-sized name lists even after all graph scratch is gone.
 async fn retire_rules(mut rules: Vec<RuleRun>, meter: Arc<Meter>) -> Option<Report> {
     for rule in &mut rules {
+        drivers::retire_findings(&mut rule.result, &meter).await;
         if let RuleResult::BusCheck(report) = &mut rule.result {
             while !report.findings.is_empty() {
                 meter.visit().await;

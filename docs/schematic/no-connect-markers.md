@@ -77,7 +77,7 @@ by `bus` (checking bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries)),
 `hierarchy_pairing` (reporting unmatched hierarchical labels on sheets without a
 parent placement; see [hierarchical sheets](hierarchical-sheets.md)),
-`no_connect_pin_connected` (reporting an error when a pin whose effective type
+`undriven_input`, `multiply_driven`, `no_connect_pin_connected` (reporting an error when a pin whose effective type
 is `no_connect` is connected to any net, which a marker never suppresses), and
 `net_names`. `schematic.check_no_connects` evaluates only the `no_connect` rule
 with its original response. Both `no_connect` and `no_connect_pin_connected` use
