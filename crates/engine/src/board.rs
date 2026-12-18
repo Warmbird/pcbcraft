@@ -543,9 +543,9 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
-    /// How a turn keeps the placement dimensions; saved only when not the default.
     /// Absent for the default so older boards retain their original encoding.
     pub(crate) removal_limit: Option<u32>,
+    /// How a turn keeps the placement dimensions; saved only when not the default.
     pub(crate) dimension_follow: relations::Follow,
     /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
     pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,

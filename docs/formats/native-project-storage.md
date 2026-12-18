@@ -714,7 +714,7 @@ entries, driving relations, unconnected-island area limits,
 requires at least one grouped via. Format 87 also accepts the member, without
 requiring it, when a dimension stores a slanted edge, and so does
 [format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability). Every other header,
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -732,7 +732,7 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
 [Format 89](#matching-group-path-members), [format 90](#dimension-follow-setting),
-[format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept the rule. The writer selects those formats first when their features are present.
+[format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) also accept the rule. The writer selects those formats first when their features are present.
 Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
 format and bytes, and clearing it returns the board to the format its other records
@@ -740,10 +740,10 @@ need.
 
 ### Matching-group path members
 
-Unless readable reference text is enabled, boards with a [matching group](#matching-groups) that lists a `path` member use
+Unless a removal limit or readable reference text takes precedence, boards with a [matching group](#matching-groups) that lists a `path` member use
 `pcbcraft-board/89`. It accepts every format 88 record, each optional, solder mask
 rules, slanted relation witnesses, via stitch groups and drawing arcs included, and
-requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept path members. Every earlier header
+requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) also accept path members. Every earlier header
 refuses them. Path members take precedence over the earlier formats. Builds
 whose newest board format is 88 or lower report such a board as saved by a newer
 release. Groups of nets alone keep their format and bytes, and removing the last path
@@ -756,7 +756,7 @@ A board set to [Keep layout](../pcb/placement-dimensions.md#keep-layout) stores
 format 89 record, each optional (the solder mask rule, slanted relation witnesses, via stitch
 groups and drawing arcs included), and requires the field. The field has no other value: Least
 movement, the default, is never stored, and every header but this one, [format 91](#code-drawings),
-[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
+[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
 selects.
 Builds whose newest board format is 89 or lower report such a board as saved by a newer
 release. Boards with Least movement keep their format and bytes, and returning to it returns
@@ -770,26 +770,26 @@ centre of the code, no stroke, fill, arcs or text, and a `code` record with `sym
 (90, 180 or 270, counterclockwise after mirroring), `mirrored` and `inverted` are saved only when
 set. The printed squares are derived and never saved. Format 91 accepts every format 90 record, each
 optional, Keep layout, path members and solder mask rules included, and requires a code. [Format 92](#parallel-run-limits),
-[format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
+[format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
 limits. Builds whose newest board format is 90 or lower report such a board
 as saved by a newer release, and removing the last code returns the board to the format its other
 records need.
 
 ### Parallel run limits
 
-Unless readable reference text, a pair member or a pair skew limit takes precedence, boards whose rules have a [parallel run limit](../pcb/board-rules.md#parallel-runs) use
+Unless a removal limit, readable reference text, a pair member or a pair skew limit takes precedence, boards whose rules have a [parallel run limit](../pcb/board-rules.md#parallel-runs) use
 `pcbcraft-board/92` and a nonempty `parallel_runs` list in the rules. Each limit has `classes`
 (two net-class UUIDs, null for any net), `layers` (`same` or `neighboring`), `gap_nm` and
 `length_nm`. At most 64 limits are accepted, none of them twice. A class that the project does not
 have is accepted on load; the design check reports that the limit was not checked. Format 92
 accepts every format 91 record, each optional, QR codes, Keep layout, path members and the solder mask rule
-included, and requires a limit. [Format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept limits; every other header refuses
+included, and requires a limit. [Format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) also accept limits; every other header refuses
 the list. The writer checks for limits right after pair members and pair skew limits. Builds whose newest board format is 91 or lower report such a board as saved by a newer
 release, and removing the last limit returns the board to the format its other records need.
 
 ### Matching-group pair members
 
-Unless readable reference text is enabled, boards with a [matching group](#matching-groups) that lists a `pair` member or sets
+Unless a removal limit or readable reference text takes precedence, boards with a [matching group](#matching-groups) that lists a `pair` member or sets
 `max_pair_skew_nm` use `pcbcraft-board/93`. It accepts every format 92 record, each optional,
 parallel run limits, QR codes, Keep layout, path members and solder mask rules included, and
 requires a pair member or a skew limit. Earlier headers refuse both. The writer checks for them
@@ -815,6 +815,16 @@ reference intent and exact review lineage included), and adds
 non-default, and it requires a non-default value; `"off"` is omitted and never
 written. Earlier headers refuse `text_readability`, so boards leaving
 readability off keep their earlier header and bytes.
+
+### Removal limit
+
+A non-default [Update PCB removal limit](../pcb/single-board-update.md#confirming-removals)
+takes precedence over every other board header. `pcbcraft-board/95` accepts the
+records of format 94, including optional text readability, and requires
+`removal_limit`, an unsigned 32-bit integer other than 10. Earlier headers refuse
+the field. With the default of 10 the field is omitted, leaving existing board
+bytes unchanged. Restoring 10 selects the format required by the other records.
+Readers through format 94 refuse a format 95 board as newer.
 
 ### Straight-via teardrop intents
 
@@ -846,7 +856,7 @@ and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
 format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with a
 [matching-group path member](#matching-group-path-members), 90 with
-[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), or 94 with [readable text](#silkscreen-text-readability)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 94
+[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), or 95 with a [removal limit](#removal-limit)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 95
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -1112,7 +1122,7 @@ lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
 [Format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) accept slanted witnesses without requiring one.
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability) and [format 95](#removal-limit) accept slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 

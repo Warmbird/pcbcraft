@@ -1565,6 +1565,30 @@ fn removal_limit_round_trip_and_inclusive_boundary() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
 }
 
+/// Preview and Apply exclusions compose, and the reported list is precisely the reviewed subset.
+#[test]
+fn removal_safety_applies_only_the_retained_parts() {
+    let mut session = removal_fixture(6, false);
+    stage_removals(&mut session, 4);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":2}));
+    let full = plan(&mut session);
+    let parts = full["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    edit(&mut session, PREVIEW_UPDATE, json!({"exclude_changes":[parts[0]["choice"]]}));
+    let report = session.board_update_report().unwrap();
+    assert_eq!(report["removal_safety"]["parts"], json!(&parts[1..]));
+    let token = &report["plan_token"];
+    let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("remove 3 of 6"), "{error}");
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[parts[1]["choice"]]}));
+    let residual = plan(&mut session);
+    let pending = residual["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (remaining, deferred) in pending.iter().zip(parts) {
+        assert_eq!(remaining["part_id"], deferred["part_id"]);
+    }
+}
+
 /// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
 #[test]
 fn removal_safety_counts_each_part_in_a_selected_group() {
