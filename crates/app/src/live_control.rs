@@ -2494,8 +2494,16 @@ mod tests {
         let enqueue = |body| {
             let (reply, receive) = mpsc::sync_channel(1);
             let authority = Arc::new(RequestAuthority::default());
-            send.try_send(Request { body, deadline: Instant::now() + Duration::from_secs(30), reply, generation: 0, authority: authority.clone() })
-                .unwrap();
+            send.try_send(Request {
+                body,
+                deadline: Instant::now() + Duration::from_secs(30),
+                reply,
+                generation: 0,
+                authority: authority.clone(),
+                timing: None,
+                warnings: Vec::new(),
+            })
+            .unwrap();
             (receive, authority)
         };
         let original = h.state().session.snapshot().unwrap();
