@@ -188,8 +188,9 @@ impl Session {
             .board_target()
             .filter(|target| target.board == board)
             .ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?;
-        let zone_fill =
-            project.board_view(target).ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?.capture_zone_fill();
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("The recipe's board is unavailable.".into()))?;
+        let project = Arc::new(view.freeze_export_fill());
+        let zone_fill = project.board_view(target).expect("frozen project retains the board").capture_zone_fill();
         let captured_at_utc = capture_time::format_utc(now())
             .ok_or_else(|| CommandError::Unavailable("The system clock is outside the supported fabrication capture date range.".into()))?;
         let snapshot_digest = snapshot_digest(project.clone())

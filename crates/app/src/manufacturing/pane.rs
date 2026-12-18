@@ -67,7 +67,9 @@ impl PcbApp {
                                     self.session.snapshot().and_then(|project| source.matches(project).ok()).map(|same| (revision, same));
                             }
                             ui.label(match state.source_match {
-                                Some((checked, true)) if checked == revision => "Checks match open snapshot",
+                                Some((checked, true)) if checked == revision && self.session.project().is_some_and(|p| source.fill_matches(p)) => {
+                                    "Checks match open snapshot"
+                                }
                                 Some(_) => "Stale for open project — compare again",
                                 None => "Not compared with open project",
                             });

@@ -83,7 +83,12 @@ symbols, resolved frame and, for saved recipes, capture time and recipe identity
 ERC and saved-effective-rule DRC run on that snapshot. Counts are current at
 capture, not release approval; the exporter accepts no findings. Manufacturing
 shows the tables and check summary; **Compare source with open project** checks
-whether the logical documents still match. An edit invalidates the comparison.
+whether the logical documents and copper fill generation still match. On boards
+with zones, pour before export: the plots and DRC share the frozen fill. Removing
+or repouring it invalidates the comparison even without a document edit. A new
+capture after repouring records the new generation. Unsupported DRC geometry
+refuses the handoff, including drill-only selections. Review requires the plated
+XNC and Gerber pair and, when recorded, both non-plated counterparts.
 Retrying the same capture preserves member bytes and ZIP metadata. A new recipe
 capture may change the timestamp, Gerber creation attributes and affected hashes.
 

@@ -5194,6 +5194,16 @@ fn saved_recipe_supports_optional_drill_maps() {
     }
     assert_eq!(report["drill_map_chart"]["rows"].as_array().unwrap().len(), 3);
     let archive = session.export_fabrication_archive(&json!({"recipe":RECIPE,"drill_maps":true})).unwrap();
+    let outputs: Vec<Output> = serde_json::from_value(report["files"].clone()).unwrap();
+    for suffix in ["-PTH.drl", "-PTH.gbr", "-NPTH.drl", "-NPTH.gbr", "-Drillmap.gbr", "-Placement.csv"] {
+        let mut files = outputs.clone();
+        let mut manifest: Manifest = serde_json::from_value(report["manifest"].clone()).unwrap();
+        files.retain(|file| !file.name.ends_with(suffix));
+        manifest.files.retain(|file| !file.name.ends_with(suffix));
+        assert_eq!(files.len() + 1, outputs.len(), "{suffix}");
+        let error = review::Package::read(&zip_manifest(&files, &manifest).unwrap()).unwrap_err();
+        assert!(error.contains("Incomplete"), "{suffix}: {error}");
+    }
     set(&mut session, false);
     let package = review::Package::read(archive.bytes()).unwrap();
     assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::DrillMap));

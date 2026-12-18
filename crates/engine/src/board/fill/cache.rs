@@ -154,6 +154,24 @@ impl BoardView<'_> {
         cache.current_result(self.project()).cloned()
     }
 
+    /// Isolate export readers (including DRC) from later changes to the session slot.
+    /// Share completed material, never the writable OnceLock or its authority.
+    pub(crate) fn freeze_export_fill(self) -> Project {
+        let mut project = self.project().clone();
+        let mut frozen = Cache::default();
+        let slot = frozen.slot(&project, false);
+        {
+            let live = project.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            frozen.suppressed = live.suppressed;
+            frozen.generation = live.generation;
+            if let Some(result) = live.current_result(&project) {
+                let _ = slot.set(result.clone());
+            }
+        }
+        project.board_fill = Arc::new(std::sync::Mutex::new(frozen));
+        project
+    }
+
     /// Snapshot derived pour state under one lock acquisition for immutable consumers.
     pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

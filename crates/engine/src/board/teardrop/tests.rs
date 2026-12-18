@@ -191,6 +191,15 @@ mod regeneration {
         (session, intent)
     }
 
+    #[test]
+    fn drill_only_handoff_refuses_unavailable_teardrop_drc() {
+        let (session, intent) = checked_site();
+        let configuration = json!({"board":intent.board.board,"name":"Holes","file_stem":"holes","units":"mm","gerber_layers":[],"drill":true});
+        let params = json!({"configuration":configuration,"drill_maps":true});
+        let error = session.export_fabrication(&params).unwrap_err().to_string();
+        assert!(error.contains("DRC unavailable") && error.contains(crate::board::teardrop::UNSUPPORTED), "{error}");
+    }
+
     /// Read-only guide discovery admits teardrops without weakening circular placement guards.
     #[test]
     fn circular_guides_inspect_teardrops_without_mutation() {

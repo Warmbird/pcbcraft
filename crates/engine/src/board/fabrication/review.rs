@@ -336,8 +336,17 @@ impl Package {
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let mut findings = preflight(&layers, manifest.selected_outputs);
         findings.extend(unverified);
-        if manifest.handoff.is_some() && (tables.len() != 3 || !layers.iter().any(|layer| layer.role == LayerRole::DrillMap)) {
-            return Err("Incomplete drill-map handoff: expected a drawing, both BOMs and placement.".into());
+        if let Some(source) = &manifest.handoff {
+            let has = |role| layers.iter().any(|layer| layer.role == role);
+            if tables.len() != 3
+                || !has(LayerRole::DrillMap)
+                || !has(LayerRole::PlatedDrill)
+                || !has(LayerRole::PlatedGerberDrill)
+                || has(LayerRole::NonPlatedDrill) != source.non_plated_drills
+                || has(LayerRole::NonPlatedGerberDrill) != source.non_plated_drills
+            {
+                return Err("Incomplete drill-map handoff: expected paired drill files, drawing, both BOMs and placement.".into());
+            }
         }
         Ok(Self {
             generator_version: manifest.generator_version,

@@ -1801,6 +1801,8 @@ impl Project {
         let view = self.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let selection = Selection::output_setup(content.as_ref());
         pour(view, selection)?;
+        let frozen = options.drill_maps.then(|| view.freeze_export_fill());
+        let view = frozen.as_ref().and_then(|project| project.board_view(target)).unwrap_or(view);
         let mut fabrication = view.fabrication_selection(selection, options).map_err(CommandError::Unavailable)?;
         let (manifest, archive) = if options.drill_maps {
             handoff::package(view, &mut fabrication, options, content.as_ref(), None).map_err(CommandError::Unavailable)?

@@ -472,6 +472,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     content["gerber_layers"] = json!([front]);
+    content["drill"] = json!(true);
     content["test_netlist"] = json!(true);
     set_recipe(&mut s, &content);
     let target = {
@@ -498,7 +499,12 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     let captured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     let reference = captured.generate().unwrap();
     assert_eq!(reference.record.drc, DrcFreshness::Failed { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
-    assert_eq!(reference.files.len(), 2, "the copper and the test netlist");
+    let maps = || captured.generate_with_options(FabricationOptions { drill_maps: true, ..Default::default() }).unwrap();
+    let checked = maps();
+    let source = checked.record.manifest.handoff.as_ref().unwrap();
+    assert!(source.matches(s.snapshot().unwrap()).unwrap());
+    assert_eq!(source.drc_violations, violations);
+    assert!(reference.files.iter().any(|file| file.name.ends_with("-PTH.drl")));
     assert!(reference.files[0].contents.contains("G36*"));
     assert!(reference.files[0].contents.contains("%TF.CreationDate,2000-02-29T12:34:56Z*%"));
     assert!(reference.files[0].contents.contains(&format!(
@@ -514,6 +520,8 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert_eq!(s.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
     assert_eq!(s.revision(), revision);
     assert_eq!(captured.generate().unwrap(), reference);
+    assert_eq!(maps(), checked);
+    assert!(!source.matches(s.snapshot().unwrap()).unwrap());
     let unfilled = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
 
@@ -523,6 +531,8 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert_eq!(s.revision(), revision);
     assert!(unfilled.generate().unwrap_err().contains("Copper pours are removed"));
     assert_eq!(captured.generate().unwrap(), reference);
+    assert_eq!(maps(), checked);
+    assert!(!source.matches(s.snapshot().unwrap()).unwrap());
     let repoured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap().generate().unwrap();
     assert_eq!(repoured.record.drc, DrcFreshness::Stale { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
 
@@ -540,6 +550,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert_eq!(s.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
     assert_eq!(captured.generate().unwrap(), reference);
     content["gerber_layers"] = json!([outline_layer]);
+    content["drill"] = json!(false);
     content["test_netlist"] = json!(false);
     set_recipe(&mut s, &content);
     let outline_only = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();

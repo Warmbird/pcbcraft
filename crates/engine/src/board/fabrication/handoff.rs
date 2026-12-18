@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub struct Handoff {
     pub target: BoardTarget,
     pub snapshot_sha256: String,
+    pub fill_generation: Option<u64>,
+    pub non_plated_drills: bool,
     pub configuration: Option<Content>,
     pub recipe_capture: Option<Value>,
     pub origin: Value,
@@ -30,7 +32,15 @@ pub struct Handoff {
 impl Handoff {
     /// Compare logical documents, not a revision counter that may repeat across openings.
     pub fn matches(&self, project: Arc<Project>) -> Result<bool, String> {
-        Ok(project.board_target() == Some(self.target) && self.snapshot_sha256 == format!("{:x}", run::snapshot_digest(project)?))
+        Ok(self.fill_matches(&project) && self.snapshot_sha256 == format!("{:x}", run::snapshot_digest(project)?))
+    }
+
+    /// Invalidate a cached comparison even when pouring did not edit the documents.
+    pub fn fill_matches(&self, project: &Project) -> bool {
+        project.board_view(self.target).is_some_and(|view| match self.fill_generation {
+            Some(expected) => view.completed_zone_fill().is_some_and(|(generation, _)| generation == expected),
+            None => view.zones().is_empty(),
+        })
     }
 }
 
@@ -51,13 +61,23 @@ pub(super) fn package(
         Some(run) => run.snapshot_sha256.clone(),
         None => format!("{:x}", run::snapshot_digest(Arc::new(project.clone()))?),
     };
+    let fill_generation = if view.zones().is_empty() {
+        None
+    } else {
+        Some(view.completed_zone_fill().ok_or("Pour copper before generating a checked drill-map handoff.")?.0)
+    };
     let effective = view.effective_rules();
     let drc = view.check_design(effective.values);
+    if let Some(issue) = drc.violations.iter().find(|issue| issue.kind == crate::board::drc::Kind::UnsupportedGeometry) {
+        return Err(format!("Drill-map DRC unavailable: {}", issue.message));
+    }
     let erc = crate::erc::run(project, record.map_or(0, |run| run.revision));
     let mut manifest = Manifest::from_outputs(&fabrication.files, content.is_some());
     manifest.handoff = Some(Handoff {
         target: view.target,
         snapshot_sha256,
+        fill_generation,
+        non_plated_drills: fabrication.files.iter().any(|file| file.name.ends_with("-NPTH.drl")),
         configuration: content.cloned(),
         recipe_capture: record.map(|run| {
             json!({
