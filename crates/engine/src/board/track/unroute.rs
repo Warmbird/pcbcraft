@@ -346,7 +346,6 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 group: 0,
                 round_drill: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
-                core_contact: pad.core_contact,
                 center,
                 shape: pad.land().place_on(pad.center, footprint).shape,
                 analytic: pad.land().analytic_at(center, footprint.rotation, footprint.bottom),

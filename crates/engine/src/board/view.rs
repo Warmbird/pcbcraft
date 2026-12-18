@@ -1488,6 +1488,13 @@ pub(super) fn rectangle_points(footprint: &super::Footprint, center: Point, widt
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProjectionIndex(Option<Arc<super::update::TerminalNets>>);
 
+impl ProjectionIndex {
+    /// Reuse an already-captured accepted terminal index for `baseline` without rebuilding it.
+    pub(crate) fn existing(&self, baseline: &Arc<super::update::Baseline>) -> Option<Arc<super::update::TerminalNets>> {
+        self.0.as_ref().filter(|nets| nets.is_for(baseline)).map(Arc::clone)
+    }
+}
+
 /// The accepted terminal index one projection reads: built for this traversal, or kept by a
 /// resumable job across batches.
 enum AcceptedTerminals<'s> {

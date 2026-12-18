@@ -405,6 +405,91 @@ fn footprint_artwork_fill_publishes_and_applies_through_ui_handles() {
     assert_eq!(artwork.graphic.fill, pcbcraft_engine::library_graphics::Fill::Solid);
     assert_eq!(snapshot.export_native().unwrap()["format"], "pcbcraft-footprint/23");
 }
+
+/// The "Contact conductive metal base" checkbox for a footprint pad publishes a scoped
+/// automation handle and toggles `core_contact` on and off through named UI input and Apply.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn footprint_pad_core_contact_publishes_and_toggles_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let id = h.state().library_editors.active.unwrap();
+    let object = *h.state().library_editors.documents[&id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(key, primitive)| matches!(primitive, pcbcraft_engine::authoring::Primitive::Pad { .. }).then_some(key))
+        .unwrap();
+    h.state_mut().run_window_command(&ctx, "app.library_view", &json!({"document":id,"selected":object})).unwrap();
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let handle = format!("definition_properties:{view}:main:{object}:field:pad.core_contact");
+    let apply = format!("definition_properties:{view}:main:{object}:apply");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":handle}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(names.contains(&handle.as_str()), "missing core_contact handle in {names:?}");
+    let resolved = command(&mut h, "ui.at", json!({"window":0,"handle":handle}));
+    assert!(resolved["x"].as_f64().unwrap() > 0.0, "unexpected ui.at result: {resolved}");
+
+    click_handle(&mut h, &handle);
+    click_handle(&mut h, &apply);
+    let snapshot = h.state().library_editors.documents[&id].session.snapshot();
+    let pcbcraft_engine::authoring::Primitive::Pad { pad } = &snapshot.objects[&object] else { panic!("expected pad") };
+    assert!(pad.core_contact);
+    assert_eq!(snapshot.export_native().unwrap()["format"], "pcbcraft-footprint/26");
+
+    click_handle(&mut h, &handle);
+    click_handle(&mut h, &apply);
+    let snapshot = h.state().library_editors.documents[&id].session.snapshot();
+    let pcbcraft_engine::authoring::Primitive::Pad { pad } = &snapshot.objects[&object] else { panic!("expected pad") };
+    assert!(!pad.core_contact);
+    let exported = snapshot.export_native().unwrap();
+    assert_eq!(exported["format"], "pcbcraft-footprint/22");
+    assert!(exported["pads"].as_array().unwrap().iter().all(|pad| pad.get("core_contact").is_none()));
+}
+
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]

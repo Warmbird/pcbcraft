@@ -887,13 +887,11 @@ impl BoardView<'_> {
         self.check_plated_rings(&geometry.lands, rules, class_rules.as_ref(), &mut found);
 
         let members = fill.as_ref().map_or(&geometry.members, |fill| &fill.members);
-        let mut projection = self.check_shorts(&geometry.lands, members, items, &mut found);
-        if self.setup().is_some_and(super::setup::BoardSetup::has_metal_base) {
-            let mut contacts = core_contact::Contacts::default();
-            contacts.add_lands(&geometry.lands, items, &mut projection);
-            if let Some(short) = contacts.short(self) {
-                found.push(short);
-            }
+        self.check_shorts(&geometry.lands, members, items, &mut found);
+        if self.setup().is_some_and(super::setup::BoardSetup::has_metal_base)
+            && let Some(short) = core_contact::Contacts::collect(self).short(self)
+        {
+            found.push(short);
         }
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
@@ -1094,8 +1092,8 @@ impl BoardView<'_> {
     /// Every involved copper item and mapped terminal is retained, in canonical identity order.
     /// An assigned via island without a pad reports the via's intended membership in `nets`
     /// and names it in the message; the memberships are captured once and shared with
-    /// [`Self::collect_shorts`]. Return the membership projection so metal-base contacts can reuse it.
-    fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) -> core_contact::Projection {
+    /// [`Self::collect_shorts`].
+    fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) {
         let project = self.project();
         let intent = project.board_intent_memberships();
         let baseline = project.board.baseline.as_ref();
@@ -1154,7 +1152,7 @@ impl BoardView<'_> {
         intent: &super::via_nets::Memberships,
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
-    ) -> core_contact::Projection {
+    ) {
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
         let graph = baseline.is_none().then(|| project.borrowed_electrical_connectivity());
@@ -1209,7 +1207,6 @@ impl BoardView<'_> {
                 });
             }
         }
-        core_contact::Projection { intrinsic: intrinsic.into_iter(), terminals: memberships.into_iter() }
     }
 
     /// Require a closed Board Outline, every copper item on the board, and copper at least the

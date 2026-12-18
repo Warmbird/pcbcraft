@@ -453,3 +453,96 @@ fn pad_overrides_cannot_toggle_core_contact() -> Result<(), Box<dyn std::error::
     assert!(decode_documents(&tampered_rigid).unwrap_err().contains("invalid board override for pad 2"));
     Ok(())
 }
+
+/// A valid component-side core-contact pad whose padstack omits mounting copper while carrying
+/// a mask opening yields zero copper lands, yet inspection, sync DRC, and resumable DRC all
+/// retain it—both when authored on a landless board and when applied via `pcb.set_pad_properties`.
+#[test]
+fn core_contact_without_mounting_copper_matches_inspection_and_drc() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+
+    let omitted_stack = |pad: &crate::board::definition::RectPad| {
+        Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_mask: Some(LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry {
+                        width_nm: pad.width_nm,
+                        height_nm: pad.height_nm,
+                        rotation: pad.rotation,
+                        shape: pad.shape.clone(),
+                        corner_radius_nm: pad.corner_radius_nm,
+                    },
+                    offset: Point { x_nm: 0, y_nm: 0 },
+                },
+            }),
+            ..PadStack::default()
+        })
+    };
+
+    // Authored footprint where every pad omits mounting copper, leaving the board with zero copper lands.
+    let mut editor = editor()?;
+    let item = editor.snapshot();
+    for (&object, primitive) in &item.objects {
+        if let crate::authoring::Primitive::Pad { pad } = primitive {
+            let mut pad = pad.clone();
+            pad.core_contact = pad.number == "1";
+            pad.pad_stack = Some(omitted_stack(&pad));
+            editor.execute(editor.revision(), crate::authoring::Action::Replace { object, primitive: crate::authoring::Primitive::Pad { pad } })?;
+        }
+    }
+    let mut source = editor.snapshot().export_native()?;
+    source["library"] = json!("core-omitted");
+    let manifest = json!({"format":"pcbcraft-library/1","id":"core-omitted","name":"Core omitted","license":source["license"]});
+    let mut landless = Session::default();
+    landless.apply("project.new", &json!({"create_board":true}))?;
+    landless.execute(
+        crate::library::sources::LOAD,
+        &json!({"source":"core-omitted","documents":{
+            "library.json":manifest.to_string(),"footprints/resistor-0402.json":source.to_string()
+        }}),
+    )?;
+    landless.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":landless.revision()}))?;
+    let metal = aluminium(&landless);
+    landless.apply(SET_BOARD_SETUP, &json!({"setup":metal,"expected_revision":landless.revision()}))?;
+    for (name, x) in [("GND", 0), ("VOUT", 20_000_000)] {
+        landless.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":landless.revision()}))?;
+        let project = landless.project().ok_or("project missing")?;
+        let symbol = project.symbols().last().ok_or("symbol missing")?;
+        let component = format!("component-{}", symbol.component);
+        let at = project.terminal_position(symbol.terminals()[0]).ok_or("terminal missing")?;
+        landless.apply(
+            crate::net_labels::ADD,
+            &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":landless.revision()}),
+        )?;
+        landless.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"core-omitted","definition":"resistor-0402",
+                "definition_revision":source["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":landless.revision()}),
+        )?;
+        landless.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":landless.revision()}))?;
+    }
+    assert!(crate::board::track::lands(view(&landless)).is_empty(), "all pads omit mounting copper");
+    let nets = view(&landless).core_connected_nets();
+    assert_eq!(nets.iter().map(|net| net.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["GND", "VOUT"]));
+    let sync = findings(&mut landless)?;
+    assert_eq!(sync.len(), 1);
+    assert_eq!(sync[0]["items"], json!(["footprint-1:1", "footprint-2:1"]));
+    assert_eq!(sync[0]["nets"], serde_json::to_value(&nets)?);
+    assert_eq!(resumable_findings(&landless)?, sync);
+
+    // Board-local `pcb.set_pad_properties` omitting mounting copper on a marked pad preserves parity.
+    let mut overridden = fixture("VOUT", true)?;
+    let fp = view(&overridden).footprints().next().ok_or("missing footprint")?.id;
+    let mut props = view(&overridden).pad_properties(&fp, "1").ok_or("missing pad 1")?.default.clone();
+    props.pad_stack = Some(omitted_stack(&props));
+    overridden.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":props,"expected_revision":overridden.revision()}))?;
+    assert_eq!(crate::board::track::lands(view(&overridden)).len(), 3, "overridden pad 1 emits no copper land");
+    let override_nets = view(&overridden).core_connected_nets();
+    let override_sync = findings(&mut overridden)?;
+    assert_eq!(override_sync.len(), 1);
+    assert_eq!(override_sync[0]["items"], json!(["footprint-1:1", "footprint-2:1"]));
+    assert_eq!(override_sync[0]["nets"], serde_json::to_value(&override_nets)?);
+    assert_eq!(resumable_findings(&overridden)?, override_sync);
+    Ok(())
+}

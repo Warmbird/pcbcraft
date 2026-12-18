@@ -83,8 +83,8 @@ impl Draft {
         }
         let pad = self.value["type"] == "pad";
         if pad && let Some(fields) = self.value["pad"].as_object_mut() {
-            let mut contact = fields.contains_key("core_contact");
-            pcbcraft_chrome::controls::checkbox(ui, &mut contact, "Contact conductive metal base");
+            let mut contact = fields.get("core_contact").and_then(Value::as_bool).unwrap_or(false);
+            controls::named_checkbox(ui, &mut contact, "Contact conductive metal base", format!("{scope}:field:pad.core_contact"));
             if contact {
                 fields.insert("core_contact".into(), json!(true));
             } else {

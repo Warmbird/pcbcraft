@@ -457,7 +457,6 @@ pub(crate) struct Land {
     /// barrel-only projection still connects copper but does not name a role pad.
     pub(super) role_membership: Option<usize>,
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
-    pub(super) core_contact: bool,
     /// Physical layer group within one electrical pad.
     pub(super) group: usize,
     /// Centre and diameter of the plated round hole through this land.
@@ -799,7 +798,6 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let core_contact = pad.core_contact;
     let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| Land {
         key,
         corners: land.corners,
@@ -807,7 +805,6 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
         net,
         role_membership,
         plated_slot,
-        core_contact,
         group,
         round_drill,
         center: land.center,

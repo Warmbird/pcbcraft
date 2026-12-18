@@ -19,7 +19,6 @@ fn pad_contours_test_contact_with_round_track_ends() {
             net: None,
             role_membership: None,
             plated_slot: None,
-            core_contact: false,
             group: 0,
             round_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
