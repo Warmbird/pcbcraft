@@ -4971,6 +4971,7 @@ pub(crate) mod timing_tests {
         while !done.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "live MCP client thread did not finish in time");
             app.poll_remote_check(ctx);
+            app.poll_remote_fabrication(ctx);
             app.poll_remote_copper(ctx);
             app.poll_remote_pair(ctx);
             app.poll_remote_package_completion(ctx);

@@ -92,3 +92,56 @@ fn logic_only_pass_publishes_zone_refill() {
     tick_unpainted(app, &ctx, |app| app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"] != "pending");
     assert_eq!(app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
 }
+
+/// Deferred live fabrication export completes on logic-only passes without a painted frame.
+#[test]
+fn logic_only_pass_answers_fabrication_export() {
+    use pcbcraft_engine::{ADD_DRAWING, EXPORT_FABRICATION, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, board::setup::LayerPurpose};
+
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = app.session.revision();
+    app.session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":revision}),
+        )
+        .unwrap();
+    let revision = app.session.revision();
+    app.session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision})).unwrap();
+    let target = app.session.project().unwrap().board_target().unwrap();
+    let outline = app
+        .session
+        .project()
+        .unwrap()
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
+        )
+        .unwrap();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let params = json!({"board":target.board});
+    let answer = execute_unpainted(&mut app, &ctx, EXPORT_FABRICATION, params.clone()).unwrap();
+    let mut headless = Session::default();
+    headless.open_snapshot(app.session.snapshot().unwrap());
+    let expected = headless.execute(EXPORT_FABRICATION, &params).unwrap();
+    assert!(!answer["fabrication"]["files"].as_array().unwrap().is_empty());
+    assert_eq!(answer["fabrication"], expected["fabrication"]);
+    assert!(!app.remote_fabrication.pending());
+    assert!(!app.remote_fabrication.queue.busy());
+}
