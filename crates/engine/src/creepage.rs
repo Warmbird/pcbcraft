@@ -275,15 +275,13 @@ fn optional_string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d
     Option::<String>::deserialize(deserializer)?.map(|value| T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))).transpose()
 }
 
-/// Decode an optional command record: null means clear, and any other value must be a named object.
-fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
-    struct Named<T>(T);
-    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            named(deserializer).map(Named)
-        }
+/// Recognize clears before optional fields can collapse explicit nulls into missing values.
+fn requirement_or_clear<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<RequirementInput>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    if value.is_null() || value.as_object().is_some_and(|object| object.is_empty()) {
+        return Ok(None);
     }
-    Option::<Named<T>>::deserialize(deserializer).map(|value| value.map(|Named(inner)| inner))
+    named(value).map(Some).map_err(serde::de::Error::custom)
 }
 
 /// Decode stored `insulation_requirements` in `project.json`: refuses null and positional arrays.
@@ -330,11 +328,11 @@ pub fn canonical_pair(a: Uuid, b: Uuid) -> Result<(Uuid, Uuid), CommandError> {
 }
 
 /// Input object for the `requirement` parameter of `creepage.set_requirement`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequirementInput {
-    #[serde(default, deserialize_with = "optional_string_enum")]
-    insulation: Option<InsulationType>,
+    #[serde(deserialize_with = "string_enum")]
+    insulation: InsulationType,
     #[serde(default)]
     pollution_degree: Option<PollutionDegree>,
     #[serde(default, deserialize_with = "optional_string_enum")]
@@ -343,19 +341,13 @@ struct RequirementInput {
     overvoltage_category: Option<OvervoltageCategory>,
 }
 
-impl RequirementInput {
-    fn is_empty(&self) -> bool {
-        self.insulation.is_none() && self.pollution_degree.is_none() && self.material_group.is_none() && self.overvoltage_category.is_none()
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetInput {
     expected_revision: u64,
     class_a: Uuid,
     class_b: Uuid,
-    #[serde(deserialize_with = "named_or_null")]
+    #[serde(deserialize_with = "requirement_or_clear")]
     requirement: Option<RequirementInput>,
     #[serde(default)]
     dry_run: bool,
@@ -378,27 +370,22 @@ pub(crate) fn requirement_schema() -> Value {
     let object = json!({
         "type": "object",
         "properties": {
-            "insulation": optional(json!({"type": "string", "enum": ["functional", "basic", "supplementary", "double", "reinforced"]})),
+            "insulation": {"type": "string", "enum": ["functional", "basic", "supplementary", "double", "reinforced"]},
             "pollution_degree": optional(json!({"type": "integer", "minimum": 1, "maximum": 4})),
             "material_group": optional(json!({"type": "string", "enum": ["I", "II", "IIIa", "IIIb"]})),
             "overvoltage_category": optional(json!({"type": "string", "enum": ["I", "II", "III", "IV"]}))
         },
+        "required": ["insulation"],
         "additionalProperties": false
     });
-    json!({"oneOf": [object, {"type": "null"}]})
+    json!({"oneOf": [object, {"type": "object", "additionalProperties": false}, {"type": "null"}]})
 }
 
 /// Validate the `requirement` parameter shape independently of any open project.
 pub(crate) fn validate_requirement_param(value: &Value) -> Result<(), &'static str> {
-    let parsed: Option<RequirementInput> = named_or_null(value.clone())
-        .map_err(|_| "must be null or an object with optional insulation, pollution_degree (1..=4), material_group (I, II, IIIa, IIIb), and overvoltage_category (I, II, III, IV)")?;
-    if let Some(input) = parsed
-        && input.insulation.is_none()
-        && !input.is_empty()
-    {
-        return Err("insulation is required when declaring a pairwise insulation requirement");
-    }
-    Ok(())
+    requirement_or_clear(value).map(|_| ()).map_err(|_| {
+        "must be null, {}, or an object with insulation and optional pollution_degree (1..=4), material_group (I, II, IIIa, IIIb), and overvoltage_category (I, II, III, IV)"
+    })
 }
 
 impl Project {
@@ -462,23 +449,14 @@ impl Session {
         let (a, b) = canonical_pair(request.class_a, request.class_b)?;
         let def_a = original.net_classes.get(a).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {a}.")))?;
         let def_b = original.net_classes.get(b).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {b}.")))?;
-        let target = match &request.requirement {
-            None => None,
-            Some(input) if input.is_empty() => None,
-            Some(input) => {
-                let Some(insulation) = input.insulation else {
-                    return Err(CommandError::InvalidParams("Insulation type is required when declaring a pairwise insulation requirement.".into()));
-                };
-                Some(InsulationRequirement {
-                    class_a: a,
-                    class_b: b,
-                    insulation,
-                    pollution_degree: input.pollution_degree,
-                    material_group: input.material_group,
-                    overvoltage_category: input.overvoltage_category,
-                })
-            }
-        };
+        let target = request.requirement.as_ref().map(|input| InsulationRequirement {
+            class_a: a,
+            class_b: b,
+            insulation: input.insulation,
+            pollution_degree: input.pollution_degree,
+            material_group: input.material_group,
+            overvoltage_category: input.overvoltage_category,
+        });
         let slot = original.insulation_requirements.binary_search_by_key(&(a, b), InsulationRequirement::pair);
         let existing = slot.ok().map(|i| &original.insulation_requirements[i]);
         let candidate = if existing == target.as_ref() {

@@ -201,6 +201,8 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     session.apply("project.new", &json!({"create_board": false})).unwrap();
     let a = create_class(&mut session, "A");
     let b = create_class(&mut session, "B");
+    let valid = json!({"insulation": "basic", "pollution_degree": null, "material_group": null, "overvoltage_category": null});
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": valid}));
     session.apply("project.rename", &json!({"name": "Temp"})).unwrap();
     session.apply("edit.undo", &Value::Null).unwrap();
 
@@ -208,6 +210,25 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     let before_rev = session.revision();
     let before_history = (session.undo.len(), session.redo.len());
     assert_eq!(before_history.1, 1, "redo entry must survive failed mutations");
+
+    // No nonempty subset of null fields is a clear, even if every field decodes as missing.
+    let keys = ["insulation", "pollution_degree", "material_group", "overvoltage_category"];
+    for mask in 1..(1 << keys.len()) {
+        let mut requirement = json!({});
+        for (index, key) in keys.iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                requirement[*key] = Value::Null;
+            }
+        }
+        assert!(validate_requirement_param(&requirement).is_err());
+        let mut params = json!({"expected_revision": before_rev, "class_a": a, "class_b": b, "requirement": requirement, "dry_run": true});
+        assert!(session.execute(SET_REQUIREMENT, &params).is_err());
+        params["dry_run"] = json!(false);
+        assert!(session.apply(SET_REQUIREMENT, &params).is_err());
+        assert_eq!(session.project().unwrap().insulation_requirement(a, b).unwrap().insulation, InsulationType::Basic);
+        assert_eq!(session.revision(), before_rev);
+        assert_eq!((session.undo.len(), session.redo.len()), before_history);
+    }
 
     // Stale revision.
     assert_eq!(
