@@ -19,7 +19,8 @@ fn set_arcs(s: &mut Session, arcs: &[ArcTrack]) {
 
 /// The Ucamco Gerber 2026.05 §4.7.2 reader recovers both sweeps, signed centers, radii and
 /// widths at 4.6 precision, with existing linear strokes and other fabrication members intact.
-/// The catalog and archive paths agree and retain board-address and unsupported-geometry checks.
+/// The catalog and archive paths agree and retain board-address checks. The netlist export
+/// reads no copper and runs on the same board.
 /// Manufacturing review reconstructs the arc strokes from the same archive.
 #[test]
 fn circular_tracks_read_back_on_their_copper_layers() {
@@ -140,10 +141,8 @@ fn circular_tracks_read_back_on_their_copper_layers() {
     assert_eq!(error.code(), crate::error_codes::ErrorCode::NotFound);
     assert_eq!(s.apply(EXPORT_FABRICATION, &foreign).unwrap_err().to_string(), error.to_string());
     let board_netlist = crate::netlist::EXPORT_BOARD_NETLIST;
-    let error = s.execute(board_netlist, &addressed).unwrap_err();
-    assert!(matches!(&error, CommandError::Unavailable(_)), "{error:?}");
-    assert!(error.to_string().contains(crate::board::arc::UNSUPPORTED));
-    assert_eq!(s.apply(board_netlist, &addressed).unwrap_err().to_string(), error.to_string());
+    s.execute(board_netlist, &addressed).unwrap();
+    assert_eq!(s.apply(board_netlist, &addressed).unwrap(), revision);
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
 }
@@ -423,7 +422,7 @@ fn circular_export_groups_arcs_once_across_sixty_four_copper_layers() {
         assert_eq!(actual_xs, expected_xs, "layer {index} keeps ascending UUID order");
     }
 
-    // Single-layer recipe selection skips unselected layers during the single grouping pass.
+    // A single-layer recipe emits only its selected bucket after the shared grouping pass.
     let target_index = 17;
     let selected = json!({
         "board": board,
@@ -445,58 +444,81 @@ fn circular_export_groups_arcs_once_across_sixty_four_copper_layers() {
     assert_eq!(read.arcs.iter().map(|arc| arc.center.x_nm).collect::<Vec<_>>(), expected_xs);
 }
 
-/// Fabrication export fails closed instead of silently dropping an arc whose layer is outside
-/// the board setup's emitted copper layers (both non-setup UUIDs and non-copper setup layers).
+/// Setup edits, SET_ARCS and project open check each arc's copper layer, so no command leaves a
+/// circular track off the setup's copper stack. If such a snapshot reaches export anyway, every copper export entry point refuses,
+/// naming the track, instead of writing copper without it, and leaves the session unchanged.
 #[test]
-fn circular_export_refuses_arc_on_non_setup_or_non_copper_layer() {
-    let mut s = routed_fixture();
+fn circular_export_refuses_tracks_whose_copper_layer_left_the_setup() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
     outline(&mut s);
-    let top = copper_layers(&s)[0];
-    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
-    let unknown = Uuid::from_u128(0xdead_beef);
+    let order: Vec<Uuid> = view(&s)
+        .setup()
+        .unwrap()
+        .stackup()
+        .strata
+        .iter()
+        .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
+        .collect();
+    assert_eq!(order.len(), 4);
+    let arc = ArcTrack {
+        id: Uuid::from_u128(105),
+        layer: order[1],
+        width_nm: 200_000,
+        center: p(0, 0),
+        start: p(5_000_000, 0),
+        end: p(0, 5_000_000),
+        direction: Direction::Clockwise,
+    };
+    set_arcs(&mut s, std::slice::from_ref(&arc));
+    let outputs = view(&s).fabrication_outputs().unwrap();
+    assert_eq!(try_read_gerber(&outputs[1].contents, "Copper,L2,Inr", "Positive").unwrap().arcs.len(), 1);
+
+    // The setup command cannot remove the arc's layer.
+    let authored = s.snapshot().unwrap();
+    let reduced = view(&s).setup().unwrap().with_copper_count(2).unwrap();
+    let refused = s.apply(crate::SET_BOARD_SETUP, &json!({"setup":reduced,"expected_revision":s.revision()})).unwrap_err();
+    assert!(matches!(&refused, CommandError::InvalidParams(_)), "{refused:?}");
+    assert!(refused.to_string().contains("arcs need a copper layer"), "{refused}");
+    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &authored));
+
+    // Install that otherwise unreachable snapshot directly to pin the writer's own guard.
+    let mut orphaned = crate::Project::clone(&authored);
+    std::sync::Arc::make_mut(&mut orphaned.board).setup = Some(reduced);
+    s.project = Some(std::sync::Arc::new(orphaned));
+    assert_eq!(view(&s).arc_tracks().iter().map(|track| track.id).collect::<Vec<_>>(), [arc.id]);
+    assert!(!view(&s).setup().unwrap().layers().iter().any(|layer| layer.id == arc.layer));
+
     let board = view(&s).target.board;
-    let base_snapshot = s.snapshot().unwrap();
-
-    for (label, bad_layer) in [("non-setup layer", unknown), ("non-copper setup layer", silk)] {
-        let mut project = base_snapshot.as_ref().clone();
-        let bad_arc = ArcTrack {
-            id: Uuid::from_u128(0xbad_a2c),
-            layer: bad_layer,
-            width_nm: 200_000,
-            center: p(0, 0),
-            start: p(5_000_000, 0),
-            end: p(0, 5_000_000),
-            direction: Direction::Clockwise,
-        };
-        std::sync::Arc::make_mut(&mut project.board).arcs = vec![bad_arc.clone()];
-        s.open_snapshot(std::sync::Arc::new(project));
-
-        let revision = s.revision();
-        let history = (s.undo.len(), s.redo.len());
-        let addressed = json!({"board": board});
-        let error = view(&s).fabrication_outputs().unwrap_err();
-        assert!(error.contains(&bad_arc.id.to_string()) && error.contains("copper layers"), "{label}: {error}");
-
-        let archive = s.export_fabrication_archive(&addressed).unwrap_err();
-        assert!(matches!(&archive, CommandError::Unavailable(_)), "{label}: {archive:?}");
-        assert!(archive.to_string().contains(&bad_arc.id.to_string()), "{label}: {archive}");
-        assert_eq!(s.execute(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
-        assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
-
-        let selected = json!({
+    let addressed = json!({"board":board});
+    let top_only = json!({
+        "board": board,
+        "configuration": {
+            "name": "TopOnly",
             "board": board,
-            "configuration": {
-                "name": "TopCopperOnly",
-                "board": board,
-                "units": "mm",
-                "file_stem": "top",
-                "gerber_layers": [top],
-                "drill": false
-            }
-        });
-        let recipe_err = s.export_fabrication(&selected).unwrap_err();
-        assert!(recipe_err.to_string().contains(&bad_arc.id.to_string()), "{label}: {recipe_err}");
-        assert_eq!(s.revision(), revision);
-        assert_eq!((s.undo.len(), s.redo.len()), history);
-    }
+            "units": "mm",
+            "file_stem": "top",
+            "gerber_layers": [order[0]],
+            "drill": false,
+        },
+    });
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let snapshot = s.snapshot().unwrap();
+    let error = view(&s).fabrication_outputs().unwrap_err();
+    assert!(error.contains(&arc.id.to_string()) && error.contains("is not a copper layer of the board setup"), "{error}");
+    let archive = s.export_fabrication_archive(&addressed).unwrap_err();
+    assert!(matches!(&archive, CommandError::Unavailable(_)), "{archive:?}");
+    assert!(archive.to_string().contains(error.as_str()));
+    assert_eq!(s.execute(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
+    assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive.to_string());
+    let recipe = s.export_fabrication(&top_only).unwrap_err();
+    assert!(recipe.to_string().contains(error.as_str()), "{recipe}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+
+    s.project = Some(authored);
+    assert_eq!(view(&s).fabrication_outputs().unwrap(), outputs);
 }

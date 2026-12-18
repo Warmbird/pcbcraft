@@ -101,9 +101,10 @@ up only when DRC runs.
   refuses shorts.
 
 [Exact circular copper records](../pcb/circular-copper-records.md) support
-connectivity, clearance queries, DRC, zone refill and native Gerber export;
-interactive curved routing, canvas picking and straight-only edits remain
-separate work.
+connectivity, clearance queries, DRC, zone refill, native Gerber export, canvas
+editing and most other board edits. The
+[remaining refusals](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout)
+are separate work.
 
 **Model and commands.** The clearance-query slice itself makes no format change.
 The engine exposes one clearance query
@@ -204,13 +205,12 @@ ribbon's planned entries and the editor guide have a stated destination.
   are still planned. [Authored pair records](../pcb/net-class-editor.md#differential-pairs)
   identify members by persistent net IDs and do not enforce routing or length rules.
 - **Circular tracks and teardrops:** native [circular track records](../pcb/circular-copper-records.md)
-  support storage, connectivity, clearance queries, DRC, zone refill, view-only
-  rendering and native Gerber export; curved routing and canvas editing remain
-  separate work. [Straight via teardrop intents](../pcb/teardrop-records.md)
+  support storage, connectivity, clearance queries, DRC, zone refill, canvas
+  editing, curved routing and native Gerber export. [Straight via teardrop intents](../pcb/teardrop-records.md)
   are available through shared commands; native track and via edits regenerate
-  straight-via teardrops in the same transaction, browser copper edits refuse
-  active teardrops, and teardrop rendering, manufacturing output and board DRC
-  remain separate work.
+  straight-via teardrops in the same transaction, and browser copper edits refuse
+  active teardrops. Teardrop rendering, manufacturing output and board DRC remain
+  separate work.
 - **Blind, buried and micro vias** need layer spans checked against the stackup
   and drill pairs in the Excellon output.
 - **Board text** on copper and silkscreen needs independently
@@ -223,9 +223,11 @@ ribbon's planned entries and the editor guide have a stated destination.
   from the current selection, but leaves them visible and listed in project
   inspection. Footprint lock authoring and locks for zones and board graphics
   are not available yet.
-- **Assembly outputs (rest of #59):** the Base [BOM and placement files](../manufacturing/bom-and-placement.md)
-  are exported from **Analyze → Reports → BOM**; named assembly variants and assembly profiles in the
-  placement file remain open.
+- **Assembly outputs (rest of #59):** the [BOM and placement files](../manufacturing/bom-and-placement.md)
+  are exported from the **Analyze → Reports → BOM** table, for Base or a named
+  [assembly variant](../manufacturing/bom-and-placement.md#assembly-variants), optionally with an
+  adopted [assembly profile](../manufacturing/bom-and-placement.md#assembly-profiles) applied to the
+  placement file.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.
 
