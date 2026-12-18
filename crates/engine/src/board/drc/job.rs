@@ -256,14 +256,14 @@ impl CheckJob {
         match self.phase {
             0 => {
                 if self.inner_lands.is_none() && view.has_dynamic_unconnected_inner() {
-                    match inner_lands::InnerLandResolution::cached(view) {
+                    match inner_lands::InnerLandResolution::cached(view, self.zone_fill.as_ref()) {
                         Some(resolution) => {
                             self.inner_lands = Some(resolution);
                             return false;
                         }
                         None => {
                             // Resolve in budgeted steps; placements follow once it is published.
-                            let work = self.inner_work.get_or_insert_with(|| inner_lands::Work::new(view));
+                            let work = self.inner_work.get_or_insert_with(|| inner_lands::Work::new(view, self.zone_fill.clone()));
                             if work.step(view, budget)
                                 && let Some(work) = self.inner_work.take()
                             {

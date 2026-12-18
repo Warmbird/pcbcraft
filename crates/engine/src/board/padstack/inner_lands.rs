@@ -132,12 +132,8 @@ impl InnerLandResolution {
     }
 
     /// The memoised resolution of this snapshot when one is held, without computing anything.
-    pub(crate) fn cached(view: BoardView<'_>) -> Option<Arc<Self>> {
-        let (key, _) = Key::of(view);
-        if let Some(pinned) = pinned(&key) {
-            return Some(pinned);
-        }
-        Cache::lock(view.project()).find(&key)
+    pub(crate) fn cached(view: BoardView<'_>, fill: Option<&Arc<fill::Fill>>) -> Option<Arc<Self>> {
+        Cache::lock(view.project()).find(&Key::with_fill(view, fill))
     }
 
     /// Look the snapshot's resolution up, or compute and publish it synchronously.
@@ -250,9 +246,14 @@ struct Key {
 impl Key {
     /// Capture the snapshot's identities and the completed fill the resolution must read.
     fn of(view: BoardView<'_>) -> (Self, Option<Arc<fill::Fill>>) {
-        let project = view.project();
         let fill = view.filled_zones().and_then(Result::ok);
-        let key = Self {
+        (Self::with_fill(view, fill.as_ref()), fill)
+    }
+
+    /// A check uses its captured fill even if another session replaces the live slot.
+    fn with_fill(view: BoardView<'_>, fill: Option<&Arc<fill::Fill>>) -> Self {
+        let project = view.project();
+        Self {
             target: Some(view.target),
             board: Arc::downgrade(&project.board),
             components: Arc::downgrade(&project.components),
@@ -261,9 +262,8 @@ impl Key {
             pin_functions: Arc::downgrade(&project.pin_functions),
             nets: Arc::downgrade(&project.net_registry),
             classes: Arc::downgrade(&project.net_classes),
-            fill: fill.as_ref().map(Arc::downgrade),
-        };
-        (key, fill)
+            fill: fill.map(Arc::downgrade),
+        }
     }
 
     /// The same authored and electrical inputs, whatever fill was read.
@@ -465,9 +465,8 @@ pub(crate) struct Work {
 
 impl Work {
     /// Capture one snapshot's resolution without doing any geometry work.
-    pub(crate) fn new(view: BoardView<'_>) -> Self {
-        let (key, fill) = Key::of(view);
-        Self::with_key(view, key, fill)
+    pub(crate) fn new(view: BoardView<'_>, fill: Option<Arc<fill::Fill>>) -> Self {
+        Self::with_key(view, Key::with_fill(view, fill.as_ref()), fill)
     }
 
     fn with_key(view: BoardView<'_>, key: Key, fill: Option<Arc<fill::Fill>>) -> Self {

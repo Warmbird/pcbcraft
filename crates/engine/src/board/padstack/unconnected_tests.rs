@@ -362,6 +362,20 @@ fn inner_layer_arc_track_and_filled_zone_connect_dynamically() {
     assert_eq!(layer_entry(&vias[0], inner1)["connected"], json!(false), "removing arc must disconnect In1");
     assert_eq!(layer_entry(&vias[0], inner1)["land"], json!("none"));
 
+    // The unassigned track clears the 0.15 mm barrel by 0.29 mm, but the full
+    // 0.30 mm land by only 0.14 mm. Only a pour connection restores that land.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2, "width_nm": 100_000,
+                "points": [pt(18_000_000, 20_490_000), pt(22_000_000, 20_490_000)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let neighbor = view(&session).tracks().iter().find(|track| track.layer == inner2).unwrap().id;
+
     // Add a same-net zone on In2 covering `via_at`: before fill, In2 stays unconnected;
     // after REFILL_ZONES, In2 becomes connected with full land; after UNFILL_ZONES, reverts to none!
     let target = view(&session).net_class_target_for_copper(&via_id.to_string()).unwrap().unwrap();
@@ -378,6 +392,27 @@ fn inner_layer_arc_track_and_filled_zone_connect_dynamically() {
         )
         .unwrap();
     assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner2)["land"], json!("none"), "unfilled zone must not connect");
+
+    // Start both paths cold, with independent fill slots. A second, warm check
+    // must not discover a clearance violation missing from the first pass.
+    let reopened = decode_documents(&save_board(&session).0).unwrap();
+    let cold = reopened.board_view(view(&session).target).unwrap();
+    let params = json!({"board": board_id});
+    let mut job = session.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    let report = job.take_report().unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.kind == Kind::Clearance && v.items.contains(&via_id.to_string()) && v.items.contains(&neighbor.to_string())),
+        "{report:?}"
+    );
+    assert_eq!(report, cold.check_design(cold.effective_rules().values));
+    assert_eq!(json!(report), session.check_design(&params).unwrap());
+    let files = view(&session).fabrication_outputs().unwrap();
+    assert!(files.iter().any(|file| file.contents.contains("Copper,L3,Inr") && file.contents.contains("ViaPad")));
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner2)["state"], "land");
 
     session.execute(REFILL_ZONES, &json!({})).unwrap();
     let vias = view(&session).inspect_vias();
@@ -872,7 +907,7 @@ fn resumable_resolution_matches_and_contact_queries_stay_local() {
     assert!(visited < 100, "one via's contact queries visited {visited} index records for 200 distant tracks");
 
     forget_resolutions(&session);
-    let mut work = super::inner_lands::Work::new(board);
+    let mut work = super::inner_lands::Work::new(board, board.filled_zones().and_then(Result::ok));
     let mut steps = 0usize;
     while !work.step(board, 1) {
         steps += 1;
