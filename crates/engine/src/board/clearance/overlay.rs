@@ -53,19 +53,34 @@ fn rule_key(id: ObstacleId) -> String {
 }
 
 /// Disposable query data, never authored geometry or an authorization to publish an edit.
-/// Up to 8,192 changed/added objects are retained; the source index is never modified/rebuilt.
+/// The source index remains immutable and the overlay has bounded capacity.
 pub struct Overlay<'a> {
     query: &'a ClearanceQuery,
     changed: BTreeMap<usize, Option<Object>>,
     added: BTreeMap<Uuid, Object>,
+    added_from: BTreeMap<Uuid, Option<usize>>,
     identity: Arc<()>,
     generation: u64,
+    limit: usize,
 }
 
 impl ClearanceQuery {
     /// Start an empty disposable overlay sharing this captured board's index and authority.
     pub fn overlay(&self) -> Overlay<'_> {
-        Overlay { query: self, changed: BTreeMap::new(), added: BTreeMap::new(), identity: Arc::new(()), generation: 0 }
+        self.overlay_with_limit(8192)
+    }
+
+    /// Bind capacity to the owner of the disposable work.
+    fn overlay_with_limit(&self, limit: usize) -> Overlay<'_> {
+        Overlay {
+            query: self,
+            changed: BTreeMap::new(),
+            added: BTreeMap::new(),
+            added_from: BTreeMap::new(),
+            identity: Arc::new(()),
+            generation: 0,
+            limit,
+        }
     }
 }
 
@@ -77,8 +92,8 @@ impl Overlay<'_> {
     }
     /// Replacing a previous change consumes no extra slot; reject excess work before mutation.
     fn room(&self, existing: bool) -> Result<(), CommandError> {
-        if !existing && self.changed.len() + self.added.len() >= 8192 {
-            return Err(CommandError::CapExceeded("overlay supports at most 8192 changed objects".into()));
+        if !existing && self.changed.len() + self.added.len() >= self.limit {
+            return Err(CommandError::CapExceeded(format!("overlay supports at most {} changed objects", self.limit)));
         }
         Ok(())
     }
@@ -106,10 +121,14 @@ impl Overlay<'_> {
         self.advance()?;
         item.contour = contour;
         item.layers = layers;
-        item.at = Point {
-            x_nm: item.contour.core.iter().map(|p| p.x_nm).sum::<i64>() / 4,
-            y_nm: item.contour.core.iter().map(|p| p.y_nm).sum::<i64>() / 4,
-        };
+        item.at = item.contour.arc_geometry().map_or_else(
+            || {
+                let vertices = item.contour.vertices();
+                let count = vertices.len() as i64;
+                Point { x_nm: vertices.iter().map(|p| p.x_nm).sum::<i64>() / count, y_nm: vertices.iter().map(|p| p.y_nm).sum::<i64>() / count }
+            },
+            |arc| arc.midpoint(),
+        );
         self.changed.insert(source, Some(item));
         Ok(())
     }
@@ -121,15 +140,32 @@ impl Overlay<'_> {
         if self.added.contains_key(&id) {
             return Err(CommandError::InvalidParams("duplicate overlay object identity".into()));
         }
-        let nets = match intended_from {
-            Some(source) => self.source(source)?.intended_nets.clone(),
-            None => Vec::new(),
+        let (nets, island) = match intended_from {
+            Some(source) => {
+                let object = self.source(source)?;
+                (object.intended_nets.clone(), object.island)
+            }
+            None => (Vec::new(), usize::MAX),
         };
         self.room(false)?;
         self.advance()?;
-        let at = contour.core[0];
-        self.added
-            .insert(id, Object { name: id.to_string(), contour, layers, intended_nets: nets, at, island: usize::MAX, net: None, mechanical: false });
+        let at = contour.arc_geometry().map_or(contour.core[0], |arc| arc.midpoint());
+        self.added.insert(
+            id,
+            Object {
+                name: id.to_string(),
+                kind: ObjectKind::Other,
+                contour,
+                layers,
+                intended_nets: nets,
+                at,
+                island,
+                net: None,
+                local_clearance_nm: 0,
+                mechanical: false,
+            },
+        );
+        self.added_from.insert(id, intended_from);
         Ok(())
     }
 
@@ -140,6 +176,7 @@ impl Overlay<'_> {
         }
         self.advance()?;
         self.added.remove(&id);
+        self.added_from.remove(&id);
         Ok(())
     }
 
@@ -171,10 +208,36 @@ impl Overlay<'_> {
     /// Apply the shared exact predicates after candidate lookup, combining all contacted intent.
     /// An inherited object is replaced by the probe and excluded, including its old location.
     pub fn probe(&self, contour: &Contour, layers: &[Uuid], intended_from: Option<ObstacleId>) -> Result<OverlayResults, CommandError> {
-        let nets = match intended_from {
-            Some(id) => self.object(id).ok_or_else(|| CommandError::NotFound("unknown overlay intent object".into()))?.intended_nets.clone(),
-            None => Vec::new(),
+        let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
+        // A changed overlay can sever a source route's original path to its net even when
+        // the touching route itself is unchanged. Pad terminals have independent intent.
+        let policy = &self.query.geometry.tie_clearance;
+        let mut affected_islands = BTreeSet::new();
+        if !policy.bridges.is_empty() && self.changed.is_empty() {
+            if let Some(ObstacleId::Source(index)) = intended_from {
+                affected_islands.extend(policy.logical_island(index));
+            }
+            for added in self.added.values() {
+                for index in self.query.candidates(&added.contour, &added.layers)? {
+                    let source = &self.query.objects()[index];
+                    if added.contour.touches(&source.contour) {
+                        affected_islands.extend(policy.logical_island(index));
+                    }
+                }
+            }
+        }
+        let trusted = |id, item: &Object| {
+            let ObstacleId::Source(index) = id else { return false };
+            unchanged(id)
+                && (item.kind == ObjectKind::Pad
+                    || (self.changed.is_empty() && policy.logical_island(index).is_none_or(|island| !affected_islands.contains(&island))))
         };
+        let incoming = intended_from
+            .map(|id| {
+                self.object(id).map(|item| (item, trusted(id, item))).ok_or_else(|| CommandError::NotFound("unknown overlay intent object".into()))
+            })
+            .transpose()?;
+        let nets = incoming.map_or(&[][..], |(item, _)| self.query.probe_contact_nets(item));
         let gaps: Vec<_> = self
             .candidates(contour, layers)?
             .into_iter()
@@ -182,11 +245,18 @@ impl Overlay<'_> {
             .filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour))))
             .collect();
         let connected: Vec<_> = nets
-            .into_iter()
-            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, item, _)| item.intended_nets.iter().copied()))
+            .iter()
+            .copied()
+            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, item, _)| self.query.probe_contact_nets(item).iter().copied()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let incoming_pad = incoming.filter(|(item, _)| item.kind == ObjectKind::Pad);
+        let bridge_net = self.query.bridge_probe_net(
+            &connected,
+            incoming_pad,
+            gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(id, item, _)| (*item, trusted(*id, item))),
+        );
         let rules = self
             .query
             .net_rules
@@ -198,8 +268,10 @@ impl Overlay<'_> {
         let decisions = gaps
             .into_iter()
             .map(|(id, item, gap)| {
-                let d =
-                    decision(None, 0, gap, &connected, &item.intended_nets, false, self.query.membership_clearance(&connected, &item.intended_nets));
+                let required = self.query.obstacle_clearance(&connected, item);
+                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
+                let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
+                policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };
                 OverlayDecision {
                     obstacle: id,

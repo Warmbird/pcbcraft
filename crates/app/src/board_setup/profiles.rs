@@ -1,5 +1,6 @@
 //! Profile import previews stay in the captured form; export owns an immutable draft snapshot.
 use super::*;
+use pcbcraft_chrome::automation;
 use pcbcraft_engine::board::{setup::profile::SetupProfile, silkscreen::Settings};
 
 /// File actions capture or stage a profile without applying the board draft.
@@ -31,12 +32,16 @@ impl Edit {
         );
         let mut action = None;
         form::card(ui, |ui| {
-            form::text(ui, "Profile name", &mut self.profile_name);
+            form::named_text(ui, "Profile name", &mut self.profile_name, "board_setup:profiles:name");
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false)).clicked() {
+                let import = ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false));
+                automation::publish(ui, &import, "board_setup:profiles:import");
+                if import.clicked() {
                     action = Some(ProfileAction::Import);
                 }
-                if ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false)).clicked() {
+                let export = ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false));
+                automation::publish(ui, &export, "board_setup:profiles:export");
+                if export.clicked() {
                     action = Some(ProfileAction::Export);
                 }
             });
@@ -58,6 +63,13 @@ impl Edit {
             });
             form::field(ui, "Materials", |ui| {
                 ui.label(self.candidate.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", "));
+            });
+            form::field(ui, "Layer groups", |ui| {
+                if self.candidate.groups.is_empty() {
+                    ui.label("None");
+                } else {
+                    ui.label(self.candidate.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", "));
+                }
             });
             for (label, length) in ["Text height", "Stroke width", "Pad clearance"].into_iter().zip(&self.silkscreen) {
                 form::field(ui, label, |ui| {
@@ -91,6 +103,11 @@ impl PcbApp {
             Ok(profile_io::Outcome::Imported(profile)) => {
                 match edit.candidate.value(edit.unit).and_then(|setup| setup.with_profile(&profile).map_err(|e| e.to_string())) {
                     Ok(setup) => {
+                        let group_notice = if edit.candidate.groups != setup.stackup().layer_groups {
+                            " This draft replaces the previous layer groups with the profile's groups."
+                        } else {
+                            ""
+                        };
                         edit.candidate = Candidate::new(setup, edit.unit);
                         edit.silkscreen =
                             [profile.silkscreen.text_height_nm, profile.silkscreen.stroke_width_nm, profile.silkscreen.pad_clearance_nm]
@@ -99,7 +116,7 @@ impl PcbApp {
                         edit.locked.clear();
                         edit.material_edit = None;
                         edit.error = None;
-                        edit.profile_notice = Some(format!("Imported {}.", profile.name));
+                        edit.profile_notice = Some(format!("Imported {}.{group_notice}", profile.name));
                     }
                     Err(error) => edit.error = Some(error),
                 }
