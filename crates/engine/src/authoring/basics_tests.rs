@@ -74,6 +74,47 @@ fn exact_symbol_editor_accepts_the_full_native_unit_capacity() {
     }
 }
 
+/// Editing, forking and switching drawings must neither drop nor infer swap declarations.
+#[test]
+fn unit_swap_groups_survive_symbol_edit_and_fork() {
+    let native = json!({
+        "format": library::SYMBOL_FORMAT_V6, "library":"test-library", "id":"dual", "revision":1,
+        "name":"Dual", "reference_prefix":"U", "default_value":"Dual",
+        "terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"passive"}],
+        "units":[
+            {"id":"a","swap_group":"gates","drawing":[],"pins":[{"terminal":"1","at_nm":[0,0]}]},
+            {"id":"b","swap_group":"gates","drawing":[],"pins":[{"terminal":"2","at_nm":[0,0]}]},
+            {"id":"marker","drawing":[],"pins":[]}
+        ]
+    });
+    let definition = library::read_saved_copy(native.clone()).unwrap();
+    for open in [Item::edit_symbol, Item::from_symbol] {
+        let mut item = open(&definition).unwrap();
+        item.license = "CC0-1.0".into();
+        let mut editor = Session::new(item, false).unwrap();
+        apply(&mut editor, Action::SelectUnit { unit: "b".into() });
+        let restored = Item::decode(&editor.snapshot().encode().unwrap()).unwrap();
+        assert_eq!(restored.export_native().unwrap()["units"], native["units"]);
+    }
+}
+
+#[test]
+fn unit_swap_groups_validate_drafts_without_changing_legacy_encoding() {
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut item = Item::new(kind).unwrap();
+        let bytes = item.encode().unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains("unit_swap_groups"));
+        assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+        item.unit_swap_groups.insert(item.unit.clone(), "gates".into());
+        assert_eq!(item.validate().is_ok(), kind == Kind::Symbol);
+        item.unit_swap_groups.insert(item.unit.clone(), "bad group".into());
+        assert!(item.validate().is_err());
+        item.unit_swap_groups.clear();
+        item.unit_swap_groups.insert("missing".into(), "gates".into());
+        assert!(item.validate().is_err());
+    }
+}
+
 /// Alphanumeric oval plated pads and layered editable curves survive native and editor round trips.
 #[test]
 fn footprint_arrays_and_layered_artwork_roundtrip() {

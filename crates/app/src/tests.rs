@@ -2497,6 +2497,9 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use live_mcp::unit_swap::wired_units;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod live_mcp {
     mod catalog_cache;
     mod compact_list;
@@ -2505,7 +2508,7 @@ mod live_mcp {
     mod file_commands;
     mod net_names_lost;
     mod sheet_pins;
-    mod unit_swap;
+    pub(super) mod unit_swap;
 
     use std::{
         thread,

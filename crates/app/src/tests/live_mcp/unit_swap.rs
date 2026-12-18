@@ -3,7 +3,7 @@ use pcbcraft_engine::{CONNECT_PINS, SWAP_UNITS, library::sources, schematic::Sym
 
 /// Build through the same commands used to edit a project. Background candidates and wires
 /// contribute to both whole-project preparation and the chooser, but are not on screen.
-fn wired_units(h: &mut Harness<'_, PcbApp>, background: usize) -> [SymbolPlacement; 2] {
+pub(crate) fn wired_units(h: &mut Harness<'_, PcbApp>, background: usize) -> [SymbolPlacement; 2] {
     new_project(h);
     let session = &mut h.state_mut().session;
     let mut symbol: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();

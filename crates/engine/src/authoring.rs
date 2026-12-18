@@ -308,6 +308,9 @@ pub struct Item {
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unit_order: Vec<String>,
+    /// Explicit swap declarations follow unit IDs, independently of which drawing is active.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "library::parts::unique_map")]
+    pub unit_swap_groups: BTreeMap<String, String>,
     /// Inactive symbol units retain their stable primitive IDs and complete editable geometry.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_units")]
     pub other_units: BTreeMap<String, BTreeMap<u64, Primitive>>,
@@ -673,6 +676,7 @@ impl Item {
             simulation: None,
             unit: "main".into(),
             unit_order: Vec::new(),
+            unit_swap_groups: BTreeMap::new(),
             other_units: BTreeMap::new(),
             reference_font: None,
             reference_offset: None,
@@ -829,6 +833,9 @@ impl Item {
         item.original_source = definition.source.clone();
         item.allocation.object = 0;
         for unit in &definition.units {
+            if let Some(group) = &unit.swap_group {
+                item.unit_swap_groups.insert(unit.unit_id().to_owned(), group.clone());
+            }
             let mut consumed = std::collections::BTreeSet::new();
             for pin in unit.pins() {
                 item.objects.insert(
@@ -1106,7 +1113,11 @@ impl Item {
                         _ => return Err("A symbol cannot contain footprint primitives.".into()),
                     });
                 }
-                units.push(json!({"id":id,"drawing":drawing,"pins":pins}));
+                let mut unit = json!({"id":id,"drawing":drawing,"pins":pins});
+                if let Some(group) = self.unit_swap_groups.get(id) {
+                    unit["swap_group"] = json!(group);
+                }
+                units.push(unit);
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let format = match self.format.as_str() {
@@ -1312,6 +1323,9 @@ impl Item {
                 && (self.unit_order.len() != self.other_units.len() + 1
                     || self.unit_order.iter().collect::<std::collections::BTreeSet<_>>()
                         != std::iter::once(&self.unit).chain(self.other_units.keys()).collect()))
+            || self.unit_swap_groups.iter().any(|(id, group)| {
+                self.kind != Kind::Symbol || (id != &self.unit && !self.other_units.contains_key(id)) || !footprint::valid_id(group)
+            })
             || self.other_units.contains_key(&self.unit)
             || self.other_units.len() >= 32
             || unique.len() != all_objects.len()

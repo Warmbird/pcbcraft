@@ -45,6 +45,30 @@ fn logic_only_pass_answers_edits_and_refuses_ui_input() {
     assert_eq!(app.session.revision(), revision + 1);
 }
 
+/// Both halves of a live swap must finish and free the request slot without painting.
+#[test]
+fn logic_only_pass_previews_and_applies_unit_swap() {
+    let mut h = crate::tests::harness();
+    let [a, b] = crate::tests::wired_units(&mut h, 0);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    let revision = app.session.revision();
+    let params = |dry_run| {
+        json!({"a":{"part_instance":a.component_id(),"unit":"a"},"b":{"part_instance":b.component_id(),"unit":"b"},
+            "expected_revision":revision,"dry_run":dry_run})
+    };
+    let preview = execute_unpainted(app, &ctx, pcbcraft_engine::SWAP_UNITS, params(true)).unwrap();
+    assert_eq!(app.session.revision(), revision);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+    assert!(app.remote_unit_swap.is_none());
+    let applied = execute_unpainted(app, &ctx, pcbcraft_engine::SWAP_UNITS, params(false)).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(app.session.revision(), revision + 1);
+    assert_eq!(app.session.project().unwrap().symbols()[0].unit_id(), b.unit_id());
+    assert!(app.remote_unit_swap.is_none());
+}
+
 /// Tick only logic-only passes until `done`, as eframe does for a hidden window.
 fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
