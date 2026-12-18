@@ -49,6 +49,12 @@ format-7+ symbols with no wire or net label—is left to the
 
 ## Explicit external power sources
 
+In the ERC dialog, choose **Mark externally supplied** on an undriven rail,
+confirm the displayed attachment, enter a reason and choose **Add external source**.
+The marker attaches to the persistent net when available, otherwise to the first
+reported power input. To attach it to a connector pin instead, use the pin target
+below. Rerun ERC to list declarations and use **Remove external source** to clear one.
+
 Use `schematic.set_external_power_source` (with `expected_revision`, `target`
 and `reason`) to declare, update or remove an external supply in one undoable
 step:

@@ -221,12 +221,14 @@ for labels on sheets without a parent placement, the per-net
 [pin-type and interface conflict check](../schematic/erc-pin-conflict-table.md)
 (`pin_conflict`, evaluated from type counts against the documented default table), and
 [power and ground net checks](../schematic/erc-power-nets.md) (`power_nets`, reporting
-`power_input_not_driven` warnings navigable in the ERC dialog and MCP).
+`power_input_not_driven` warnings navigable in the ERC dialog and MCP). The dialog lists
+[explicit external power sources](../schematic/erc-power-nets.md#explicit-external-power-sources)
+and lets you add or remove them through `schematic.set_external_power_source`.
 Analyze → Run electrical rules check displays bus findings, pin conflicts, power-net warnings, no-connect findings
 and unmatched hierarchical label findings from the same report returned by the commands.
 Independent parent sheet-pin mismatch checks, boundary direction checks, duplicate child
 sheet-name checks, project-file table storage and editing, per-pin connected `unspecified`
-warnings, GUI grid editing, external-supply markers, remaining power rules and incremental scheduling remain
+warnings, GUI grid editing, remaining power rules and incremental scheduling remain
 follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

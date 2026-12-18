@@ -1568,6 +1568,13 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
         view.filters_open = false;
     }
 
+    // Give one rail a persistent identity; the other must use its addressed power input.
+    let project = app.session.project().unwrap();
+    let sheet = project.sheets().next().unwrap().target.sheet;
+    let anchor = project.symbols()[1].terminals().into_iter().find(|t| t.number() == "1").unwrap().inspect();
+    let rev = app.session.revision();
+    app.run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":anchor,"expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
     let connector_part = app.session.project().unwrap().symbols()[1].component_id();
     let connector_symbol = app.session.project().unwrap().symbols()[1].id();
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
@@ -1577,6 +1584,37 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 2");
     assert!(h.query_by_label("External power sources: 1").is_none());
+    for rail in ["+3V3", "GND"] {
+        let before = h.state().session.erc_report().unwrap().0;
+        let findings = &before.power_nets().unwrap().findings;
+        let index = findings.iter().position(|finding| finding.net == rail).unwrap();
+        assert_eq!(findings[index].net_id.is_some(), rail == "+3V3");
+        h.query_all_by_label("Mark externally supplied").nth(index).unwrap().click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, "Supply reason").type_text("bench supply");
+        h.run();
+        click(&mut h, "Add external source");
+        assert_eq!(h.state().session.revision(), before.revision + 1);
+        assert_eq!(h.state().session.erc_report().unwrap().1, erc::Status::Stale);
+        open_erc(&mut h);
+        let shown = h.state().session.erc_report().unwrap().0;
+        let power = shown.power_nets().unwrap();
+        assert_eq!(power.total_findings, 1);
+        assert_ne!(power.findings[0].net, rail);
+        assert_eq!(power.external_sources[0].net.as_deref(), Some(rail));
+        assert_eq!(power.external_sources[0].reason, "bench supply");
+        let ctx = h.ctx.clone();
+        let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+        assert_eq!(read["erc_report"], serde_json::to_value(&*shown).unwrap());
+        click(&mut h, "Close");
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        open_erc(&mut h);
+        h.get_by_label("No-connect markers: 0 · Findings: 2");
+        assert_eq!(h.state().session.erc_report().unwrap().0.power_nets().unwrap().total_external_sources, 0);
+    }
     click(&mut h, "Close");
 
     // Declare J1 pin 1 (+3V3) and J1 pin 2 (GND) as external sources with reasons.

@@ -31,6 +31,7 @@ impl std::fmt::Debug for CachedRows {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedRows>,
+    supply: Option<SupplyDraft>,
     #[cfg(test)]
     pub(super) row_builds: usize,
 }
@@ -56,6 +57,7 @@ impl Inspection {
         Self {
             source,
             cached: None,
+            supply: None,
             #[cfg(test)]
             row_builds: 0,
         }
@@ -87,11 +89,19 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
-/// Explicit removal action carried by one ERC report row.
+#[derive(Debug)]
+struct SupplyDraft {
+    target: erc::power_nets::ExternalSourceTarget,
+    attachment: String,
+    reason: String,
+}
+
+/// Explicit edit carried by one ERC report row.
 #[derive(Clone)]
-enum Removable {
+enum RowAction {
     NoConnect(Attachment),
     ExternalPowerSource(erc::power_nets::ExternalSourceTarget),
+    DeclareSupply(erc::power_nets::ExternalSourceTarget, String),
 }
 
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
@@ -100,9 +110,9 @@ impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     }
 }
 
-/// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
+/// One bounded display row carries an optional edit and sheet positions for navigation.
 struct Row {
-    removable: Option<Removable>,
+    action: Option<RowAction>,
     label: String,
     summary: String,
     positions: Vec<Navigation>,
@@ -318,7 +328,16 @@ fn push_power_net_rows(report: &erc::power_nets::Report, rows: &mut Vec<Row>) {
     rows.reserve(report.findings.len() + report.external_sources.len());
     for finding in &report.findings {
         let positions = finding.members.iter().flat_map(|member| member.appearances.iter()).take(1).map(Navigation::from).collect();
-        rows.push(Row { removable: None, label: finding.net.clone(), summary: finding.message.clone(), positions });
+        use erc::power_nets::ExternalSourceTarget;
+        let action = if let Some(net) = finding.net_id {
+            Some(RowAction::DeclareSupply(ExternalSourceTarget::Net { net }, format!("net {}", finding.net)))
+        } else {
+            finding.members.first().map(|pin| {
+                let target = ExternalSourceTarget::Pin { part: pin.part.clone(), terminal: pin.terminal.clone() };
+                RowAction::DeclareSupply(target, format!("{} pin {} on {}", pin.reference, pin.terminal, finding.net))
+            })
+        };
+        rows.push(Row { action, label: finding.net.clone(), summary: finding.message.clone(), positions });
     }
     for entry in &report.external_sources {
         let label = match &entry.target {
@@ -336,7 +355,7 @@ fn push_power_net_rows(report: &erc::power_nets::Report, rows: &mut Vec<Row>) {
             (_, false, _) => format!("External supply ({label}, unresolved): {}", entry.reason),
         };
         let positions = entry.appearances.iter().take(1).map(Navigation::from).collect();
-        rows.push(Row { removable: Some(Removable::ExternalPowerSource(entry.target.clone())), label, summary, positions });
+        rows.push(Row { action: Some(RowAction::ExternalPowerSource(entry.target.clone())), label, summary, positions });
     }
 }
 
@@ -350,8 +369,8 @@ impl PcbApp {
             let name = references.get(target.part.as_str()).copied().unwrap_or(target.part.as_str());
             let label = format!("{name} pin {}", target.terminal);
             let summary = row_summary(&label, issue);
-            let removable = (issue != Some("unconnected_pin")).then(|| Removable::NoConnect(Attachment::Pin(target.clone())));
-            Row { removable, label, summary, positions: appearances.iter().map(Navigation::from).collect() }
+            let action = (issue != Some("unconnected_pin")).then(|| RowAction::NoConnect(Attachment::Pin(target.clone())));
+            Row { action, label, summary, positions: appearances.iter().map(Navigation::from).collect() }
         };
         let mut rows = Vec::with_capacity(report.findings.len() + report.markers.len() + report.wire_findings.len() + report.wire_markers.len());
         rows.extend(report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
@@ -359,14 +378,14 @@ impl PcbApp {
         rows.extend(report.wire_findings.iter().map(|finding| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, Some(finding.rule));
-            let removable = (finding.rule != "dangling_wire").then(|| Removable::NoConnect(Attachment::WireEnd(finding.target.clone())));
-            Row { removable, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
+            let action = (finding.rule != "dangling_wire").then(|| RowAction::NoConnect(Attachment::WireEnd(finding.target.clone())));
+            Row { action, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, None);
-            let removable = Some(Removable::NoConnect(Attachment::WireEnd(marker.target.clone())));
-            Row { removable, label, summary, positions: vec![Navigation::from(&marker.appearance)] }
+            let action = Some(RowAction::NoConnect(Attachment::WireEnd(marker.target.clone())));
+            Row { action, label, summary, positions: vec![Navigation::from(&marker.appearance)] }
         }));
         rows
     }
@@ -389,7 +408,7 @@ impl PcbApp {
                 let reason = finding.reason.unwrap_or("Conflicting connection types");
                 let severity = finding.severity.as_str();
                 let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
-                Row { removable: None, label, summary, positions: position.into_iter().collect() }
+                Row { action: None, label, summary, positions: position.into_iter().collect() }
             })
             .collect()
     }
@@ -402,7 +421,7 @@ impl PcbApp {
             .map(|finding| {
                 let label = format!("{} ({})", finding.name, finding.child.sheet.path);
                 let summary = format!("{label} · {}", rule_label(finding.rule));
-                Row { removable: None, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
+                Row { action: None, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
             })
             .collect()
     }
@@ -459,7 +478,7 @@ impl PcbApp {
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
     /// sheet input, preferring the source, then the active view, then another open schematic.
     /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
-    /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
+    /// edits the document except explicit revision-checked marker actions.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
@@ -488,6 +507,7 @@ impl PcbApp {
                         }
                 });
                 if !hit {
+                    inspection.supply = None;
                     let mut built = conflicts.map(Self::pin_conflict_rows).unwrap_or_default();
                     if let Some(report) = no_connect {
                         built.extend(self.no_connect_rows(report));
@@ -508,11 +528,25 @@ impl PcbApp {
             }
             None => {
                 inspection.cached = None;
+                inspection.supply = None;
                 &[]
             }
         };
-        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Removable>, false, false);
+        let (mut navigate, mut edit, mut close, mut rerun) = (None::<Navigation>, None::<RowAction>, false, false);
+        let (mut apply, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
+            if let Some(draft) = &mut inspection.supply {
+                ui.label(format!("Attach external supply to {}", draft.attachment));
+                let label = ui.label("Supply reason");
+                let field = egui::TextEdit::singleline(&mut draft.reason).char_limit(erc::power_nets::MAX_REASON_LEN);
+                ui.add(field.desired_width(f32::INFINITY)).labelled_by(label.id);
+                ui.horizontal(|ui| {
+                    let enabled = input.is_some() && !draft.reason.trim().is_empty();
+                    apply = ui.add_enabled_ui(enabled, |ui| controls::button(ui, "Add external source")).inner.clicked();
+                    cancel = controls::button(ui, "Cancel").clicked();
+                });
+                return;
+            }
             match (&ran, current_report) {
                 (Some((ran, _)), Some(_)) => {
                     let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
@@ -570,20 +604,21 @@ impl PcbApp {
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
-                    let Some(Row { removable, label, summary, positions }) = rows.get(index) else { continue };
+                    let Some(Row { action, label, summary, positions }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && !positions.is_empty();
                         if ui.add_enabled_ui(show, |ui| controls::button(ui, format!("Show {label}"))).inner.clicked() {
                             navigate = positions.first().cloned();
                         }
-                        if let Some(target) = removable {
-                            let action = match target {
-                                Removable::NoConnect(_) => "Remove marker",
-                                Removable::ExternalPowerSource(_) => "Remove external source",
+                        if let Some(target) = action {
+                            let caption = match target {
+                                RowAction::NoConnect(_) => "Remove marker",
+                                RowAction::ExternalPowerSource(_) => "Remove external source",
+                                RowAction::DeclareSupply(..) => "Mark externally supplied",
                             };
-                            if ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, action)).inner.clicked() {
-                                remove = Some(target.clone());
+                            if ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, caption)).inner.clicked() {
+                                edit = Some(target.clone());
                             }
                         }
                     });
@@ -599,10 +634,24 @@ impl PcbApp {
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
-        if current && let (Some(source), Some(target)) = (input, remove) {
+        if cancel {
+            inspection.supply = None;
+        }
+        if apply
+            && !closing
+            && let (Some(source), Some(draft)) = (input, inspection.supply.take())
+        {
+            self.set_external_power_source(source, draft.target, Some(draft.reason.trim()));
+            return;
+        }
+        if current && let (Some(source), Some(target)) = (input, edit) {
             match target {
-                Removable::NoConnect(target) => self.set_no_connect(source, target, false),
-                Removable::ExternalPowerSource(target) => self.set_external_power_source(source, target, None),
+                RowAction::NoConnect(target) => self.set_no_connect(source, target, false),
+                RowAction::ExternalPowerSource(target) => self.set_external_power_source(source, target, None),
+                RowAction::DeclareSupply(target, attachment) => {
+                    inspection.supply = Some(SupplyDraft { target, attachment, reason: String::new() });
+                    self.dialog = Dialog::NoConnects(inspection);
+                }
             }
             return;
         }

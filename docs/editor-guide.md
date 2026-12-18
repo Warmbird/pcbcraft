@@ -507,6 +507,11 @@ MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [undriven power rails](schematic/erc-power-nets.md).
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 For an undriven rail, **Show** followed by the rail name selects the first affected symbol.
+If an external supply drives the rail, choose **Mark externally supplied**. Check the
+attachment shown (the persistent net, or the first affected input pin if the net has no
+persistent ID), enter a **Supply reason**, then choose **Add external source**. A pin
+marker follows that pin if rewired. Run ERC again to see the declaration and its reason.
+**Remove external source** clears it. Adding or removing a source takes one undo step.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes
 the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
