@@ -2265,7 +2265,15 @@ fn transform_preview_artwork(footprint: &mut FootprintView<'_>, transform: impl 
 fn flip_technical_artwork_layers(graphics: &mut Vec<pcbcraft_engine::board::view::UserGraphicView>, layers: &[pcbcraft_engine::board::setup::Layer]) {
     graphics.retain_mut(|graphic| {
         let Some(layer) = layers.iter().find(|layer| layer.id == graphic.layer) else { return true };
-        if !matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication) {
+        if !matches!(
+            layer.purpose,
+            LayerPurpose::Mask
+                | LayerPurpose::Paste
+                | LayerPurpose::Fabrication
+                | LayerPurpose::Assembly
+                | LayerPurpose::Body3d
+                | LayerPurpose::Courtyard
+        ) {
             return true;
         }
         let Some(other) = layers.iter().find(|other| other.purpose == layer.purpose && other.side != layer.side) else { return false };

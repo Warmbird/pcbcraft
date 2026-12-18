@@ -64,3 +64,27 @@ fn footprint_layer_roles_require_their_format_and_keep_unknown_tokens() {
     assert_eq!(definition::write_saved(&read).unwrap(), bytes);
     assert_eq!(crate::board::layer_role::unknown(read.user_layers.iter().map(|layer| layer.role.as_ref())), ["vendor_glue_2"]);
 }
+
+#[test]
+fn technical_layer_roles_keep_both_local_sides() {
+    use crate::board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose};
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    use crate::schematic::Point;
+    let mut footprint = (*definition::basic_components("resistor-0402").unwrap()).clone();
+    for purpose in [TechnicalPurpose::Assembly, TechnicalPurpose::Body3d, TechnicalPurpose::Courtyard] {
+        for side in [LocalSide::Mounting, LocalSide::Opposite] {
+            footprint.layer_artwork.push(Artwork::Shape {
+                layer: LayerRef::Technical { purpose, side },
+                shape: Graphic {
+                    geometry: Geometry::Line { from: Point { x_nm: 0, y_nm: 0 }, to: Point { x_nm: 1_000_000, y_nm: 0 } },
+                    stroke_nm: 100_000,
+                    fill: Fill::None,
+                },
+            });
+        }
+    }
+    assert!(definition::write_saved(&footprint).is_err());
+    footprint.format = definition::ROLE_FORMAT.into();
+    let bytes = definition::write_saved(&footprint).unwrap();
+    assert_eq!(*definition::read_saved(&bytes).unwrap(), footprint);
+}
