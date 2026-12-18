@@ -43,8 +43,8 @@ fn routed() -> (Session, Uuid, Uuid, String, String, Vec<Uuid>) {
     route(&mut s, layers[0], &path).unwrap();
     let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
     assert_eq!(tracks.len(), 3, "one three-segment route");
-    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number);
-    let other = format!("{}:{}", other.footprint, other.pad.number);
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+    let other = format!("{}:{}", other.footprint, other.pad.number.as_str());
     (s, layers[0], layers[1], pad, other, tracks)
 }
 
@@ -432,7 +432,7 @@ fn resumable_width_check_job_yields_caches_and_cancels_cleanly() {
     // 3. Warm clearance cache skips projection phases and matches both cold and execute results.
     let target = view(&s).target;
     let _ = s.clearance_query(target, 100_000).unwrap();
-    let mut cached = s.prepare_impedance_width_check(&params).unwrap();
+    let cached = s.prepare_impedance_width_check(&params).unwrap();
     assert_eq!(cached.progress().stage, "Finding bound copper");
     let cached_report = cached.finish().unwrap();
     let direct_report = s.execute(CHECK_WIDTHS, &params).unwrap();
@@ -592,12 +592,19 @@ fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
     // 2. Unbaselined board without explicit vias relying on live schematic connectivity and
     // stored/retired net numbers in `net_registry.records`.
     let mut unbaselined = routed_fixture();
-    let unnamed = view(&unbaselined).ratsnest().unwrap().lines.into_iter().find(|line| line.net != "ACCEPTED").unwrap();
+    let accepted_baseline = unbaselined.project().unwrap().board.baseline.clone().unwrap();
+    let unnamed = view(&unbaselined)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
+        .unwrap();
     let front = copper_layers(&unbaselined)[0];
     let (from, to) = (unnamed.from.position, unnamed.to.position);
     let y = from.y_nm.max(to.y_nm) + 2_000_000;
     route(&mut unbaselined, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
-    let unnamed_pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number);
+    let unnamed_pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number.as_str());
     set_profiles(&mut unbaselined, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
 
     let unnamed_symbol = unbaselined.project().unwrap().symbols[1].id();
