@@ -453,7 +453,7 @@ impl Session {
     /// step. Unlike the disposable preview, the commit refuses a candidate whose new pads would
     /// join two nets, with the same rule as a footprint move; the project is then unchanged.
     pub(crate) fn place_assigned_footprints(&mut self, params: &Value) -> Result<(), CommandError> {
-        let candidate = self.preview_footprint_placement(params)?;
+        let candidate = self.footprint_placement_candidate(params)?;
         let existing = self.open_project()?.board.footprints.len();
         // Placement IDs are allocated above every existing one, so the new footprints follow.
         let placed = candidate.board.footprints.iter().skip(existing).map(|footprint| format!("footprint-{}", footprint.id)).collect();

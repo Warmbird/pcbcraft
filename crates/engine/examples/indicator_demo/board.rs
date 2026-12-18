@@ -25,8 +25,8 @@ pub(super) fn build(demo: &mut Demo) -> Result<(), Box<dyn Error>> {
         ("C3", -15_000_000, 4_000_000, 0),
         ("C4", -15_000_000, 0, 0),
     ] {
-        let symbol = &demo.symbols[reference];
-        let component = session.project().and_then(|p| p.symbols().iter().find(|s| s.id() == *symbol)).ok_or("missing symbol")?.component_id();
+        let component =
+            session.project().and_then(|p| p.symbols().iter().find(|s| p.reference(s) == reference)).ok_or("missing symbol")?.component_id();
         session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":y,"expected_revision":session.revision()}))?;
         let project = session.project().ok_or("missing project")?;
         let footprint = project

@@ -117,7 +117,7 @@ that joins those nets), then retry package completion.
 
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per
-`component-…` ID, so a multi-unit part is one row and all its units show the
+component UUID from inspection, so a multi-unit part is one row and all its units show the
 result. Each row takes optional `reference`, `value`, `tolerance`, `fields`,
 `alternates` and `footprint`; what a row omits is kept. `tolerance` is percent text such as
 `1%`, `0.1 %` or `±5%` for a library part whose category declares

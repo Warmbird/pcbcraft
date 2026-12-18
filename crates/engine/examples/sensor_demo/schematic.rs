@@ -11,7 +11,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn unused(d: &mut Demo, r: &str, pins: &[u32]) -> Result<()> {
     for &n in pins {
         let p = d.session.project().ok_or("missing project")?;
-        let s = p.symbols().iter().find(|s| s.id() == d.symbols[r]).ok_or("missing symbol")?;
+        let s = p.symbols().iter().find(|s| p.reference(s) == r).ok_or("missing symbol")?;
         let pin = s.terminals().into_iter().find(|t| t.number() == n.to_string()).ok_or("missing pin")?;
         let target = p.no_connect_target(pin).ok_or("missing target")?;
         d.session.apply(pcbcraft_engine::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":d.session.revision()}))?;

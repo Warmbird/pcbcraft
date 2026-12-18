@@ -11,8 +11,8 @@ The command does not need a PCB. Its query result is returned even with
 ```
 
 Pass `sheet` with the sheet UUID from project inspection to limit preview rows
-to that sheet. Pass `part_instances` instead, a list of part instance IDs such
-as `["component-3","component-7"]`, to limit rows to those parts on any sheet. A
+to that sheet. Pass `part_instances` instead, a list of permanent part instance UUIDs
+from project inspection, to limit rows to those parts on any sheet. A
 part with several units is chosen as a whole. The list must not be empty and
 must not repeat an ID; an unknown ID is refused, and `sheet` and
 `part_instances` cannot be combined. Omitting both covers the whole project,
@@ -45,7 +45,7 @@ Explicit offsets are transformed with symbol rotation and mirroring.
 An automatic anchor is above a horizontal symbol body or to the right of a
 vertical one. Zoom does not change the anchor or the order.
 
-Each row gives the stable `part_instance` ID, the representative `symbol` ID,
+Each row gives the permanent `part_instance` UUID, the representative `symbol` UUID,
 its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
 of the part in project order (also outside a sheet scope, because Apply renames
 the shared designator of every unit), its selected reference point `at` in
