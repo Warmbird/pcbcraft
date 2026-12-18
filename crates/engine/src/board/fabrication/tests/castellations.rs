@@ -77,6 +77,23 @@ fn castellated_package_reads_back_in_one_frame_and_refuses_a_lost_edge() {
 }
 
 #[test]
+fn castellated_binding_does_not_waive_track_clearance_or_allow_partial_output() {
+    let mut s = bound();
+    let board = view(&s).target.board;
+    let front = copper_layers(&s)[0];
+    let configuration = json!({
+        "board":board, "name":"Copper only", "file_stem":"top", "units":"mm",
+        "gerber_layers":[front], "drill":false, "origin":{"kind":"point","x_nm":0,"y_nm":0}
+    });
+    let error = s.export_fabrication_archive(&json!({"board":board,"configuration":configuration})).unwrap_err();
+    assert!(error.to_string().contains("require copper, mask, plated drill and profile together"), "{error}");
+    let points = [Point { x_nm: 0, y_nm: 16_000_000 }, Point { x_nm: 0, y_nm: 17_000_000 }];
+    s.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let report = view(&s).check_design(Default::default());
+    assert_eq!(report.counts.get(&Kind::EdgeClearance), Some(&1), "{report:?}");
+}
+
+#[test]
 fn castellated_clearance_is_local_and_electrical_contact_ends_at_the_profile() {
     let mut s = bound();
     let report = |s: &Session| view(s).check_design(Default::default());

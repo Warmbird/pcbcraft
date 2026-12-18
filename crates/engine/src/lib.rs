@@ -5902,7 +5902,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: BIND_CASTELLATIONS,
         title: "Bind Castellated Pads",
-        summary: "Bind marked circular plated holes to their current straight exterior edges as one edit. Refuse ambiguous or missing contacts.",
+        summary: "Bind castellated holes to straight exterior edges. Refuse ambiguous or missing contacts in one atomic edit.",
         params: &[Param { required: true, ..BOARD }, EXPECTED_REVISION],
     },
     Command {
