@@ -227,6 +227,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
+        Dialog::ImpedanceProfiles(_) => ("impedance_profiles", Some("Impedance Profiles"), fixed(dialog_target!("impedance_profiles", "close"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
@@ -409,7 +410,8 @@ mod tests {
             | Dialog::Pairs(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
-            | Dialog::BoardSetup(_) => Checked::Harness,
+            | Dialog::BoardSetup(_)
+            | Dialog::ImpedanceProfiles(_) => Checked::Harness,
             Dialog::DeleteLibrary(_)
             | Dialog::NativePart(_)
             | Dialog::PasteOptions(_)

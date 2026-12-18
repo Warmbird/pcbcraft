@@ -289,7 +289,7 @@ impl PcbApp {
                 if ui.add_enabled(enabled, egui::Button::new("Apply profiles")).clicked() {
                     submit = Some(false);
                 }
-                cancel = ui.button("Close").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Close", crate::dialog_target!("impedance_profiles", "close")).clicked();
             });
         });
         if closing || cancel {

@@ -382,13 +382,21 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
     }),
-    // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
+    // The remaining dialogs open from the PCB workspace.
     ("board_setup", |h| {
         let app = h.state_mut();
         app.views.active.switch(crate::Workspace::Board, &app.session);
         h.run();
         let app = h.state_mut();
         app.begin_board_setup(app.views.active.id());
+    }),
+    ("impedance_profiles", |h| {
+        let app = h.state_mut();
+        let revision = app.session.revision();
+        app.session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision})).unwrap();
+        h.run();
+        let app = h.state_mut();
+        app.begin_impedance_profiles(app.views.active.id());
     }),
 ];
 
