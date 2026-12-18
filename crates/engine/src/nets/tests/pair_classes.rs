@@ -1542,7 +1542,7 @@ fn pair_removal_preview_pruning_class_membership_does_not_inflate_folder_budget(
         sheets::CREATE_SHEET,
     };
 
-    let (mut session, pins) = circuit(36, false);
+    let (mut session, pins) = circuit(36, true);
     connect(&mut session, &pins[0], &pins[1]);
     connect(&mut session, &pins[2], &pins[3]);
     connect(&mut session, &pins[4], &pins[5]);
