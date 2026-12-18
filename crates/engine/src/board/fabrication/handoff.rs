@@ -75,6 +75,7 @@ pub(super) fn package(
     }
     let erc = crate::erc::run(project, record.map_or(0, |run| run.revision));
     let mut manifest = Manifest::from_outputs(&fabrication.files, content.is_some());
+    manifest.variant = options.variant;
     manifest.handoff = Some(Handoff {
         target: view.target,
         snapshot_sha256,

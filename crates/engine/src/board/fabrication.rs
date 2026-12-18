@@ -32,6 +32,8 @@ mod handoff;
 pub use handoff::Handoff;
 pub mod ipc2581;
 mod object_attributes;
+mod opening_area;
+mod opening_report;
 mod outline_view;
 mod plot;
 mod pours;
@@ -71,6 +73,8 @@ pub mod review;
 
 /// Generate the board's fabrication files; returns them without editing anything.
 pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
+/// Report the resolved mask and paste openings for one placed pad and board side.
+pub const INSPECT_PAD_OPENINGS: &str = "pcb.inspect_pad_openings";
 /// Silkscreen strokes without an authored width use 0.12 mm.
 pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
@@ -148,6 +152,9 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// Named build selected for this export. Base retains the legacy manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<Uuid>,
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -162,6 +169,7 @@ impl Manifest {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             handoff: None,
             selected_outputs,
+            variant: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -1300,8 +1308,10 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::recording(frame, recording);
             for (pad, placed_cardinal, ..) in &pads {
-                if let Some(land) = pad.solder_mask_opening(surface, layer) {
-                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                let openings = opening_report::resolved_openings(pad, surface, layer, false)
+                    .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
+                for land in openings.lands() {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             for via in self.vias() {
@@ -1336,12 +1346,9 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::recording(frame, recording);
             for (pad, placed_cardinal, ..) in &pads {
-                let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
-                if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
-                    gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
-                }
-                // A windowed stencil flashes each separate opening; its single aperture is empty.
-                for land in pad.paste_openings(surface) {
+                let openings = opening_report::resolved_openings(pad, surface, layer, true)
+                    .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
+                for land in openings.lands() {
                     gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
@@ -1811,8 +1818,8 @@ fn zip_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>, Stri
 
 /// Pack and verify a package that includes assembly layers through Manufacturing's reader,
 /// returning the accepted archive bytes so an archive caller compresses and checks once.
-fn review_assembly_archive(files: &[Output], selected_outputs: bool) -> Result<Archive, String> {
-    let bytes = zip_selection(files, selected_outputs)?;
+fn review_assembly_archive(files: &[Output], manifest: &Manifest) -> Result<Archive, String> {
+    let bytes = zip_manifest(files, manifest)?;
     Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))
 }
 
@@ -1827,7 +1834,7 @@ impl Project {
         let archive = match captured.archive {
             Some(archive) => archive,
             None => {
-                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)?
+                zip_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)?
             }
         };
         if captured.fabrication.drill_map_chart.is_some() && archive.bytes().len() > review::MAX_ZIP_BYTES {
@@ -1850,6 +1857,7 @@ impl Project {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = self.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        self.selected_variant(params)?;
         let selection = Selection::output_setup(content.as_ref());
         pour(view, selection)?;
         let frozen = options.drill_maps.then(|| view.freeze_export_fill());
@@ -1858,11 +1866,13 @@ impl Project {
         let (manifest, archive) = if options.drill_maps {
             handoff::package(view, &mut fabrication, options, content.as_ref(), None).map_err(CommandError::Unavailable)?
         } else {
+            let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+            manifest.variant = options.variant;
             let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-                Some(_) => Some(review_assembly_archive(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?),
+                Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
                 None => None,
             };
-            (Manifest::from_outputs(&fabrication.files, has_selection(params)), archive)
+            (manifest, archive)
         };
         Ok(Captured { fabrication, manifest, archive })
     }
@@ -1921,6 +1931,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
+        project.selected_variant(params)?;
         capture.generate_with_options(options).map_err(CommandError::Unavailable)
     }
 
@@ -2014,9 +2025,6 @@ fn parse_options(params: &Value) -> Result<FabricationOptions, CommandError> {
         .transpose()?
         .unwrap_or_default();
     let variant: Option<Uuid> = serde_json::from_value(params["variant"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-    if !drill_maps && variant.is_some() {
-        return Err(CommandError::InvalidParams("A fabrication variant requires drill_maps for the assembly handoff.".into()));
-    }
     Ok(FabricationOptions { drill_maps, drill_chart_offset_nm, variant })
 }
 

@@ -143,7 +143,7 @@ impl GeneratedRun {
     pub(super) fn into_archive(self) -> Result<Archive, String> {
         let archive = match self.archive {
             Some(archive) => archive,
-            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes })?,
+            None => super::zip_manifest(&self.files, &self.record.manifest).map(|bytes| Archive { bytes })?,
         };
         if self.drill_map_chart.is_some() && archive.bytes().len() > super::review::MAX_ZIP_BYTES {
             return Err("Fabrication ZIP with drill map exceeds 64 MiB; export without the drill map.".into());
@@ -282,6 +282,8 @@ impl CapturedRun {
         };
         let mut fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, true);
+        manifest.variant = options.variant;
         let mut record = RunRecord {
             target: self.target,
             snapshot_id: self.snapshot_id.clone(),
@@ -294,14 +296,14 @@ impl CapturedRun {
             drill_chart_offset_nm: options.drill_maps.then_some(options.drill_chart_offset_nm),
             origin: fabrication.origin,
             drc: self.drc,
-            manifest: Manifest::from_outputs(&fabrication.files, true),
+            manifest,
         };
         let archive = if options.drill_maps {
             let (manifest, archive) = super::handoff::package(view, &mut fabrication, options, Some(&recipe.content), Some(&record))?;
             record.manifest = manifest;
             archive
         } else if recipe.content.assembly_layers {
-            Some(super::review_assembly_archive(&fabrication.files, true)?)
+            Some(super::review_assembly_archive(&fabrication.files, &record.manifest)?)
         } else {
             None
         };

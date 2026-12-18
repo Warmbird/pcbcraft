@@ -1198,7 +1198,7 @@ fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
 }
 
 /// A pair member or a pair skew limit alone saves the board as format 93, which older builds
-/// report as newer. Other headers refuse both, format 93 requires one, and a group without
+/// report as newer. Earlier headers refuse both, format 93 requires one, and a group without
 /// either returns to its earlier format and bytes.
 #[test]
 fn pair_matching_saves_under_its_own_board_format() {
@@ -1237,6 +1237,16 @@ fn pair_matching_saves_under_its_own_board_format() {
             relabel(&saved, "pcbcraft-board/93", "pcbcraft-board/87").contains("pair skew limits require board format pcbcraft-board/93"),
             "{field}"
         );
+        let mut readable = (*session.snapshot().unwrap()).clone();
+        Arc::make_mut(&mut readable.board).silkscreen = Some(crate::board::silkscreen::Settings {
+            text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
+            ..Default::default()
+        });
+        let combined = crate::persistence::encode_documents(Arc::new(readable)).unwrap();
+        assert!(board_text(&combined).contains("pcbcraft-board/94"));
+        let mut reopened = decode_documents(&combined).unwrap();
+        Arc::make_mut(&mut Arc::make_mut(&mut reopened).board).silkscreen = None;
+        assert_eq!(crate::persistence::encode_documents(reopened).unwrap(), saved);
         args["expected_revision"] = json!(session.revision());
         session.execute(UPDATE, &args).unwrap();
         assert_eq!(save(&session), plain, "{field}");
