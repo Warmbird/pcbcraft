@@ -941,11 +941,6 @@ impl<'a> BoardView<'a> {
         })
     }
 
-    /// Declared finished board thickness from Board Setup in nanometres, when set.
-    pub fn declared_thickness_nm(self) -> Option<i64> {
-        self.project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm)
-    }
-
     /// Resolve one placed footprint's 3D model metadata and composed world pose without reading STEP bytes.
     pub fn footprint_model(
         self,

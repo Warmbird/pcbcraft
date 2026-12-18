@@ -49,7 +49,10 @@ Editor item with its default STEP alignment updated. Review and publish the
 draft as a new library revision, then adopt it explicitly. Neither operation
 is automatic: the project revision, undo history and pinned definitions are
 unchanged. A dry run returns only the preview, without a draft.
-All three commands are refused in read-only sessions (`OutOfScope`).
+All three commands are refused in read-only sessions (`OutOfScope`). In live
+desktop sessions, `model.align_face` and `model.align_auto` run on the
+background worker so reading, verifying and parsing STEP geometry never blocks
+the editor frame.
 
 While STEP models load, you can orbit the board and inspect components as they
 appear. The desktop viewer stores triangles and colors in `step-meshes` under

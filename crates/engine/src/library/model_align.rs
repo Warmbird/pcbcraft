@@ -6,7 +6,10 @@
 //! to a detached editor draft returned to the caller (`dry_run: false`). Project pins never change.
 //! Read-only sessions refuse all three commands with `ErrorCode::OutOfScope`.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use pcbcraft_geometry::Transform;
 use serde::Deserialize;
@@ -456,36 +459,157 @@ fn parse_face_selector(value: &Value) -> Result<FaceSelector, CommandError> {
     Err(CommandError::InvalidParams("`face` must be `model_min_z`, `model_max_z`, or `{pick: [nx, ny, nz]}`.".into()))
 }
 
-/// Dispatch one of the three `model.align_*` commands without mutating the [`Session`].
-/// Only the caller owns the resulting draft. Publishing and adoption are separate operations.
-pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Value, CommandError> {
+/// Immutable session, project and library authority captured for a deferred alignment job.
+#[derive(Clone, Debug)]
+pub struct Source {
+    session: Arc<()>,
+    project: Option<Arc<Project>>,
+    libraries: Arc<Catalog>,
+    catalog_identity: Arc<()>,
+    opening: u64,
+    revision: u64,
+}
+
+impl Source {
+    /// Reject a different session, project open/close/edit, revision change or library catalog
+    /// mutation so a deferred alignment never answers against stale project or library state.
+    pub fn is_current(&self, session: &Session) -> bool {
+        let same_project = match (&self.project, session.snapshot()) {
+            (Some(captured), Some(current)) => Arc::ptr_eq(captured, &current),
+            (None, None) => true,
+            _ => false,
+        };
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && self.opening == session.history_root_revision()
+            && self.revision == session.revision()
+            && Arc::ptr_eq(&self.catalog_identity, &session.libraries().cache_identity())
+            && same_project
+    }
+}
+
+/// Deferred 3D model alignment job that runs STEP byte reading, hashing and geometry parsing on a
+/// background worker so live desktop sessions never block the editor frame.
+pub struct Job {
+    source: Source,
+    command: &'static str,
+    params: Value,
+    result: Option<Result<Value, CommandError>>,
+    done: bool,
+    canceled: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// Immutable publication authority checked by the live job host before answering.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Single-step progress reported to the job host.
+    pub fn progress(&self) -> crate::board::work::Progress {
+        crate::board::work::Progress { stage: "Aligning 3D model", completed: usize::from(self.done), total: 1 }
+    }
+
+    /// Cooperative cancellation flag sampled before reading STEP geometry and before returning.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.canceled)
+    }
+
+    /// Execute the captured alignment calculation (including any STEP byte read, hash verification
+    /// and kernel parse) and report whether the job is complete.
+    pub fn step(&mut self) -> bool {
+        if self.done {
+            return true;
+        }
+        if self.canceled.load(Ordering::Acquire) {
+            self.done = true;
+            return true;
+        }
+        let outcome = execute_captured(&self.source, self.command, &self.params);
+        if !self.canceled.load(Ordering::Acquire) {
+            self.result = Some(outcome);
+        }
+        self.done = true;
+        true
+    }
+
+    /// Take the completed alignment result once; a canceled or unfinished job yields `None`.
+    pub fn take_result(&mut self) -> Option<Result<Value, CommandError>> {
+        if self.canceled.load(Ordering::Acquire) || !self.done {
+            return None;
+        }
+        self.result.take()
+    }
+}
+
+impl Session {
+    /// Validate admission and capture immutable project and library authority for a deferred
+    /// `model.align_face` or `model.align_auto` job. Never reads STEP bytes or touches disk.
+    ///
+    /// # Errors
+    /// Read-only scope, stale revision, invalid parameters or an invalid apply target fail before
+    /// scheduling background work.
+    pub fn prepare_model_align(&self, command: &str, params: &Value) -> Result<Job, CommandError> {
+        self.authorize_command(command)?;
+        self.refuse_stale(command, params)?;
+        let command_id = match command {
+            ALIGN_FACE => ALIGN_FACE,
+            ALIGN_AUTO => ALIGN_AUTO,
+            _ => return Err(CommandError::InvalidParams("Command is not a deferred 3D model alignment helper.".into())),
+        };
+        self.validate_project_command(command_id, params)?;
+        let source = capture_source(self);
+        validate_apply_target(&source, params)?;
+        Ok(Job { source, command: command_id, params: params.clone(), result: None, done: false, canceled: Arc::new(AtomicBool::new(false)) })
+    }
+}
+
+fn capture_source(session: &Session) -> Source {
+    Source {
+        session: Arc::clone(&session.clearance_identity),
+        project: session.snapshot(),
+        libraries: Arc::clone(&session.libraries),
+        catalog_identity: session.libraries.cache_identity(),
+        opening: session.history_root_revision(),
+        revision: session.revision(),
+    }
+}
+
+/// Validate apply-mode revision, target binding and hypothetical parameter guards using metadata
+/// only (never reading STEP bytes).
+fn validate_apply_target<'a>(source: &'a Source, params: &'a Value) -> Result<Option<(&'a Project, &'a str)>, CommandError> {
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    let project = session.project.as_deref();
-    let libraries = &session.libraries;
+    if dry_run {
+        return Ok(None);
+    }
+    if params["expected_revision"].as_u64() != Some(source.revision) {
+        return Err(CommandError::StaleRevision { current: source.revision });
+    }
+    let fp_id = params
+        .get("footprint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
+    let project = source.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
     let board_id = params.get("board").and_then(Value::as_str);
-    let target = if dry_run {
-        None
-    } else {
-        session.check_revision(params)?;
-        let fp_id = params
-            .get("footprint")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
-        let project = project.ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
-        // The draft changes only alignment. Reject hypothetical inputs before reading geometry.
-        let (definition, frame) = resolve_alignment_target(project, board_id, fp_id, libraries)?;
-        if let Some(model) = parse_optional::<Reference>(params, "model")?
-            && model != definition
-        {
-            return Err(CommandError::InvalidParams("`model` must match the footprint's bound model".into()));
-        }
-        if let Some(requested) = parse_optional::<SourceFrame>(params, "source_frame")?
-            && Some(requested) != frame
-        {
-            return Err(CommandError::InvalidParams("`source_frame` must match the bound model's source frame".into()));
-        }
-        Some((project, fp_id))
-    };
+    // The draft changes only alignment. Reject hypothetical inputs before reading geometry.
+    let (definition, frame) = resolve_alignment_target(project, board_id, fp_id, &source.libraries)?;
+    if let Some(model) = parse_optional::<Reference>(params, "model")?
+        && model != definition
+    {
+        return Err(CommandError::InvalidParams("`model` must match the footprint's bound model".into()));
+    }
+    if let Some(requested) = parse_optional::<SourceFrame>(params, "source_frame")?
+        && Some(requested) != frame
+    {
+        return Err(CommandError::InvalidParams("`source_frame` must match the bound model's source frame".into()));
+    }
+    Ok(Some((project, fp_id)))
+}
+
+/// Shared execution body for headless `Session::execute` and background [`Job::step`].
+fn execute_captured(source: &Source, id: &str, params: &Value) -> Result<Value, CommandError> {
+    let project = source.project.as_deref();
+    let libraries = source.libraries.as_ref();
+    let target = validate_apply_target(source, params)?;
     let (alignment, mut reply) = match id {
         ALIGN_FACE => align_face(params, project, libraries)?,
         ALIGN_TWO_POINTS => align_two_points(params, project, libraries)?,
@@ -496,15 +620,22 @@ pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Val
     let Some((project, fp_id)) = target else {
         reply["dry_run"] = json!(true);
         reply["applied"] = json!(false);
-        reply["revision"] = json!(session.revision);
+        reply["revision"] = json!(source.revision);
         return Ok(reply);
     };
     reply["draft"] = alignment_draft(project, libraries, fp_id, alignment)?;
     reply["dry_run"] = json!(false);
     reply["applied"] = json!(true);
     reply["footprint"] = json!(fp_id);
-    reply["revision"] = json!(session.revision);
+    reply["revision"] = json!(source.revision);
     Ok(reply)
+}
+
+/// Dispatch one of the three `model.align_*` commands without mutating the [`Session`].
+/// Only the caller owns the resulting draft. Publishing and adoption are separate operations.
+pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Value, CommandError> {
+    let source = capture_source(session);
+    execute_captured(&source, id, params)
 }
 
 /// Start from the exact pin, not a potentially newer catalog revision. Use the same draft
@@ -859,6 +990,8 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
             if fp_pin1.is_none() {
                 fp_pin1 = pad1;
             }
+        } else if model_pin1.is_some() && fp_pin1.is_none() {
+            fp_pin1 = project.board.definition_for(placed).and_then(footprint_definition_pad1);
         }
         if resolved_model_bounds.is_none() && model_ref.is_none() {
             let (record, bytes) = resolve_footprint_step_bytes(project, board_id.as_deref(), fp_id, libraries)?;
@@ -1042,6 +1175,19 @@ fn resolve_alignment_target(
     Ok((reference, resolved.source_frame))
 }
 
+fn pad_model_center(pad: &crate::board::definition::RectPad) -> Point2dNm {
+    let center = pad
+        .mounting_land()
+        .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
+        .and_then(|offset_land| offset_land.place(pad.center, &|point| point))
+        .map_or(pad.center, |land| land.center);
+    Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() }
+}
+
+fn footprint_definition_pad1(def: &FootprintDefinition) -> Option<Point2dNm> {
+    def.pads.iter().find(|pad| pad.number == "1").map(pad_model_center)
+}
+
 fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {
     if def.pads.is_empty() {
         return Err(CommandError::InvalidParams("footprint definition has no pads to align against".into()));
@@ -1050,16 +1196,12 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     let mut max_x = i64::MIN;
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
-    let mut pad1 = None;
     for pad in &def.pads {
         let land = pad
             .mounting_land()
             .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
             .and_then(|offset_land| offset_land.place(pad.center, &|point| point));
         let Some(land) = land else {
-            if pad.number == "1" && pad1.is_none() {
-                pad1 = Some(Point2dNm { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm.saturating_neg() });
-            }
             for corner in pad.local_corners() {
                 min_x = min_x.min(corner.x_nm);
                 max_x = max_x.max(corner.x_nm);
@@ -1068,9 +1210,6 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
             }
             continue;
         };
-        if pad.number == "1" && pad1.is_none() {
-            pad1 = Some(Point2dNm { x_nm: land.center.x_nm, y_nm: land.center.y_nm.saturating_neg() });
-        }
         let [left, top, right, bottom] = land.contour().bounds();
         if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() && left <= right && top <= bottom {
             // Convert footprint coordinates (+Y down) into the footprint's 3D model frame (+Y up).
@@ -1087,7 +1226,7 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
             }
         }
     }
-    Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, pad1))
+    Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, footprint_definition_pad1(def)))
 }
 
 fn resolve_model_bytes(

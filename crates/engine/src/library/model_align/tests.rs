@@ -1278,3 +1278,319 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
         .unwrap();
     assert_eq!(reply["rotation_deg"], 90, "expected 90° rotation for 60° oblique pad: {reply}");
 }
+
+/// Review 11a F1 regression: supplying explicit `footprint_bounds` equal to the placed footprint's
+/// inferred bounds must still look up placed pad 1 when `model_pin1_nm` is given and
+/// `footprint_pin1_nm` is omitted, in both preview and draft modes. Explicit `footprint_pin1_nm`
+/// remains authoritative, and footprints without pad 1 stay bounds-only.
+#[test]
+fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
+    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
+    use crate::schematic::Point as BoardPoint;
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    docs.insert(
+        "models/resistor-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor Body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+        })
+        .to_string(),
+    );
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(|_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    // Replace pads with symmetric 4×2 mm bounds centered at origin: pad 1 at (-1, 0) mm, pad 2 at (+1, 0) mm.
+    let mut candidate = session.project().unwrap().clone();
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def: FootprintDefinition = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    let base_pad: RectPad = fp_def.pads[0].clone();
+    let make_pad = |number: &str, x_nm: i64| {
+        let mut p = base_pad.clone();
+        p.number = number.into();
+        p.center = BoardPoint { x_nm, y_nm: 0 };
+        p.width_nm = 2_000_000;
+        p.height_nm = 2_000_000;
+        p.rotation = 0;
+        p.shape = PadShape::Rectangle;
+        p.corner_radius_nm = 0;
+        p.pad_stack = None;
+        p
+    };
+    fp_def.pads = vec![make_pad("1", -1_000_000), make_pad("2", 1_000_000)];
+    let (inferred_bounds, inferred_pad1) = footprint_definition_model_bounds(&fp_def).unwrap();
+    assert_eq!(inferred_bounds, FootprintBounds { min_x_nm: -2_000_000, max_x_nm: 2_000_000, min_y_nm: -1_000_000, max_y_nm: 1_000_000 });
+    assert_eq!(inferred_pad1, Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    let model_bounds = json!({
+        "min_nm": {"x_nm": -2_000_000, "y_nm": -1_000_000, "z_nm": 0},
+        "max_nm": {"x_nm": 2_000_000, "y_nm": 1_000_000, "z_nm": 1_000_000}
+    });
+    let explicit_fp_bounds = json!({
+        "min_x_nm": -2_000_000, "max_x_nm": 2_000_000, "min_y_nm": -1_000_000, "max_y_nm": 1_000_000
+    });
+    let model_pin1 = json!({"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0});
+
+    // 1. Preview (dry_run: true): inferred and equal explicit footprint_bounds must agree at 180°.
+    let inferred_preview = session
+        .execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": model_bounds, "model_pin1_nm": model_pin1, "dry_run": true}))
+        .unwrap();
+    let explicit_preview = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": explicit_fp_bounds,
+                "model_pin1_nm": model_pin1,
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(inferred_preview["rotation_deg"], 180, "{inferred_preview}");
+    assert_eq!(explicit_preview["rotation_deg"], 180, "{explicit_preview}");
+    assert_eq!(explicit_preview["alignment"], inferred_preview["alignment"]);
+
+    // 2. Apply draft (dry_run: false): inferred and equal explicit footprint_bounds must produce the same 180° draft.
+    let rev = session.revision();
+    let inferred_draft = session
+        .execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": model_bounds, "model_pin1_nm": model_pin1, "expected_revision": rev}))
+        .unwrap();
+    let explicit_draft = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": explicit_fp_bounds,
+                "model_pin1_nm": model_pin1,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(inferred_draft["rotation_deg"], 180, "{inferred_draft}");
+    assert_eq!(explicit_draft["rotation_deg"], 180, "{explicit_draft}");
+    assert_eq!(explicit_draft["draft"], inferred_draft["draft"]);
+    assert_eq!(explicit_draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["rotation_mdeg"]["z"], 180_000);
+
+    // 3. Explicit footprint_pin1_nm remains authoritative over placed pad 1.
+    let override_pin1 = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": explicit_fp_bounds,
+                "model_pin1_nm": model_pin1,
+                "footprint_pin1_nm": {"x_nm": 1_000_000, "y_nm": 0},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(override_pin1["rotation_deg"], 0, "explicit footprint_pin1_nm must override placed pad 1: {override_pin1}");
+
+    // 4. Bounds-only operation still succeeds when the placed footprint has no pad named "1".
+    let mut candidate_no_pad1 = session.project().unwrap().clone();
+    let mut fp_no_pad1: FootprintDefinition = (**candidate_no_pad1.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_no_pad1.pads[0].number = "A".into();
+    fp_no_pad1.pads[1].number = "B".into();
+    Arc::make_mut(&mut candidate_no_pad1.board).definitions.insert(fp_key, Arc::new(fp_no_pad1));
+    session.change(candidate_no_pad1).unwrap();
+    let bounds_only = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": explicit_fp_bounds,
+                "model_pin1_nm": model_pin1,
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(bounds_only["rotation_deg"], 0, "bounds-only fallback must succeed without pad 1: {bounds_only}");
+}
+
+/// Review 11b F1 engine contract: `Session::prepare_model_align` validates admission without
+/// reading STEP bytes, executes STEP reading and draft calculation only in `Job::step()`, honors
+/// cooperative cancellation, and invalidates `Source::is_current` on project or library changes.
+#[test]
+fn prepare_model_align_defers_step_reads_and_invalidates_on_project_or_catalog_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    docs.insert(
+        "models/resistor-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor Body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+        })
+        .to_string(),
+    );
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| {
+        reads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(BOX.to_vec())
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    // ReadOnly refusal happens before scheduling any background work.
+    let ro = Session::with_scope(SessionScope::ReadOnly);
+    assert_eq!(
+        ro.prepare_model_align(ALIGN_FACE, &json!({"face": "model_min_z", "dry_run": true})).err().map(|e| e.code()),
+        Some(crate::error_codes::ErrorCode::OutOfScope)
+    );
+
+    // Prepare both ALIGN_FACE and ALIGN_AUTO: capture reads zero STEP bytes, step() matches execute().
+    let rev = session.revision();
+    for (cmd, params) in [
+        (ALIGN_FACE, json!({"footprint": fp_id, "face": "model_min_z", "expected_revision": rev})),
+        (ALIGN_AUTO, json!({"footprint": fp_id, "expected_revision": rev})),
+    ] {
+        reads.store(0, Ordering::SeqCst);
+        let mut job = session.prepare_model_align(cmd, &params).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "{cmd} prepare must not read STEP bytes");
+        assert!(job.source().is_current(&session));
+        assert!(job.step());
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{cmd} step must read STEP bytes once");
+        let deferred = job.take_result().unwrap().unwrap();
+        let headless = session.execute(cmd, &params).unwrap();
+        assert_eq!(deferred, headless, "{cmd} deferred result must match headless execute");
+    }
+
+    // Cooperative cancellation before step() avoids reading STEP bytes and produces no output.
+    reads.store(0, Ordering::SeqCst);
+    let mut canceled = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_id, "expected_revision": rev})).unwrap();
+    canceled.cancellation().store(true, Ordering::Release);
+    assert!(canceled.step());
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "canceled job must not read STEP bytes");
+    assert!(canceled.take_result().is_none());
+
+    // Source invalidation on project revision change and on library catalog mutation.
+    let job_for_rev = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_id, "dry_run": true})).unwrap();
+    assert!(job_for_rev.source().is_current(&session));
+    let rev = session.revision();
+    session.apply("project.rename", &json!({"name": "Changed", "expected_revision": rev})).unwrap();
+    assert!(!job_for_rev.source().is_current(&session), "project edit must invalidate captured source");
+
+    let job_for_cat = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_id, "dry_run": true})).unwrap();
+    assert!(job_for_cat.source().is_current(&session));
+    let refreshed = NativeSource::load(&docs).unwrap().with_model_reader(|_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(refreshed)).unwrap();
+    assert!(!job_for_cat.source().is_current(&session), "catalog update must invalidate captured source");
+}

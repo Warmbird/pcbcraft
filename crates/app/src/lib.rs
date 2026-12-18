@@ -560,6 +560,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_model_align: live_control::RemoteModelAlign,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
@@ -4170,6 +4172,10 @@ impl PcbApp {
             self.start_remote_pair(ctx, request, false);
             return;
         }
+        if self.defer_model_align(request.body()) {
+            self.start_remote_model_align(ctx, request, false);
+            return;
+        }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, false);
             return;
@@ -4290,6 +4296,7 @@ impl PcbApp {
         self.poll_remote_check(ctx);
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
+        self.poll_remote_model_align(ctx);
         self.poll_remote_package_completion(ctx);
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
@@ -4359,6 +4366,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
+            self.poll_remote_model_align(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
