@@ -470,7 +470,13 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("A joint displacement requires expected_revision.".into()));
         }
-        let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        // These planners model straight segments only, even when other copper jobs can handle arcs.
+        if matches!(command, GLOSS_TRACKS | RETRACE_TRACKS) {
+            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            view.require_no_arcs().map_err(CommandError::Unavailable)?;
+        }
         let command = crate::command(command).ok_or_else(|| CommandError::Unknown(command.into()))?.id;
         Ok((command, target))
     }
