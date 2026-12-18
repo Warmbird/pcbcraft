@@ -298,7 +298,7 @@ fn designator_lock_codec_rejects_noncanonical_and_older_records() {
     lock(&mut session, true);
     let locked = documents(&session);
     for (value, reason) in [
-        (json!(false), concat!("designator_locked must be true when present in ", "pcbcraft-project/71", "; omit unlocked flags")),
+        (json!(false), "designator_locked must be true when present in pcbcraft-project/68; omit unlocked flags"),
         (Value::Null, "null"),
         (json!(1), "boolean"),
         (json!("true"), "boolean"),
@@ -537,7 +537,7 @@ fn designator_locks_preserve_group_representations_and_assembly_profiles() {
                     let mut conflicting = locked.clone();
                     let path = snapshot.instances_document_path().unwrap_or_else(|| persistence::ENTRY_POINT.into());
                     let mut record: Value = serde_json::from_slice(&conflicting[&path]).unwrap();
-                    assert_eq!(entry["format"], persistence::CURRENT_PROJECT_FORMAT);
+                    assert_eq!(entry["format"], "pcbcraft-project/68");
                     if board {
                         assert_eq!(record["format"], "pcbcraft-instances/12");
                     }

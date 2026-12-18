@@ -308,8 +308,8 @@ fn lifecycle_file_is_optional_under_the_current_header_and_refused_under_older_o
 /// The one project header the writer produces; lifecycle assessments never select another.
 const CURRENT: &str = crate::persistence::CURRENT_PROJECT_FORMAT;
 
-/// The reader's refusal of a lifecycle document under any older project header.
-const REFUSAL: &str = "library/lifecycle.json requires pcbcraft-project/71 or pcbcraft-project/68";
+/// The reader's refusal of a lifecycle document under any other project header.
+const REFUSAL: &str = "library/lifecycle.json requires pcbcraft-project/68";
 
 /// Edit only the project entry point, keeping the exact other documents.
 fn edit_project_header(documents: &crate::persistence::Documents, edit: impl FnOnce(&mut Value)) -> crate::persistence::Documents {

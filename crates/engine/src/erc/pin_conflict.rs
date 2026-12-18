@@ -130,8 +130,7 @@ pub struct Report {
     pub nets_checked: usize,
     /// Number of conflict-table cell evaluations performed across all nets.
     pub cell_checks: usize,
-    /// Whether `findings` omits findings counted in `total_findings`, or any finding truncated
-    /// its `members` list.
+    /// Whether any findings, members or additional pin appearances were omitted.
     pub truncated: bool,
 }
 
@@ -190,9 +189,9 @@ struct NetContext<'a> {
 
 impl Project {
     /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net using the
-    /// documented default [`ConflictTable`]. Read-only: changes no project data or revision.
+    /// project's [`ConflictTable`]. Read-only: changes no project data or revision.
     pub fn check_pin_conflicts(&self, revision: u64) -> Report {
-        self.check_pin_conflicts_with_table(revision, &ConflictTable::defaults())
+        self.check_pin_conflicts_with_table(revision, self.erc_pin_conflicts())
     }
 
     /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net against

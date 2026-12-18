@@ -53,7 +53,7 @@ fn conflict_table_click_cycles_severity_and_updates_erc_rerun() {
     assert_eq!(status, erc::Status::Current);
     let net = ran.pin_conflict().unwrap().findings[0].net.clone();
     assert_eq!((ran.pin_conflict().unwrap().error_count, ran.pin_conflict().unwrap().warning_count), (1, 0));
-    h.get_by_label(&format!("error · output:output · {net}"));
+    h.get_by_label_contains(&format!("error · output:output · {net}"));
 
     open_conflict_table_tab(&mut h);
     h.get_by_label("Customized cells: 0 (default)");
@@ -87,7 +87,8 @@ fn conflict_table_click_cycles_severity_and_updates_erc_rerun() {
     let conflicts = after_warn.pin_conflict().unwrap();
     assert_eq!((conflicts.error_count, conflicts.warning_count), (0, 1));
     assert!(conflicts.findings[0].customized);
-    h.get_by_label(&format!("warning · output:output · {net}"));
+    h.get_by_label_contains(&format!("warning · output:output · {net}"));
+    h.get_by_label_contains("· Customized rule");
     h.get_by_label("Pin conflicts · Errors: 0 · Warnings: 1");
 
     // 3. warning -> error (back to default): 0 customized cells and Reset disabled again.
@@ -102,7 +103,8 @@ fn conflict_table_click_cycles_severity_and_updates_erc_rerun() {
     let conflicts = after_err.pin_conflict().unwrap();
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     assert!(!conflicts.findings[0].customized);
-    h.get_by_label(&format!("error · output:output · {net}"));
+    h.get_by_label_contains(&format!("error · output:output · {net}"));
+    assert!(h.query_by_label_contains("· Customized rule").is_none());
 }
 
 /// Clicking an off-diagonal cell updates both symmetric coordinates in one undoable revision.
@@ -254,7 +256,9 @@ fn conflict_table_gui_and_live_mcp_share_effective_table_across_save_and_reopen(
 
     // Live MCP sees the GUI edit immediately on ERC rerun.
     let mcp_run = call(&mut h, erc::RUN, json!({})).unwrap();
-    let mcp_findings = mcp_run["erc_report"]["rules"][1]["result"]["pin_conflict_check"]["findings"].as_array().unwrap();
+    let mcp_rules = mcp_run["erc_report"]["rules"].as_array().unwrap();
+    let mcp_conflicts = mcp_rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
+    let mcp_findings = mcp_conflicts["result"]["pin_conflict_check"]["findings"].as_array().unwrap();
     assert!(mcp_findings.is_empty(), "{mcp_findings:?}");
 
     // Save and reopen into a fresh editor: both GUI grid and live MCP see the saved override.
@@ -279,7 +283,9 @@ fn conflict_table_gui_and_live_mcp_share_effective_table_across_save_and_reopen(
         let mut editor = crate::live_control::LiveEditor { app: h2.state_mut(), ctx: &ctx2 };
         pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap()
     };
-    assert!(mcp_reopened["erc_report"]["rules"][1]["result"]["pin_conflict_check"]["findings"].as_array().unwrap().is_empty());
+    let reopened_rules = mcp_reopened["erc_report"]["rules"].as_array().unwrap();
+    let reopened_conflicts = reopened_rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
+    assert!(reopened_conflicts["result"]["pin_conflict_check"]["findings"].as_array().unwrap().is_empty());
 
     open_erc(&mut h2);
     h2.get_by_label("Pin conflicts · Errors: 0 · Warnings: 0");

@@ -29,8 +29,18 @@ fn set(session: &mut Session, cell: &str, severity: &str) -> Value {
 /// The single pin-conflict finding of a fresh run, or `None` when the net passes.
 fn conflict(session: &mut Session) -> Option<Value> {
     let ran = session.execute(RUN, &json!({})).unwrap();
-    let findings = ran["erc_report"]["rules"][1]["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
+    let rules = ran["erc_report"]["rules"].as_array().unwrap();
+    let rule = rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
+    let findings = rule["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
     assert!(findings.len() <= 1, "{findings:?}");
+    let drivers = rules.iter().find(|rule| rule["rule"] == "multiply_driven").unwrap();
+    let check = &drivers["result"]["multiply_driven_check"];
+    assert_eq!(check["total_findings"], findings.len());
+    assert_eq!(check["findings"].as_array().unwrap().len(), findings.len());
+    if let Some(pin) = findings.first() {
+        assert_eq!(check["findings"][0]["conflicting_pairs"], json!(["output:output"]));
+        assert_eq!(check["findings"][0]["severity"], pin["severity"]);
+    }
     findings.into_iter().next()
 }
 
@@ -55,6 +65,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     let finding = conflict(&mut session).unwrap();
     assert_eq!((finding["cell"].as_str(), finding["severity"].as_str()), (Some("output:output"), Some("error")));
     assert!(finding.get("customized").is_none());
+    let default_errors = session.erc_report().unwrap().0.total_errors();
 
     let revision = session.revision();
     let reply = set(&mut session, "output:output", "warning");
@@ -67,6 +78,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     let finding = conflict(&mut session).unwrap();
     assert_eq!((finding["severity"].as_str(), finding["customized"].as_bool()), (Some("warning"), Some(true)));
     assert_eq!(finding["reason"], json!(ConflictTable::default_reason(OUTPUT, OUTPUT)));
+    assert_eq!(session.erc_report().unwrap().0.total_errors() + 2, default_errors);
 
     set(&mut session, "output:output", "ok");
     assert!(conflict(&mut session).is_none());
@@ -75,6 +87,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     session.execute("edit.undo", &json!({})).unwrap();
     assert!(session.project().unwrap().erc_pin_conflicts().is_default());
     assert_eq!(conflict(&mut session).unwrap()["severity"], "error");
+    assert_eq!(session.erc_report().unwrap().0.total_errors(), default_errors);
     session.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(conflict(&mut session).unwrap()["severity"], "warning");
 }
@@ -122,7 +135,7 @@ fn previews_no_ops_and_refusals_create_no_history() {
     }
 }
 
-/// A default table writes nothing. The first change adds the block without changing the header;
+/// A default table writes nothing. The first change adds the block and selects project/79;
 /// another edit of the same cell changes exactly that line. Reset restores the original bytes.
 /// Folder and packed saves both reopen the table; the diagnostic single-file writer refuses it.
 #[test]
@@ -134,7 +147,7 @@ fn table_is_stored_as_sorted_lines_and_round_trips() {
 
     set(&mut session, "output:output", "warning");
     let first = encode_documents(session.snapshot().unwrap()).unwrap();
-    let (removed, added) = changed_lines(&original_entry, &entry(&first));
+    let (removed, added) = changed_lines(&original_entry.replace(CURRENT_PROJECT_FORMAT, "pcbcraft-project/79"), &entry(&first));
     assert!(removed.is_empty(), "the first edit only adds a field: {removed:?}");
     assert_eq!(added, ["  \"erc_pin_conflicts\": {", "    \"output:output\": \"warning\"", "  },"]);
     assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("ERC pin-conflict tables require split documents"));
@@ -165,6 +178,23 @@ fn table_is_stored_as_sorted_lines_and_round_trips() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
 }
 
+/// The table envelope must carry earlier optional project data and step down on reset.
+#[test]
+fn custom_table_preserves_page_references() {
+    let mut session = driven_net();
+    session.apply(crate::page_references::SET, &json!({"show":true,"limit":2,"expected_revision":session.revision()})).unwrap();
+    let shown = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(entry(&shown).contains("pcbcraft-project/78"));
+    set(&mut session, "output:output", "warning");
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(entry(&saved).contains("pcbcraft-project/79"));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.page_reference_settings(), session.project().unwrap().page_reference_settings());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), shown);
+}
+
 /// Stored tables are read back exactly as a save writes them: anything else is refused
 /// rather than silently normalized or dropped.
 #[test]
@@ -174,7 +204,7 @@ fn malformed_stored_tables_are_refused() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = entry(&saved);
     let line = "    \"output:output\": \"warning\"";
-    let format = format!("\"format\": \"{CURRENT_PROJECT_FORMAT}\"");
+    let format = "\"format\": \"pcbcraft-project/79\"";
     let cases = [
         ("unknown cell", "non-canonical ERC pin-conflict cell `output:fuse`", text.replace(line, "    \"output:fuse\": \"warning\"")),
         ("non-canonical cell", "non-canonical ERC pin-conflict cell `output:input`", text.replace(line, "    \"output:input\": \"warning\"")),
@@ -188,7 +218,7 @@ fn malformed_stored_tables_are_refused() {
         ),
         ("empty table", "an empty ERC pin-conflict table must be omitted", text.replace(&format!("{line}\n"), "")),
         ("null table", "expected a map of ERC pin-conflict cells to severities", text.replace(&format!("{{\n{line}\n  }}"), "null")),
-        ("older header", "erc_pin_conflicts requires", text.replace(&format, "\"format\": \"pcbcraft-project/68\"")),
+        ("older header", "erc_pin_conflicts requires", text.replace(format, "\"format\": \"pcbcraft-project/68\"")),
     ];
     for (name, expected, changed) in cases {
         assert_ne!(changed, text, "{name}: the case must change the entry point");
@@ -199,15 +229,13 @@ fn malformed_stored_tables_are_refused() {
     }
 }
 
-/// The previous canonical envelope opens without overrides and saves in the new format.
+/// The base envelope opens without overrides and keeps its header.
 #[test]
 fn previous_project_header_loads_with_the_default_table() {
     let session = driven_net();
     let current = encode_documents(session.snapshot().unwrap()).unwrap();
-    let old_entry = entry(&current).replacen(CURRENT_PROJECT_FORMAT, "pcbcraft-project/68", 1);
-    let mut old = current.clone();
-    old.insert(ENTRY_POINT.into(), old_entry.into_bytes());
-    let reopened = decode_documents(&old).unwrap();
+    assert!(entry(&current).contains(CURRENT_PROJECT_FORMAT));
+    let reopened = decode_documents(&current).unwrap();
     assert!(reopened.erc_pin_conflicts().is_default());
     assert_eq!(encode_documents(reopened).unwrap(), current);
 }
