@@ -4367,7 +4367,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: SET_BOARD_SETUP,
-        title: "Set Board Setup",
+        title: "Set Board Setup (Layer Stack)",
         summary: "Validate and replace layers and physical stackup in one undo step. Populated topology changes require explicit compatible-binding consent.",
         params: &[
             BOARD,
