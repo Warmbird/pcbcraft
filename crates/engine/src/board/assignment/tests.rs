@@ -1,4 +1,5 @@
 use super::*;
+mod placement_pose;
 mod schematic_only;
 use crate::{
     PLACE_RESISTOR,
@@ -288,7 +289,7 @@ fn group_placement_preview_commit_history_and_offline_geometry_agree() {
     let mut counter_request = params.clone();
     counter_request["components"] =
         Value::Array(inspected["project"]["components"].as_array().unwrap().iter().skip(1).map(|part| part["id"].clone()).collect());
-    // Command API version 2 addressing refuses display handles.
+    // Strict addressing refuses display handles.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     assert!(matches!(session.preview_footprint_placement(&counter_request), Err(CommandError::InvalidParams(_))));
     assert!(matches!(session.apply(PLACE_ASSIGNED_FOOTPRINTS, &counter_request), Err(CommandError::InvalidParams(_))));
@@ -387,7 +388,7 @@ fn placed_part_accepts_complete_package_change_and_names_mapping_errors() {
     session.apply(ASSIGN_FOOTPRINT, &change(&session, json!({"1":"1","2":"2"}))).unwrap();
     assert_eq!(session.revision(), revision + 1);
     let project = session.project().unwrap();
-    let id = project.resolve_object_uuid(uuid::Uuid::parse_str(&components[0]).unwrap()).unwrap().1;
+    let (_, id) = project.resolve_object_uuid(uuid::Uuid::parse_str(&components[0]).unwrap()).unwrap();
     let assignment = &project.board.assignments[&id];
     assert_eq!(assignment.key(), other.key());
     assert!(assignment.pending_update(project));

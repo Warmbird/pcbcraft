@@ -213,6 +213,16 @@ pub(crate) struct CapacityRows {
 /// a refusal rather than being quietly overridden by an assignment. Derived targets
 /// have no registered identity and cannot resolve through an assignment.
 pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
+    resolve_net_membership_using(project, target, |index| view.net_counterparts().schematic_to_board(index))
+}
+
+/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
+/// shared correspondence while preserving the same target validation and intent fallback.
+pub(crate) fn resolve_net_membership_using(
+    project: &Project,
+    target: &ClassTarget,
+    counterpart: impl FnOnce(usize) -> NetCounterpart,
+) -> Result<(usize, Option<Uuid>), CommandError> {
     let (anchor, persistent) = match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {
@@ -254,7 +264,7 @@ pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, tar
             })
             .map(|record| record.id)
     });
-    match view.net_counterparts().schematic_to_board(index) {
+    match counterpart(index) {
         NetCounterpart::Matched(membership) => Ok((membership, persistent)),
         NetCounterpart::PendingUpdate => Err(CommandError::Unavailable("A board update is pending; review it before analyzing power.".into())),
         NetCounterpart::Unavailable => persistent
@@ -403,7 +413,7 @@ impl Session {
     /// Read one addressed net's routed-track current capacity without changing
     /// revision, history or saved bytes. The result remains available when MCP
     /// suppresses ordinary project inspection.
-    pub(crate) fn track_capacity_query(&self, params: &Value) -> Result<Value, CommandError> {
+    pub(crate) fn track_capacity_query(&self, params: &Value, request_params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -435,7 +445,7 @@ impl Session {
             "track_capacity": {
                 "version": REPORT_VERSION,
                 "board": board,
-                "net": {"target": params["target"], "name": name},
+                "net": {"target": request_params["target"], "name": name},
                 "requested_current": {"value": params["current"]["value"], "unit": "A", "provenance": "request"},
                 "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
                 "method": {
@@ -469,7 +479,7 @@ impl Session {
     /// The request is a hypothesis: source and load currents carry `request`
     /// provenance. Unknown inputs, parallel copper and unreachable loads are
     /// explicit statuses with reasons, never guesses.
-    pub(crate) fn voltage_drop_query(&self, params: &Value) -> Result<Value, CommandError> {
+    pub(crate) fn voltage_drop_query(&self, params: &Value, request_params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -629,7 +639,7 @@ impl Session {
             "voltage_drop": {
                 "version": DROP_REPORT_VERSION,
                 "board": board,
-                "net": {"target": params["target"], "name": name},
+                "net": {"target": request_params["target"], "name": name},
                 "source": params["source"],
                 "temperature_rise": {"value": params["temperature_rise"]["value"], "unit": "K", "provenance": "request"},
                 "max_drop": match params.get("max_drop") {

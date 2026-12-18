@@ -21,300 +21,6 @@ fn sheet_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
-/// Reveal known symbol placements and same-name net label / hierarchical port UUIDs across three
-/// sheets through live dispatch, without changing the document or history. A hidden canvas waits
-/// to pan until it paints, focus is reported immediately, deleted UUIDs return `not_found` while
-/// same-name survivors remain reachable, and auxiliary-pane, modal and stale/malformed refusals
-/// leave editor inspection, snapshot, revision and Undo/Redo intact.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn reveal_schematic_objects_across_three_sheets_preserves_history() {
-    let mut app = PcbApp::default();
-    app.run("project.new", &json!({"name":"Reveal fixture"}));
-    for name in ["Power", "Signals"] {
-        let revision = app.session.revision();
-        app.session.apply(CREATE_SHEET, &json!({"name":name,"expected_revision":revision})).unwrap();
-    }
-    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
-    assert_eq!(sheets.len(), 3);
-    let mut results = Vec::new();
-    for (row, &sheet) in sheets.iter().enumerate() {
-        for column in 0..4 {
-            let x_nm = column * 12_700_000;
-            let y_nm = row as i64 * 5_080_000;
-            let revision = app.session.revision();
-            app.session.apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision})).unwrap();
-            let project = app.session.project().unwrap().for_sheet(sheet).unwrap();
-            let symbol = project.symbols().last().unwrap();
-            let reference = project.reference(symbol);
-            let placed = project.inspect_schematic();
-            let symbol_uuid = placed["symbols"].as_array().unwrap().last().unwrap()["uuid"].as_str().unwrap().to_owned();
-            let revision = app.session.revision();
-            app.session
-                .apply(
-                    pcbcraft_engine::SET_SYMBOL_FIELDS,
-                    &json!({"sheet":sheet.id(),"symbol":symbol_uuid,"reference":reference,"value":"10k","expected_revision":revision}),
-                )
-                .unwrap();
-            let project = app.session.project().unwrap().for_sheet(sheet).unwrap();
-            let inspected = project.inspect_schematic();
-            let symbol = inspected["symbols"].as_array().unwrap().last().unwrap();
-            assert_eq!(symbol["value"], "10k");
-            results.push((sheet, symbol["uuid"].as_str().unwrap().to_owned(), x_nm, y_nm));
-        }
-    }
-    assert_eq!(results.len(), 12);
-    let (main_sheet, power, signals) = (sheets[0], sheets[1], sheets[2]);
-    let (net_x, net_y) = (6_350_000, -7_620_000);
-    let (port_x, port_y) = (-8_890_000, 15_240_000);
-    let revision = app.session.revision();
-    app.session
-        .apply(
-            pcbcraft_engine::net_labels::ADD,
-            &json!({"sheet":power.id(),"name":"SharedBus","style":"local","x_nm":net_x,"y_nm":net_y,"expected_revision":revision}),
-        )
-        .unwrap();
-    let revision = app.session.revision();
-    app.session
-        .apply(
-            pcbcraft_engine::hierarchy::ADD_LABEL,
-            &json!({"sheet":signals.id(),"name":"SharedBus","direction":"input","x_nm":port_x,"y_nm":port_y,"expected_revision":revision}),
-        )
-        .unwrap();
-    app.session.apply("project.rename", &json!({"name":"Redo control"})).unwrap();
-    app.session.apply("edit.undo", &json!({})).unwrap();
-    let before = app.session.snapshot().unwrap();
-    let before_bytes = encode_documents(before.clone()).unwrap();
-    let revision = app.session.revision();
-    let history = app.session.inspect();
-    assert_eq!(history["can_undo"], true);
-    assert_eq!(history["can_redo"], true);
-
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    let ctx = h.ctx.clone();
-    let live = |app: &mut PcbApp, method: &str, params: Value| {
-        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
-    };
-    let inspected_project = live(h.state_mut(), "project.inspect", json!({})).unwrap();
-    let inspected_sheets = inspected_project["project"]["sheets"].as_array().unwrap();
-    let net_label = inspected_sheets[1]["schematic"]["net_labels"].as_array().unwrap().last().unwrap();
-    let port = inspected_sheets[2]["schematic"]["hierarchical_labels"].as_array().unwrap().last().unwrap();
-    assert_eq!(net_label["name"], "SharedBus");
-    assert_eq!(port["name"], "SharedBus");
-    let net_uuid = net_label["uuid"].as_str().unwrap().to_owned();
-    let port_uuid = port["uuid"].as_str().unwrap().to_owned();
-    assert_ne!(net_uuid, port_uuid);
-    results.push((power, net_uuid.clone(), net_x, net_y));
-    results.push((signals, port_uuid.clone(), port_x, port_y));
-    assert_eq!(results.len(), 14);
-
-    let set_home = |app: &mut PcbApp, shown| {
-        live(app, "engine.execute", json!({"command":"app.set_home","params":{"shown":shown}})).unwrap();
-    };
-    set_home(h.state_mut(), false);
-    h.run();
-    let source = h.state().views.active.id().0;
-    let reveal_in = |app: &mut PcbApp, view: u64, uuid: &str, expected_revision: u64| {
-        live(
-            app,
-            "engine.execute",
-            json!({"command":"view.reveal_schematic_object","params":{"view":view.to_string(),"uuid":uuid,"expected_revision":expected_revision.to_string()}}),
-        )
-    };
-    let reveal = |app: &mut PcbApp, uuid: &str, expected_revision: u64| reveal_in(app, source, uuid, expected_revision);
-    let view_entry =
-        |inspection: &Value, view: crate::ViewId| inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap().clone();
-    let view_center = |inspection: &Value, view: crate::ViewId| view_entry(inspection, view)["center"].clone();
-    for (index, (sheet, uuid, x_nm, y_nm)) in results.iter().enumerate() {
-        if index == 1 {
-            // Same sheet, different anchor: a Home frame must not consume the requested pan.
-            set_home(h.state_mut(), true);
-            h.run();
-        }
-        let previous = h.state().views.active.camera.center();
-        let reply = reveal(h.state_mut(), uuid, revision).unwrap();
-        let view = h.state().views.active.id();
-        if index == 1 {
-            assert_eq!(reply["home"], true);
-            assert_eq!(view_center(&reply, view), json!(previous));
-            h.run();
-            let hidden = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-            assert_eq!(view_center(&hidden, view), json!(previous));
-            set_home(h.state_mut(), false);
-        }
-        h.run();
-        assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(*sheet)));
-        let inspection = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-        let entry = view_entry(&inspection, view);
-        assert_eq!(entry["sheet_id"], sheet.id().to_string());
-        let center = &entry["center"];
-        // Canvas offsets are floating-point pixels; allow a few nanometres of round-off.
-        assert!(center["x_nm"].as_i64().unwrap().abs_diff(*x_nm) <= 8, "{center}");
-        assert!(center["y_nm"].as_i64().unwrap().abs_diff(*y_nm) <= 8, "{center}");
-    }
-    let project_view = h.state().views.active.id();
-    let split = live(
-        h.state_mut(),
-        "engine.execute",
-        json!({"command":"app.set_workspace","params":{"view":project_view.0,"workspace":"symbol_editor","placement":"beside"}}),
-    )
-    .unwrap();
-    assert_eq!(split["windows"][0]["main"], true);
-    assert_eq!(split["windows"][0]["split"], true);
-    let aux_view = split["windows"][0]["focused_view"].as_u64().unwrap();
-    assert_ne!(aux_view, project_view.0);
-    assert!(split["library_editors"]["active"].as_u64().is_some());
-
-    // Auxiliary-pane refusal with otherwise valid reveal arguments leaves editor and document intact.
-    let before_aux = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    let aux_error = reveal_in(h.state_mut(), aux_view, &net_uuid, revision).unwrap_err();
-    assert_eq!(aux_error.code(), "unavailable", "{aux_error}");
-    assert_eq!(aux_error.message(), "Use app.library_view for definition selection and navigation.");
-    assert_eq!(*aux_error.details(), json!({}));
-    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_aux);
-    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
-    assert_eq!(h.state().session.revision(), revision);
-    assert_eq!(h.state().session.inspect(), history);
-
-    let reply = reveal(h.state_mut(), &results.last().unwrap().1, revision).unwrap();
-    assert_eq!(reply["windows"][0]["focused_view"], project_view.0);
-    assert_eq!(reply["library_editors"].get("active"), Some(&Value::Null));
-
-    let before_refusals = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    for (uuid, expected_revision, code, details) in [
-        (results[0].1.as_str(), revision - 1, "stale_revision", json!({"current_revision":revision})),
-        ("00000000-0000-0000-0000-000000000000", revision, "not_found", json!({})),
-        ("not-an-id", revision, "invalid_params", json!({})),
-        ("ABCDEF00-0000-0000-0000-000000000000", revision, "invalid_params", json!({})),
-        ("abcdef00000000000000000000000000", revision, "invalid_params", json!({})),
-    ] {
-        let error = reveal(h.state_mut(), uuid, expected_revision).unwrap_err();
-        assert_eq!(error.code(), code, "{error}");
-        assert_eq!(*error.details(), details);
-        assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_refusals);
-    }
-
-    // Live modal refusal with otherwise valid reveal arguments leaves editor and document intact.
-    h.state_mut().dialog = Dialog::About;
-    h.run();
-    let before_modal = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    assert_eq!(before_modal["dialog_open"], true);
-    let modal_error = reveal(h.state_mut(), &net_uuid, revision).unwrap_err();
-    assert_eq!(modal_error.code(), "unavailable", "{modal_error}");
-    assert_eq!(
-        modal_error.message(),
-        "The About PCBCraft dialog is open in window 0; close it (`dialog:about:close`) or finish it before running `view.reveal_schematic_object`"
-    );
-    assert_eq!(
-        *modal_error.details(),
-        json!({"blocker":"dialog","dialog":{"dismiss":"dialog:about:close","kind":"about","title":"About PCBCraft","window":0}})
-    );
-    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_modal);
-    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
-    assert_eq!(h.state().session.revision(), revision);
-    assert_eq!(h.state().session.inspect(), history);
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
-    h.state_mut().dialog = Dialog::None;
-    h.run();
-
-    // Delete the net label and confirm its former UUID returns not_found while the same-name
-    // hierarchical port survivor still opens its own non-origin sheet and anchor.
-    live(
-        h.state_mut(),
-        "engine.execute",
-        json!({"command":pcbcraft_engine::net_labels::DELETE,"params":{"sheet":power.id(),"id":net_uuid,"expected_revision":revision},"inspect":false}),
-    )
-    .unwrap();
-    let after_delete = h.state().session.snapshot().unwrap();
-    let after_delete_bytes = encode_documents(after_delete.clone()).unwrap();
-    let after_delete_revision = h.state().session.revision();
-    let after_delete_history = h.state().session.inspect();
-    assert_eq!(after_delete_revision, revision + 1);
-    reveal(h.state_mut(), &results[0].1, after_delete_revision).unwrap();
-    h.run();
-    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main_sheet)));
-
-    let before_deleted = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    let deleted_error = reveal(h.state_mut(), &net_uuid, after_delete_revision).unwrap_err();
-    assert_eq!(deleted_error.code(), "not_found", "{deleted_error}");
-    assert_eq!(*deleted_error.details(), json!({}));
-    assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), before_deleted);
-    assert!(std::sync::Arc::ptr_eq(&after_delete, &h.state().session.snapshot().unwrap()));
-    assert_eq!(h.state().session.revision(), after_delete_revision);
-    assert_eq!(h.state().session.inspect(), after_delete_history);
-
-    reveal(h.state_mut(), &port_uuid, after_delete_revision).unwrap();
-    let port_view = h.state().views.active.id();
-    h.run();
-    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(signals)));
-    let survivor = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    let survivor_entry = view_entry(&survivor, port_view);
-    assert_eq!(survivor_entry["sheet_id"], signals.id().to_string());
-    assert!(survivor_entry["center"]["x_nm"].as_i64().unwrap().abs_diff(port_x) <= 8, "{survivor_entry}");
-    assert!(survivor_entry["center"]["y_nm"].as_i64().unwrap().abs_diff(port_y) <= 8, "{survivor_entry}");
-    assert!(std::sync::Arc::ptr_eq(&after_delete, &h.state().session.snapshot().unwrap()));
-    assert_eq!(h.state().session.revision(), after_delete_revision);
-    assert_eq!(h.state().session.inspect(), after_delete_history);
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_delete_bytes);
-}
-
-/// The schema tests consume the same inputs. Valid addresses reach lookup, not just a
-/// syntactic check, and a missing view reports the same exact ID even beyond 2^53.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn reveal_addresses_match_published_schema_cases() {
-    let mut h = sheet_harness(1400.0);
-    let ctx = h.ctx.clone();
-    let source = h.state().views.active.id().0.to_string();
-    let session = &mut h.state_mut().session;
-    session.apply("project.rename", &json!({"name":"Redo control"})).unwrap();
-    session.apply("edit.undo", &json!({})).unwrap();
-    let revision = session.revision();
-    let snapshot = session.snapshot().unwrap();
-    let bytes = encode_documents(snapshot.clone()).unwrap();
-    let history = session.inspect();
-    assert_eq!(history["can_undo"], true);
-    assert_eq!(history["can_redo"], true);
-
-    let live = |app: &mut PcbApp, method: &str, params: Value| {
-        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &json!({"method":method,"params":params}))
-    };
-    let editor = live(h.state_mut(), "editor.inspect", json!({})).unwrap();
-    let revision_text = revision.to_string();
-    let cases: Vec<(Value, bool)> = serde_json::from_str(include_str!("fixtures/reveal-addresses.json")).unwrap();
-    for field in ["view", "expected_revision"] {
-        for (value, valid) in &cases {
-            let mut params = json!({"view":source,"expected_revision":revision_text,"uuid":"00000000-0000-0000-0000-000000000000"});
-            params[field] = value.clone();
-            let error = live(h.state_mut(), "engine.execute", json!({"command":"view.reveal_schematic_object","params":params})).unwrap_err();
-            if !*valid {
-                assert_eq!(error.code(), "invalid_params", "{field} {value}: {error}");
-                assert!(error.message().contains(field), "{field} {value}: {error}");
-            } else {
-                let exact = value.as_str().unwrap();
-                let code = match field {
-                    "view" if exact != source => {
-                        assert!(error.message().starts_with(&format!("There is no open view {exact}.")), "{error}");
-                        "unavailable"
-                    }
-                    "expected_revision" if exact != revision_text => {
-                        assert_eq!(*error.details(), json!({"current_revision":revision}));
-                        "stale_revision"
-                    }
-                    _ => "not_found",
-                };
-                assert_eq!(error.code(), code, "{field} {value}: {error}");
-            }
-            assert_eq!(live(h.state_mut(), "editor.inspect", json!({})).unwrap(), editor);
-            let session = &h.state().session;
-            assert_eq!(session.revision(), revision);
-            assert_eq!(session.inspect(), history);
-            assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
-        }
-    }
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
-}
-
 /// Open a real Browser row's contextual actions with separate press/release input frames.
 fn menu(h: &mut Harness<'_, PcbApp>, label: &str) {
     let pos = h.get_by_role_and_label(egui::Role::Button, label).rect().center();
@@ -622,7 +328,8 @@ fn reopened_arrangement_keeps_sheet_targets_and_board_return_navigation() {
     let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
     click(&mut h, "Power");
     h.state_mut().views.active.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: 20_000_000 });
-    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let state = h.state().views.saved_state(&h.state().session).unwrap();
     let documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let mut app = PcbApp::default();
@@ -798,10 +505,16 @@ fn paper_preferences_are_optional_and_cancelable() {
         click(&mut h, "Preferences");
         assert!(h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").accesskit_node().is_disabled());
+        let hint = "The page and the area around it both use the canvas color.";
+        assert!(h.query_by_label(hint).is_some(), "Uniform says what surrounds the page");
         click(&mut h, "Shaded");
         assert_eq!(h.state().preferences.schematic_paper_background, PaperBackground::Shaded);
+        assert!(h.query_by_label(hint).is_none());
         click(&mut h, "Custom");
         assert!(!h.get_by_role_and_label(egui::Role::ColorWell, "Sheet color").accesskit_node().is_disabled());
+        // The toolkit window's page is shorter than the old modal's: bring the row into view.
+        h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").scroll_to_me();
+        h.run();
         h.get_by_role_and_label(egui::Role::ColorWell, "Canvas color").click();
         h.run();
         assert!(egui::Popup::is_any_open(&h.ctx), "the canvas colour picker opens");

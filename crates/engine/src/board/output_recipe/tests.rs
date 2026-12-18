@@ -55,7 +55,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     let mut previous_instances: Value = serde_json::from_slice(&before_recipes[&path]).unwrap();
     previous_instances["format"] = json!("pcbcraft-instances/9");
     before_recipes.insert(path.clone(), serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&before_recipes).unwrap()).unwrap(), empty);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&before_recipes).unwrap()).unwrap()).unwrap(), empty);
 
     let revision = set(&mut session, ID, &content).unwrap();
     assert_eq!(set(&mut session, ID, &content).unwrap(), revision);
@@ -76,7 +76,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     let mut previous_recipe_format = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/62"));
     previous_recipe_format.insert(path, serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&previous_recipe_format).unwrap()).unwrap(), saved);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&previous_recipe_format).unwrap()).unwrap()).unwrap(), saved);
     let packed = decode_packed(&encode_packed(project.clone()).unwrap()).unwrap();
     assert_eq!(packed.project.output_recipes(), project.output_recipes());
     assert_eq!(packed.documents, saved);
@@ -317,7 +317,8 @@ fn recipe_refuses_native_project_overflow_without_publishing() {
     use crate::{persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
 
     let (mut session, content) = fixture();
-    for index in 0..140 {
+    let padding_parts = MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) as i64;
+    for index in 0..padding_parts {
         let position = json!({"definition":"resistor","x_nm":(index % 16) * 10 * crate::schematic::GRID_NM,
             "y_nm":(index / 16) * 10 * crate::schematic::GRID_NM,"expected_revision":session.revision()});
         session.apply(crate::PLACE_SYMBOL, &position).unwrap();
@@ -683,13 +684,9 @@ fn recipe_edits_succeed_on_board_with_arcs() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    let add_track = json!({
-        "board": board,
-        "layer": layer,
-        "width_nm": 250_000,
-        "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
-    });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::ADD_TRACKS, add_track), crate::board::arc::UNSUPPORTED);
+    // Merging a straight run is still unsupported on a board with circular copper.
+    let merge = json!({"board": board, "tracks": [Uuid::from_u128(1), Uuid::from_u128(2)]});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::board::track::MERGE_TRACKS, merge), crate::board::arc::UNSUPPORTED);
 }
 
 /// Output recipes remain editable on boards containing teardrops, while copper geometry commands

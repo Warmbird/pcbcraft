@@ -2,7 +2,7 @@
 use super::{Pad, view::BoardTarget};
 use crate::{
     Project, Session, SheetTarget,
-    identity::{Kind, UUID_PATTERN, parse_uuid},
+    identity::{Kind, address_schema, parse_uuid},
     schematic::{PinNumber, Terminal},
 };
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,7 @@ impl CommandTerminal {
     /// Strict public input shape used by the singular cross-probe tool.
     pub fn schema() -> Value {
         json!({"type":"object","additionalProperties":false,"required":["symbol","terminal"],"properties":{
-            "symbol":{"type":"string","format":"uuid","pattern":UUID_PATTERN},
+            "symbol":address_schema(json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$"})),
             "terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}})
     }
 
@@ -116,7 +116,7 @@ impl Source {
         ]})
     }
 
-    /// Public MCP counterpart inputs share the envelope but use permanent terminal owners.
+    /// MCP counterpart inputs also accept permanent terminal owners.
     pub fn command_schema() -> Value {
         let mut schema = Self::schema();
         schema["oneOf"][0]["properties"]["symbol"] = CommandTerminal::schema()["properties"]["symbol"].clone();

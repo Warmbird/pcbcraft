@@ -130,33 +130,19 @@ impl PcbApp {
         }
     }
 
-    /// Resolve the best schematic pane to open jumped hits in, preferring the originating view,
-    /// then the active view, then any open schematic view.
-    fn search_destination_view(&self, preferred: ViewId) -> Option<ViewId> {
-        self.views
-            .view(preferred)
-            .and_then(|view| view.sheet_input(&self.session))
-            .map(|input| input.view())
-            .or_else(|| self.views.active.sheet_input(&self.session).map(|input| input.view()))
-            .or_else(|| {
-                self.views
-                    .hosts
-                    .values()
-                    .find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session)))
-                    .map(|input| input.view())
-            })
-            .or_else(|| self.views.view(preferred).filter(|view| !view.auxiliary()).map(|view| view.id()))
-            .or_else(|| (!self.views.active.auxiliary()).then(|| self.views.active.id()))
-    }
-
     /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb), selecting
     /// it, and framing it through upstream's framing path.
     fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit) -> Result<(), String> {
         let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
         let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
             .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
-        let target_view = self.search_destination_view(source).ok_or_else(|| "Open a schematic view to jump to search hits.".to_owned())?;
-        let opened = self.jump_to_schematic_destination(ctx, target_view, &dest, true).map_err(|err| err.to_string())?;
+        let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
+        let opened = self.views.open_document(source, target, &self.session).ok_or("The originating pane is no longer available.")?;
+        self.views.bind(opened);
+        self.select_schematic_target(opened, &dest.target);
+        self.views.active.camera.request_center(dest.at);
+        self.frame_browser_pick(ctx);
+        self.views.bind_main();
         if let Some(host) = self.views.owner(opened) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         }
@@ -165,8 +151,17 @@ impl PcbApp {
 
     /// Draw the cross-sheet schematic search dialog and handle live query updates and jump-to-hit.
     pub(super) fn schematic_search_dialog(&mut self, ctx: &egui::Context, mut search: Box<Search>) {
-        let Some(project) = self.session.snapshot() else { return };
+        let Some(project) = self.session.snapshot() else {
+            self.message = Some("The searched project was closed.".into());
+            return;
+        };
         let revision = self.session.revision();
+        if search.cached.as_ref().is_some_and(|cached| cached.revision != revision || !Arc::ptr_eq(&cached.project, &project))
+            || self.views.view(search.source).is_none_or(|view| view.auxiliary())
+        {
+            self.message = Some("The searched project or pane changed. Open Find again to refresh the results.".into());
+            return;
+        }
         search.refresh(&project, revision);
 
         let mode_options = [("auto", "Auto (query or text)".to_owned()), ("text", "Plain text".to_owned()), ("query", "Object query".to_owned())];
@@ -223,7 +218,7 @@ impl PcbApp {
             .unwrap_or_default();
         let handles: Vec<String> = (0..entries.len()).map(|index| format!("dialog:schematic_search:hit:{index}")).collect();
         let reveal_row = std::mem::take(&mut search.reveal_row);
-        let can_jump = hit_count > 0 && self.search_destination_view(search.source).is_some();
+        let can_jump = hit_count > 0;
 
         let closing = shell::dialog_width(ctx, "schematic_search", "Find in schematic", 860., |ui| {
             let search_id = ui.make_persistent_id("schematic_search_query");
@@ -240,6 +235,14 @@ impl PcbApp {
             }
             if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_jump {
                 jump_index = Some(search.selected.min(hit_count.saturating_sub(1)));
+                close = true;
+            }
+            if response.has_focus() && can_jump {
+                if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                    step_delta = 1;
+                } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    step_delta = -1;
+                }
             }
             ui.horizontal(|ui| {
                 properties::choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options);
@@ -278,7 +281,7 @@ impl PcbApp {
                 if controls::named_button(ui, can_jump && hit_count > 1, "Next", "dialog:schematic_search:next").clicked() {
                     step_delta = 1;
                 }
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("schematic_search", "close")).clicked();
+                close |= controls::named_button(ui, true, "Close", crate::dialog_target!("schematic_search", "close")).clicked();
             });
         });
 
@@ -300,7 +303,10 @@ impl PcbApp {
         {
             match self.jump_to_search_hit(ctx, search.source, &hit) {
                 Ok(()) => search.notice = None,
-                Err(error) => search.notice = Some(error),
+                Err(error) => {
+                    search.notice = Some(error);
+                    close = false;
+                }
             }
         }
         if !close && !closing {

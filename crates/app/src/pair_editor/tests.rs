@@ -42,11 +42,8 @@ fn fixture() -> Result<Fixture, String> {
     h.run();
     let project = h.state().session.project().ok_or("project stays open")?;
     let registry = project.inspect_net_registry()?;
-    let choices: Vec<_> =
-        crate::board_net_choice::net_choices(&registry, |anchor| pcbcraft_engine::nets::Anchor::from_command_value(project, anchor).ok())
-            .into_iter()
-            .filter_map(|c| c.id.map(|id| (id, choice_label(&c.label, id))))
-            .collect();
+    let choices = crate::board_net_choice::net_choices(&registry, |anchor| nets::Anchor::from_command_value(project, anchor).ok());
+    let choices: Vec<_> = choices.into_iter().filter_map(|c| c.id.map(|id| (id, choice_label(&c.label, id)))).collect();
     assert_eq!(choices.len(), 3);
     Ok((h, choices))
 }
@@ -125,27 +122,6 @@ fn bytes(app: &PcbApp) -> Result<Documents, String> {
     encode_documents(app.session.snapshot().ok_or("project snapshot")?)
 }
 
-/// Remove optional object UUIDs from encoded documents before cloning synthetic template records.
-fn strip_object_uuids(mut documents: Documents) -> Documents {
-    for (path, bytes) in documents.iter_mut() {
-        let lists: &[&str] = if path == pcbcraft_engine::persistence::ENTRY_POINT {
-            &["components"]
-        } else if path.starts_with("sheets/") {
-            &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
-        } else {
-            continue;
-        };
-        let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        for list in lists {
-            for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
-                record.as_object_mut().unwrap().remove("uuid");
-            }
-        }
-        *bytes = serde_json::to_vec(&value).unwrap();
-    }
-    documents
-}
-
 /// Create, update and remove through actual GUI controls and the live MCP adapter. Replay the
 /// GUI's allocated UUID in MCP to compare identity-bearing bytes after every action, then undo
 /// one deletion in each client and recover the exact bytes from immediately before deletion.
@@ -170,7 +146,11 @@ fn pair_editor_and_live_mcp_match_project_bytes_and_one_undo() {
     let proposed = mcp(&mut live, nets::CREATE_PAIR, preview).unwrap();
     assert_eq!(proposed["pair_change"]["after"]["id"], json!(pair));
     assert_eq!(bytes(&live).unwrap(), initial);
-    mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    let created = mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    assert_eq!(created["pair"]["id"], json!(pair), "the live reply names the stored record");
+    assert_eq!(created["pair"]["name"], json!("Data"));
+    assert_eq!((created["pair"]["positive"].clone(), created["pair"]["negative"].clone()), (json!(p), json!(n)));
+    assert!(created["pair"].get("state").is_none(), "an active pair omits review state");
     assert_eq!(bytes(h.state()).unwrap(), bytes(&live).unwrap());
 
     open(&mut h);
@@ -208,7 +188,7 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
 
     const EXTRA_PARTS: u64 = 1024;
     let (h, choices) = fixture().unwrap();
-    let mut docs = strip_object_uuids(bytes(h.state()).unwrap());
+    let mut docs = bytes(h.state()).unwrap();
     let mut project: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let sheet_path = docs.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
     let mut sheet: serde_json::Value = serde_json::from_slice(&docs[&sheet_path]).unwrap();
@@ -218,11 +198,13 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
         let mut component = part.clone();
         let instance = 10_000 + 2 * i;
         component["id"] = json!(instance);
+        component["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4000, 0x8000_0000_0000_0000 | instance));
         component["reference_number"] = json!(100 + i);
         component["reference"] = json!(format!("R{}", 100 + i));
         project["components"].as_array_mut().unwrap().push(component);
         let mut placement = symbol.clone();
         placement["id"] = json!(instance + 1);
+        placement["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4000, 0x8000_0000_0000_0000 | (instance + 1)));
         placement["component"] = json!(instance);
         placement["x_nm"] = json!((i % 32) * 25_400_000);
         placement["y_nm"] = json!((i / 32 + 1) * 25_400_000);
@@ -280,7 +262,7 @@ fn large_chooser_project() -> Arc<Project> {
     let (mut h, choices) = fixture().unwrap();
     mcp(h.state_mut(), nets::CREATE_PAIR, json!({"pair":nets::new_pair_id().unwrap(),"name":"Seed","positive":choices[0].0,"negative":choices[1].0}))
         .unwrap();
-    let mut docs = strip_object_uuids(bytes(h.state()).unwrap());
+    let mut docs = bytes(h.state()).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
@@ -299,11 +281,13 @@ fn large_chooser_project() -> Arc<Project> {
             let mut part = component.clone();
             let reference = 100 + i * 2 + j;
             part["id"] = json!(base + j);
+            part["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4001, 0x8000_0000_0000_0000 | (base + j)));
             part["reference_number"] = json!(reference);
             part["reference"] = json!(format!("R{reference}"));
             root["components"].as_array_mut().unwrap().push(part);
             let mut placed = symbol.clone();
             placed["id"] = json!(base + 2 + j);
+            placed["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4002, 0x8000_0000_0000_0000 | (base + 2 + j)));
             placed["component"] = json!(base + j);
             placed["x_nm"] = json!(x + i64::try_from(j).unwrap() * 25_400_000);
             placed["y_nm"] = json!(y);
@@ -311,6 +295,7 @@ fn large_chooser_project() -> Arc<Project> {
         }
         let mut route = wire.clone();
         route["id"] = json!(base + 4);
+        route["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4003, 0x8000_0000_0000_0000 | (base + 4)));
         route["from"] = json!({"symbol":base+2,"pin":"1"});
         route["to"] = json!({"symbol":base+3,"pin":"1"});
         route.as_object_mut().unwrap().remove("bends");
@@ -436,7 +421,7 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
         );
         assert!(app.message.is_none(), "{:?}", app.message);
     }
-    let mut docs = strip_object_uuids(bytes(&app).unwrap());
+    let mut docs = bytes(&app).unwrap();
     let mut root: serde_json::Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let instances_path = docs.keys().find(|path| path.ends_with("instances.json")).unwrap().clone();
     let mut instances: serde_json::Value = serde_json::from_slice(&docs[&instances_path]).unwrap();
@@ -458,6 +443,7 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
             let label_id = 20_000 + global_idx;
             let mut label = seed_label.clone();
             label["id"] = json!(label_id);
+            label["uuid"] = json!(Uuid::from_u64_pair(0x0190_0000_0000_4004, 0x8000_0000_0000_0000 | label_id));
             label["name"] = json!(format!("SIG_{global_idx:04}"));
             label["at"] = json!({
                 "x_nm": i64::try_from(local_idx % 20).unwrap() * 25_400_000,

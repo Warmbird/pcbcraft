@@ -102,8 +102,18 @@ impl Session {
             return Err(CommandError::Unavailable("The selected net has an authored zone. This layout context does not support zone-dependent runs; use pcb.analyze_voltage_drop to inspect the zone model.".into()));
         }
         // Prefer an already registered net identity when available. The shared
-        // resolver also accepts a derived anchor and never promotes it on read.
-        let target = persistent.map_or(target, |net| ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net });
+        // resolver also accepts a derived anchor (with its permanent owner UUID)
+        // and never promotes it on read.
+        let target = match persistent {
+            Some(net) => json!(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net }),
+            None => {
+                let ClassTarget::Derived { anchor } = target else {
+                    return Err(CommandError::InvalidParams("A derived net needs a current anchor.".into()));
+                };
+                let anchor = anchor.command_value(project).ok_or_else(|| CommandError::NotFound("No UUID for this net anchor owner.".into()))?;
+                json!({"kind":"derived","anchor":anchor})
+            }
+        };
         let pads = candidate_pads(view, &geometry, membership)?;
         Ok(json!({"revision":self.revision(),"voltage_drop_context":{
             "board":board,"track":track,"net":{"target":target,"name":view.net_membership_name(membership)},"pads":pads

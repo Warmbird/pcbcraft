@@ -141,7 +141,7 @@ fn state_lookup_and_limit_failures_have_their_codes() {
     let missing = session.execute(net_labels::DELETE, &json!({"id":absent, "expected_revision":session.revision()})).unwrap_err();
     assert_eq!(missing.code(), ErrorCode::NotFound, "{missing}");
     assert_eq!(missing.to_string(), format!("no schematic object has UUID {absent}"));
-    // Under version 2 addressing the boundary rejects malformed UUIDs before the object lookup.
+    // Under strict addressing the boundary rejects malformed UUIDs before the object lookup.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     let revision = session.revision();
     let unit = json!({"component": "garbage", "unit": "a", "x_nm": 0, "y_nm": 0, "expected_revision": revision});
