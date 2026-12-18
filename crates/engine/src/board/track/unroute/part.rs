@@ -206,6 +206,13 @@ async fn plan<'a>(view: BoardView<'a>, footprint: &str) -> Result<Planned<'a>, C
             }
         }
         if ambiguous || overlaps_pad(&contacts, &island, pads).await {
+            // Report the island once under the first selected pad's net, without inferring ownership.
+            for &node in &island {
+                yield_unit().await;
+                if node >= pads {
+                    push_copper(&mut kept_report, net, node, &net_name, track, via);
+                }
+            }
             continue;
         }
         island.sort_unstable();

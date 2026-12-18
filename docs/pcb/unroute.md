@@ -30,14 +30,15 @@ on a separate island, even on the same net, is untouched. If an arm could be
 part of an alternate path between retained contacts, the command leaves that
 branch alone. Automatic vias that still touch retained routing stay, including
 vias at a retained junction. An island with overlapping pads or conflicting net
-intent is left alone rather than guessing which pieces belong to the selected pad.
+intent is kept intact. Preview and apply report its tracks and vias once in
+`kept_by_net` under the first selected pad's net, without reassigning copper.
 
 For pads with different lands by layer or per-instance overrides, contact
 follows the resolved copper on each layer, and a plated barrel connects layers
 where a land is omitted.
 
 Preview with `dry_run: true`. The result groups both removed and kept track and
-via IDs from the eligible islands reached from the footprint's assigned pads
+via IDs from the islands reached from the footprint's assigned pads
 by the board's current net membership (`removed_by_net` and `kept_by_net`);
 unrelated islands are untouched and omitted. When locked copper prevents fully
 detaching one or more selected pads, `lock_blocked` calls out each affected

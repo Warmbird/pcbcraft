@@ -1181,11 +1181,21 @@ fn unroute_part_removes_collinear_unlocked_arm_on_locked_track() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+fn kept_tee(fixture: &TwoNets) -> Value {
+    let mut tracks = [fixture.trunk, fixture.arm];
+    let mut vias = [fixture.branch_via, fixture.junction_via];
+    tracks.sort_unstable();
+    vias.sort_unstable();
+    json!([{"net":fixture.tee_net,"name":"ACCEPTED","tracks":tracks,"vias":vias}])
+}
+
 /// An island containing directly overlapping pads is left alone without blocking valid nets
 /// on the same footprint.
 #[test]
 fn unroute_part_skips_overlapping_pad_island_and_unroutes_other_net() {
-    let TwoNets { mut session, mut args, second_net, trunk, second, .. } = two_nets();
+    let fixture = two_nets();
+    let kept = kept_tee(&fixture);
+    let TwoNets { mut session, mut args, second_net, trunk, second, .. } = fixture;
     let trunk_start = view(&session).tracks().iter().find(|t| t.id == trunk).unwrap().start;
     // Place an unrelated 0402 resistor rotated 90 deg so its pad 1 directly overlaps the tee
     // trunk's pad while its pad 2 extends vertically into empty space clear of the other net.
@@ -1234,6 +1244,8 @@ fn unroute_part_skips_overlapping_pad_island_and_unroutes_other_net() {
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(applied["removed_by_net"], preview["removed_by_net"]);
+    assert_eq!(preview["kept_by_net"], kept);
+    assert_eq!(applied["kept_by_net"], kept);
     assert_eq!(view(&session).tracks(), retained);
     assert_eq!(view(&session).vias(), vias);
 }
@@ -1243,7 +1255,9 @@ fn unroute_part_skips_overlapping_pad_island_and_unroutes_other_net() {
 #[test]
 fn unroute_part_skips_conflicting_net_intent_and_retired_via_islands() {
     // Subcase A: active explicit via assignment belonging to another net on the tee island.
-    let TwoNets { mut session, mut args, second_net, branch_via, second, .. } = two_nets();
+    let fixture = two_nets();
+    let kept = kept_tee(&fixture);
+    let TwoNets { mut session, mut args, second_net, branch_via, second, .. } = fixture;
     let second_target = target_for_member(&session, second_net);
     let (promoted, second_address) = session.project().unwrap().with_via_target(&second_target).unwrap();
     let mut conflicting = promoted;
@@ -1261,12 +1275,15 @@ fn unroute_part_skips_conflicting_net_intent_and_retired_via_islands() {
         assert_eq!(groups[0]["net"], json!(second_net));
         assert_eq!(groups[0]["tracks"], json!(second));
         assert_eq!(groups[0]["vias"], json!([]));
+        assert_eq!(report["kept_by_net"], kept);
     }
     assert_eq!(view(&session).tracks(), retained);
     assert_eq!(view(&session).vias(), vias);
 
     // Subcase B: non-active (foreign/missing) explicit via assignment on the tee island.
-    let TwoNets { mut session, mut args, second_net, branch_via, second, .. } = two_nets();
+    let fixture = two_nets();
+    let kept = kept_tee(&fixture);
+    let TwoNets { mut session, mut args, second_net, branch_via, second, .. } = fixture;
     let mut foreign = session.snapshot().unwrap().as_ref().clone();
     let scope = foreign.net_scope();
     let board = Arc::make_mut(&mut foreign.board);
@@ -1284,6 +1301,7 @@ fn unroute_part_skips_conflicting_net_intent_and_retired_via_islands() {
         assert_eq!(groups[0]["net"], json!(second_net));
         assert_eq!(groups[0]["tracks"], json!(second));
         assert_eq!(groups[0]["vias"], json!([]));
+        assert_eq!(report["kept_by_net"], kept);
     }
     assert_eq!(view(&session).tracks(), retained);
     assert_eq!(view(&session).vias(), vias);

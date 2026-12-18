@@ -97,14 +97,16 @@ behavior and other refusal cases.
 It returns `revision`, `dry_run`, `footprint`, `removed_by_net`, `kept_by_net`,
 and `lock_blocked` even with `inspect: false`. Each nonempty net group in
 `removed_by_net` and `kept_by_net` has a snapshot-local `net` index, a nullable
-display `name`, and sorted `tracks` and `vias` UUID lists for the eligible
-islands reached from the footprint's assigned pads (unrelated islands are left
-untouched and omitted). The index is not a saved net identity. When a lock
+display `name`, and sorted `tracks` and `vias` UUID lists for the islands
+reached from the footprint's assigned pads (unrelated islands are left
+untouched and omitted). Islands with overlapping pads or conflicting net
+intent are kept and reported once in `kept_by_net` under the first selected
+pad's net. The index is not a saved net identity. When a lock
 prevents fully detaching one or more selected pads, `lock_blocked` lists each
 affected group with its `net`, nullable `name`, selected `pads`, blocking
 `locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
-to them. Set `dry_run: true` to preview the exact same report without changing
-copper, revision, or Undo history. An unknown footprint returns `not_found`.
+to them. Set `dry_run: true` to preview the same `removed_by_net`, `kept_by_net` and `lock_blocked` without changing copper, revision, or Undo history.
+An unknown footprint returns `not_found`.
 See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
 
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
