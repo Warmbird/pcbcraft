@@ -322,7 +322,7 @@ array after `components`. Each choice has the same stable component ID, exact
 library/item/revision and complete terminal-to-pad mapping as an unplaced board
 assignment. Full pinned footprint definitions use the existing library paths.
 A [metal-base contact](../libraries/footprint-schema.md#compatibility-and-versioning)
-requires `pcbcraft-footprint/22`. Pinned assets keep their original versions.
+requires `pcbcraft-footprint/26`. Pinned assets keep their original versions.
 The contact belongs to the pinned definition, not the placement;
 there is still no `board.json`, physical target, placement, outline or stackup.
 Choices are ordered by component ID and written incrementally, one per record
