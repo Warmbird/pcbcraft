@@ -2599,6 +2599,23 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -2771,6 +2788,23 @@
           "class": {
             "format": "uuid",
             "type": "string"
+          },
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
           },
           "expected_revision": {
             "minimum": 0,
@@ -12564,6 +12598,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -15447,6 +15490,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -18108,6 +18160,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -27006,6 +27067,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -28105,6 +28175,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -30074,7 +30153,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     },
                     "on_place": {
