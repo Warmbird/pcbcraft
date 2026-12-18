@@ -44,9 +44,8 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
         ([2_500_000, 1_000_000, 500_000], [0.0, 1.0, 1.0]),
     ];
     for &(pt, normal) in cases {
-        let result = session
-            .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal,"dry_run":true}))
-            .unwrap();
+        let result =
+            session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":pt[0],"y_nm":pt[1],"z_nm":pt[2]},"normal":normal,"dry_run":true})).unwrap();
         let alignment = parse_alignment(&result).unwrap();
         alignment.validate().unwrap();
         let tf = alignment.to_transform();
@@ -71,10 +70,7 @@ fn align_face_seats_cardinal_tilted_and_source_framed_faces_on_z_zero() {
     // Seating it onto Z = 0 needs offset.z = -450_000 nm and zero rotation.
     let sf = json!({"up_axis":"y","origin_offset":{"x_nm":0,"y_nm":0,"z_nm":-350_000}});
     let result = session
-        .execute(
-            ALIGN_FACE,
-            &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf,"dry_run":true}),
-        )
+        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":800_000,"z_nm":0},"normal":[0.0,-1.0,0.0],"source_frame":sf,"dry_run":true}))
         .unwrap();
     let alignment = parse_alignment(&result).unwrap();
     assert_eq!(alignment.rotation_mdeg, None);
@@ -91,9 +87,7 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
     let mut session = Session::default();
 
     // Zero normal refused.
-    let zero = session
-        .execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0],"dry_run":true}))
-        .unwrap_err();
+    let zero = session.execute(ALIGN_FACE, &json!({"point_nm":{"x_nm":0,"y_nm":0,"z_nm":0},"normal":[0.0,0.0,0.0],"dry_run":true})).unwrap_err();
     assert_eq!(zero.code(), crate::error_codes::ErrorCode::InvalidParams);
 
     // Resulting offset exceeding ±100 mm refused.
@@ -400,4 +394,179 @@ fn align_helpers_are_authoring_scoped_discoverable_and_compose_with_component_po
     let pose = composed_model_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, 1_600_000, Some(&alignment), None);
     assert_eq!(pose.translation_nm, [11_000_000, -12_000_000, -2_100_000]);
     assert_eq!(pose.axes, [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
+}
+
+/// Real-project fixture: a bound resistor part placed on the bottom side at (10, 10) mm rotated
+/// 180° with offset (1, 2, 0.5) mm + 90° Z alignment and a byte-counting library reader.
+/// Verifies: (1) ordinary `project.inspect()` publishes `model.world_pose` within 1 nm with zero
+/// STEP reads, and (2) `model.align_face`, `model.align_two_points` (using footprint `pads` in
+/// both orders), and `model.align_auto` apply in one undo step and undo cleanly.
+#[test]
+fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1},
+        "alignment": {"offset": {"x_nm": 1_000_000, "y_nm": 2_000_000, "z_nm": 500_000}, "rotation_mdeg": {"x": 0, "y": 0, "z": 90_000}}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    let model_doc = json!({
+        "format": "pcbcraft-model/1",
+        "library": "parts-demo",
+        "id": "resistor-body",
+        "revision": 1,
+        "name": "Resistor Body",
+        "license": "CC0-1.0",
+        "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+        "redistribution": "allowed",
+        "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+    });
+    docs.insert("models/resistor-body.json".into(), model_doc.to_string());
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| {
+        reads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(BOX.to_vec())
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let resolved = session.libraries.resolve_part(&reference).unwrap();
+    let digest = crate::library::sources::part_digest(resolved);
+    let rev = session.revision();
+    let place_params = json!({
+        "library": "parts-demo",
+        "definition": "resistor",
+        "definition_revision": 1,
+        "package": "0603",
+        "definition_digest": digest,
+        "x_nm": 0,
+        "y_nm": 0,
+        "expected_revision": rev
+    });
+    session.apply(crate::part_instances::PLACE_PART, &place_params).unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": rev}),
+        )
+        .unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let rev = session.revision();
+    session
+        .apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint": fp_id, "x_nm": 10_000_000, "y_nm": 10_000_000, "rotation": 180, "side": "back", "expected_revision": rev}),
+        )
+        .unwrap();
+
+    // 1a. Before finished board thickness is declared, bottom-side world_pose is omitted (never fabricated).
+    let inspect_no_t = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "ordinary inspection must never read STEP bytes");
+    let model_no_t = &inspect_no_t["project"]["board"]["footprints"][0]["model"];
+    assert!(model_no_t.get("world_pose").is_none(), "bottom world_pose must not fabricate thickness");
+    assert!(model_no_t["pose_unavailable_reason"].as_str().is_some());
+
+    // 1b. Declare 1.6 mm finished thickness; ordinary inspection now reports exact composed pose with ZERO STEP reads.
+    let mut setup = inspect_no_t["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    let rev = session.revision();
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": rev})).unwrap();
+
+    let inspect = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "ordinary inspection must never read STEP bytes");
+    let model = &inspect["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(model["state"], "bound");
+    assert_eq!(model["storage"], "link");
+    assert_eq!(model["world_pose"]["thickness_nm"], 1_600_000);
+    assert_eq!(model["world_pose"]["translation_nm"], json!([11_000_000, -12_000_000, -2_100_000]));
+    assert_eq!(model["world_pose"]["axes"], json!([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]));
+    let initial_alignment = model["alignment"].clone();
+
+    // 2. `model.align_two_points` with footprint `pads` applies in 1 undo step; swapped order rotates 180°.
+    let rev = session.revision();
+    let pad_reply = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": -750_000, "y_nm": 0, "z_nm": 250_000}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 250_000}],
+                "pads": ["1", "2"],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(pad_reply["applied"], true);
+    assert_eq!(pad_reply["alignment"]["offset"], json!({"x_nm": 0, "y_nm": 0, "z_nm": -250_000}));
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], pad_reply["alignment"]);
+
+    let rev = session.revision();
+    let swapped = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": -750_000, "y_nm": 0, "z_nm": 250_000}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 250_000}],
+                "pads": ["2", "1"],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(swapped["applied"], true);
+    assert_eq!(swapped["alignment"]["rotation_mdeg"], json!({"x": 0, "y": 0, "z": 180_000}));
+
+    // Undo twice restores exact initial alignment (one undo step per apply).
+    session.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], pad_reply["alignment"]);
+    session.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+
+    // 3. `model.align_face` applies in 1 undo step and undoes cleanly.
+    let rev = session.revision();
+    let face_reply = session
+        .execute(
+            ALIGN_FACE,
+            &json!({"footprint": fp_id, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 300_000}, "normal": [0.0, 0.0, -1.0], "expected_revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(face_reply["applied"], true);
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], face_reply["alignment"]);
+    session.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+
+    // 4. `model.align_auto` on the placed footprint reads the bound STEP & pad bounds, applies in 1 undo step, and undoes cleanly.
+    if pcbcraft_geometry::read_step(BOX).is_ok() {
+        let rev = session.revision();
+        let auto_reply = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "expected_revision": rev})).unwrap();
+        assert_eq!(auto_reply["applied"], true);
+        assert_eq!(auto_reply["seated_z_nm"], 0);
+        assert!(reads.load(Ordering::SeqCst) >= 1);
+        session.execute("edit.undo", &Value::Null).unwrap();
+        assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+    }
 }

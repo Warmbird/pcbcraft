@@ -793,6 +793,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
+                | pcbcraft_engine::library::model_align::ALIGN_FACE
+                | pcbcraft_engine::library::model_align::ALIGN_TWO_POINTS
+                | pcbcraft_engine::library::model_align::ALIGN_AUTO
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
                 | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE

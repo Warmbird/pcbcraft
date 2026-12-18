@@ -8725,9 +8725,13 @@ impl Session {
             return self.inspect_model_states(params);
         }
         if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
-            self.authorize_command(id)?;
             self.validate_project_command(id, params)?;
-            return library::model_align::execute(self, id, params);
+            let before = self.revision;
+            let report = library::model_align::execute(self, id, params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;

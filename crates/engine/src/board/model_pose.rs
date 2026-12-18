@@ -375,10 +375,8 @@ mod tests {
         // Case 2: Y-up + origin_offset SourceFrame composed with the same binding alignment & placement.
         let source_frame = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }) };
         let pose_with_sf = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), Some(&source_frame));
-        let expected_with_sf = Transform {
-            axes: [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]],
-            translation_nm: [11_200_000, -12_100_000, -1_750_000],
-        };
+        let expected_with_sf =
+            Transform { axes: [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], translation_nm: [11_200_000, -12_100_000, -1_750_000] };
         assert_transform_within_nm(&pose_with_sf, &expected_with_sf, 1);
         assert_eq!(pose_with_sf.apply_point_nm([0, 350_000, 0]), [11_200_000, -12_100_000, -2_100_000]);
     }

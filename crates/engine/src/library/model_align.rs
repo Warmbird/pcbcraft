@@ -46,7 +46,12 @@ pub(crate) const COMMANDS: [Command; 3] = [
         summary: "Align a 3D model face onto the board seating plane. Supports model_min_z, model_max_z, or pick(normal), dry_run preview, and one-undo-step apply on a placed footprint's bound model.",
         params: &[
             Param { required: false, ..crate::BOARD },
-            Param { name: "footprint", required: false, summary: "Placed footprint ID to align (required unless dry_run is true)", kind: ParamKind::FootprintId },
+            Param {
+                name: "footprint",
+                required: false,
+                summary: "Placed footprint ID to align (required unless dry_run is true)",
+                kind: ParamKind::FootprintId,
+            },
             Param {
                 name: "face",
                 required: false,
@@ -111,7 +116,12 @@ pub(crate) const COMMANDS: [Command; 3] = [
         summary: "Align a 3D model by matching two points to two targets. Maps model_points onto pads or target_points, refuses span mismatch beyond tolerance_nm (default 0.05 mm), supports dry_run and one-undo-step apply.",
         params: &[
             Param { required: false, ..crate::BOARD },
-            Param { name: "footprint", required: false, summary: "Placed footprint ID to align (required unless dry_run is true)", kind: ParamKind::FootprintId },
+            Param {
+                name: "footprint",
+                required: false,
+                summary: "Placed footprint ID to align (required unless dry_run is true)",
+                kind: ParamKind::FootprintId,
+            },
             Param {
                 name: "model_points",
                 required: true,
@@ -158,7 +168,12 @@ pub(crate) const COMMANDS: [Command; 3] = [
         summary: "Auto-align a 3D model onto a footprint's pad bounds. Seats the lowest face on Z = 0, centers XY on the pad box, supports dry_run preview and one-undo-step apply.",
         params: &[
             Param { required: false, ..crate::BOARD },
-            Param { name: "footprint", required: false, summary: "Placed footprint ID on the open board (required unless dry_run is true)", kind: ParamKind::FootprintId },
+            Param {
+                name: "footprint",
+                required: false,
+                summary: "Placed footprint ID on the open board (required unless dry_run is true)",
+                kind: ParamKind::FootprintId,
+            },
             Param {
                 name: "model",
                 required: false,
@@ -320,15 +335,11 @@ pub(crate) fn valid_face(value: &Value) -> bool {
     if matches!(value.as_str(), Some("model_min_z" | "model_max_z")) {
         return true;
     }
-    value
-        .as_object()
-        .is_some_and(|obj| obj.len() == 1 && obj.get("pick").is_some_and(valid_vector3))
+    value.as_object().is_some_and(|obj| obj.len() == 1 && obj.get("pick").is_some_and(valid_vector3))
 }
 
 pub(crate) fn valid_pad_pair(value: &Value) -> bool {
-    value
-        .as_array()
-        .is_some_and(|items| items.len() == 2 && items.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64)))
+    value.as_array().is_some_and(|items| items.len() == 2 && items.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64)))
 }
 
 pub(crate) fn valid_point3d(value: &Value) -> bool {
@@ -439,8 +450,7 @@ fn parse_face_selector(value: &Value) -> Result<FaceSelector, CommandError> {
         && obj.len() == 1
         && let Some(pick) = obj.get("pick")
     {
-        let normal: [f64; 3] =
-            serde_json::from_value(pick.clone()).map_err(|e| CommandError::InvalidParams(format!("invalid `face.pick`: {e}")))?;
+        let normal: [f64; 3] = serde_json::from_value(pick.clone()).map_err(|e| CommandError::InvalidParams(format!("invalid `face.pick`: {e}")))?;
         return Ok(FaceSelector::Pick(normal));
     }
     Err(CommandError::InvalidParams("`face` must be `model_min_z`, `model_max_z`, or `{pick: [nx, ny, nz]}`.".into()))
@@ -490,18 +500,19 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
 
 /// Update the bound model alignment for `fp_id` in `project`, keeping all shared pins consistent
 /// so native save never observes conflicting pinned definitions.
-fn apply_alignment_to_footprint(project: &Project, board_id: Option<&str>, fp_id: &str, alignment: Option<Alignment>) -> Result<Project, CommandError> {
+fn apply_alignment_to_footprint(
+    project: &Project,
+    board_id: Option<&str>,
+    fp_id: &str,
+    alignment: Option<Alignment>,
+) -> Result<Project, CommandError> {
     let _target = project.resolve_board(board_id)?;
     let numeric = fp_id
         .strip_prefix("footprint-")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-    let placed = project
-        .board
-        .footprints()
-        .iter()
-        .find(|f| f.id == numeric)
-        .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
+    let placed =
+        project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
 
     // Case 1: Component part package `ModelBinding::Library`.
     if let Some(owner) = placed.schematic_owner()
@@ -585,48 +596,47 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let footprint_id: Option<String> = parse_optional(params, "footprint")?;
     let board_id: Option<String> = parse_optional(params, "board")?;
 
-    let (point, raw_normal) = match face {
+    let bad_normal = || CommandError::InvalidParams("`normal` must be a finite non-zero 3D vector.".into());
+    let (p_model, n_src) = match face {
         Some(FaceSelector::MinZ) => {
-            let (min, _max, sf) = resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
+            let (raw_min, raw_max, sf) = resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
             if source_frame.is_none() {
                 source_frame = sf;
             }
-            (PointNm { x_nm: 0, y_nm: 0, z_nm: min[2] }, [0.0, 0.0, -1.0])
+            let (min, _max) = transform_bounds(&source_frame_transform(source_frame), raw_min, raw_max);
+            ([0, 0, min[2]], [0.0, 0.0, -1.0])
         }
         Some(FaceSelector::MaxZ) => {
-            let (_min, max, sf) = resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
+            let (raw_min, raw_max, sf) = resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
             if source_frame.is_none() {
                 source_frame = sf;
             }
-            (PointNm { x_nm: 0, y_nm: 0, z_nm: max[2] }, [0.0, 0.0, 1.0])
+            let (_min, max) = transform_bounds(&source_frame_transform(source_frame), raw_min, raw_max);
+            ([0, 0, max[2]], [0.0, 0.0, 1.0])
         }
         Some(FaceSelector::Pick(normal)) => {
-            let pt = if let Some(p) = explicit_point {
-                p
+            if let Some(p) = explicit_point {
+                let sf_tf = source_frame_transform(source_frame);
+                (sf_tf.apply_point_nm([p.x_nm, p.y_nm, p.z_nm]), normalize(sf_tf.apply_vector(normal)).ok_or_else(bad_normal)?)
             } else {
-                let (min, max, sf) = resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
+                let (raw_min, raw_max, sf) =
+                    resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
                 if source_frame.is_none() {
                     source_frame = sf;
                 }
-                PointNm {
-                    x_nm: if normal[0] >= 0.0 { max[0] } else { min[0] },
-                    y_nm: if normal[1] >= 0.0 { max[1] } else { min[1] },
-                    z_nm: if normal[2] >= 0.0 { max[2] } else { min[2] },
-                }
-            };
-            (pt, normal)
+                let sf_tf = source_frame_transform(source_frame);
+                let (min, max) = transform_bounds(&sf_tf, raw_min, raw_max);
+                let n = normalize(sf_tf.apply_vector(normal)).ok_or_else(bad_normal)?;
+                (std::array::from_fn(|i| if n[i] >= 0.0 { max[i] } else { min[i] }), n)
+            }
         }
         None => {
             let p = explicit_point.ok_or_else(|| CommandError::InvalidParams("provide `face` or both `point_nm` and `normal`.".into()))?;
             let n = explicit_normal.ok_or_else(|| CommandError::InvalidParams("provide `face` or both `point_nm` and `normal`.".into()))?;
-            (p, n)
+            let sf_tf = source_frame_transform(source_frame);
+            (sf_tf.apply_point_nm([p.x_nm, p.y_nm, p.z_nm]), normalize(sf_tf.apply_vector(n)).ok_or_else(bad_normal)?)
         }
     };
-
-    let sf_tf = source_frame_transform(source_frame);
-    let p_model = sf_tf.apply_point_nm([point.x_nm, point.y_nm, point.z_nm]);
-    let n_src = normalize(sf_tf.apply_vector(raw_normal))
-        .ok_or_else(|| CommandError::InvalidParams("`normal` must be a finite non-zero 3D vector.".into()))?;
     let n_dst =
         normalize(target_normal_raw).ok_or_else(|| CommandError::InvalidParams("`target_normal` must be a finite non-zero 3D vector.".into()))?;
 
@@ -681,7 +691,8 @@ fn resolve_bounds_for_face(
     if let Some(b) = explicit_bounds {
         return Ok(([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm], None));
     }
-    let fp_id = footprint_id.ok_or_else(|| CommandError::InvalidParams("provide `model_bounds` or a placed `footprint` with a bound 3D model.".into()))?;
+    let fp_id =
+        footprint_id.ok_or_else(|| CommandError::InvalidParams("provide `model_bounds` or a placed `footprint` with a bound 3D model.".into()))?;
     let project = project.ok_or_else(|| CommandError::Unavailable("open a project to resolve a placed footprint".into()))?;
     let (record, bytes) = resolve_footprint_step_bytes(project, board_id, fp_id, libraries)?;
     let (min, max) = step_bounding_box(&bytes)?;
@@ -693,7 +704,15 @@ fn align_two_points(params: &Value, project: Option<&Project>) -> Result<(Option
     let explicit_targets: Option<[PointNm; 2]> = parse_optional(params, "target_points")?;
     let pads: Option<[String; 2]> = parse_optional(params, "pads")?;
     let tolerance_nm: i64 = parse_optional(params, "tolerance_nm")?.unwrap_or(DEFAULT_TWO_POINT_TOLERANCE_NM);
-    let source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
+    let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
+    if source_frame.is_none()
+        && let Some(project) = project
+        && let Some(fp_id) = params.get("footprint").and_then(Value::as_str)
+        && let Some(numeric) = fp_id.strip_prefix("footprint-").and_then(|s| s.parse::<u64>().ok())
+        && let Some(placed) = project.board.footprints().iter().find(|f| f.id == numeric)
+    {
+        source_frame = crate::board::model_pose::resolve_footprint_model(project, placed).source_frame;
+    }
     let anchor: String = parse_optional(params, "anchor")?.unwrap_or_else(|| "midpoint".to_owned());
     if anchor != "midpoint" && anchor != "first" {
         return Err(CommandError::InvalidParams("`anchor` must be `midpoint` or `first`.".into()));
@@ -726,11 +745,8 @@ fn align_two_points(params: &Value, project: Option<&Project>) -> Result<(Option
                 .definition_for(placed)
                 .ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
             let find_pad = |name: &str| -> Result<PointNm, CommandError> {
-                let pad = def
-                    .pads
-                    .iter()
-                    .find(|p| p.number == name)
-                    .ok_or_else(|| CommandError::NotFound(format!("pad `{name}` not found on {fp_id}")))?;
+                let pad =
+                    def.pads.iter().find(|p| p.number == name).ok_or_else(|| CommandError::NotFound(format!("pad `{name}` not found on {fp_id}")))?;
                 // Model frame has +X = footprint +X, +Y = footprint -Y, Z = 0 on board surface.
                 Ok(PointNm { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm.saturating_neg(), z_nm: 0 })
             };
@@ -979,17 +995,10 @@ fn resolve_footprint_step_bytes(
         .strip_prefix("footprint-")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
-    let placed = project
-        .board
-        .footprints()
-        .iter()
-        .find(|f| f.id == numeric)
-        .ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
+    let placed =
+        project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
     let resolved = crate::board::model_pose::resolve_footprint_model(project, placed);
-    let reference = resolved
-        .definition
-        .as_ref()
-        .ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
+    let reference = resolved.definition.as_ref().ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
     resolve_model_bytes(reference, Some(project), libraries)
 }
 
