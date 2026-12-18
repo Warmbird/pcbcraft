@@ -4399,7 +4399,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::impedance::CHECK_WIDTHS,
         title: "Check Widths Against Impedance Profiles",
-        summary: "Compare every track on each bound net with the width its impedance profile declares for the track's layer, without editing. Reports geometry conformance only; impedance is not calculated or verified.",
+        summary: "Check routed track widths against impedance profiles. Compares every track on each bound net with the width its impedance profile declares for the track's layer, without editing. Reports geometry conformance only; impedance is not calculated or verified.",
         params: &[
             BOARD,
             Param {
