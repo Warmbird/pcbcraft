@@ -584,7 +584,9 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         if pins.is_empty() && !draft && format_version < 6 {
             return Err("a unit must contain at least one terminal appearance".into());
         }
-        if let Some(group) = &unit.swap_group { check_id(group).map_err(|error| format!("swap group {error}"))?; }
+        if let Some(group) = &unit.swap_group {
+            check_id(group).map_err(|error| format!("swap group {error}"))?;
+        }
         units.push(SymbolUnit { unit: unit.id, swap_group: unit.swap_group, pins, drawing });
     }
     // The first unit that shows a terminal supplies its pin, as units are listed.
@@ -716,7 +718,9 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
     bytes.extend_from_slice(b"        ],\n        \"units\":[\n");
     for (index, unit) in units.iter().enumerate() {
         bytes.extend_from_slice(format!("          {{\"id\":{},\n", compact(&unit.id)?).as_bytes());
-        if let Some(group) = unit.swap_group { bytes.extend_from_slice(format!("            \"swap_group\":{},\n", compact(&group)?).as_bytes()); }
+        if let Some(group) = unit.swap_group {
+            bytes.extend_from_slice(format!("            \"swap_group\":{},\n", compact(&group)?).as_bytes());
+        }
         bytes.extend_from_slice(b"            \"drawing\":[\n");
         list(bytes, "              ", unit.drawing.iter().map(compact).collect::<Result<_, _>>()?);
         bytes.extend_from_slice(b"            ],\n            \"pins\":[\n");

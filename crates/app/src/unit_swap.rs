@@ -314,7 +314,13 @@ fn show_preview(ui: &mut egui::Ui, changes: &[Value]) {
     egui::ScrollArea::vertical().id_salt("pin_changes").max_height(120.).show(ui, |ui| {
         for change in changes {
             for pair in change["pad_changes"].as_array().into_iter().flatten() {
-                ui.label(format!("Pin {} → {}: pads {} → {}", pair["from_pin"].as_str().unwrap_or_default(), pair["to_pin"].as_str().unwrap_or_default(), pair["from_pads"], pair["to_pads"]));
+                ui.label(format!(
+                    "Pin {} → {}: pads {} → {}",
+                    pair["from_pin"].as_str().unwrap_or_default(),
+                    pair["to_pin"].as_str().unwrap_or_default(),
+                    pair["from_pads"],
+                    pair["to_pads"]
+                ));
             }
             let remaps: Vec<_> = change["remapped_terminals"]
                 .as_object()

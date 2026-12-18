@@ -1228,7 +1228,9 @@ pub(crate) fn show(
                     .tool_icon(icon)
                     .shortcut(key)
                     .enabled(action != SymbolAction::AssignFootprint || project.board_target().is_some());
-                if action == SymbolAction::SwapUnits && !project.symbols().iter().any(|s| s.id() == id && s.definition.units().len() > 1) { return None; }
+                if action == SymbolAction::SwapUnits && !project.symbols().iter().any(|s| s.id() == id && s.definition.units().len() > 1) {
+                    return None;
+                }
                 if action == SymbolAction::Delete { row.danger() } else { row }.show(ui).then(|| Click::Edit(action, id.clone()))
             })
         });

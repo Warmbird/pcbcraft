@@ -33,6 +33,7 @@ fn quad_document_with_alternates(reverse_second: bool, alternate_inputs: &[&str]
     for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
         let mut unit = template.clone();
         unit["id"] = json!(id);
+        unit["swap_group"] = json!("amplifiers");
         for (pin, name, kind) in [(0, "IN", "input"), (1, "OUT", "output")] {
             let order = if reverse_second && index == 1 { 1 - pin } else { pin };
             let number = (5 + index * 2 + order).to_string();

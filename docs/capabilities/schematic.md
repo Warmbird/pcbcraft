@@ -166,7 +166,7 @@
 
 ### Available
 
-- [Swap Units…](../libraries/symbol-schema.md#swap-placed-units) exchanges equivalent occupied slots,
+- [Swap Units…](../libraries/symbol-schema.md#swap-placed-units) exchanges explicitly equivalent units of one component,
   preserving schematic connectivity and leaving PCB changes for review; shared GUI/MCP command, preview
   and one-step undo.
 

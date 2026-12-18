@@ -247,13 +247,16 @@ impl Session {
         ];
         let assignment = before.package_assignments().get(&a.component);
         let pads = |number: &str| assignment.and_then(|package| package.mapping.get(number)).map(|ids| ids.pads()).unwrap_or_default();
-        let changes = moves.iter().map(|change| {
-            let mut report = change.report();
-            report["pad_changes"] = Value::Array(change.pins.iter().filter(|(from, to)| from != to).map(|(from, to)| {
+        let changes = moves
+            .iter()
+            .map(|change| {
+                let mut report = change.report();
+                report["pad_changes"] = Value::Array(change.pins.iter().filter(|(from, to)| from != to).map(|(from, to)| {
                 json!({"from_pin":from.number(),"to_pin":to.number(),"from_pads":pads(from.number()),"to_pads":pads(to.number())})
             }).collect());
-            report
-        }).collect();
+                report
+            })
+            .collect();
         let (candidate, terminals) = transfer_drawings(before, &moves);
         let (candidate, highest) = Session::prepare_change_from_snapshot(
             self.project.as_ref(),

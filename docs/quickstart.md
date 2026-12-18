@@ -467,7 +467,8 @@ placed; ordinary placement does not complete packages automatically.
 
 Right-click a placed multi-unit symbol and choose **Swap Units…**, or select it
 and press **Alt+U**. Click a destination or use **Up/Down** to preview it. Review
-the pin number changes, then choose **Swap** or press **Enter**. **Esc** closes
+the pin and pad changes between units in the same declared swap group of one
+component, then choose **Swap** or press **Enter**. **Esc** closes
 the dialog without applying. Both drawings and their schematic connections stay
 in place. Use **Update PCB** separately to review pad-net changes. A designator
 lock protects all units of that part. In the browser, the chooser defers projects

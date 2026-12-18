@@ -2415,33 +2415,51 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = PcbApp::default();
         app.session.apply("project.new", &json!({})).unwrap();
+        let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+        for terminal in symbol["terminals"].as_array_mut().unwrap() {
+            match terminal["id"].as_str().unwrap() {
+                "1" | "6" => terminal["name"] = json!("OUT"),
+                "2" | "5" => terminal["name"] = json!("IN"),
+                _ => {}
+            }
+        }
+        for unit in symbol["units"].as_array_mut().unwrap() {
+            unit["swap_group"] = json!("amplifiers");
+        }
+        symbol["units"][1]["drawing"] = symbol["units"][0]["drawing"].clone();
         app.session
             .execute(
                 sources::LOAD,
                 &json!({"source":"swap-test","documents":{
                     "library.json":include_str!("../../../examples/native-parts/library.json"),
-                    "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+                    "symbols/dual.json":symbol.to_string(),
                 }}),
             )
             .unwrap();
         let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
         let digest = sources::symbol_digest(&definition).unwrap();
-        for x in [0, 25_400_000] {
-            app.session
-                .apply(
-                    PLACE_SYMBOL,
-                    &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+        let x = 0;
+        app.session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
                             "definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}),
-                )
-                .unwrap();
-        }
+            )
+            .unwrap();
+        let owner = app.session.project().unwrap().symbols()[0].component_id();
+        app.session
+            .apply(
+                pcbcraft_engine::PLACE_UNIT,
+                &json!({"component":owner,"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
         app.live_control = Some(LiveControl::start(&ctx).unwrap());
         let before = app.session.snapshot().unwrap();
         let revision = app.session.revision();
         let parts: Vec<_> = before.symbols().iter().map(|symbol| symbol.component_id()).collect();
         for (dry_run, cancelled) in [(true, false), (false, true), (false, false)] {
             let body = json!({"method":"engine.execute","params":{"command":SWAP_UNITS,"inspect":false,"params":{
-                "a":{"part_instance":parts[0],"unit":"a"},"b":{"part_instance":parts[1],"unit":"a"},
+                "a":{"part_instance":parts[0],"unit":"a"},"b":{"part_instance":parts[1],"unit":"b"},
                 "expected_revision":revision,"dry_run":dry_run}}});
             let (r, reply, authority) = super::copper_tests::request(&app, body);
             app.start_remote_unit_swap(&ctx, r, false);

@@ -14,6 +14,9 @@ fn wired_units(h: &mut Harness<'_, PcbApp>, background: usize) -> [SymbolPlaceme
             _ => {}
         }
     }
+    for unit in symbol["units"].as_array_mut().unwrap() {
+        unit["swap_group"] = json!("amplifiers");
+    }
     symbol["units"][1]["drawing"] = symbol["units"][0]["drawing"].clone();
     session
         .execute(
@@ -37,7 +40,10 @@ fn wired_units(h: &mut Harness<'_, PcbApp>, background: usize) -> [SymbolPlaceme
             .unwrap();
     };
     place(session, root, "a", 0_i64, 0_i64);
-    place(session, root, "b", 25_400_000, 0);
+    let owner = session.project().unwrap().symbols()[0].component_id();
+    session
+        .apply(pcbcraft_engine::PLACE_UNIT, &json!({"component":owner,"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
     let symbols = session.project().unwrap().symbols();
     let pair = [symbols[0].clone(), symbols[1].clone()];
     let wire = |session: &mut pcbcraft_engine::Session, sheet: pcbcraft_engine::SheetTarget, id: String, from, to| {
@@ -132,7 +138,7 @@ fn swap_units_editor_keyboard_and_large_chooser() {
         assert!(!matches!(h.state().dialog, crate::Dialog::SwapUnits(_)));
     }
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(h.state().session.project().unwrap().symbols()[0].component_id(), b.component_id());
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].unit_id(), b.unit_id());
     h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&initial, &h.state().session.snapshot().unwrap()));
 }
@@ -188,7 +194,7 @@ fn swap_units_live_large_project_keeps_frames_responsive() {
     assert_eq!(applied["changes"], preview["changes"]);
     assert_eq!(applied["revision"], revision + 1);
     let after = h.state().session.snapshot().unwrap();
-    assert_eq!(after.symbols()[0].component_id(), b.component_id());
+    assert_eq!(after.symbols()[0].unit_id(), b.unit_id());
     let stale = tool(&mut h, (port, &token), "execute", request(false));
     assert_eq!(stale["structuredContent"]["error"]["code"], "stale_revision");
     assert!(Arc::ptr_eq(&after, &h.state().session.snapshot().unwrap()));

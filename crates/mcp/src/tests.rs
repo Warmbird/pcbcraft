@@ -223,34 +223,47 @@ fn bus_label_preview_and_apply_share_mcp_dispatch() {
     assert!(session.project().unwrap().net_labels().is_empty());
 }
 
-/// Two same-slot drawings can trade packages through the shared MCP dispatch.
+/// Two equivalent units can trade slots through the shared MCP dispatch.
 #[test]
 fn swap_units_preserves_dry_run_and_apply_reports_with_inspect_false() {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        match terminal["id"].as_str().unwrap() {
+            "1" | "6" => terminal["name"] = json!("OUT"),
+            "2" | "5" => terminal["name"] = json!("IN"),
+            _ => {}
+        }
+    }
+    for unit in symbol["units"].as_array_mut().unwrap() {
+        unit["swap_group"] = json!("amplifiers");
+    }
+    symbol["units"][1]["drawing"] = symbol["units"][0]["drawing"].clone();
     s.execute(
         "library.load_source",
         &json!({"source":"swap-test","documents":{
             "library.json":r#"{"format":"pcbcraft-library/1","id":"parts-demo","name":"Test parts","license":"MIT OR Apache-2.0"}"#,
-            "symbols/dual.json":include_str!("../../../examples/native-parts/symbols/dual-amplifier.json"),
+            "symbols/dual.json":symbol.to_string(),
         }}),
     )
     .unwrap();
     let search = s.execute("library.search", &json!({"query":"dual-amplifier","kind":"symbol"})).unwrap();
     assert_eq!(search[0]["units"], json!(["a", "b"]));
-    for x in [0, 25_400_000] {
-        s.apply(
-            PLACE_SYMBOL,
-            &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+    let x = 0;
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
             "definition_digest":search[0]["digest"],"x_nm":x,"y_nm":0,"expected_revision":s.revision()}),
-        )
-        .unwrap();
-    }
+    )
+    .unwrap();
+    let owner = s.project().unwrap().symbols()[0].component_id();
+    s.apply(pcbcraft_engine::PLACE_UNIT, &json!({"component":owner,"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let before = s.snapshot().unwrap();
     let slots = before.symbols();
     let rev = s.revision();
     let mut args = json!({"command":pcbcraft_engine::SWAP_UNITS,"inspect":false,"params":{
-        "a":{"part_instance":slots[0].component_id(),"unit":"a"},"b":{"part_instance":slots[1].component_id(),"unit":"a"},
+        "a":{"part_instance":slots[0].component_id(),"unit":"a"},"b":{"part_instance":slots[1].component_id(),"unit":"b"},
         "dry_run":true,"expected_revision":rev
     }});
     let preview = crate::backend::call_session(&mut s, "engine.execute", &args).unwrap();
@@ -262,7 +275,7 @@ fn swap_units_preserves_dry_run_and_apply_reports_with_inspect_false() {
     assert_eq!(applied["changes"], preview["changes"]);
     assert_eq!(applied["revision"], rev + 1);
     let after = s.project().unwrap();
-    assert_eq!(after.symbols()[0].component_id(), slots[1].component_id());
+    assert_eq!(after.symbols()[0].unit_id(), slots[1].unit_id());
 }
 
 /// An opt-in package dry run returns its report even when broad project inspection is suppressed.

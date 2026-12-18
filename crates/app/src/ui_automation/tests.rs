@@ -3595,6 +3595,9 @@ fn named_swap_units_dialog_previews_cancels_and_applies_through_handles() {
             _ => {}
         }
     }
+    for unit in symbol["units"].as_array_mut().unwrap() {
+        unit["swap_group"] = json!("amplifiers");
+    }
     symbol["units"][1]["drawing"] = symbol["units"][0]["drawing"].clone();
     let session = &mut h.state_mut().session;
     session
@@ -3609,16 +3612,19 @@ fn named_swap_units_dialog_previews_cancels_and_applies_through_handles() {
     let definition = session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
     let digest = sources::symbol_digest(&definition).unwrap();
     let root = session.project().unwrap().sheet_target();
-    for (unit, x) in [("a", 0_i64), ("b", 25_400_000_i64)] {
-        session
-            .apply(
-                PLACE_SYMBOL,
-                &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
+    let (unit, x) = ("a", 0_i64);
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,
                     "definition_digest":digest,"sheet":root.id(),"unit":unit,"x_nm":x,"y_nm":0,"auto_heal":false,
                     "expected_revision":session.revision()}),
-            )
-            .unwrap();
-    }
+        )
+        .unwrap();
+    let owner = session.project().unwrap().symbols()[0].component_id();
+    session
+        .apply(pcbcraft_engine::PLACE_UNIT, &json!({"component":owner,"unit":"b","x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
     let symbols = session.project().unwrap().symbols();
     let (a, b) = (symbols[0].clone(), symbols[1].clone());
     for (sym, from, to) in [(&a, "1", "2"), (&b, "5", "6")] {
@@ -3683,7 +3689,7 @@ fn named_swap_units_dialog_previews_cancels_and_applies_through_handles() {
     click_handle(&mut h, &swap);
     assert!(!matches!(h.state().dialog, crate::Dialog::SwapUnits(_)));
     assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(h.state().session.project().unwrap().symbols()[0].component_id(), b.component_id());
+    assert_eq!(h.state().session.project().unwrap().symbols()[0].unit_id(), b.unit_id());
     h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 fn pair(session: &mut Session) -> [SymbolPlacement; 2] {
     place_loose(session, 2, None);
     let a = session.project().unwrap().symbols()[0].clone();
-    let u2 = session.project().unwrap().symbols()[1].component_id();
-    apply(session, PLACE_UNIT, json!({"component":u2,"unit":"b","x_nm":76_200_000,"y_nm":0}));
+    let owner = a.component_id();
+    apply(session, PLACE_UNIT, json!({"component":owner,"unit":"b","x_nm":76_200_000,"y_nm":0}));
     [a, session.project().unwrap().symbols()[2].clone()]
 }
 
@@ -30,7 +30,7 @@ fn wire_signature(project: &Project) -> BTreeMap<String, Vec<DrawingPin>> {
     by_net
 }
 
-/// U1A and U2B trade ownership and physical pin numbers, not placements, wires or net identities.
+/// U1A and U1B trade slots and physical pin numbers, not placements, wires or net identities.
 #[test]
 fn swap_units_keeps_quad_netlist_except_for_ownership() {
     let mut session = quad();
@@ -39,7 +39,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
     for (symbol, input, output) in [(&a, "5", "6"), (&b, "7", "8")] {
         apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbol.id(),"terminal":input},"to":{"symbol":symbol.id(),"terminal":output}}));
     }
-    place_quad_footprints(&mut session, &[a.clone(), b.clone()]);
+    place_quad_footprints(&mut session, std::slice::from_ref(&a));
     apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
     let before = session.snapshot().unwrap();
     let original = encode_documents(before.clone()).unwrap();
@@ -53,6 +53,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
     assert_eq!(preview["revision"], revision);
     assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
     assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5":"7","6":"8"}));
+    assert_eq!(preview["changes"][0]["pad_changes"][0], json!({"from_pin":"5","to_pin":"7","from_pads":["5"],"to_pads":["7"]}));
     assert_eq!(preview["changes"][1]["remapped_terminals"], json!({"7":"5","8":"6"}));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.undo.len(), undo);
@@ -95,7 +96,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
         let new = delta.changes.added_nets.iter().find(|n| n.display_name == old.display_name).unwrap();
         assert_eq!(new.names, old.names);
         assert_eq!(new.terminals.len(), 2);
-        if old.terminals[0].component == a.component {
+        if old.terminals[0].terminal == "5" {
             assert!(new.terminals.iter().all(|t| t.component == b.component));
             assert_eq!(new.terminals.iter().map(|t| t.terminal.as_str()).collect::<Vec<_>>(), ["7", "8"]);
         } else {
@@ -179,13 +180,13 @@ fn swap_units_validates_both_slot_addresses_at_the_object_id_limit() {
     }
 }
 
-/// Either owner's lock, including a lock set via an unselected sibling, protects the slot.
+/// Locking either unit protects the whole component.
 #[test]
 fn swap_units_refuses_owner_locks_and_terminal_intent_without_mutation() {
     let mut session = quad();
     let [a, b] = pair(&mut session);
     let sibling = session.project().unwrap().symbols()[1].clone();
-    for (lock_target, reference) in [(&a, "U1"), (&sibling, "U2")] {
+    for (lock_target, reference) in [(&a, "U1"), (&b, "U1")] {
         let fields = |locked| json!({"symbol":lock_target.id(),"reference":reference,"value":"Quad amplifier","designator_locked":locked});
         apply(&mut session, SET_SYMBOL_FIELDS, fields(true));
         let request = params(&session, &a, &b);
@@ -197,7 +198,9 @@ fn swap_units_refuses_owner_locks_and_terminal_intent_without_mutation() {
     let revision = session.revision();
     assert_eq!(session.execute(SWAP_UNITS, &stale).unwrap_err(), CommandError::StaleRevision { current: revision });
     let same = params(&session, &sibling, &b);
-    refuse(&mut session, same, "two different part instances");
+    refuse(&mut session, same, "same part instance");
+    let identical = params(&session, &a, &a);
+    refuse(&mut session, identical, "two different units");
     let mut unplaced = params(&session, &a, &b);
     unplaced["b"]["unit"] = json!("d");
     refuse(&mut session, unplaced, "No placed unit");
@@ -214,9 +217,9 @@ fn swap_units_refuses_owner_locks_and_terminal_intent_without_mutation() {
 #[test]
 fn swap_units_refuses_selected_alternate_functions_on_swapped_units() {
     for (owner_index, terminal) in [(0, "5"), (1, "7")] {
-        let mut session = quad_with_alternates(false, &["5", "7"]);
+        let mut session = quad_with_alternates(false, &["5", "7", "9"]);
         let [a, b] = pair(&mut session);
-        let unswapped = json!({"target":{"part":a.component_id(),"terminal":"7"},"function":"ADC_IN"});
+        let unswapped = json!({"target":{"part":a.component_id(),"terminal":"9"},"function":"ADC_IN"});
         apply(&mut session, crate::pin_functions::SET, unswapped);
         let mut dry = params(&session, &a, &b);
         dry["dry_run"] = json!(true);
@@ -236,14 +239,14 @@ fn swap_units_keeps_cross_sheet_placement_addresses() {
     let root = session.project().unwrap().sheet_target();
     apply(&mut session, sheets::CREATE_SHEET, json!({"name":"Remote"}));
     let remote = session.project().unwrap().sheets().nth(1).unwrap().target;
-    place_loose(&mut session, 1, Some(remote));
+    apply(&mut session, PLACE_UNIT, json!({"component":a.component_id(),"unit":"b","sheet":remote.id(),"x_nm":25_400_000,"y_nm":0}));
     let b = session.project().unwrap().for_sheet(remote).unwrap().symbols()[0].clone();
-    for (symbol, sheet) in [(&a, root), (&b, remote)] {
+    for (symbol, sheet, input, output) in [(&a, root, "5", "6"), (&b, remote, "7", "8")] {
         apply(
             &mut session,
             CONNECT_PINS,
             json!({"sheet":sheet.id(),
-            "from":{"symbol":symbol.id(),"terminal":"5"},"to":{"symbol":symbol.id(),"terminal":"6"}}),
+            "from":{"symbol":symbol.id(),"terminal":input},"to":{"symbol":symbol.id(),"terminal":output}}),
         );
     }
     let before = session.snapshot().unwrap();
@@ -258,14 +261,38 @@ fn swap_units_keeps_cross_sheet_placement_addresses() {
         assert_eq!(new.symbols()[0].id(), source.id());
         assert_eq!(new.symbols()[0].component_id(), target.component_id());
         assert_eq!(wire_signature(&old), wire_signature(&new));
-        assert_eq!(old.wires(), new.wires());
+        assert_eq!(new.symbols()[0].unit_id(), target.unit_id());
+        assert_eq!(old.wire_path(&old.wires()[0]), new.wire_path(&new.wires()[0]));
+    }
+}
+
+/// The same artwork cannot confer electrical equivalence.
+#[test]
+fn swap_units_requires_matching_explicit_groups() {
+    for other in [Value::Null, json!("other")] {
+        let mut doc = quad_document(false);
+        if other.is_null() {
+            for unit in doc["units"].as_array_mut().unwrap() {
+                unit.as_object_mut().unwrap().remove("swap_group");
+            }
+        } else {
+            doc["units"][1]["swap_group"] = other;
+        }
+        let mut session = session_with_symbol(&doc.to_string());
+        let [a, b] = pair(&mut session);
+        let request = params(&session, &a, &b);
+        refuse(&mut session, request, "explicitly declare");
     }
 }
 
 /// Equal symbol identity is insufficient if the occupied slots have different pin roles.
 #[test]
 fn swap_units_refuses_different_pin_roles() {
-    let mut session = session_with_symbol(SYMBOL);
+    let mut doc: Value = serde_json::from_str(SYMBOL).unwrap();
+    for unit in doc["units"].as_array_mut().unwrap() {
+        unit["swap_group"] = json!("amps");
+    }
+    let mut session = session_with_symbol(&doc.to_string());
     let [a, b] = pair(&mut session);
     let request = params(&session, &a, &b);
     refuse(&mut session, request, "equivalent pin roles");
@@ -296,7 +323,7 @@ fn swap_units_refuses_different_pinned_revision() {
     );
     let other = session.project().unwrap().symbols().last().unwrap().clone();
     let request = params(&session, &a, &other);
-    refuse(&mut session, request, "same pinned multi-unit symbol definition and revision");
+    refuse(&mut session, request, "same part instance");
     let mut same = params(&session, &a, &b);
     same["dry_run"] = json!(true);
     let preview = session.execute(SWAP_UNITS, &same).unwrap();
@@ -309,7 +336,7 @@ fn swap_units_refuses_different_pinned_revision() {
 fn swap_units_requires_accepted_baseline_for_placed_footprints() {
     let mut session = quad();
     let [a, b] = pair(&mut session);
-    place_quad_footprints(&mut session, &[a.clone(), b.clone()]);
+    place_quad_footprints(&mut session, std::slice::from_ref(&a));
     let request = params(&session, &a, &b);
     refuse(&mut session, request, "Initialize the board update baseline");
     apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));

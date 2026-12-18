@@ -268,15 +268,17 @@ saved format and Undo restores the previous grouping in one step. See the
 ### Swap placed units
 
 Use **Swap Units…** on a placed multi-unit symbol to preview and exchange its
-occupied slot with one from another part instance, on the same or another sheet.
-Both parts must use the same pinned symbol definition and revision. An exchange
-between different slots requires matching drawings and unambiguous correspondence
+occupied slot with another unit of **the same physical component**, on the same
+or another sheet. Both units must explicitly declare the same `swap_group`
+(for example, `"swap_group":"amplifiers"` on each unit in the native symbol).
+The group is a native ID scoped to that definition. Matching artwork alone is
+not a declaration. An exchange also requires matching drawings and unambiguous correspondence
 of pin names, electrical types, declared alternate functions, positions and
 appearances.
 
-For example, swapping `U1 A` and `U2 B` leaves each drawing and its wires in place.
-The drawing at `U1 A` takes the `U2 B` slot and pin numbers, and vice versa. Both
-part IDs, references and footprint assignments remain; net IDs and generated names
+For example, swapping `U1 A` and `U1 B` leaves each drawing and its wires in place.
+The drawing at `U1 A` takes the `U1 B` slot and pin numbers, and vice versa. The
+part ID, reference and footprint assignment remain; net IDs and generated names
 stay with the original connected drawings. An owner designator lock protects all
 its units. A connected shared pin, a no-connect mark or a selected alternate
 function on a terminal of a selected unit prevents the exchange, because each
@@ -286,8 +288,7 @@ including nets on sheets untouched by the swap, must have an active identity
 record with a saved net number. Otherwise both preview and Apply refuse the
 swap without changing the project or its Undo or Redo history.
 
-The dry run and Apply use the same checks; Apply makes one undo step and adds no
-saved format. Use [Update PCB](../pcb/single-board-update.md#preview-and-apply) to
+The dry run and Apply use the same checks; Apply makes one undo step. Use [Update PCB](../pcb/single-board-update.md#preview-and-apply) to
 review changed pad-net membership. The exchange itself does not edit the board.
 See the [MCP command](../automation/part-commands.md#swap-placed-units).
 

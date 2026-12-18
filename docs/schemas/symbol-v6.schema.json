@@ -147,6 +147,9 @@
         "id": {
           "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
         },
+        "swap_group": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
+        },
         "drawing": {
           "type": "array",
           "items": {
