@@ -29,6 +29,8 @@ fn known<E: serde::de::Error>(name: &str) -> Result<Label, E> {
         "bus_unnamed",
         "bus_label_conflict",
         super::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL,
+        super::undriven_input::RULE_ID,
+        super::multiply_driven::RULE_ID,
     ];
     LABELS.iter().copied().find(|id| *id == name).ok_or_else(|| E::custom("unknown ERC diagnostic identifier"))
 }
@@ -129,6 +131,8 @@ pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64)
             }
             RuleResult::BusCheck(r) if rule.id == super::BUS.id => r.total_errors = errors,
             RuleResult::HierarchyPairing(r) if rule.id == super::HIERARCHY_PAIRING.id && r.project == project.id() && r.revision == revision => {}
+            RuleResult::UndrivenInputCheck(r) if rule.id == super::UNDRIVEN_INPUT.id && r.project == project.id() && r.revision == revision => {}
+            RuleResult::MultiplyDrivenCheck(r) if rule.id == super::MULTIPLY_DRIVEN.id && r.project == project.id() && r.revision == revision => {}
             _ => return Err("ERC worker returned an unexpected rule or snapshot".into()),
         }
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });

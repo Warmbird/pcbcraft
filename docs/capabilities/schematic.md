@@ -227,10 +227,13 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
 [bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
-without a parent placement. The dialog runs these as a background snapshot job that
-Escape or **Close** cancels and an edit discards. The symmetric default
-[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
-Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
+without a parent placement. It also warns once per wired or named net with input pins but no
+[driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
+against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
+one warning or error per conflicting net. Use **Show** to navigate to a receiver
+or a conflicting driver. The dialog runs these checks as a background snapshot job that
+Escape or **Close** cancels and an edit discards. Independent parent sheet-pin mismatch
+checks, other pin-type conflicts, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental (per-edit) scheduling remain follow-up work (#47/#245/#243).
 
