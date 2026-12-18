@@ -125,7 +125,11 @@ fn pinned_minimum_preserves_authored_winner_and_round_trips_with_rules() {
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
     let project = decode_documents(&documents).unwrap();
     assert_eq!(project.design_rules()[0].value_nm, 100_000);
-    assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm, 150_000);
+    // Board defaults remain stricter; the scoped 0.1 mm winner is raised by the retained first pin.
+    assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm, 200_000);
+    let resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::ClearanceNm, crate::design_rules::Mode::Full).unwrap();
+    assert_eq!(resolved.value_nm, 150_000);
+    assert_eq!(resolved.profile.unwrap().revision, 1);
     let before = state(&session);
     for mode in ["live", "full"] {
         let query = json!({"resolve":{"board":board,"kind":"clearance_nm","mode":mode}});
