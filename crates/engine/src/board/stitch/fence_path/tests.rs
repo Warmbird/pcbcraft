@@ -128,6 +128,7 @@ fn pair_rows_face_out_and_disconnected_or_capped_paths_refuse() -> Result<(), Co
     let (aligned, signs) = align_pair_legs(&a, &reversed)?;
     assert_eq!(signs, (-1.0, 1.0));
     assert_eq!(aligned[0].ends(), (point(0, 300_000), point(3_000_000, 300_000)));
+    validate_pair_sites(&a, &aligned, &row(&aligned, signs.1 * 500_000.0, 1_000_000, 32)?)?;
     assert!(row(&[a[0], b[0]], 500_000.0, 1_000_000, 32).is_err());
     assert!(matches!(row(&a, 500_000.0, 1, 3), Err(CommandError::CapExceeded(_))));
     Ok(())
@@ -146,6 +147,38 @@ fn resolve_chain_auto_orients_mixed_track_directions_and_rejects_gaps() -> Resul
     assert!(resolve_chain(&tracks, &[], &[Uuid::from_u128(10), Uuid::from_u128(12)]).is_err());
     assert!(matches!(resolve_chain(&tracks, &[], &[Uuid::from_u128(99)]), Err(CommandError::NotFound(_))));
     Ok(())
+}
+
+#[test]
+fn outward_row_cannot_reenter_a_folded_pair() -> Result<(), CommandError> {
+    let chain = |points: [(i64, i64); 6]| {
+        let points = points.map(|(x, y)| (x * 1_000_000, y * 1_000_000));
+        points.windows(2).map(|w| line(w[0], w[1])).collect::<Vec<_>>()
+    };
+    let positive = chain([(0, 0), (0, 18), (-20, 18), (-20, 42), (10, 42), (10, 0)]);
+    let negative = chain([(2, 0), (2, 20), (-18, 20), (-18, 40), (8, 40), (8, 0)]);
+    let (aligned, (_, sign)) = align_pair_legs(&positive, &negative)?;
+    let sites = row(&aligned, sign * 7_000_000.0, 1_000_000, 256)?;
+    let inside = point(9_000_000, 5_000_000);
+    assert!(sites.contains(&inside));
+    assert!(validate_pair_sites(&positive, &aligned, &[inside]).is_err());
+    assert!(validate_pair_sites(&positive, &aligned, &sites).is_err());
+    validate_pair_sites(&positive, &aligned, &[point(7_000_000, 5_000_000)])
+}
+
+#[test]
+fn curved_corridor_includes_both_arcs_and_closing_links() -> Result<(), CommandError> {
+    let arc = |radius: i64| {
+        let geometry = ArcGeometry::from_stroke(point(0, 0), point(-radius, 0), point(radius, 0), Direction::Clockwise, 150_000)
+            .map_err(CommandError::InvalidParams)?;
+        Ok::<_, CommandError>([Leg::Arc { geometry, reverse: false }])
+    };
+    let a = arc(4_000_000)?;
+    let b = arc(2_000_000)?;
+    for site in [point(0, -3_000_000), point(0, -4_000_000), point(0, -2_000_000), point(3_000_000, 0), point(-3_000_000, 0)] {
+        assert!(validate_pair_sites(&a, &b, &[site]).is_err());
+    }
+    validate_pair_sites(&a, &b, &[point(0, -1_000_000), point(0, -5_000_000), point(0, 3_000_000)])
 }
 
 #[test]

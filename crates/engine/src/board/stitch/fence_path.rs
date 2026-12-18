@@ -285,10 +285,7 @@ pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandErr
     }
     // The two chains and the links between corresponding ends must bound a strip.
     // Reject crossings and tangencies anywhere, not just at fence pitch stations.
-    let mut boundary = a.to_vec();
-    boundary.push(Leg::Line { start: a[a.len() - 1].ends().1, end: b[b.len() - 1].ends().1 });
-    boundary.extend(reverse_chain(b));
-    boundary.push(Leg::Line { start: b[0].ends().0, end: a[0].ends().0 });
+    let boundary = pair_boundary(a, b);
     for (i, &leg) in boundary.iter().enumerate() {
         for (j, &other) in boundary.iter().enumerate().skip(i + 2) {
             if !(i == 0 && j == boundary.len() - 1) && touches(leg, other) {
@@ -297,6 +294,65 @@ pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandErr
         }
     }
     Ok((-sign, sign))
+}
+
+fn pair_boundary(a: &[Leg], b: &[Leg]) -> Vec<Leg> {
+    let mut boundary = a.to_vec();
+    boundary.push(Leg::Line { start: a[a.len() - 1].ends().1, end: b[b.len() - 1].ends().1 });
+    boundary.extend(b.iter().rev().map(|leg| leg.reversed()));
+    boundary.push(Leg::Line { start: b[0].ends().0, end: a[0].ends().0 });
+    boundary
+}
+
+/// Signed angle subtended at the origin. Refuse a site on a straight boundary,
+/// including the tiny link from a circular endpoint to its authored rounding.
+fn line_turn(a: XY, b: XY) -> Result<f64, CommandError> {
+    let delta = b.minus(a);
+    let nearest = if delta.dot(delta) == 0.0 { a } else { a.plus(delta.times((-a.dot(delta) / delta.dot(delta)).clamp(0.0, 1.0))) };
+    if nearest.norm() <= JOIN_EPSILON_NM {
+        return Err(invalid("fence offset touches the pair boundary"));
+    }
+    Ok(a.cross(b).atan2(a.dot(b)))
+}
+
+fn boundary_turn(leg: Leg, site: XY) -> Result<f64, CommandError> {
+    match leg {
+        Leg::Line { start, end } => line_turn(XY::from_point(start).minus(site), XY::from_point(end).minus(site)),
+        Leg::Arc { geometry, reverse } => {
+            if geometry.distance_to_point((site.0, site.1)) <= JOIN_EPSILON_NM {
+                return Err(invalid("fence offset touches the pair boundary"));
+            }
+            let a = XY::from_point(geometry.start_point()).minus(site);
+            let (x, y) = geometry.circular_end();
+            let b = XY(x, y).minus(site);
+            let (cx, cy) = geometry.center();
+            let mut turn = a.cross(b).atan2(a.dot(b));
+            // Outside the circle its entire image spans at most pi. Inside, the
+            // sight line rotates monotonically in the authored sweep direction.
+            let sign = arc_sign(geometry, false);
+            if XY(cx, cy).minus(site).norm() < geometry.radius() && turn * sign < 0.0 {
+                turn += sign * TAU;
+            }
+            turn += line_turn(b, XY::from_point(geometry.end_point()).minus(site))?;
+            Ok(if reverse { -turn } else { turn })
+        }
+    }
+}
+
+/// A locally outward offset can land inside a different bend of the same pair.
+/// Check winding at the actual rounded sites before any copper trials.
+pub(super) fn validate_pair_sites(a: &[Leg], b: &[Leg], sites: &[Point]) -> Result<(), CommandError> {
+    let boundary = pair_boundary(a, b);
+    for &site in sites {
+        let mut turn = 0.0;
+        for &leg in &boundary {
+            turn += boundary_turn(leg, XY::from_point(site))?;
+        }
+        if turn.abs() > PI {
+            return Err(invalid("fence offset enters the pair corridor"));
+        }
+    }
+    Ok(())
 }
 
 /// Align `negative` to `positive` when the negative member was authored in reverse order,

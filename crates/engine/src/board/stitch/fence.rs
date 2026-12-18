@@ -6,7 +6,7 @@
 //! design check (with zone fill on zoned boards) so placed vias never join different nets,
 //! violate clearances, or introduce board-level regressions.
 use super::{
-    fence_path::{Leg, align_pair_legs, resolve_chain, row},
+    fence_path::{Leg, align_pair_legs, resolve_chain, row, validate_pair_sites},
     verify::{BrowserChannel, MAX_STITCH_PITCH_NM, MAX_STITCH_SITES, Prepared, check_cancel, compute_fill_and_diagnostics, optional, verify_vias},
 };
 use crate::{
@@ -262,7 +262,9 @@ pub(super) async fn prepare(
                     }
                 }
             }
-            sample_rows(&row_specs, pitch_nm)?
+            let sites = sample_rows(&row_specs, pitch_nm)?;
+            validate_pair_sites(&positive_legs, &aligned_negative, &sites)?;
+            sites
         }
     };
 
