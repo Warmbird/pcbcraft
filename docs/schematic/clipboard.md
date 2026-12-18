@@ -92,13 +92,12 @@ placements reject the entire operation. The envelope is bounded to 8 MiB before
 JSON parsing; native project budgets still apply after insertion. Clipboard text
 never grants authority to write a file or execute a command.
 
-When a retained STEP file contains bytes outside UTF-8, the schematic clipboard
+Without saved annotation ranges, when a retained STEP file contains bytes outside UTF-8, the schematic clipboard
 uses `pcbcraft-clipboard/16`. The `binary_steps` map carries those files as
 base64 under their content-addressed STEP paths. Text documents keep their
 usual representation. The 8 MiB limit applies to the encoded envelope.
 This version supports flat and hierarchical selections, including locks,
-ratings and holes. Only `/16` accepts `binary_steps`, so it takes precedence
-over every schematic version below. Older builds reject these fragments.
+ratings and holes. Only `/16` and `/17` accept `binary_steps`. Older builds reject these fragments.
 
 Otherwise, a schematic fragment that pins a part with [device supply ranges](../libraries/part-schema.md#device-supply-range)
 uses `pcbcraft-clipboard/8`, or `/10` when the fragment also carries plated slots.
@@ -160,10 +159,10 @@ closed-tree contract of version 2 when `root_sheet` is a non-nil UUID. An
 omitted or null root selects flat scope like version 1. The same size,
 identity, ownership and revision checks apply.
 
-A hierarchical fragment uses `pcbcraft-clipboard/16` only when a copied child
+A hierarchical fragment uses `pcbcraft-clipboard/17` when a copied child
 sheet carries saved annotation ranges (`pcbcraft-sheet/21`). The root uses the
-destination’s rules; ranged child sheets keep their own rules. Format 16
-can also carry locks, pinned holes and supply ranges. Earlier envelopes refuse
+destination’s rules; ranged child sheets keep their own rules. Format 17
+can also carry locks, pinned holes, supply ranges and binary STEP files. Earlier envelopes refuse
 saved ranges rather than dropping them.
 
 Copy/Cut additionally accept optional `objects`, a unique array of root

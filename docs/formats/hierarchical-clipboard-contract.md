@@ -17,8 +17,8 @@ payload only when selected; endpoints whose owners are omitted become shared
 free endpoints. Copy/Cut return portable text through `Session::execute` and MCP,
 including with inspection suppressed.
 
-If any retained STEP file contains non-UTF-8 bytes, both flat and hierarchical
-selections use `pcbcraft-clipboard/16`. Only this version accepts `binary_steps`,
+Without saved annotation ranges, if any retained STEP file contains non-UTF-8 bytes, flat and hierarchical
+selections use `pcbcraft-clipboard/16`. This version accepts `binary_steps`,
 and it takes precedence even when the selection includes designator locks,
 pinned holes, plated slots or device supply ranges.
 
@@ -44,10 +44,10 @@ UUID. Copy and Cut relocation preserve locks
 under the same scope and authority checks. Earlier envelopes refuse locks instead
 of dropping them. See [clipboard](../schematic/clipboard.md).
 Hierarchical fragments whose copied child sheets have saved annotation ranges
-use `pcbcraft-clipboard/16`, with `pcbcraft-sheet/21` for ranged child sheets.
+use `pcbcraft-clipboard/17`, with `pcbcraft-sheet/21` for ranged child sheets.
 The root never carries ranges. A duplicated descendant keeps its local ranges;
-relocation keeps the actual sheet’s current ranges. Format 16 also supports the
-features of earlier schematic envelopes; those envelopes refuse saved ranges.
+relocation keeps the actual sheet’s current ranges. Format 17 also supports the
+features of earlier schematic envelopes, including optional `binary_steps`; those envelopes refuse saved ranges.
 
 Default paste creates fresh child UUIDs and numeric object/component/interface
 IDs. Existing names are retained when free, otherwise bounded copy names are

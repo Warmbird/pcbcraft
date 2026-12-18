@@ -207,7 +207,7 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
 /// and only the remaining claimants in the group are renamed. Without `reset_duplicates`,
 /// duplicates stay unchanged. Report any that involve the scope, plus all others if a proposed
 /// rename would trigger Apply's project-wide uniqueness check. Proposals only change display names.
-fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item &'a PartInstance>, options: &Options) -> Preview<'a> {
+fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
         #[cfg(test)]

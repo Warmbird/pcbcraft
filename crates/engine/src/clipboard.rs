@@ -39,6 +39,7 @@ pub(crate) enum HoleContent {
     Npth,
     Slot,
 }
+pub mod blocks;
 mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
@@ -194,7 +195,7 @@ impl Fragment {
         }
         sheet.no_connect_ends =
             Arc::new(project.no_connect_ends.iter().filter_map(|id| detached.get(&WireEndpoint::Junction(*id)).copied()).collect());
-        Self::captured(project, vec![sheet], cursor, false, intent_scope)
+        Self::captured(project, vec![sheet], cursor, false, intent_scope, None)
     }
 
     /// Keep only captured sheets, their live components and exact package intent. This shared
@@ -202,12 +203,14 @@ impl Fragment {
     /// Persistent net IDs and project-owned part groups stay with the source; pasted named
     /// networks receive destination IDs and duplicated parts start without group membership.
     /// Internal sheet remapping retains intent already qualified by the enclosing capture.
+    /// Only whole-sheet blocks may supply an origin for otherwise anchorless bus drawings.
     fn captured(
         project: &Project,
         sheets: Vec<crate::sheets::SchematicSheet>,
         cursor: u64,
         cut_sheets: bool,
         intent_scope: IntentScope,
+        fallback_anchor: Option<Point>,
     ) -> Result<Self, CommandError> {
         let components: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.component)).collect();
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
@@ -276,6 +279,7 @@ impl Fragment {
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
             .or_else(|| fragment.texts().first().map(|t| t.at))
             .or_else(|| fragment.graphics().first().and_then(|g| g.shape.points().first().copied()))
+            .or(fallback_anchor)
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -295,13 +299,7 @@ impl Fragment {
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
         let lock_capable = matches!(
             envelope.format.as_str(),
-            DESIGNATOR_LOCK_FORMAT
-                | NPTH_FORMAT
-                | SLOT_FORMAT
-                | RATED_PART_FORMAT
-                | RATED_SLOT_FORMAT
-                | RANGES_FORMAT
-                | BINARY_STEP_FORMAT
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | RANGES_FORMAT | BINARY_STEP_FORMAT
         );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
@@ -310,8 +308,8 @@ impl Fragment {
             return Err(invalid("Unsupported clipboard format or editor kind."));
         }
         let binary = envelope.format == BINARY_STEP_FORMAT;
-        if binary == envelope.binary_steps.is_empty() {
-            return Err(invalid("Binary STEP payloads require clipboard format 16."));
+        if envelope.format != RANGES_FORMAT && binary == envelope.binary_steps.is_empty() {
+            return Err(invalid("Binary STEP payloads require clipboard format 16 or 17."));
         }
         let mut documents: BTreeMap<_, _> = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
         for (path, encoded) in envelope.binary_steps {
@@ -404,7 +402,7 @@ impl Fragment {
 
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
     /// Feature envelopes preserve ratings and hole definitions, including their combination.
-    /// Saved annotation ranges on descendant sheets select format 16.
+    /// Saved annotation ranges on descendant sheets select format 17, including when they carry binary STEP files.
     pub fn to_text(&self) -> Result<String, CommandError> {
         let mut documents = BTreeMap::new();
         let mut binary_steps = BTreeMap::new();
@@ -420,7 +418,12 @@ impl Fragment {
             }
         }
         let text = serde_json::to_string(&Envelope {
-            format: if binary_steps.is_empty() { self.native_format(self.has_hierarchy()) } else { BINARY_STEP_FORMAT }.into(),
+            format: if binary_steps.is_empty() || crate::annotation::ranges::has_ranges(&self.project) {
+                self.native_format(self.has_hierarchy())
+            } else {
+                BINARY_STEP_FORMAT
+            }
+            .into(),
             kind: "schematic".into(),
             anchor: self.anchor,
             documents,
@@ -470,7 +473,7 @@ impl Fragment {
             }
         }
         if self.has_hierarchy() {
-            return self.placed_hierarchy(destination, at, first_id, options);
+            return self.placed_hierarchy(destination, at, first_id, options, false);
         }
         let (mut next, selected, introduced_lock) =
             self.placed_with_parts(destination, at, first_id, options, &mut BTreeMap::new(), &BTreeMap::new())?;
