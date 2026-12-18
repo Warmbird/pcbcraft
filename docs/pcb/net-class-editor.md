@@ -62,6 +62,16 @@ one Undo step and uses
 `electrical_intent.set`, and the page reads the same report as
 `electrical_intent.inspect`.
 
+**Insulation requirements** declares one [pairwise insulation requirement](../formats/insulation-requirements.md)
+between two distinct net classes. Choose **First net class** and **Second net class**
+(or select an entry under **Declared pairs**), check **Declare insulation requirement**,
+choose the insulation type and any optional pollution degree, material group, or
+overvoltage category, and choose **Save insulation requirement**. Unselected optional
+fields stay **Missing (not declared)** and are never defaulted. **Status** shows
+per-field provenance and confirms that no clearance, creepage, or standard table
+check runs yet. Each save uses `creepage.set_requirement` in one Undo step and
+reads the same report as `creepage.inspect_requirements`.
+
 Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted
 memberships spanning a pending logical split also refuse selection-based
@@ -96,3 +106,25 @@ saving, and closing that view expires the form. Successful class/assignment edit
 refresh the form from the same source view. Live MCP mutations are refused while
 a project modal owns input; after dismissal, GUI and MCP share revision checks,
 Undo/Redo and native save/reopen.
+
+## Differential pairs
+
+Open **Analyze → Rules → Differential pairs…** in the schematic or PCB editor.
+For a new pair, enter a name and choose the positive and negative nets explicitly.
+The net pickers list active nets that are not already in another pair; an existing
+pair's own endpoints stay selectable even when retired. If a derived net has no
+persistent ID yet, promote it before pairing. To edit or remove an existing pair,
+select it from the pair picker. Wait for the chooser list to finish preparing,
+then use **Filter choices** to search by name or UUID. A retained member without
+a current name is shown by UUID. On a snapshot without cached net names, an
+active choice shows its assigned net number when available and always shows its
+UUID. A pair that needs review shows its reason. Renaming keeps it. Saving
+with a changed member clears it when both members are then live, and so does
+**Mark reviewed** (enabled only when both members are live). **New pair**
+explains when fewer than two active unpaired nets are available.
+
+**Save pair** and **Remove pair** each apply one edit and close the form. Removal
+leaves both nets intact. Cancel discards the draft, and Undo restores the exact
+previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
+validation and history. This records intent only: no pair classes, suffix
+inference, split/merge repair or differential routing are applied.
