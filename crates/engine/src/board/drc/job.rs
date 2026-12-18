@@ -249,7 +249,6 @@ impl CheckJob {
         let Some(mut view) = self.source.snapshot.board_view(self.source.target) else {
             return false;
         };
-        view.preview_revision = self.preview_revision;
         let rules = self.source.effective.values;
         match self.phase {
             0 => {
@@ -275,6 +274,7 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
+                        view.preview_revision = self.preview_revision;
                         let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
                         self.completed_violations = Some(report.total);
                         self.report = Some(report);
@@ -495,6 +495,7 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             14 => {
+                view.preview_revision = self.preview_revision;
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);

@@ -215,6 +215,27 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
 }
 
 #[test]
+fn preview_profile_revision_rechecks_existing_zone_clearance_without_repouring() {
+    let mut s = fixture(Connection::Solid, 0);
+    let profile = crate::board::fabrication_profile::pin_clearance(&mut s, 200_000);
+    let mut content = json!(view(&s).pinned_fabrication_profile().unwrap());
+    content["revision"] = json!(2);
+    content["constraints"]["copper"]["min_copper_spacing_nm"] = json!(500_000);
+    s.apply(crate::SET_FABRICATION_PROFILE, &json!({"profile":profile,"content":content,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let normal = v.check_design(v.effective_rules().values);
+    let before = v.filled_zones().unwrap().unwrap();
+    let params = json!({"board":v.target.board,"preview_profile_revision":2});
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    let preview = job.take_report().unwrap();
+    let clearance = super::super::drc::Kind::Clearance;
+    assert!(preview.counts.get(&clearance).copied().unwrap_or(0) > normal.counts.get(&clearance).copied().unwrap_or(0));
+    assert_eq!(s.check_design(&params).unwrap(), json!(preview));
+    assert!(Arc::ptr_eq(&before, &v.filled_zones().unwrap().unwrap()));
+}
+
+#[test]
 fn peer_zones_reserve_both_outlines_and_publish_in_id_order() {
     let mut session = fixture(Connection::Solid, 0);
     let v = view(&session);

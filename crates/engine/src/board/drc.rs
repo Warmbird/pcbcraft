@@ -895,7 +895,11 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
-    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
+    fn check_design_resolved(mut self, effective: super::rules::Effective, page: Page) -> Report {
+        // Keep the current copper (including cached fills) as the comparison baseline.
+        // The candidate belongs only to the resolved thresholds and report metadata.
+        let reporting = self;
+        self.preview_revision = None;
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
         let geometry = match self
@@ -905,7 +909,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, page, message),
+            Err(message) => return reporting.unsupported_geometry(&effective, page, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
@@ -949,7 +953,7 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
 
-        found.finish(self, effective, class_rules)
+        found.finish(reporting, effective, class_rules)
     }
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
