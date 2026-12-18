@@ -7,9 +7,10 @@
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
-//! names and bus entry assignments ([`Project::check_buses`]). The third rule checks per-net
-//! pin-type and hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The fourth
-//! rule checks power and ground nets ([`Project::check_power_nets`]).
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The fourth rule checks per-net pin-type and hierarchical-interface conflicts ([`Project::check_pin_conflicts`]).
+//! The fifth checks power and ground nets ([`Project::check_power_nets`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub mod conflict_table;
+pub mod hierarchy_pairing;
 pub mod pin_conflict;
 pub mod power_nets;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
@@ -47,6 +49,8 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 /// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
 /// member of their bus.
 pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 /// The per-net pin-type and hierarchical-interface conflict rule.
 pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
 
@@ -54,7 +58,7 @@ pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-typ
 pub const POWER_NETS: Rule = Rule { id: power_nets::RULE_ID, title: "Power and ground nets", evaluate: power_nets_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, PIN_CONFLICT, POWER_NETS];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, PIN_CONFLICT, POWER_NETS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -69,6 +73,11 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
 fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
     RuleResult::BusCheck(project.check_buses())
+}
+
+/// Report hierarchical labels on sheets without a parent placement across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
 
 /// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
@@ -89,6 +98,8 @@ pub enum RuleResult {
     NoConnectCheck(no_connect::Report),
     /// The bus rule's findings.
     BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
     /// The per-net pin-type and hierarchical-interface conflict report.
     PinConflictCheck(pin_conflict::Report),
     /// Undriven power-input net findings, keyed by net identity or first logical pin.
@@ -101,8 +112,21 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
             Self::PowerNetsCheck(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.error_count,
+            Self::PowerNetsCheck(report) => report.error_count,
         }
     }
 
@@ -111,6 +135,7 @@ impl RuleResult {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
             Self::PowerNetsCheck(report) => report.truncated,
         }
@@ -120,7 +145,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
         }
     }
 
@@ -128,7 +153,15 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
         }
     }
 
@@ -136,7 +169,7 @@ impl RuleResult {
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
             Self::PinConflictCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PowerNetsCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PowerNetsCheck(_) => None,
         }
     }
 
@@ -144,7 +177,7 @@ impl RuleResult {
     pub fn power_nets(&self) -> Option<&power_nets::Report> {
         match self {
             Self::PowerNetsCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinConflictCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinConflictCheck(_) => None,
         }
     }
 }
@@ -186,6 +219,11 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
@@ -194,6 +232,11 @@ impl Report {
     /// The bus rule's report.
     pub fn bus(&self) -> Option<&buses::Report> {
         self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
     }
 
     /// The pin-conflict rule's report.
