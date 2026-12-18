@@ -11,28 +11,35 @@ fn stub() -> Session {
     s
 }
 
-/// The registry holds its rules in a fixed order with stable ids and titles, and a run
-/// reports every rule in registry order with exact per-rule and overall totals.
+/// The registry has the no-connect, bus, hierarchy pairing, reference and multi-unit rules in a fixed order with stable
+/// ids and titles, and a run reports the rules in registry order with exact per-rule and overall
+/// totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "reference_designators", "multi_unit_consistency"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "reference_designators", "multi_unit_consistency"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
-    assert_eq!(rules()[1].title, "Duplicate and unannotated references");
-    assert_eq!(rules()[2].title, "Multi-unit consistency");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[3].title, "Duplicate and unannotated references");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
-    assert_eq!(report.rules[1].title, rules()[1].title);
-    assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
+    assert_eq!(report.rules[1].title, rules()[1].title);
     assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
+    assert_eq!(report.rules[2].title, rules()[2].title);
     assert_eq!(report.rules[2].total_findings, 0);
     assert!(!report.rules[2].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
+    assert_eq!(rules()[4].title, "Multi-unit consistency");
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert!(!report.rules[4].truncated);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -237,24 +244,6 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
     Ok(())
 }
 
-/// Even if a report from a different project UUID remained cached, `Session::erc_report` refuses
-/// to surface it as stale for the current project.
-#[test]
-fn erc_report_ignores_cached_report_from_another_project() -> Result<(), CommandError> {
-    let mut first = Session::default();
-    first.execute("project.new", &json!({"name": "First"}))?;
-    first.execute(RUN, &json!({}))?;
-    let foreign_report = first.erc_report().unwrap().0;
-
-    let mut second = Session::default();
-    second.execute("project.new", &json!({"name": "Second"}))?;
-    second.erc = Some(foreign_report);
-
-    assert!(second.erc_report().is_none());
-    assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
-    Ok(())
-}
-
 /// Both commands need an open project and refuse parameters, like the focused check, and a
 /// refused run leaves the kept report exactly as it was.
 #[test]
@@ -309,6 +298,66 @@ fn a_run_over_three_sheets_changes_no_revision_bytes_or_history() {
     }
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).total_findings, 8, "Undo reverted the last placement, not the run");
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+}
+
+/// Even if a report from a different project UUID remained cached, `Session::erc_report` refuses
+/// to surface it as stale for the current project.
+#[test]
+fn erc_report_ignores_cached_report_from_another_project() -> Result<(), CommandError> {
+    let mut first = Session::default();
+    first.execute("project.new", &json!({"name": "First"}))?;
+    first.execute(RUN, &json!({}))?;
+    let foreign_report = first.erc_report().unwrap().0;
+
+    let mut second = Session::default();
+    second.execute("project.new", &json!({"name": "Second"}))?;
+    second.erc = Some(foreign_report);
+
+    assert!(second.erc_report().is_none());
+    assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
+    Ok(())
 }
 
 /// Keyed component lookup resolves canonical component IDs directly and rejects malformed spellings.
@@ -577,7 +626,7 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(i, part);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[1];
+    let rule_run = &report.rules[3];
     assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
@@ -673,7 +722,7 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
                 .map(|(k, at)| {
                     high += 1;
                     let name = if distinct_nets { format!("S{sheet_idx}N{k}") } else { "NETSIG".to_owned() };
-                    Label { id: high, name, style: Style::Local, at, rotation: 0, text: None }
+                    Label { id: high, name, style: Style::Local, shape: None, at, rotation: 0, text: None }
                 })
                 .collect();
             labels_per_sheet.push(labels);
@@ -751,8 +800,17 @@ fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
     let sync_edge = run(&edge_snapshot, s.revision());
     assert_eq!(serde_json::to_value(&batched_edge.report).unwrap(), serde_json::to_value(&sync_edge).unwrap());
 
-    // 2. Large cold multi-sheet schematic with 1,024 symbols, 1,024 wires and 1,024 net labels.
-    let large = scaled_labeled_project(4, 1, true, false);
+    // A bus entry on a later sheet forces bus analysis to consult connectivity too. It must
+    // reuse the run's topology, not initialize the editor's cache through a sheet view.
+    let mut large = scaled_labeled_project(4, 1, true, false);
+    let sheet = large.project().unwrap().sheets().last().unwrap().target;
+    large
+        .apply(
+            crate::buses::PLACE_ENTRY,
+            &json!({"sheet":sheet.id(),"x_nm":0,"y_nm":0,"direction":"down_right","expected_revision":large.revision()}),
+        )
+        .unwrap();
+    let large = cold_session(&large);
     let snapshot = large.snapshot().unwrap();
     assert_eq!(snapshot.components().count(), 1024);
     assert!(snapshot.named_graph.get().is_none(), "scaled snapshot must start cold");
@@ -780,9 +838,15 @@ fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
         }
     };
     assert!(polls > 10, "expected many resumable batches on cold 1,024-label graph, got {polls}");
+    let bus = prepared.report.bus().unwrap();
+    assert_eq!(bus.findings[0].rule, "bus_entry_off_bus");
+    assert_eq!(bus.findings[0].sheet, sheet);
     assert!(snapshot.named_graph.get().is_none(), "independent cold ERC must not populate cache");
     let sync = run(&snapshot, large.revision());
     assert_eq!(serde_json::to_value(&prepared.report).unwrap(), serde_json::to_value(&sync).unwrap());
+    assert!(snapshot.named_graph.get().is_some());
+    let warm = finish(large.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(serde_json::to_value(&warm.report).unwrap(), serde_json::to_value(&sync).unwrap());
 }
 
 /// Measure cold and warm batched ERC timings across 1,024 labeled symbols (one shared name and
@@ -792,31 +856,44 @@ fn erc_large_schematic_scale_timings() {
     use std::{
         future::Future,
         task::{Context, Poll, Waker},
+        time::Instant,
     };
 
-    let measure = |session: &Session| {
+    let measure = |label: &str, session: &Session| {
         let input = session.prepare_erc(&json!({})).unwrap();
         let mut fut = std::pin::pin!(input.compute());
         let mut cx = Context::from_waker(Waker::noop());
-        let mut batches = 0usize;
+        let mut batches_us = Vec::new();
+        let start = Instant::now();
         let prepared = loop {
+            let t0 = Instant::now();
             let poll = fut.as_mut().poll(&mut cx);
-            batches += 1;
+            batches_us.push(t0.elapsed().as_micros());
             if let Poll::Ready(prepared) = poll {
                 break prepared;
             }
         };
-        (prepared, batches)
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let max_batch_ms = batches_us.iter().copied().max().unwrap_or(0) as f64 / 1000.0;
+        batches_us.sort_unstable();
+        let p95_idx = ((batches_us.len().saturating_sub(1)) * 95) / 100;
+        let p95_batch_ms = batches_us.get(p95_idx).copied().unwrap_or(0) as f64 / 1000.0;
+        eprintln!(
+            "M6_ERC_BENCH case={label} total_ms={total_ms:.3} batches={} max_batch_ms={max_batch_ms:.3} p95_batch_ms={p95_batch_ms:.3} findings={}",
+            batches_us.len(),
+            prepared.report.total_findings,
+        );
+        (prepared, batches_us.len())
     };
 
     let labeled = scaled_labeled_project(4, 1, true, false);
     assert_eq!(labeled.project().unwrap().components().count(), 1024);
     assert!(labeled.project().unwrap().named_graph.get().is_none());
-    let (cold_1k, cold_1k_batches) = measure(&labeled);
+    let (cold_1k, cold_1k_batches) = measure("1024_labeled_4sheets_cold", &labeled);
     assert!(cold_1k_batches > 10);
     // Warm the project's named_graph cache and measure warm batched ERC.
     let _ = labeled.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_1k, warm_1k_batches) = measure(&labeled);
+    let (warm_1k, warm_1k_batches) = measure("1024_labeled_4sheets_warm", &labeled);
     assert!(warm_1k_batches > 10);
     assert_eq!(serde_json::to_value(&cold_1k.report).unwrap(), serde_json::to_value(&warm_1k.report).unwrap());
 
@@ -830,19 +907,19 @@ fn erc_large_schematic_scale_timings() {
         names.extend(project.for_sheet(sheet.target).unwrap().net_labels().iter().map(|label| label.name.clone()));
     }
     assert_eq!(names.len(), 1024, "every label must carry its own net name");
-    let (cold_distinct, cold_distinct_batches) = measure(&distinct);
+    let (cold_distinct, cold_distinct_batches) = measure("1024_labels_1024_nets_4sheets_cold", &distinct);
     assert!(cold_distinct_batches > 10);
     let _ = distinct.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_distinct, _) = measure(&distinct);
+    let (warm_distinct, _) = measure("1024_labels_1024_nets_4sheets_warm", &distinct);
     assert_eq!(serde_json::to_value(&cold_distinct.report).unwrap(), serde_json::to_value(&warm_distinct.report).unwrap());
 
     let large = scaled_labeled_project(4, 4, false, false);
     assert_eq!(large.project().unwrap().components().count(), 4096);
     assert!(large.project().unwrap().named_graph.get().is_none());
-    let (cold_4k, cold_4k_batches) = measure(&large);
+    let (cold_4k, cold_4k_batches) = measure("4096_symbols_4sheets_cold", &large);
     assert!(cold_4k_batches > 10);
     let _ = large.project().unwrap().borrowed_electrical_connectivity();
-    let (warm_4k, warm_4k_batches) = measure(&large);
+    let (warm_4k, warm_4k_batches) = measure("4096_symbols_4sheets_warm", &large);
     assert!(warm_4k_batches > 10);
     assert_eq!(serde_json::to_value(&cold_4k.report).unwrap(), serde_json::to_value(&warm_4k.report).unwrap());
 }
@@ -1227,7 +1304,7 @@ fn multi_unit_consistency_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(second.ordinal, second);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[2];
+    let rule_run = &report.rules[4];
     assert_eq!(rule_run.rule, MULTI_UNIT_CONSISTENCY.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);

@@ -6,9 +6,11 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect, schematic::Connectivity};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +21,10 @@ use std::{
 
 pub mod multi_unit;
 pub mod references;
+
+pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -37,21 +43,28 @@ pub struct Rule {
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, &mut Batch::default()))
+        finish(self.evaluate_batched(project, revision, None, &mut Batch::default()))
     }
 
-    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`. Read-only.
-    async fn evaluate_batched(&self, project: &Project, revision: u64, batch: &mut Batch) -> RuleResult {
+    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
+    async fn evaluate_batched(&self, project: &Project, revision: u64, graph: Option<&Connectivity>, batch: &mut Batch) -> RuleResult {
         match self.kind {
-            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, batch).await),
-            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
+            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, graph, batch).await),
+            Kind::Bus => RuleResult::BusCheck(match graph {
+                Some(graph) => project.check_buses_batched(Some(graph), batch).await,
+                None => project.check_buses(),
+            }),
+            Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
             Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, batch).await),
+            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
         }
     }
 }
 
 enum Kind {
     NoConnect,
+    Bus,
+    HierarchyPairing,
     ReferenceDesignators,
     MultiUnitConsistency,
 }
@@ -60,15 +73,9 @@ enum Kind {
 #[derive(Default)]
 pub(crate) struct Batch {
     items: usize,
-    independent_graph: bool,
 }
 
 impl Batch {
-    /// A worker must not hold the live editor's lazy connectivity initializer.
-    pub(crate) fn independent_graph(&self) -> bool {
-        self.independent_graph
-    }
-
     /// Count one unit of work and yield after 64 items so cancellation and browser frames run.
     pub(crate) async fn item(&mut self) {
         self.items += 1;
@@ -111,11 +118,18 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 pub const REFERENCE_DESIGNATORS: Rule =
     Rule { id: "reference_designators", title: "Duplicate and unannotated references", kind: Kind::ReferenceDesignators };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: Kind::Bus };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: Kind::HierarchyPairing };
+
 /// The multi-unit consistency rule: value, footprint and shared-pin agreement across units.
 pub const MULTI_UNIT_CONSISTENCY: Rule = Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", kind: Kind::MultiUnitConsistency };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -128,7 +142,11 @@ pub fn rules() -> &'static [Rule] {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Duplicate and unannotated reference designator findings.
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
+    /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
     /// Multi-unit value, footprint and shared-pin consistency findings.
     MultiUnitConsistency(multi_unit::Report),
@@ -139,6 +157,20 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::ReferenceDesignators(report) => report.total_findings,
+            Self::MultiUnitConsistency(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
         }
@@ -148,6 +180,8 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
             Self::MultiUnitConsistency(report) => report.truncated,
         }
@@ -157,15 +191,31 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
         }
     }
 
-    /// This result as the reference designator report, when it is that rule's result.
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
+        }
+    }
+
+    /// This result as the reference designator report.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         match self {
             Self::ReferenceDesignators(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::MultiUnitConsistency(_) => None,
+            _ => None,
         }
     }
 
@@ -173,7 +223,7 @@ impl RuleResult {
     pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
         match self {
             Self::MultiUnitConsistency(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) => None,
+            _ => None,
         }
     }
 }
@@ -215,11 +265,25 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
 
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
     /// The reference designator rule's report, which the schematic findings list navigates.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         self.rules.iter().find_map(|run| run.result.reference_designators())
@@ -233,15 +297,15 @@ impl Report {
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    finish(run_batched(project, revision, Batch::default()))
+    finish(run_batched(project, revision, None, Batch::default()))
 }
 
 /// Evaluate every registered rule in registry order with cooperative batch yields.
-async fn run_batched(project: &Project, revision: u64, mut batch: Batch) -> Report {
+async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, mut batch: Batch) -> Report {
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         batch.pause().await;
-        let result = rule.evaluate_batched(project, revision, &mut batch).await;
+        let result = rule.evaluate_batched(project, revision, graph, &mut batch).await;
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
@@ -258,8 +322,17 @@ pub struct Input {
 impl Input {
     /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
     pub async fn compute(self) -> Prepared {
-        let batch = Batch { independent_graph: true, ..Batch::default() };
-        let report = Arc::new(run_batched(&self.project, self.revision, batch).await);
+        // Never wait on or hold the editor's lazy initializer. Both connectivity rules use
+        // the same topology and authored names; neither needs generated display names.
+        let mut batch = Batch::default();
+        let cold;
+        let graph = if let Some(cached) = self.project.named_graph.get() {
+            cached
+        } else {
+            cold = self.project.build_topology_batched(None, &mut batch).await;
+            &cold
+        };
+        let report = Arc::new(run_batched(&self.project, self.revision, Some(graph), batch).await);
         Prepared { input: self, report }
     }
 }

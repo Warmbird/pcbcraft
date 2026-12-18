@@ -83,16 +83,16 @@ pub(crate) async fn assign_batched(project: &Project, graph: &mut Connectivity, 
         for label in own.net_labels() {
             batch.item().await;
             if label.style.contact() {
-                named.insert(WireEndpoint::NetLabel(label.id), label.name.clone());
+                named.insert(WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned());
             }
         }
         for label in own.hierarchical_labels() {
             batch.item().await;
-            named.insert(WireEndpoint::Label(label.id), label.name.clone());
+            named.insert(WireEndpoint::Label(label.id), own.resolved_net_name(&label.name).into_owned());
         }
         for (end, name, _) in own.power_terminals() {
             batch.item().await;
-            named.insert(end, name.to_owned());
+            named.insert(end, own.resolved_net_name(name).into_owned());
         }
         for symbol in own.symbols() {
             batch.item().await;
