@@ -27,15 +27,23 @@ cannot be authored through the catalogue or passed to `rules.create`.
 
 - `design_rule` lists the dimensions below with inclusive `minimum` and
   `maximum` input bounds and a `role` of minimum, maximum or preference.
-  It describes scoped rules, not the source of a resolved value. Existing net
-  classes and board defaults still have their own commands.
+  Its `targets` are the project, boards, net classes and exact persistent
+  nets, the [scope terms](#scope) below. It describes scoped rules, not the
+  source of a resolved value. Existing net classes and board defaults still
+  have their own commands.
 - `electrical_intent` includes working voltage on a net or net class.
-  Impedance, length and delay targets are reserved.
+  Impedance tolerance, length and delay targets are reserved.
+- `schematic_directive` owns the impedance target (`unit` `milliohm`), the
+  reference-net requirement and the pair gap, authored with
+  `schematic.set_directives` as
+  [schematic directives](../formats/native-project-storage.md#schematic-routing-directives). Update PCB
+  copies accepted ones into the board's `electrical_targets` as `UNRESOLVED`
+  targets. They are not calculated or checked.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
-- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
-  via and reference-net requirements. A logical reference requirement is
-  distinct from [board reference planes](reference-planes.md).
+- `pair_class` reserves pair width, uncoupled length and skew targets, and
+  `routing_policy` reserves layer and via requirements. A logical reference
+  requirement is distinct from [board reference planes](reference-planes.md).
 
 Discovery does not inspect assignments, resolve conflicts or verify physical
 support. Neither a width nor a layer name establishes impedance, delay or

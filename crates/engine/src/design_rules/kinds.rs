@@ -1,7 +1,7 @@
 //! Discovery only. A kind identifies one authoritative record family, not a second
 //! storage location or an assertion that a particular design meets a target.
 use super::{CREATE, Property};
-use crate::{board::matching_groups, nets::intent};
+use crate::{board::matching_groups, directives, nets::intent};
 use serde_json::{Value, json};
 
 /// Stable vocabulary in property order followed by specialist and reserved kinds.
@@ -18,20 +18,23 @@ pub fn catalogue() -> Value {
             "unit":"nm", "minimum":1, "maximum":maximum, "authoring_command":matching_groups::CREATE
         }));
     }
-    for (kind, owner, target, unit) in [
-        ("allowed_layers", "routing_policy", "net", None),
-        ("allowed_vias", "routing_policy", "net", None),
-        ("reference_net", "routing_policy", "net", None),
-        ("impedance_target", "electrical_intent", "net", Some("ohm")),
-        ("impedance_tolerance", "electrical_intent", "net", Some("ohm")),
-        ("max_length_nm", "electrical_intent", "net", Some("nm")),
-        ("max_delay_ps", "electrical_intent", "net", Some("ps")),
-        ("pair_gap_nm", "pair_class", "differential_pair", Some("nm")),
-        ("pair_width_nm", "pair_class", "differential_pair", Some("nm")),
-        ("max_uncoupled_length_nm", "pair_class", "differential_pair", Some("nm")),
-        ("max_skew_nm", "pair_class", "differential_pair", Some("nm")),
+    // Schematic directives are the one authored home of these three targets. Update PCB copies
+    // accepted ones into the board's `electrical_targets` as UNRESOLVED, not a second authority.
+    let directive = Some(directives::SET);
+    for (kind, owner, target, unit, command) in [
+        ("allowed_layers", "routing_policy", "net", None, None),
+        ("allowed_vias", "routing_policy", "net", None, None),
+        ("reference_net", "schematic_directive", "net", None, directive),
+        ("impedance_target", "schematic_directive", "net", Some("milliohm"), directive),
+        ("impedance_tolerance", "electrical_intent", "net", Some("ohm"), None),
+        ("max_length_nm", "electrical_intent", "net", Some("nm"), None),
+        ("max_delay_ps", "electrical_intent", "net", Some("ps"), None),
+        ("pair_gap_nm", "schematic_directive", "differential_pair", Some("nm"), directive),
+        ("pair_width_nm", "pair_class", "differential_pair", Some("nm"), None),
+        ("max_uncoupled_length_nm", "pair_class", "differential_pair", Some("nm"), None),
+        ("max_skew_nm", "pair_class", "differential_pair", Some("nm"), None),
     ] {
-        kinds.push(json!({"kind":kind, "owner":owner, "targets":[target], "unit":unit, "authoring_command":null}));
+        kinds.push(json!({"kind":kind, "owner":owner, "targets":[target], "unit":unit, "authoring_command":command}));
     }
     json!({"format":"pcbcraft-rule-kinds/1", "evaluation":"not_evaluated", "kinds":kinds})
 }
@@ -46,7 +49,7 @@ fn dimension(property: Property) -> Value {
         "minimum"
     };
     json!({
-        "kind":property, "owner":"design_rule", "targets":["project","board","net_class"],
+        "kind":property, "owner":"design_rule", "targets":["project","board","net_class","net"],
         "unit":"nm", "minimum":minimum, "maximum":maximum, "role":role, "authoring_command":CREATE
     })
 }

@@ -394,6 +394,7 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
             "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "schematic_directive" => json!(crate::directives::SET),
             "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
             _ => panic!("unknown owner for {kind}"),
         };
@@ -407,15 +408,24 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
     }
     for (owner, kinds) in [
         ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
-        ("electrical_intent", &["working_voltage", "impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
-        ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
-        ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
+        ("electrical_intent", &["working_voltage", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("routing_policy", &["allowed_layers", "allowed_vias"]),
+        ("schematic_directive", &["reference_net", "impedance_target", "pair_gap_nm"]),
+        ("pair_class", &["pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
     ] {
         for kind in kinds {
             assert_eq!(owners.remove(kind), Some(owner), "{kind}");
         }
     }
     assert!(owners.is_empty());
+    // Targets and units match what `rules.create` and `schematic.set_directives` accept.
+    let row = |kind: &str| reply["kinds"].as_array().unwrap().iter().find(|row| row["kind"] == kind).unwrap().clone();
+    for property in Property::ALL {
+        assert_eq!(row(property.as_str())["targets"], json!(["project", "board", "net_class", "net"]));
+    }
+    assert_eq!(row("impedance_target")["unit"], "milliohm");
+    assert_eq!(row("reference_net")["targets"], json!(["net"]));
+    assert_eq!(row("pair_gap_nm")["targets"], json!(["differential_pair"]));
     assert!(reader.execute(KINDS, &json!({"kind":"clearance_nm"})).is_err());
     assert_eq!(reader.execute(KINDS, &json!({})).unwrap(), reply);
     assert_eq!(reader.revision(), before);
