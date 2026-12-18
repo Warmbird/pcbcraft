@@ -116,6 +116,10 @@ or repouring it invalidates the comparison even without a document edit. A new
 capture after repouring records the new generation. Unsupported DRC geometry
 refuses the handoff, including drill-only selections. Review requires the plated
 XNC and Gerber pair and, when recorded, both non-plated counterparts.
+The handoff records the resolved member names separately from the file hashes.
+Review checks that selection and the recipe's test-netlist flag, so removing a
+selected plot or netlist and its hash row still leaves an incomplete package.
+A drill-only selection does not require copper plots.
 Retrying the same capture preserves member bytes and ZIP metadata. A new recipe
 capture may change the timestamp, Gerber creation attributes and affected hashes.
 
