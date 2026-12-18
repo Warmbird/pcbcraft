@@ -8,12 +8,18 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
 mod fields;
+mod library_fields;
 mod metadata;
+mod model_storage;
+mod models;
 mod retained;
 mod supply_range;
 mod table;
+mod tolerance;
+mod units;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -44,7 +50,6 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
-                    // Projects do not pin model records yet, so no entry maps here.
                     sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
@@ -531,6 +536,11 @@ fn native_part_selection_survives_first_save_storage_migration() {
         session.open_snapshot(decode_documents(&old).unwrap());
         let params = placement(&session, true);
         apply(&mut session, PLACE_PART, params);
+        // Placing adopts the folder layout that holds object ids; save the selection flat again
+        // as an older version would, without them.
+        let mut flat = crate::Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
+        flat.layout = None;
+        session.open_snapshot(decode_documents(&crate::persistence::historical_documents(Arc::new(flat), "pcbcraft-project/15")).unwrap());
         let before = session.snapshot().unwrap();
         let docs = crate::persistence::historical_documents(before.clone(), "pcbcraft-project/15");
         let migrated = crate::persistence::migrate_board_layout(docs.clone(), "electronics").unwrap();
