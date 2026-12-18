@@ -704,7 +704,7 @@ impl PcbApp {
                     cancel = controls::named_button(ui, true, "Cancel check", "erc_report:cancel").clicked();
                 }
                 rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
-                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if cancel {

@@ -4305,7 +4305,6 @@ fn named_erc_ribbon_and_dialog_workflow() {
         format!("erc_report:report:{rev0}:row:3:show"),
         format!("erc_report:report:{rev0}:row:3:remove"),
         "erc_report:run_again".into(),
-        "erc_report:close".into(),
     ] {
         assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
@@ -4334,6 +4333,6 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());
 
-    click_handle(&mut h, "erc_report:close");
+    click_handle(&mut h, "dialog:no_connect_check:close");
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }

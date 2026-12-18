@@ -1150,7 +1150,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
         assert_eq!(error.code(), "unavailable");
         assert_eq!(
             error.message(),
-            format!("The Electrical rules check dialog is open in window 0; close it (`erc_report:close`) or finish it before running `{command}`"),
+            format!("The Electrical rules check dialog is open in window 0; close it (`dialog:no_connect_check:close`) or finish it before running `{command}`"),
             "{command}"
         );
     }

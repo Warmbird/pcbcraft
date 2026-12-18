@@ -246,7 +246,7 @@ Review footers have `board_update:primary`, `board_update:close`,
 Update PCB report actions include the current report identity. The
 Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
 Analyze tab and exposes `erc_report:cancel` while running, `erc_report:run_again`,
-`erc_report:close`, and revision-scoped row targets where applicable:
+`dialog:no_connect_check:close`, and revision-scoped row targets where applicable:
 `erc_report:report:REVISION:row:INDEX:show` and
 `erc_report:report:REVISION:row:INDEX:remove`. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
