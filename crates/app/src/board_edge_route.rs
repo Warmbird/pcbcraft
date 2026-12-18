@@ -17,6 +17,20 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Keep authored indices, including the closing edge of a two-vertex semicircle.
+#[derive(Debug)]
+struct Guide {
+    drawing: Drawing,
+    first_straight: usize,
+}
+
+impl Guide {
+    fn new(drawing: Drawing) -> Option<Self> {
+        let first_straight = (0..drawing.points.len()).find(|&i| !drawing.arcs.iter().any(|arc| arc.edge == i))?;
+        Some(Self { drawing, first_straight })
+    }
+}
+
 /// Revision-bound draft state for previewing and placing one straight edge-parallel track.
 #[derive(Debug)]
 pub(super) struct Draft {
@@ -25,7 +39,7 @@ pub(super) struct Draft {
     generation: u64,
     board: Uuid,
     layer: Uuid,
-    guides: Vec<Drawing>,
+    guides: Vec<Guide>,
     guide: usize,
     edge: usize,
     start: u16,
@@ -47,7 +61,7 @@ fn extent(a: Point, b: Point, part: u16) -> Point {
 impl Draft {
     /// Build the exact `pcb.plan_edge_route` parameter payload from the captured view and form fields.
     fn params(&self) -> Value {
-        let guide = &self.guides[self.guide];
+        let guide = &self.guides[self.guide].drawing;
         let a = guide.points[self.edge];
         let b = guide.points[(self.edge + 1) % guide.points.len()];
         json!({"board":self.board,"expected_revision":self.source.revision,"drawing":guide.id,"edge_index":self.edge,
@@ -73,13 +87,13 @@ impl PcbApp {
             return;
         }
         let outlines: std::collections::BTreeSet<_> = layers.iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
-        let guides: Vec<_> = board.drawings().into_iter().filter(|d| d.closed && d.points.len() >= 3 && outlines.contains(&d.layer)).collect();
+        let guides: Vec<_> = board.drawings().into_iter().filter(|d| d.closed && outlines.contains(&d.layer)).filter_map(Guide::new).collect();
         if guides.is_empty() {
-            self.message = Some("Draw a closed Board Outline before following an edge.".into());
+            self.message = Some("Draw a closed Board Outline with a straight edge before following an edge.".into());
             return;
         }
         let selected = view.board.drawing.selection();
-        let guide = guides.iter().position(|d| selected.contains(&d.id)).unwrap_or_default();
+        let guide = guides.iter().position(|d| selected.contains(&d.drawing.id)).unwrap_or_default();
         let rules = board.effective_rules().values;
         self.dialog = Dialog::BoardEdgeRoute(Box::new(Draft {
             source,
@@ -87,9 +101,9 @@ impl PcbApp {
             generation: 0,
             board: board.target.board,
             layer,
+            edge: guides[guide].first_straight,
             guides,
             guide,
-            edge: 0,
             start: 100,
             end: 900,
             left: true,
@@ -114,7 +128,7 @@ impl PcbApp {
         let closing = shell::dialog(ctx, "board_edge_route", "Route Along Board Edge", |ui| {
             ui.label("Select one straight Board Outline edge. Side is relative to the authored edge direction, not the view or the extent order.");
             let old = draft.params();
-            let ids: Vec<String> = draft.guides.iter().map(|guide| guide.id.to_string()).collect();
+            let ids: Vec<String> = draft.guides.iter().map(|guide| guide.drawing.id.to_string()).collect();
             let options: Vec<(&str, String)> = ids.iter().enumerate().map(|(index, id)| (id.as_str(), format!("Outline {}", index + 1))).collect();
             let mut selected_outline = ids[draft.guide].clone();
             properties::named_choice(
@@ -129,18 +143,19 @@ impl PcbApp {
                 && index != draft.guide
             {
                 draft.guide = index;
-                draft.edge = 0;
+                draft.edge = draft.guides[index].first_straight;
             }
+            let guide = &draft.guides[draft.guide].drawing;
             ui.horizontal(|ui| {
                 let label = ui.label("Edge index (from 0)");
-                let edge = ui.add(egui::DragValue::new(&mut draft.edge).range(0..=draft.guides[draft.guide].points.len() - 1)).labelled_by(label.id);
+                let edge = ui.add(egui::DragValue::new(&mut draft.edge).range(0..=guide.points.len() - 1)).labelled_by(label.id);
                 automation::publish(ui, &edge, "board_edge_route:edge");
                 let left = ui.selectable_value(&mut draft.left, true, "Left");
                 automation::publish(ui, &left, "board_edge_route:side:left");
                 let right = ui.selectable_value(&mut draft.left, false, "Right");
                 automation::publish(ui, &right, "board_edge_route:side:right");
             });
-            let guide = &draft.guides[draft.guide];
+            let straight = !guide.arcs.iter().any(|arc| arc.edge == draft.edge);
             let a = guide.points[draft.edge];
             let b = guide.points[(draft.edge + 1) % guide.points.len()];
             ui.label(format!("Authored edge: ({}, {}) → ({}, {}) nm", a.x_nm, a.y_nm, b.x_nm, b.y_nm));
@@ -169,6 +184,8 @@ impl PcbApp {
             }
             if !current {
                 ui.label(shell::error("The source changed. Close and reopen this tool to plan again."));
+            } else if !straight {
+                ui.label(shell::error("This edge is a circular arc. Select a straight edge."));
             } else if draft.queue.busy() {
                 ui.label("Checking copper clearance…");
             } else if let Some(error) = &draft.error {
@@ -179,7 +196,7 @@ impl PcbApp {
                 ui.label(format!("Centerline: ({}, {}) → ({}, {}) nm", pts[0]["x_nm"], pts[0]["y_nm"], pts[1]["x_nm"], pts[1]["y_nm"]));
             }
             ui.horizontal(|ui| {
-                preview = controls::enabled_button(ui, current && !draft.queue.busy(), "Preview edge route").clicked();
+                preview = controls::enabled_button(ui, current && straight && !draft.queue.busy(), "Preview edge route").clicked();
                 place = controls::enabled_button(ui, current && !draft.queue.busy() && draft.plan.is_some(), "Place edge route").clicked();
                 cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("board_edge_route", "cancel")).clicked();
             });

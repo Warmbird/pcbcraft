@@ -163,7 +163,10 @@ routing is unchanged.
 
 On a visible copper layer in the desktop editor, open **Route → Follow Board Edge**. Choose a closed Board
 Outline and one straight edge. The zero-based edge index is its start vertex; the
-last index addresses the closing edge. The dialog lists the edge’s authored endpoints.
+last index addresses the closing edge. On mixed outlines the dialog defaults to the
+first straight edge without renumbering vertices. For example, a semicircle’s
+straight diameter is eligible, but an arc cannot be followed as a chord. Outlines
+made entirely of arcs are omitted. The dialog lists the edge’s authored endpoints.
 Set the start and end along that edge (in thousandths, rounded to the nearest
 whole nanometre on each axis), the width, the side and the copper-to-edge gap. Left/right refer to the
 stored vertex order with positive Y, independent of start/end order or a flipped view.

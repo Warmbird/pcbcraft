@@ -24,6 +24,29 @@ fn fixture() -> (Session, Value) {
     (session, params)
 }
 
+#[test]
+fn edge_route_rejects_an_arc_chord_but_keeps_the_adjacent_straight_edge() {
+    let (mut session, mut params) = fixture();
+    let points = view(&session).drawings().into_iter().find(|d| json!(d.id) == params["drawing"]).unwrap().points;
+    session
+        .apply(
+            SET_DRAWING,
+            &json!({"drawing":params["drawing"],"closed":true,"points":points,"expected_revision":session.revision(),
+                "arcs":[{"edge":0,"center":p(0,-20_000_000),"direction":"clockwise"}]}),
+        )
+        .unwrap();
+    params["expected_revision"] = json!(session.revision());
+    // The original inset clears the outward semicircle, but no longer follows its boundary.
+    let before = session.snapshot().unwrap();
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("straight outline edge")));
+    params["edge_index"] = json!(1);
+    params["from"] = json!(p(20_000_000, -10_000_000));
+    params["to"] = json!(p(20_000_000, 0));
+    let plan = session.execute(PLAN, &params).unwrap();
+    assert_eq!(plan["edge_route_plan"]["placement"]["points"], json!([p(19_400_000, -10_000_000), p(19_400_000, 0)]));
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Discovery and both stages of preview must agree on numeric representations and board targeting.
 #[test]
 fn edge_route_admission_matches_discovery() {

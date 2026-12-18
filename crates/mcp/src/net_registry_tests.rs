@@ -727,6 +727,11 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
 /// both backends, including stale result refusal after the first placement.
 #[test]
 fn straight_edge_route_has_live_headless_parity() {
+    check_edge_route_parity(false);
+    check_edge_route_parity(true);
+}
+
+fn check_edge_route_parity(semicircle: bool) {
     use pcbcraft_engine::{
         ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP,
         board::{
@@ -742,14 +747,20 @@ fn straight_edge_route_has_live_headless_parity() {
     let edge = layer_catalog.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let copper = layer_catalog.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
     let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
-    apply(&mut setup, ADD_DRAWING, json!({"layer":edge,"closed":true,"points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)]}));
+    let outline = if semicircle {
+        json!({"layer":edge,"closed":true,"points":[p(20_000_000,0),p(0,0)],
+            "arcs":[{"edge":0,"center":p(10_000_000,0),"direction":"clockwise"}]})
+    } else {
+        json!({"layer":edge,"closed":true,"points":[p(0,0),p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000)]})
+    };
+    apply(&mut setup, ADD_DRAWING, outline);
     let project = setup.snapshot().unwrap();
     let drawing = project.board_view(board).unwrap().drawings()[0].id;
     let mut headless = Headless::with_project(project.clone());
     let mut session = Session::default();
     session.open_snapshot(project);
     let mut live = OpenEditor { session, blocked: false };
-    let params = json!({"command":PLAN_EDGE_ROUTE,"inspect":false,"params":{"board":board.board,"drawing":drawing,"edge_index":0,
+    let params = json!({"command":PLAN_EDGE_ROUTE,"inspect":false,"params":{"board":board.board,"drawing":drawing,"edge_index":usize::from(semicircle),
         "from":p(2_000_000,0),"to":p(12_000_000,0),"side":"left","layer":copper,"width_nm":200_000,"offset_nm":500_000,
         "expected_revision":live.session.revision()}});
     let before = live.session.snapshot().unwrap();

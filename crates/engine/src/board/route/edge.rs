@@ -138,6 +138,9 @@ pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result
         .ok_or_else(|| invalid("Select a closed drawing on the Board Outline layer."))?;
     let index = usize::from(outline_edge_index(&params["edge_index"]).ok_or_else(|| invalid("Expected an outline edge index from 0 to 255."))?);
     let start = *drawing.points.get(index).ok_or_else(|| invalid("The selected outline edge does not exist."))?;
+    if drawing.arcs.iter().any(|arc| arc.edge == index) {
+        return Err(invalid("Select a straight outline edge; a circular arc cannot be followed by its chord."));
+    }
     let end = drawing.points[(index + 1) % drawing.points.len()];
     let layer: Uuid = field(params, "layer")?;
     let width = edge_length(&params["width_nm"]).ok_or_else(|| invalid("Expected a whole-nanometer width."))?;

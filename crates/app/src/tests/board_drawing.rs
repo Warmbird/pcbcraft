@@ -78,6 +78,45 @@ fn board_text_is_selectable_and_editable_in_properties() {
     assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
 }
 
+/// A circle has no guide, but replacing its second arc with a diameter makes index 1 the default.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn board_edge_route_defaults_to_the_straight_diameter() {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let points = [Point { x_nm: 20_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }];
+    let arc = |edge: usize| json!({"edge":edge,"center":{"x_nm":10_000_000,"y_nm":0},"direction":"clockwise"});
+    let revision = h.state().session.revision();
+    h.state_mut().run(ADD_DRAWING, &json!({"layer":edge,"closed":true,"points":points,"arcs":[arc(0),arc(1)],"expected_revision":revision}));
+    h.state_mut().views.active.board.active_layer = Some(copper.to_string());
+    h.run();
+    let drawing = drawings(&h)[0].id;
+    h.state_mut().begin_board_edge_route();
+    assert!(!matches!(h.state().dialog, crate::Dialog::BoardEdgeRoute(_)));
+    assert!(h.state().message.as_deref().unwrap().contains("straight edge"));
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::SET_DRAWING, &json!({"drawing":drawing,"closed":true,"points":points,"arcs":[arc(0)],"expected_revision":revision}));
+    h.run();
+    h.state_mut().begin_board_edge_route();
+    h.run();
+    h.get_by_label("Authored edge: (0, 0) → (20000000, 0) nm");
+    click(&mut h, "Preview edge route");
+    for _ in 0..60 {
+        if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+            break;
+        }
+        h.step();
+    }
+    h.get_by_label("Preview gap: 500000.000 nm");
+}
+
 /// The dialog reports only completed clearance checks and places the displayed track atomically.
 #[test]
 fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
