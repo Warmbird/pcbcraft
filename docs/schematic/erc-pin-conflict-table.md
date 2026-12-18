@@ -10,6 +10,7 @@ pairs).
 > **Scope and status:** This document defines the default conflict table data
 > model, its documented rationale, and the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
+> `multiply_driven` separately summarizes driver conflicts once per resolved net.
 > Project-file storage and editing commands, the per-pin "electrical type not
 > set" warning for connected `unspecified` pins and the GUI grid editor remain
 > follow-up work under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
@@ -159,7 +160,12 @@ of `schematic.run_erc` using the default table:
 - **Bounded findings with exact totals:** each non-`ok` cell in the corresponding
   group produces one finding naming the table cell, severity, exact per-kind
   counts and a deterministic bounded sample of participating pins/interfaces
-  with navigable appearances.
+  with navigable appearances. If the complete ERC reply would exceed the live
+  16 MiB frame limit, the shared report keeps the first appearance of each
+  sampled conflict pin and, if still necessary, omits trailing detail rows
+  starting with the last rule. Affected rules and their results set `truncated`
+  to `true`. Counts stay exact, and `schematic.erc_report` returns the same
+  details as `schematic.run_erc` while the revision is current.
 
 ## What a pairwise table does not check
 
