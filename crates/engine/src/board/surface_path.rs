@@ -408,10 +408,7 @@ pub(crate) fn measure(surface: &Surface, group_a: &[Atom], group_b: &[Atom], bud
     let mut visible: Vec<Option<bool>> = vec![None; count * count];
     let mut done = vec![false; count];
     let mut result = bound;
-    loop {
-        let Some(here) = (0..count).filter(|&i| !done[i] && reach[i].is_finite()).min_by(|&x, &y| reach[x].total_cmp(&reach[y])) else {
-            break;
-        };
+    while let Some(here) = (0..count).filter(|&i| !done[i] && reach[i].is_finite()).min_by(|&x, &y| reach[x].total_cmp(&reach[y])) {
         if reach[here] >= result {
             break;
         }
@@ -580,7 +577,7 @@ impl FaceCopper {
 }
 
 /// Format a whole number of nanometres as millimetres without trailing zeros.
-pub(crate) fn millimetres(nm: i64) -> String {
+pub fn millimetres(nm: i64) -> String {
     let (whole, fraction) = (nm / 1_000_000, (nm % 1_000_000).abs());
     if fraction == 0 {
         return format!("{whole} mm");

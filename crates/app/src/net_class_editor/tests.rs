@@ -820,3 +820,85 @@ fn insulation_requirements_page_authors_inspects_and_round_trips() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap(), full);
 }
+
+/// The Insulation page measures a saved pair's single-face surface paths on demand through the
+/// project measurement MCP uses: each face row matches the MCP report, and nothing is edited.
+#[test]
+fn insulation_page_measures_surface_paths_like_mcp() {
+    use pcbcraft_engine::{ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, board::setup::LayerPurpose, creepage};
+    let mut h = harness(1400.);
+    let app = h.state_mut();
+    app.run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for index in 0..2 {
+        app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+        app.run(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index*10_160_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        symbols.push(symbol);
+    }
+    for pin in ["1", "2"] {
+        app.run(CONNECT_PINS, &json!({"from":{"symbol":symbols[0],"terminal":pin},"to":{"symbol":symbols[1],"terminal":pin},"expected_revision":app.session.revision()}));
+    }
+    app.run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":app.session.revision()}));
+    for name in ["MAINS", "SELV"] {
+        app.run(net_classes::CREATE, &json!({"name": name, "rules": {}, "expected_revision": app.session.revision()}));
+    }
+    assert_eq!(app.message, None);
+    let defs = &app.session.project().unwrap().net_classes().definitions;
+    let mains = defs.iter().find(|c| c.name == "MAINS").unwrap().id;
+    let selv = defs.iter().find(|c| c.name == "SELV").unwrap().id;
+    let wires: Vec<_> = app.session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    h.run();
+    for (index, name) in ["MAINS", "SELV"].into_iter().enumerate() {
+        h.state_mut().views.active.schematic.selection.wires = BTreeSet::from([wires[index].clone()]);
+        h.state_mut().begin_net_rules();
+        h.run();
+        h.get_by_role_and_label(egui::Role::CheckBox, name).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(egui::Role::CheckBox, name).click();
+        h.run();
+        click(&mut h, "Assign classes");
+        click(&mut h, "Cancel");
+    }
+    let app = h.state_mut();
+    app.run(
+        creepage::SET_REQUIREMENT,
+        &json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"},"expected_revision":app.session.revision()}),
+    );
+    let project = app.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let outline = project.board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [(-10, -10), (25, -10), (25, 10), (-10, 10)].map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000}));
+    app.run(ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":app.session.revision()}));
+    assert_eq!(app.message, None);
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+    h.run();
+    click(&mut h, "MAINS");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "SELV");
+    let revision = h.state().session.revision();
+    click(&mut h, "Measure surface paths");
+    assert_eq!(h.state().session.revision(), revision, "measuring edits nothing");
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    use pcbcraft_mcp::Backend;
+    let params = json!({"command": creepage::MEASURE_SURFACE_PATHS, "inspect": false, "params": {"class_a": selv, "class_b": mains}});
+    let report = headless.call("engine.execute", params).unwrap()["surface_paths"].clone();
+    let faces = report["pairs"][0]["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 2);
+    assert_eq!(faces[0]["state"], "measured", "{report}");
+    assert!(faces[0]["distance_nm"].as_i64().unwrap() > 0);
+    for face in faces {
+        let layer = face["layer_name"].as_str().unwrap();
+        assert!(status_shown(&h, &format!("Surface path on {layer}: {}", surface_path_text(face))), "{face}");
+    }
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
+    assert_eq!(shown, report, "the desktop and MCP read the same measurement");
+}

@@ -161,6 +161,8 @@ struct InsulationDraft {
     fields: InsulationFields,
     original: InsulationFields,
     report: Value,
+    /// The last on-demand `creepage.measure_surface_paths` report for this saved pair.
+    surface_paths: Option<Result<Value, String>>,
 }
 
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
@@ -502,7 +504,7 @@ impl Edit {
             let overvoltage_category = serde_json::from_value(saved["overvoltage_category"].clone()).map_err(|error| error.to_string())?;
             InsulationFields { declared: true, insulation, pollution_degree, material_group, overvoltage_category }
         };
-        self.insulation = Some(InsulationDraft { class_a: a, class_b: b, original: fields.clone(), fields, report });
+        self.insulation = Some(InsulationDraft { class_a: a, class_b: b, original: fields.clone(), fields, report, surface_paths: None });
         self.error = None;
         Ok(())
     }
@@ -1164,7 +1166,52 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
             ui.label(shell::dim("Unsaved insulation requirement"));
         }
     });
+    let declared_saved = !draft.report["requirement"].is_null();
+    form::section(ui, "Surface paths", |ui| {
+        ui.label(shell::dim(
+            "Shortest path along the board surface between this pair's copper on each outer face, around the board edge. \
+             Board cut-outs, slots and holes are not obstacles yet. A distance, not a compliance verdict.",
+        ));
+        let measure = ui.add_enabled_ui(declared_saved, |ui| controls::button(ui, "Measure surface paths")).inner;
+        automation::publish(ui, &measure, format!("{pair_scope}:measure_surface_paths"));
+        if measure.clicked() {
+            let params = json!({"class_a": draft.class_a, "class_b": draft.class_b});
+            draft.surface_paths = Some(edit.project.measure_surface_paths(&params).map_err(|error| error.to_string()));
+        }
+        if !declared_saved {
+            ui.label(shell::dim("Save the insulation requirement to measure this pair."));
+        }
+        match &draft.surface_paths {
+            None => {}
+            Some(Err(message)) => {
+                ui.label(message.as_str()).accessible_name(format!("Surface path refusal: {message}"));
+            }
+            Some(Ok(report)) => {
+                for face in report["pairs"][0]["faces"].as_array().into_iter().flatten() {
+                    let layer = face["layer_name"].as_str().unwrap_or("Copper");
+                    let text = surface_path_text(face);
+                    properties::field(ui, layer, |ui| ui.label(&text).accessible_name(format!("Surface path on {layer}: {text}")));
+                }
+                let ignored = report["cut_outs_ignored"].as_u64().unwrap_or(0);
+                if ignored > 0 {
+                    ui.label(shell::dim(format!("{ignored} board cut-out(s) were not treated as obstacles.")));
+                }
+            }
+        }
+    });
     discard
+}
+
+/// One face row of a surface path report, in the words the command report uses.
+fn surface_path_text(face: &Value) -> String {
+    match (face["state"].as_str(), face["distance_nm"].as_i64()) {
+        (Some("measured"), Some(distance)) => {
+            let route = if face["route"] == "around_board_edge" { "around the board edge" } else { "direct" };
+            format!("{} · {route}", pcbcraft_engine::board::surface_path::millimetres(distance))
+        }
+        (Some("no_surface_path"), _) => "No surface path: the copper is on separate board pieces".to_owned(),
+        _ => "No copper of one or both classes on this face".to_owned(),
+    }
 }
 
 /// Navigation intents produced by shared editor content; the containing host applies them.

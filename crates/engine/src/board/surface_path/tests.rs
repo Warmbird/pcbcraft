@@ -321,6 +321,6 @@ fn refusals_name_the_missing_input() {
     assert!(matches!(error, CommandError::NotFound(_)), "{error:?}");
     let error = measure_command(&mut f.session, json!({"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":0}]})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
-    let error = measure_command(&mut f.session, json!({"layer":Uuid::new_v4()})).unwrap_err();
+    let error = measure_command(&mut f.session, json!({"layer":Uuid::from_u128(0x5eed)})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
 }
