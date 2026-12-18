@@ -150,11 +150,14 @@ any overlap or boundary contact, including objects completely inside. For
 contact without full containment, combine `touching` and `not inside`.
 Coordinates are signed whole nanometers in the board coordinate range;
 minimum must be below maximum on each axis. The predicates use the same
-round-ended track and circular via contours as DRC. After checking object
-bounds, partial overlap uses exact squared distance comparisons with
-half-nanometer radii, including corner tangency. Area alone does not prepare
-a clearance index or connectivity. Rectangle predicates are board-only;
-polygon predicates are not evaluated.
+round-ended track, circular arc sweep and circular via contours as DRC. For
+straight tracks and vias, after checking object bounds, partial overlap uses
+exact squared distance comparisons with half-nanometer radii, including corner
+tangency. A circular arc compares its swept copper extent for containment and
+its closed-form centerline distance to the rectangle for contact; like other
+arc contact tests, up to 1e-6 nm of floating-point rounding counts as contact.
+Area alone does not prepare a clearance index or connectivity. Rectangle
+predicates are board-only; polygon predicates are not evaluated.
 
 Unknown or ambiguous values and unsupported predicates refuse the entire query,
 even in a branch that could not match. Semantic errors report the failing

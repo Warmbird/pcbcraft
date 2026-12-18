@@ -741,6 +741,50 @@ fn diagonal_track_corner_contact_is_exact() {
     }
 }
 
+/// A quarter-circle arc (radius 1 mm, copper 0.2 mm wide) is matched by its swept copper, not
+/// its conservative bounding box: the hollow inside the bend misses, a start cap reaches past
+/// the sweep, and containment accepts the exact copper extent. Other margins are at least 5 µm.
+#[test]
+fn rectangle_queries_use_the_arc_sweep() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let target = view(&session).target;
+    let id = Uuid::from_u128(0xa5ea);
+    let arc = json!({
+        "id": id,
+        "layer": copper_layers(&session)[0],
+        "width_nm": 200_000,
+        "center": {"x_nm": 0, "y_nm": 0},
+        "start": {"x_nm": 1_000_000, "y_nm": 0},
+        "end": {"x_nm": 0, "y_nm": 1_000_000},
+        "direction": "clockwise"
+    });
+    edit(&mut session, super::super::arc::SET_ARCS, json!({"board": target.board, "arcs": [arc]}));
+    assert_eq!(view(&session).arc_tracks().len(), 1);
+    let arc = [ObjectMatch { kind: ObjectKind::Arc, id }];
+    let cases = [
+        ("rect(-100000, -100000, 1100000, 1100000)", true, true),
+        ("rect(-100000, -100000, 1099000, 1100000)", false, true),
+        ("rect(600000, 600000, 800000, 800000)", false, true),
+        ("rect(100000, 100000, 640000, 640000)", false, true),
+        ("rect(100000, 100000, 630000, 630000)", false, false),
+        ("rect(1050000, -200000, 1300000, -50000)", false, true),
+        ("rect(1080000, -200000, 1300000, -80000)", false, false),
+        ("rect(-900000, -900000, -200000, -200000)", false, false),
+    ];
+    for (rect, inside, touching) in cases {
+        for (relation, expected) in [("inside", inside), ("touching", touching)] {
+            let text = format!("kind = \"arc\" and {relation}({rect})");
+            let expected: &[_] = if expected { &arc } else { &[] };
+            assert_eq!(session.query_board_objects(target, &text).unwrap().objects(), expected, "{text}");
+        }
+    }
+    let revision = session.revision();
+    assert!(session.query_board_objects(target, "not touching(rect(600000, 600000, 800000, 800000))").unwrap().objects().is_empty());
+    assert_eq!(session.revision(), revision);
+}
+
 /// Real engine rows page in kind/UUID order and a board edit revokes continuation.
 #[test]
 fn board_matches_page_and_refuse_after_shared_edit() {
