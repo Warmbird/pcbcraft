@@ -33,6 +33,7 @@ use crate::{
         sources::Catalog,
     },
     part_instances::model_storage::ModelMode,
+    persistence::assets,
     schematic::Point,
 };
 
@@ -118,15 +119,22 @@ fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_
     component_pose(position, eff_rotation, bottom, thickness_nm, local)
 }
 
-/// Metadata-only binding classification reported during ordinary inspection (no STEP I/O).
-/// For full STEP readability and library byte verification, use `pcb.inspect_model_states`.
+/// Metadata-only binding classification reported during ordinary inspection (no STEP I/O),
+/// published as `binding`. It is not the contract's model state: it never says `bound`, because
+/// `bound` needs the bytes read and the STEP reader run. `pcb.inspect_model_states` reports the
+/// verified state. The values it shares with the contract (`no_body`, `unbound`,
+/// `record_missing`, `geometry_unavailable`, `hash_mismatch`) mean the same and come from the
+/// same metadata checks; `resolved` means the binding and its record resolve and any embedded
+/// payload is carried with the record's size, but the bytes were not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBindingStatus {
     NoBody,
     Unbound,
     RecordMissing,
-    Bound,
+    GeometryUnavailable,
+    HashMismatch,
+    Resolved,
 }
 
 impl ModelBindingStatus {
@@ -135,7 +143,9 @@ impl ModelBindingStatus {
             Self::NoBody => "no_body",
             Self::Unbound => "unbound",
             Self::RecordMissing => "record_missing",
-            Self::Bound => "bound",
+            Self::GeometryUnavailable => "geometry_unavailable",
+            Self::HashMismatch => "hash_mismatch",
+            Self::Resolved => "resolved",
         }
     }
 
@@ -144,8 +154,36 @@ impl ModelBindingStatus {
             Self::NoBody => "No body",
             Self::Unbound => "Unbound",
             Self::RecordMissing => "Record missing",
-            Self::Bound => "Bound",
+            Self::GeometryUnavailable => "Geometry unavailable",
+            Self::HashMismatch => "Hash mismatch",
+            Self::Resolved => "Resolved (not verified)",
         }
+    }
+}
+
+/// Why a project does not carry usable embedded bytes for a pinned record, from metadata only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PayloadFault {
+    /// The project does not carry the payload.
+    GeometryUnavailable,
+    /// The payload was rejected on open, or its size differs from the record.
+    HashMismatch,
+}
+
+/// The embedded payload the project carries for `record`, checked against the record from
+/// metadata only: present with the record's size, else the contract's fault and its reason.
+/// Shared by `pcb.inspect_model_states` and ordinary inspection so both agree.
+pub(crate) fn embedded_payload<'a>(project: &'a Project, record: &ModelRecord) -> Result<&'a Arc<[u8]>, (PayloadFault, String)> {
+    let path = assets::model_asset_path(&record.geometry.sha256);
+    match project.asset_payloads.get(&path) {
+        Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => Ok(bytes),
+        // Another record with the same SHA-256 adopted these bytes; their size differs from this
+        // record's, so only this record reports a mismatch.
+        Some(bytes) => {
+            Err((PayloadFault::HashMismatch, format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes)))
+        }
+        None if project.rejected_model_assets.contains(&path) => Err((PayloadFault::HashMismatch, format!("{path} differs from the record"))),
+        None => Err((PayloadFault::GeometryUnavailable, format!("the project does not carry {path}"))),
     }
 }
 
@@ -349,7 +387,7 @@ impl ResolvedFootprintModel {
     /// JSON representation published on placed footprints in `project.inspect` / MCP inspection.
     pub fn inspect(&self) -> Value {
         let mut out = json!({
-            "state": self.status.as_str(),
+            "binding": self.status.as_str(),
         });
         if let Some(definition) = &self.definition {
             out["definition"] = json!(definition);
@@ -459,6 +497,13 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
         }
         SelectedFootprintModel::Native { definition, record, alignment, embedded } => {
             let storage = if embedded { ModelMode::Embed } else { ModelMode::Link };
+            // The same metadata-only payload check as `pcb.inspect_model_states`, so an embedded
+            // model the project does not carry is never reported as resolved.
+            let (status, reason) = match embedded.then(|| embedded_payload(project, &record)) {
+                Some(Err((PayloadFault::GeometryUnavailable, reason))) => (ModelBindingStatus::GeometryUnavailable, Some(reason)),
+                Some(Err((PayloadFault::HashMismatch, reason))) => (ModelBindingStatus::HashMismatch, Some(reason)),
+                Some(Ok(_)) | None => (ModelBindingStatus::Resolved, None),
+            };
             let source_frame = record.source_frame;
             let local = model_to_footprint_transform(alignment.as_ref(), source_frame.as_ref());
             let (world_pose, pose_unavailable_reason) = compute_world_pose(&local, false);
@@ -480,7 +525,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                 position,
                 rotation: footprint.rotation,
                 bottom: footprint.bottom,
-                status: ModelBindingStatus::Bound,
+                status,
                 definition: Some(definition),
                 record: Some(record),
                 storage: Some(storage),
@@ -490,7 +535,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                 world_pose,
                 bodies: vec![body],
                 thickness_nm: declared_thickness_nm,
-                reason: None,
+                reason,
                 pose_unavailable_reason,
             }
         }
@@ -525,7 +570,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     position,
                     rotation: footprint.rotation,
                     bottom: footprint.bottom,
-                    status: ModelBindingStatus::Bound,
+                    status: ModelBindingStatus::Resolved,
                     definition: Some(first.definition.clone()),
                     record: Some(Arc::clone(&first.record)),
                     storage: Some(first.storage),
@@ -547,7 +592,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     position,
                     rotation: footprint.rotation,
                     bottom: footprint.bottom,
-                    status: ModelBindingStatus::Bound,
+                    status: ModelBindingStatus::Resolved,
                     definition: None,
                     record: None,
                     storage: uniform_storage,

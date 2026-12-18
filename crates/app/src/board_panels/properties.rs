@@ -689,9 +689,9 @@ pub(crate) fn footprint_model_rows(
     if model.bodies.len() > 1 {
         property(ui, "3D models", &format!("{} bodies", model.bodies.len()));
 
-        ui.label("Model state");
-        let state_label = ui.label(model.status.label());
-        automation::publish(ui, &state_label, format!("{handle}:model_state"));
+        ui.label("Model binding");
+        let binding_label = ui.label(model.status.label());
+        automation::publish(ui, &binding_label, format!("{handle}:model_binding"));
         ui.end_row();
 
         if let Some(storage) = model.storage {
@@ -737,9 +737,9 @@ pub(crate) fn footprint_model_rows(
         property(ui, "3D model", "None");
     }
 
-    ui.label("Model state");
-    let state_label = ui.label(model.status.label());
-    automation::publish(ui, &state_label, format!("{handle}:model_state"));
+    ui.label("Model binding");
+    let binding_label = ui.label(model.status.label());
+    automation::publish(ui, &binding_label, format!("{handle}:model_binding"));
     ui.end_row();
 
     if let Some(storage) = model.storage {

@@ -554,7 +554,7 @@ fn placed_footprint_inspection_and_alignment_drafts_preserve_pins_for_repeated_p
     let inspect = session.inspect();
     assert_eq!(reads.load(Ordering::SeqCst), 0, "ordinary inspection must never read STEP bytes");
     let model = &inspect["project"]["board"]["footprints"][0]["model"];
-    assert_eq!(model["state"], "bound");
+    assert_eq!(model["binding"], "resolved");
     assert_eq!(model["storage"], "link");
     assert_eq!(model["world_pose"]["thickness_nm"], 1_600_000);
     assert_eq!(model["world_pose"]["translation_nm"], json!([11_000_000, -12_000_000, -2_100_000]));
@@ -740,7 +740,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
     let inspect = session.inspect();
     assert_eq!(reads.load(Ordering::SeqCst), 0, "linked default inspection must never read STEP bytes");
     let model = &inspect["project"]["board"]["footprints"][0]["model"];
-    assert_eq!(model["state"], "bound");
+    assert_eq!(model["binding"], "resolved");
     assert_eq!(model["storage"], "link");
     assert_eq!(model["source_frame"]["up_axis"], "y");
     assert_eq!(model["world_pose"]["translation_nm"], json!([11_200_000, -12_100_000, -1_750_000]));
@@ -748,7 +748,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
 
     let board_target = session.project().unwrap().resolve_board(None).unwrap();
     let view_model = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
-    assert_eq!(view_model.status, crate::board::model_pose::ModelBindingStatus::Bound);
+    assert_eq!(view_model.status, crate::board::model_pose::ModelBindingStatus::Resolved);
     assert_eq!(view_model.world_pose.unwrap().translation_nm, [11_200_000, -12_100_000, -1_750_000]);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
@@ -786,7 +786,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
     let bad_inspect = session.inspect();
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     let bad_model = &bad_inspect["project"]["board"]["footprints"][0]["model"];
-    assert_eq!(bad_model["state"], "record_missing");
+    assert_eq!(bad_model["binding"], "record_missing");
     assert!(bad_model.get("world_pose").is_none(), "digest mismatch must never fabricate world_pose");
     assert!(bad_model["reason"].as_str().is_some_and(|r| r.contains("digest")));
 }
@@ -874,7 +874,7 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
     // Top side: both visible bodies reported, hidden body omitted.
     let top_inspect = session.inspect();
     let top_model = &top_inspect["project"]["board"]["footprints"][0]["model"];
-    assert_eq!(top_model["state"], "bound");
+    assert_eq!(top_model["binding"], "resolved");
     let bodies = top_model["bodies"].as_array().unwrap();
     assert_eq!(bodies.len(), 2, "hidden imported body must be omitted");
     assert_eq!(bodies[0]["storage"], "embed");
@@ -1173,8 +1173,8 @@ fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
 
     let before = session.inspect();
     let fps = before["project"]["board"]["footprints"].as_array().unwrap();
-    let nobody_fp = fps.iter().find(|f| f["model"]["state"] == "no_body").unwrap()["id"].as_str().unwrap().to_owned();
-    let sibling_before = fps.iter().find(|f| f["model"]["state"] == "bound").unwrap()["model"].clone();
+    let nobody_fp = fps.iter().find(|f| f["model"]["binding"] == "no_body").unwrap()["id"].as_str().unwrap().to_owned();
+    let sibling_before = fps.iter().find(|f| f["model"]["binding"] == "resolved").unwrap()["model"].clone();
     let rev_before = session.revision();
 
     let bounds = json!({"min_nm": {"x_nm": -500_000, "y_nm": -500_000, "z_nm": 0}, "max_nm": {"x_nm": 500_000, "y_nm": 500_000, "z_nm": 500_000}});
@@ -1201,7 +1201,7 @@ fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
     assert_eq!(session.revision(), rev_before, "refused NoBody alignment must not bump revision");
     let after = session.inspect();
     let sibling_after =
-        after["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["model"]["state"] == "bound").unwrap()["model"].clone();
+        after["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["model"]["binding"] == "resolved").unwrap()["model"].clone();
     assert_eq!(sibling_after, sibling_before, "sibling default_step pose must remain untouched");
 }
 
@@ -1947,10 +1947,11 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
     let footprints = inspect["project"]["board"]["footprints"].as_array().unwrap();
     let linked_model = &footprints.iter().find(|f| f["id"] == fp_linked).unwrap()["model"];
     let embedded_model = &footprints.iter().find(|f| f["id"] == fp_embedded).unwrap()["model"];
-    assert_eq!(linked_model["state"], "bound");
+    assert_eq!(linked_model["binding"], "resolved");
     assert_eq!(linked_model["storage"], "link");
-    assert_eq!(embedded_model["state"], "bound");
+    assert_eq!(embedded_model["binding"], "resolved");
     assert_eq!(embedded_model["storage"], "embed");
+    assert!(linked_model.get("state").is_none() && embedded_model.get("state").is_none(), "inspection never claims a verified model state");
 
     let rev = session.revision();
     // 1. Linked footprint default: inferred-bounds align_face (model_min_z) preview & draft under Embed default.
@@ -2035,6 +2036,20 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
         assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable, "corrupt embedded payload must refuse {cmd}: {params}");
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0, "corrupt embedded payload must never fall back to library");
+    // Ordinary inspection reports the contract's metadata-only verdict for the wrongly sized
+    // payload (never `resolved` or `bound`), still without reading STEP bytes.
+    let binding_of = |session: &Session, fp: &str| -> Value {
+        session.inspect()["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["id"] == fp).unwrap()["model"].clone()
+    };
+    let corrupt_model = binding_of(&session, &fp_embedded);
+    assert_eq!(corrupt_model["binding"], "hash_mismatch", "{corrupt_model}");
+    assert!(corrupt_model["reason"].as_str().unwrap().contains(&asset_path), "{corrupt_model}");
+    assert!(corrupt_model["world_pose"].is_object(), "the pose still composes from metadata: {corrupt_model}");
+    let board_target = session.project().unwrap().resolve_board(None).unwrap();
+    let properties_model =
+        session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_embedded, Some(session.libraries())).unwrap();
+    assert_eq!(properties_model.status, crate::board::model_pose::ModelBindingStatus::HashMismatch, "Properties reads the same status");
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "inspecting a corrupt embedded payload must not read STEP bytes");
 
     // 6. Missing embedded payload must also be refused without falling back to installed library bytes,
     // while ordinary inspection still performs zero STEP reads.
@@ -2053,6 +2068,23 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
         let err = session.execute(cmd, &params).unwrap_err();
         assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable, "missing embedded payload must refuse {cmd}: {params}");
     }
-    let _ = session.inspect();
+    let missing_model = binding_of(&session, &fp_embedded);
     assert_eq!(reads.load(Ordering::SeqCst), 0, "missing embedded payload and inspection must never read library");
+    assert_eq!(missing_model["binding"], "geometry_unavailable", "{missing_model}");
+    assert!(missing_model["reason"].as_str().unwrap().contains(&asset_path), "{missing_model}");
+    let contract_state = |session: &mut Session, fp: &str| -> Value {
+        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({})).unwrap();
+        report["model_states"]["footprints"].as_array().unwrap().iter().find(|row| row["footprint"] == fp).unwrap()["state"].clone()
+    };
+    assert_eq!(contract_state(&mut session, &fp_embedded), missing_model["binding"], "inspection agrees with pcb.inspect_model_states");
+
+    // 7. A payload rejected on open (absent, path listed as rejected) is a hash mismatch in both reports.
+    let mut rejected = session.project().unwrap().clone();
+    Arc::make_mut(&mut rejected.rejected_model_assets).insert(asset_path.clone());
+    session.change(rejected).unwrap();
+    let rejected_model = binding_of(&session, &fp_embedded);
+    assert_eq!(rejected_model["binding"], "hash_mismatch", "{rejected_model}");
+    assert_eq!(contract_state(&mut session, &fp_embedded), rejected_model["binding"], "inspection agrees with pcb.inspect_model_states");
+    // The linked default resolves in inspection; only the full check may call it `bound`.
+    assert_eq!(binding_of(&session, &fp_linked)["binding"], "resolved");
 }

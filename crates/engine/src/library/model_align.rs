@@ -1195,7 +1195,11 @@ fn resolve_alignment_target(project: &Project, board_id: Option<&str>, fp_id: &s
         crate::board::model_pose::ModelBindingStatus::Unbound => {
             return Err(CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")));
         }
-        crate::board::model_pose::ModelBindingStatus::Bound => {}
+        // The binding resolves; an embedded payload the project lacks is refused when (and only
+        // when) an alignment reads the bytes, never by the metadata-only two-point helper.
+        crate::board::model_pose::ModelBindingStatus::Resolved
+        | crate::board::model_pose::ModelBindingStatus::GeometryUnavailable
+        | crate::board::model_pose::ModelBindingStatus::HashMismatch => {}
     }
     if resolved.bodies.iter().any(|b| b.kicad_rotation) {
         return Err(CommandError::Unavailable(format!("footprint {fp_id} uses imported STEP bodies rather than a native library model binding")));

@@ -8,7 +8,7 @@
 //! STEP reader happen in [`Job::step`], one model per step, so a host runs them off the editor
 //! thread. The STEP verdict depends only on the exact bytes, so it is cached by SHA-256 for the
 //! session; library bytes are looked up again on every check, since installed libraries change.
-use super::model_pose::{SelectedFootprintModel, select_footprint_model};
+use super::model_pose::{PayloadFault, SelectedFootprintModel, embedded_payload, select_footprint_model};
 use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
@@ -334,24 +334,14 @@ impl Project {
                 group.placements.push(ModelPlacement { alignment, ..placement });
             };
             if embedded {
-                let path = assets::model_asset_path(&record.geometry.sha256);
-                match self.asset_payloads.get(&path) {
-                    Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => {
-                        place(Bytes::Embedded(bytes.clone()));
-                    }
-                    // Another record with the same SHA-256 adopted these bytes; their size
-                    // differs from this record's, so only this record reports a mismatch.
-                    Some(bytes) => {
-                        row.state = State::HashMismatch;
-                        row.reason = Some(format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes));
-                    }
-                    None if self.rejected_model_assets.contains(&path) => {
-                        row.state = State::HashMismatch;
-                        row.reason = Some(format!("{path} differs from the record"));
-                    }
-                    None => {
-                        row.state = State::GeometryUnavailable;
-                        row.reason = Some(format!("the project does not carry {path}"));
+                match embedded_payload(self, &record) {
+                    Ok(bytes) => place(Bytes::Embedded(bytes.clone())),
+                    Err((fault, reason)) => {
+                        row.state = match fault {
+                            PayloadFault::GeometryUnavailable => State::GeometryUnavailable,
+                            PayloadFault::HashMismatch => State::HashMismatch,
+                        };
+                        row.reason = Some(reason);
                     }
                 }
             } else {

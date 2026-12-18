@@ -18,13 +18,25 @@ project and work offline. The renderer never opens the source locator.
 
 ### World-pose inspection and alignment helpers
 
-Selecting a placed footprint shows its 3D model state, provenance, binding
-alignment, `source_frame`, and composed world pose (in millimetres and
-nanometres) read-only in **Properties** and in MCP footprint inspection
-(`model` field), covering native package bindings, catalog-resolved linked
-footprint defaults, and visible imported STEP bodies (`bodies`, with per-body
-pose and scale). Both use the same shared pose composition as the 3D view
-without reading STEP geometry bytes during ordinary inspection.
+Selecting a placed footprint shows its 3D model binding, provenance, binding
+alignment, `source_frame`, and composed world pose read-only in **Properties**
+and in MCP footprint inspection (`model` field), covering native package
+bindings, catalog-resolved linked footprint defaults, and visible imported STEP
+bodies (`bodies`, with per-body pose and scale). Properties shows the composed
+origin and axes in the current display unit. MCP footprint inspection carries
+the exact pose in `model.world_pose`: `translation_nm`, `axes` and `matrix_mm`.
+Both use the same shared pose composition as the 3D view without reading STEP
+geometry bytes during ordinary inspection.
+
+Because inspection does not read the model, `model.binding` (the **Model
+binding** row in Properties) is not the verified [model state](../design/3d-model-records.md#model-states).
+It is `no_body`, `unbound`, `record_missing`, `geometry_unavailable` or
+`hash_mismatch` when metadata alone already decides that state, with the same
+meaning and reason as `pcb.inspect_model_states`. An embedded model the project
+does not carry, carries with the wrong size, or rejected on open is reported that
+way. Otherwise it is `resolved`: the binding and record resolve, but the bytes
+were not read. Run `pcb.inspect_model_states` for the verified state, including
+`bound`.
 
 Authoring sessions also expose three commands that calculate an alignment
 and, unless `dry_run: true`, apply it to a **returned editor draft**:
