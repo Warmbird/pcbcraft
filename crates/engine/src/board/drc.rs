@@ -87,7 +87,7 @@ impl Cursor {
     /// the face and sorted items) without putting an unbounded item list on the wire.
     fn bridge_tag(violation: &Violation) -> Vec<String> {
         let mut digest = Fingerprint::default();
-        digest.add(violation);
+        digest.add_digest(&Fingerprint::digest(violation));
         vec![digest.to_string()]
     }
 
@@ -119,6 +119,12 @@ impl Serialize for Cursor {
 pub struct Fingerprint([u64; 2]);
 
 impl Fingerprint {
+    /// Hash a complete finding for synchronous collection and compact bridge cursors.
+    fn digest(violation: &Violation) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(serde_json::to_vec(violation).unwrap_or_default()).into()
+    }
+
     /// Add one finding's digest; the result does not depend on the order findings arrive in.
     fn add_digest(&mut self, digest: &[u8; 32]) {
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
@@ -407,9 +413,8 @@ impl Findings {
     /// Bridges use the component's snapshot-local index so a compact cursor can recover the
     /// item tie-breaker from that component before streaming the rest of the board.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(serde_json::to_vec(&violation).unwrap_or_default());
-        self.push_hashed(violation, ordinal, &digest.into());
+        let digest = Fingerprint::digest(&violation);
+        self.push_hashed(violation, ordinal, &digest);
     }
 
     /// Return unlisted detail so a cooperative producer can release it incrementally.
