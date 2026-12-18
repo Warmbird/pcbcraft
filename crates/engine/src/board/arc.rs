@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod altium;
 pub mod geometry;
 
 /// Replace the addressed board's exact arc records without running conductive validation.

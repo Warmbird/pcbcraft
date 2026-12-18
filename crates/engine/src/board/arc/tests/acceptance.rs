@@ -1,5 +1,5 @@
-//! Synthetic checks of the native side of circular copper handover. These fixtures are authored
-//! through commands, not through a foreign importer; successful reopen is not import acceptance.
+//! Synthetic Altium import and native archive checks share an independent geometry oracle.
+mod altium_ascii;
 use super::*;
 use crate::board::drc::tests::outline;
 
@@ -167,8 +167,7 @@ fn synthetic_arc_precision_rejects_the_first_outside_value() {
 
 /// Synthetic circular copper exports to Gerber and keeps the exact same DRC report before and
 /// after native archive reopen, including an arc-specific width finding when tightened.
-/// This validates the native handover side only; real foreign import acceptance still requires
-/// an importer that emits circular tracks.
+/// The separate ASCII fixture checks import against independently authored copper.
 #[test]
 fn synthetic_arc_export_and_drc_survive_native_archive_reopen() {
     let (mut s, arc) = fixture();

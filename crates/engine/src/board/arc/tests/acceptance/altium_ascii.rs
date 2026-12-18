@@ -1,0 +1,88 @@
+use super::*;
+use crate::board::track::{lands, tests::route};
+use pcbcraft_altium_ascii::framing::{Dialect, Limits, Records};
+
+// Synthetic Altium ASCII. All three branches meet at the same through via. The
+// top branch joins straight copper at both ends; the inner branch is traversed
+// towards the via, opposite to the increasing angular interval stored on disk.
+const SOURCE: &[u8] = b"\
+|RECORD=Arc|NET=7|LAYER=TOP|LOCATION.X=350mil|LOCATION.Y=-400mil|RADIUS=50mil|STARTANGLE=0|ENDANGLE=9.0E+0001|WIDTH=10mil\r\n\
+|RECORD=Arc|NET=7|LAYER=MID1|LOCATION.X=374.8749mil|LOCATION.Y=-400mil|RADIUS=25.1251mil|STARTANGLE=0|ENDANGLE=270|WIDTH=8mil\r\n\
+|RECORD=Arc|NET=7|LAYER=BOTTOM|LOCATION.X=350mil|LOCATION.Y=-400mil|RADIUS=50mil|STARTANGLE=0|ENDANGLE=135|WIDTH=12mil\r\n";
+
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+#[test]
+fn netted_arcs_match_source_geometry_connectivity_and_drc() {
+    let mut s = crate::board::ratsnest::tests::fixture();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let [top, bottom] = copper_layers(&s)[..] else { panic!("two outer layers") };
+    let inner = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side.is_none()).unwrap().id;
+    let via = p(10_160_000, 10_160_000);
+    let north = p(8_890_000, 8_890_000);
+    let pad = lands(view(&s)).into_iter().filter(|l| l.net.as_deref() == Some("ACCEPTED")).max_by_key(|l| l.center.x_nm).unwrap().center;
+    route(&mut s, top, &[pad, p(pad.x_nm, via.y_nm), via]).unwrap();
+    route(&mut s, top, &[north, p(6_350_000, north.y_nm)]).unwrap();
+    s.apply(crate::ADD_VIA, &json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+
+    // Reference board in integer nm, independent of the reader and trigonometry.
+    let ids = [201, 202, 203].map(Uuid::from_u128);
+    let ccw = Direction::Counterclockwise;
+    let expected = [
+        Reference { id: ids[0], layer: top, center: p(8_890_000, 10_160_000), radius_nm: 1_270_000, direction: ccw, width_nm: 254_000 },
+        Reference {
+            id: ids[1],
+            layer: inner,
+            center: p(9_521_822, 10_160_000),
+            radius_nm: 638_178,
+            direction: Direction::Clockwise,
+            width_nm: 203_200,
+        },
+        Reference { id: ids[2], layer: bottom, center: p(8_890_000, 10_160_000), radius_nm: 1_270_000, direction: ccw, width_nm: 304_800 },
+    ];
+    let endpoints = [(ids[0], via, north), (ids[1], p(9_521_822, 10_798_178), via), (ids[2], via, p(7_991_974, 9_261_974))];
+    let reference: Vec<_> = expected
+        .iter()
+        .zip(endpoints)
+        .map(|(r, (id, start, end))| ArcTrack { id, layer: r.layer, width_nm: r.width_nm, center: r.center, start, end, direction: r.direction })
+        .collect();
+    s.apply(SET_ARCS, &params(&s, &reference)).unwrap();
+    let reports = |s: &Session| [json!({}), json!({"min_track_width_nm":210_000})].map(|rules| s.check_design(&rules).unwrap());
+    let baseline = reports(&s);
+    assert_eq!(baseline[1]["counts"]["track_width"], json!(1));
+    s.apply(SET_ARCS, &params(&s, &[])).unwrap();
+
+    let layer = |name: &[u8]| match name {
+        b"TOP" => Some(top),
+        b"MID1" => Some(inner),
+        b"BOTTOM" => Some(bottom),
+        _ => None,
+    };
+    let mut imported = Vec::new();
+    for (i, row) in Records::new(SOURCE, Dialect::new().with_kind_property("RECORD"), Limits::default()).enumerate() {
+        let traversal = if i == 1 { Direction::Clockwise } else { ccw };
+        let (net, arc) = altium::import_netted_arc(&row.unwrap(), ids[i], layer, traversal).unwrap();
+        assert_eq!(net, 7);
+        imported.push(arc);
+    }
+    s.apply(SET_ARCS, &params(&s, &imported)).unwrap();
+    let board = view(&s);
+    assert_eq!(compare_arcs(&expected, board.arc_tracks()), Ok(()));
+    assert_eq!(compare_synthetic_endpoints(&endpoints, board.arc_tracks()), Ok(()));
+    // Check against the unrounded source in hundredths of a nm as well.
+    let (copper, nets) = board.copper_with_nets().unwrap();
+    for arc in board.arc_tracks() {
+        let (cx, radius) = if arc.layer == inner { (952_182_246_i128, 63_817_754_i128) } else { (889_000_000, 127_000_000) };
+        let dx = i128::from(arc.center.x_nm) * 100 - cx;
+        let dy = i128::from(arc.center.y_nm) * 100 - 1_016_000_000;
+        assert!(dx * dx + dy * dy <= 10_000);
+        assert!(((radius - 100).pow(2)..=(radius + 100).pow(2)).contains(&(distance_squared(arc.center, arc.start) * 10_000)));
+        assert_eq!(nets[&arc.id], "ACCEPTED");
+        assert!(board.tracks().iter().all(|track| copper.tracks[&track.id] == copper.arcs[&arc.id]));
+    }
+    assert_eq!(reports(&s), baseline);
+}

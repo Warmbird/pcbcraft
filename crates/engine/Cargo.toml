@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 base64 = "=0.22.1"
+pcbcraft-altium-ascii = { path = "../altium-ascii" }
 pcbcraft-kicad = { workspace = true }
 pcbcraft-units = { workspace = true }
 pcbcraft-text = { workspace = true }
