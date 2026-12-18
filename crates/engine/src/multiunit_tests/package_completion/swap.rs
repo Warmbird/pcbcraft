@@ -39,7 +39,7 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
     for (symbol, input, output) in [(&a, "5", "6"), (&b, "7", "8")] {
         apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbol.id(),"terminal":input},"to":{"symbol":symbol.id(),"terminal":output}}));
     }
-    place_quad_footprints(&mut session, std::slice::from_ref(&a));
+    place_quad_footprints(&mut session, &[a.clone(), untouched.clone()]);
     apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
     let before = session.snapshot().unwrap();
     let original = encode_documents(before.clone()).unwrap();
@@ -336,7 +336,8 @@ fn swap_units_refuses_different_pinned_revision() {
 fn swap_units_requires_accepted_baseline_for_placed_footprints() {
     let mut session = quad();
     let [a, b] = pair(&mut session);
-    place_quad_footprints(&mut session, std::slice::from_ref(&a));
+    let untouched = session.project().unwrap().symbols()[1].clone();
+    place_quad_footprints(&mut session, &[a.clone(), untouched]);
     let request = params(&session, &a, &b);
     refuse(&mut session, request, "Initialize the board update baseline");
     apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
