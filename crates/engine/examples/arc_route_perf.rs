@@ -46,6 +46,7 @@ fn arcs(front: Uuid) -> Vec<ArcTrack> {
         for j in 0..FIELD {
             let center = point(10 * MM + 8 * MM * i, 10 * MM + 8 * MM * j);
             arcs.push(ArcTrack {
+                source_radius_cnm: None,
                 id: Uuid::from_u128((i * FIELD + j + 1) as u128),
                 layer: front,
                 width_nm: ARC_WIDTH,
@@ -58,6 +59,7 @@ fn arcs(front: Uuid) -> Vec<ArcTrack> {
     }
     // Bulges toward the rail on y = SHOVE_Y, inside the band it must leave for the route.
     arcs.push(ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa1),
         layer: front,
         width_nm: ARC_WIDTH,

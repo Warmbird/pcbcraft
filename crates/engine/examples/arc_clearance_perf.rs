@@ -35,6 +35,7 @@ fn fixture() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         .map(|i| {
             let radius = 25_000_000 + i as i64 * 380_000;
             ArcTrack {
+                source_radius_cnm: None,
                 id: Uuid::from_u128(i as u128 + 1),
                 layer: layers[(i / 4) % 2],
                 width_nm: 200_000,

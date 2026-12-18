@@ -491,6 +491,7 @@ mod graph {
         // inside it plus the arc's 0.05 mm half-width.
         let vias = [via(100, (0, 0))];
         let arc = ArcTrack {
+            source_radius_cnm: None,
             id: id(10),
             layer: front,
             width_nm: 100_000,

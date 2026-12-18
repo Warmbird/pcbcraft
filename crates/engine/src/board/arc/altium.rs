@@ -6,9 +6,8 @@ use pcbcraft_altium_ascii::framing::Record;
 
 /// One source net index and its validated native circular track. Coordinates use the
 /// same origin, with Altium's upward Y reflected into downward board Y. Altium stores
-/// an increasing angular interval. Clockwise storage is preferred on reverse traversal
-/// only when swapping the rounded endpoints preserves the exact native circle.
-/// Otherwise the caller traverses the returned counterclockwise track end to start.
+/// an increasing angular interval. Prefer an exact start radius over the requested
+/// storage direction; callers can traverse the returned track in either direction.
 pub fn import_netted_arc(
     record: &Record,
     id: Uuid,
@@ -24,7 +23,8 @@ pub fn import_netted_arc(
     let center = Point { x_nm: length("LOCATION.X")?.to_nm(), y_nm: -length("LOCATION.Y")?.to_nm() };
     let width_nm = length("WIDTH")?.to_nm();
     // Do not round the radius before projecting it. One internal unit is exactly 127/50 nm.
-    let radius = length("RADIUS")?.internal_units() as f64 * 2.54;
+    let radius_cnm = length("RADIUS")?.internal_units().checked_mul(254).ok_or("arc radius out of range")?;
+    let radius = radius_cnm as f64 / 100.0;
     if !crate::wire::valid_point(&center) || radius <= 0.0 {
         return Err("arc center or radius out of range".into());
     }
@@ -37,7 +37,7 @@ pub fn import_netted_arc(
     let point = |x: i64, y: i64| Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y };
     let start = point(a.0.round() as i64, a.1.round() as i64);
     let (x, y) = (b.0.round() as i64, b.1.round() as i64);
-    let mut arc = ArcTrack { id, layer, width_nm, center, start, end: point(x, y), direction: traversal };
+    let mut arc = ArcTrack { id, layer, width_nm, center, start, end: point(x, y), direction: Direction::Counterclockwise, source_radius_cnm: None };
     // Independent rounding can place opposite ends over 1 nm apart radially. Only in
     // that case, choose the nearest neighbouring lattice point on the same circle.
     let start_radius = a.0.round().hypot(a.1.round());
@@ -55,14 +55,18 @@ pub fn import_netted_arc(
         }
     }
     arc.validate()?;
-    // The native start defines the DRC radius. Even a sub-nm change can turn
-    // exact clearance into a violation, so keep source order for unequal radii.
-    if traversal == Direction::Clockwise {
-        if super::squared_distance(center, arc.start) == super::squared_distance(center, arc.end) {
-            std::mem::swap(&mut arc.start, &mut arc.end);
-        } else {
-            arc.direction = Direction::Counterclockwise;
-        }
+    // Keep an exact endpoint first if one exists. If neither can represent the
+    // source circle, persist its radius instead of changing clearance at tangency.
+    let squared = |p| super::squared_distance(center, p) * 10_000;
+    let (a, b) = (squared(arc.start), squared(arc.end));
+    let source = i128::from(radius_cnm).pow(2);
+    if (b == source && a != source) || (a == b && traversal == Direction::Clockwise) {
+        std::mem::swap(&mut arc.start, &mut arc.end);
+        arc.direction = Direction::Clockwise;
+    }
+    if a != source && b != source {
+        arc.source_radius_cnm = Some(radius_cnm);
+        arc.validate()?;
     }
     Ok((net, arc))
 }

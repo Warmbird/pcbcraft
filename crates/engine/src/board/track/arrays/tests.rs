@@ -238,6 +238,7 @@ fn array_refuses_net_class_via_size_and_preserves_disjoint_arcs() {
     refuse(&mut s, &params, ErrorCode::InvalidParams, "net-class limits");
 
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: copper_layers(&s)[0],
         width_nm: 250_000,

@@ -144,10 +144,11 @@ The engine's `board::arc::altium::import_netted_arc` converts one framed ASCII
 `Arc` record into a native circular track and its source `NET` index. The caller
 maps the copper layer and identity, chooses the traversal, and reconciles the
 net with the board's connected copper. The converter reflects Y about the shared
-origin and projects the radius before rounding endpoints to nanometres. Reverse
-traversal swaps the endpoints and direction only if both rounded endpoints have
-exactly the same radius. Otherwise the native track retains source order because
-its start defines the DRC circle; traverse it from end to start instead. Unsupported
+origin and projects the radius before rounding endpoints to nanometres. When
+only one joint represents the source radius exactly, that joint becomes the
+native start, reversing direction if needed. When neither does, the record keeps
+`source_radius_cnm` for clearance. Equal joint radii permit either storage order;
+otherwise traverse the stored track backwards if needed. Unsupported
 geometry, including full circles, returns an error rather than a straight track.
 This is a record conversion API, not a command to open a complete Altium board.
 

@@ -167,6 +167,7 @@ fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -
     };
     if arc {
         let arc = arc::ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(0xa11c),
             layer,
             width_nm: 250_000,

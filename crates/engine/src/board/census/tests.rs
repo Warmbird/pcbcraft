@@ -343,6 +343,7 @@ fn census_refuses_boards_with_circular_arc_tracks() {
     let mut fixture = census_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
     let arc = arc::ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: fixture.front,
         width_nm: DEFAULT_WIDTH_NM,

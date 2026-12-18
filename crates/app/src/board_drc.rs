@@ -942,6 +942,7 @@ mod tests {
             )
             .unwrap();
         let arc = ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(0xa11c),
             layer: bottom,
             width_nm: 250_000,

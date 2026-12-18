@@ -35,7 +35,8 @@ pub struct ArcGeometry {
     radius: f64,
     start: (f64, f64),
     end: (f64, f64),
-    /// Point on the start circle in the direction of the authored end.
+    /// Projections onto the sweep circle along the authored joint rays.
+    circular_start: (f64, f64),
     circular_end: (f64, f64),
     start_point: Point,
     end_point: Point,
@@ -77,7 +78,18 @@ impl ArcGeometry {
     /// coordinates/widths, and endpoints more than 1 nm off the start circle.
     pub fn from_track(arc: &ArcTrack) -> Result<Self, String> {
         arc.validate()?;
-        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)
+        let mut geometry = Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)?;
+        if let Some(radius) = arc.source_radius_cnm {
+            geometry.radius = radius as f64 / 100.0;
+            let (cx, cy) = geometry.center;
+            let project = |(x, y): (f64, f64)| {
+                let scale = geometry.radius / (x - cx).hypot(y - cy);
+                (cx + (x - cx) * scale, cy + (y - cy) * scale)
+            };
+            geometry.circular_start = project(geometry.start);
+            geometry.circular_end = project(geometry.end);
+        }
+        Ok(geometry)
     }
 
     /// Derive exact circular geometry with a caller-supplied stroke width (in nanometers) from
@@ -143,6 +155,7 @@ impl ArcGeometry {
             radius,
             start,
             end,
+            circular_start: start,
             circular_end,
             start_point: start_pt,
             end_point: end_pt,
@@ -160,7 +173,7 @@ impl ArcGeometry {
         self.center
     }
 
-    /// Radius derived from `center` and `start`, in board nanometers.
+    /// Sweep radius in board nanometers, including sub-nm import precision.
     pub fn radius(&self) -> f64 {
         self.radius
     }
@@ -175,7 +188,7 @@ impl ArcGeometry {
         self.end
     }
 
-    /// Point on the start-radius circle along the ray to the authored end, where the sweep
+    /// Point on the sweep circle along the ray to the authored end, where the sweep
     /// ends and the radial join to the authored end begins.
     pub fn circular_end(&self) -> (f64, f64) {
         self.circular_end
@@ -191,7 +204,12 @@ impl ArcGeometry {
         self.end_point
     }
 
-    /// Whether the exact authored end lies off the circle through the authored start.
+    /// Whether the start cap must be included separately from the circular sweep.
+    pub(crate) fn has_off_circle_start(&self) -> bool {
+        self.circular_start != self.start
+    }
+
+    /// Whether the exact authored end lies off the sweep circle.
     /// Use integer squared distances so rounding the projection cannot hide a separate cap.
     pub(crate) fn has_off_circle_end(&self) -> bool {
         let squared = |point: Point| {
@@ -199,7 +217,7 @@ impl ArcGeometry {
             let y = i128::from(point.y_nm) - self.center.1 as i128;
             x * x + y * y
         };
-        squared(self.start_point) != squared(self.end_point)
+        self.has_off_circle_start() || squared(self.start_point) != squared(self.end_point)
     }
 
     /// Start angle in radians (`atan2(y - cy, x - cx)` in X-right, Y-down coordinates).
@@ -279,10 +297,10 @@ impl ArcGeometry {
 
     /// Conservative axis-aligned copper bounding box `[min_x, min_y, max_x, max_y]` in nm.
     pub fn bounds(&self) -> [f64; 4] {
-        let mut min_x = self.start.0.min(self.end.0).min(self.circular_end.0);
-        let mut min_y = self.start.1.min(self.end.1).min(self.circular_end.1);
-        let mut max_x = self.start.0.max(self.end.0).max(self.circular_end.0);
-        let mut max_y = self.start.1.max(self.end.1).max(self.circular_end.1);
+        let mut min_x = self.start.0.min(self.end.0).min(self.circular_end.0).min(self.circular_start.0);
+        let mut min_y = self.start.1.min(self.end.1).min(self.circular_end.1).min(self.circular_start.1);
+        let mut max_x = self.start.0.max(self.end.0).max(self.circular_end.0).max(self.circular_start.0);
+        let mut max_y = self.start.1.max(self.end.1).max(self.circular_end.1).max(self.circular_start.1);
         for angle in [0.0, FRAC_PI_2, PI, -FRAC_PI_2] {
             if self.contains_angle(angle) {
                 let (x, y) = self.point_at_angle(angle);
@@ -309,6 +327,7 @@ impl ArcGeometry {
         };
         include(self.start);
         include(self.end);
+        include(self.circular_start);
         include(self.circular_end);
         for step in 0..8 {
             let angle = step as f64 * FRAC_PI_4;
@@ -336,6 +355,9 @@ impl ArcGeometry {
             Point { x_nm: x as i64, y_nm: y as i64 }
         };
         let mut core = vec![self.start_point, self.end_point, outward(self.circular_end)];
+        if self.circular_start != self.start {
+            core.push(outward(self.circular_start));
+        }
         for step in 0..8 {
             let angle = step as f64 * FRAC_PI_4;
             if self.contains_angle(angle) {
@@ -347,7 +369,10 @@ impl ArcGeometry {
 
     /// Shortest Euclidean distance to the closed sweep or the authored end.
     pub fn distance_to_point(&self, point: (f64, f64)) -> f64 {
-        let mut best = hypot_diff(point, self.start).min(hypot_diff(point, self.end)).min(hypot_diff(point, self.circular_end));
+        let mut best = hypot_diff(point, self.start)
+            .min(hypot_diff(point, self.end))
+            .min(hypot_diff(point, self.circular_end))
+            .min(hypot_diff(point, self.circular_start));
         let dx = point.0 - self.center.0;
         let dy = point.1 - self.center.1;
         let dist_c = dx.hypot(dy);
@@ -368,6 +393,7 @@ impl ArcGeometry {
     fn distance_to_segment_f64(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
         let mut best = point_to_segment_distance(self.start, a, b)
             .min(point_to_segment_distance(self.end, a, b))
+            .min(point_to_segment_distance(self.circular_start, a, b))
             .min(point_to_segment_distance(self.circular_end, a, b))
             .min(self.distance_to_point(a))
             .min(self.distance_to_point(b));
@@ -411,9 +437,11 @@ impl ArcGeometry {
         let mut best = self
             .distance_to_point(other.start)
             .min(self.distance_to_point(other.end))
+            .min(self.distance_to_point(other.circular_start))
             .min(self.distance_to_point(other.circular_end))
             .min(other.distance_to_point(self.start))
             .min(other.distance_to_point(self.end))
+            .min(other.distance_to_point(self.circular_start))
             .min(other.distance_to_point(self.circular_end));
 
         let dx = other.center.0 - self.center.0;
@@ -544,7 +572,7 @@ mod tests {
     }
 
     fn make_arc(center: Point, start: Point, end: Point, width_nm: i64, direction: Direction) -> ArcTrack {
-        ArcTrack { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm, center, start, end, direction }
+        ArcTrack { source_radius_cnm: None, id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm, center, start, end, direction }
     }
 
     fn q1_cw() -> ArcGeometry {

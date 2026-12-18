@@ -286,6 +286,7 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     let end = Point { x_nm: segment.start.x_nm + direction * 3_000_000, y_nm: center.y_nm };
     let arc = [Direction::Clockwise, Direction::Counterclockwise]
         .map(|turn| ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(0xa2c),
             layer: segment.layer,
             width_nm: segment.width_nm,
@@ -322,6 +323,7 @@ fn a_contact_with_an_arc_is_measured_on_the_arc() {
     use crate::board::arc::{ArcTrack, Direction};
     let quarter = [Direction::Clockwise, Direction::Counterclockwise]
         .map(|direction| ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(0xa2c),
             layer: Uuid::from_u128(1),
             width_nm: 250_000,

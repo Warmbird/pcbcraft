@@ -28,6 +28,9 @@ fn oblique_ends_round_to_one_valid_circle_in_either_traversal() {
         assert_eq!(net, 0);
         assert_eq!(arc.direction, Direction::Counterclockwise);
         assert_eq!(arc.center, p(0, 0));
+        assert_eq!(arc.source_radius_cnm, Some(25_403_302));
+        assert_eq!(geometry::ArcGeometry::from_track(&arc).unwrap().radius(), 254_033.02);
+        assert!(ArcTrack { source_radius_cnm: Some(25_403_502), ..arc.clone() }.validate().is_err());
         for point in [arc.start, arc.end] {
             assert!(((25_403_302_i128 - 100).pow(2)..=(25_403_302_i128 + 100).pow(2)).contains(&(distance_squared(arc.center, point) * 10_000)));
         }
@@ -69,7 +72,16 @@ fn netted_arcs_match_source_geometry_connectivity_and_drc() {
     let reference: Vec<_> = expected
         .iter()
         .zip(endpoints)
-        .map(|(r, (id, start, end))| ArcTrack { id, layer: r.layer, width_nm: r.width_nm, center: r.center, start, end, direction: r.direction })
+        .map(|(r, (id, start, end))| ArcTrack {
+            source_radius_cnm: None,
+            id,
+            layer: r.layer,
+            width_nm: r.width_nm,
+            center: r.center,
+            start,
+            end,
+            direction: r.direction,
+        })
         .collect();
     s.apply(SET_ARCS, &params(&s, &reference)).unwrap();
     let reports = |s: &Session| [json!({}), json!({"min_track_width_nm":210_000})].map(|rules| s.check_design(&rules).unwrap());
@@ -108,16 +120,36 @@ fn netted_arcs_match_source_geometry_connectivity_and_drc() {
         assert!(board.tracks().iter().all(|track| copper.tracks[&track.id] == copper.arcs[&arc.id]));
     }
     assert_eq!(reports(&s), baseline);
+    let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_packed(&packed).unwrap().project;
+    assert_eq!(reopened.board_view(board.target).unwrap().arc_tracks(), board.arc_tracks());
     check_bottom_clearance(&mut s, &reference, imported);
 }
 
-fn check_bottom_clearance(s: &mut Session, reference: &[ArcTrack], mut imported: Vec<ArcTrack>) {
+fn check_bottom_clearance(s: &mut Session, reference: &[ArcTrack], imported: Vec<ArcTrack>) {
     // A separate copper island across the north extremum: 1_828_800 nm
     // minus the source radius and two half-widths leaves exactly 254_000 nm.
     let bottom = &reference[2];
     let points = [p(8_000_000, 8_331_200), p(9_780_000, 8_331_200)];
     s.apply(crate::board::track::ADD_TRACKS, &json!({"layer":bottom.layer,"width_nm":304_800,"points":points,"expected_revision":s.revision()}))
         .unwrap();
+    let northeast = p(9_788_026, 9_261_974);
+    let northwest = p(7_991_974, 9_261_974);
+    let west = p(7_620_000, 10_160_000);
+    for (angles, start, end, direction, source_radius_cnm) in [
+        ("STARTANGLE=0|ENDANGLE=135", bottom.start, northwest, Direction::Counterclockwise, None),
+        ("STARTANGLE=45|ENDANGLE=180", west, northeast, Direction::Clockwise, None),
+        ("STARTANGLE=45|ENDANGLE=135", northeast, northwest, Direction::Counterclockwise, Some(127_000_000)),
+    ] {
+        let source = format!("|RECORD=Arc|NET=7|LAYER=BOTTOM|LOCATION.X=350mil|LOCATION.Y=-400mil|RADIUS=50mil|{angles}|WIDTH=12mil\r\n");
+        let mut expected = reference.to_vec();
+        expected[2] = ArcTrack { start, end, direction, source_radius_cnm, ..bottom.clone() };
+        check_clearance_case(s, &expected, imported.clone(), source.as_bytes());
+    }
+}
+
+fn check_clearance_case(s: &mut Session, reference: &[ArcTrack], mut imported: Vec<ArcTrack>, source: &[u8]) {
+    let bottom = &reference[2];
     let reports = |s: &Session| [254_000, 254_001].map(|clearance| s.check_design(&json!({"clearance_nm":clearance})).unwrap());
     s.apply(SET_ARCS, &params(s, reference)).unwrap();
     let baseline = reports(s);
@@ -131,11 +163,17 @@ fn check_bottom_clearance(s: &mut Session, reference: &[ArcTrack], mut imported:
             .any(|v| v["kind"] == "clearance" && v["items"].as_array().is_some_and(|items| items.contains(&id) && items.contains(&line)));
         assert_eq!(found, expected, "{report}");
     }
-    let row = Records::new(SOURCE, Dialect::new().with_kind_property("RECORD"), Limits::default()).nth(2).unwrap().unwrap();
+    let row = Records::new(source, Dialect::new().with_kind_property("RECORD"), Limits::default()).next().unwrap().unwrap();
     for direction in [Direction::Counterclockwise, Direction::Clockwise] {
         let (net, arc) = altium::import_netted_arc(&row, bottom.id, |_| Some(bottom.layer), direction).unwrap();
         assert_eq!(net, 7);
-        assert_eq!(arc.radius_squared_nm2().unwrap(), 1_270_000_i128.pow(2));
+        assert_eq!(geometry::ArcGeometry::from_track(&arc).unwrap().radius(), 1_270_000.0);
+        if arc.direction == bottom.direction {
+            assert_eq!(&arc, bottom);
+        } else {
+            assert!(bottom.source_radius_cnm.is_some());
+            assert_eq!((arc.start, arc.end), (bottom.end, bottom.start));
+        }
         imported[2] = arc;
         s.apply(SET_ARCS, &params(s, &[])).unwrap();
         s.apply(SET_ARCS, &params(s, &imported)).unwrap();

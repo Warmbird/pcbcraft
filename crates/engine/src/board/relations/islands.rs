@@ -339,18 +339,18 @@ fn diff_tracks(before: &[Track], after: &[Track]) -> (Vec<bool>, Vec<usize>, boo
 }
 
 /// Return whether two revisions of the same circular arc occupy identical copper geometry and layer.
-/// Reversed endpoints with a flipped sweep direction match only when both endpoints lie on the exact
-/// same circle (equal nonzero squared radii from `center`), because `ArcGeometry::from_track` derives
-/// the circle radius strictly from `(center, start)`.
+/// Reversal must preserve the sweep circle, whether imported or derived from the start.
 fn same_arc_geometry(a: &ArcTrack, b: &ArcTrack) -> bool {
     a.layer == b.layer
         && a.width_nm == b.width_nm
         && a.center == b.center
+        && a.source_radius_cnm == b.source_radius_cnm
         && ((a.start == b.start && a.end == b.end && a.direction == b.direction)
             || (a.start == b.end
                 && a.end == b.start
                 && a.direction == b.direction.flipped()
-                && matches!((a.radius_squared_nm2(), b.radius_squared_nm2()), (Ok(ra), Ok(rb)) if ra > 0 && ra == rb)))
+                && (a.source_radius_cnm.is_some()
+                    || matches!((a.radius_squared_nm2(), b.radius_squared_nm2()), (Ok(ra), Ok(rb)) if ra > 0 && ra == rb))))
 }
 
 /// Diff two circular-arc tables by `ArcTrack::id` in linear time when sorted, with a HashMap fallback.
@@ -706,6 +706,7 @@ mod tests {
 
         let at = |x_nm, y_nm| Point { x_nm, y_nm };
         let exact = ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(10),
             layer: Uuid::from_u128(2),
             width_nm: 200_000,

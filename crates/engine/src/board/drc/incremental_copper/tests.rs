@@ -257,6 +257,7 @@ fn circular_copper_cannot_start_or_replace_copper_report() {
     assert!(authority.is_current(&session));
     let target = view(&session).target;
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: copper_layers(&session)[0],
         width_nm: 250_000,

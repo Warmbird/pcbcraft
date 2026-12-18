@@ -190,6 +190,7 @@ fn a_board_with_a_circular_track_still_gets_its_drawing() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let layer = crate::board::track::tests::copper_layers(&s)[0];
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(101),
         layer,
         width_nm: 210_000,

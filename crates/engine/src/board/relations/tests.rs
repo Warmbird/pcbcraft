@@ -2006,6 +2006,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 // list is spelled out so a new field in the implementation still shows as drift,
                 // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
                 let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                assert_eq!(item.remove("source_radius_cnm"), Some(json!({"type":"integer","minimum":1})));
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }

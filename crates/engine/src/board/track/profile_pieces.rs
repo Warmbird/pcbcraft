@@ -59,14 +59,15 @@ pub(super) fn fragments(stock: &Regions, contour: &Contour) -> Result<Vec<Contou
 
 /// Resolve the analytic circular sweep and preserve any cap off the projected circle.
 pub(super) fn arc_copper(geometry: &ArcGeometry) -> Result<Regions> {
-    let sweep = geometry.stroke_regions(0.0)?;
-    if !geometry.has_off_circle_end() {
-        return Ok(sweep);
-    }
-    let end = geometry.end_point();
+    let mut sweep = geometry.stroke_regions(0.0)?;
     let diameter = (2.0 * geometry.half_width()) as i64;
-    let cap = Regions::circle([end.x_nm, end.y_nm], diameter)?;
-    sweep.boolean(&cap, Operation::Union)
+    for (joint, separate) in [(geometry.start_point(), geometry.has_off_circle_start()), (geometry.end_point(), geometry.has_off_circle_end())] {
+        if separate {
+            let cap = Regions::circle([joint.x_nm, joint.y_nm], diameter)?;
+            sweep = sweep.boolean(&cap, Operation::Union)?;
+        }
+    }
+    Ok(sweep)
 }
 
 /// A validated convex core has positive area iff it has three noncollinear vertices.
@@ -213,6 +214,7 @@ mod tests {
     #[test]
     fn native_arcs_are_clipped_with_the_authored_cap() {
         let arc = Contour::circular(&ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),
             center: at(0, 0),
@@ -236,6 +238,7 @@ mod tests {
     #[test]
     fn a_diagonal_stock_edge_does_not_refuse_an_interior_arc() {
         let arc = Contour::circular(&ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),
             center: at(0, 0),

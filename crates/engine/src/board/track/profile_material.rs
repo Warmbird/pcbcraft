@@ -545,6 +545,7 @@ mod tests {
         let at = |x_nm, y_nm| Point { x_nm, y_nm };
         let layer = Uuid::from_u128(2);
         let arc = PadContour::circular(&ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer,
             center: at(0, 0),

@@ -1139,6 +1139,7 @@ fn zones_and_circular_arcs_keep_placement_live_and_preserve_copper_on_refusal() 
 
     // 2. Add a circular arc track near h0_pad1 (arc HoleToCopper): CopperCheck refuses, PlacementCheck matches full!
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c_0004),
         layer: front,
         width_nm: 250_000,

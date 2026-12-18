@@ -1031,6 +1031,7 @@ mod nearest_pair_tests {
     #[test]
     fn resolved_contour_measures_native_arc_sweeps() {
         let arc = Contour::circular(&ArcTrack {
+            source_radius_cnm: None,
             id: uuid::Uuid::from_u128(1),
             layer: uuid::Uuid::from_u128(2),
             center: at(0, 0),

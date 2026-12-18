@@ -100,7 +100,7 @@ pub(super) fn import<'a>(
                     let arc = xs
                         .into_iter()
                         .flat_map(|x| ys.map(|y| offset_center(start, [x, y])))
-                        .map(|center| ArcTrack { id, layer, width_nm: *width_nm, center, start, end, direction })
+                        .map(|center| ArcTrack { source_radius_cnm: None, id, layer, width_nm: *width_nm, center, start, end, direction })
                         .find(|arc| arc.validate().is_ok() && (ArcTrack { end: mid, ..arc.clone() }).validate().is_ok())
                         .ok_or_else(|| bad("no native circle fits the endpoints and midpoint within 1 nm at a supported width"))?;
                     if route.locked {

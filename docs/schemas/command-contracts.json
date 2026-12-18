@@ -25653,6 +25653,10 @@
                 "net": {},
                 "net_id": {},
                 "net_status": {},
+                "source_radius_cnm": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
                 "start": {
                   "additionalProperties": false,
                   "properties": {

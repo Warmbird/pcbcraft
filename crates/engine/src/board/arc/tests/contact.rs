@@ -11,7 +11,7 @@ use crate::board::{
 fn semicircle_between(id: u128, layer: Uuid, a: Point, b: Point, width_nm: i64, direction: Direction) -> ArcTrack {
     assert_eq!(a.y_nm, b.y_nm);
     let center = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
-    ArcTrack { id: Uuid::from_u128(id), layer, width_nm, center, start: a, end: b, direction }
+    ArcTrack { source_radius_cnm: None, id: Uuid::from_u128(id), layer, width_nm, center, start: a, end: b, direction }
 }
 
 /// An arc connecting two same-net pads merges their islands, resolves the net, clears their
@@ -173,6 +173,7 @@ fn via_connected_to_pad_solely_through_arc() {
     // Connect pad to via exclusively through a semicircle on Front copper.
     let center = Point { x_nm: pad.center.x_nm, y_nm: (pad.center.y_nm + via_at.y_nm) / 2 };
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xc004),
         layer: front,
         width_nm: 250_000,
@@ -237,6 +238,7 @@ fn short_for_copper_edit_fails_closed_on_invalid_arc() {
     let front = copper_layers(&s)[0];
     let mut project = s.snapshot().unwrap().as_ref().clone();
     let bad_arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xc099),
         layer: front,
         width_nm: 250_000,
@@ -318,6 +320,7 @@ fn sub_ulp_atan2_arc_participates_in_connectivity_and_shorts() {
     assert_ne!(before.vias[&vias[0]], before.vias[&vias[1]]);
 
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xc020),
         layer: front,
         width_nm: 200_000,
@@ -373,6 +376,7 @@ fn teardrops_still_refused_in_connectivity_and_short_detection() {
     // Also verify a snapshot carrying both arcs and teardrops still refuses with teardrop::UNSUPPORTED.
     let mut combined = s.snapshot().unwrap().as_ref().clone();
     Arc::make_mut(&mut combined.board).arcs.push(ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0x7ea2),
         layer: front,
         width_nm: 250_000,

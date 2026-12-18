@@ -37,6 +37,7 @@ fn circular_tracks_read_back_on_their_copper_layers() {
     let Fabrication { files: before, drill_chart, .. } = view(&s).fabrication().unwrap();
     assert!(!drill_chart.rows.is_empty());
     let cw = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(101),
         layer: top,
         width_nm: 210_000,
@@ -46,6 +47,7 @@ fn circular_tracks_read_back_on_their_copper_layers() {
         direction: Direction::Clockwise,
     };
     let ccw = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(102),
         layer: top,
         width_nm: 300_000,
@@ -172,6 +174,7 @@ fn circular_export_refuses_endpoint_separation_below_two_micrometres() {
     let mut s = routed_fixture();
     outline(&mut s);
     let mut arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(104),
         layer: copper_layers(&s)[0],
         width_nm: 200_000,
@@ -204,6 +207,7 @@ fn near_full_tracks_split_at_the_exact_antipode_in_both_directions() {
     for (direction, sign) in [(Direction::Clockwise, 1), (Direction::Counterclockwise, -1)] {
         for offset in [999, 1_000] {
             let arc = ArcTrack {
+                source_radius_cnm: None,
                 id,
                 layer,
                 width_nm: 200_000,
@@ -227,7 +231,16 @@ fn near_full_tracks_split_at_the_exact_antipode_in_both_directions() {
             assert_eq!(read.strokes, linear);
         }
     }
-    let tiny = ArcTrack { id, layer, width_nm: 200_000, center: p(0, 0), start: p(500, -1), end: p(500, 1), direction: Direction::Counterclockwise };
+    let tiny = ArcTrack {
+        source_radius_cnm: None,
+        id,
+        layer,
+        width_nm: 200_000,
+        center: p(0, 0),
+        start: p(500, -1),
+        end: p(500, 1),
+        direction: Direction::Counterclockwise,
+    };
     set_arcs(&mut s, &[tiny]);
     assert_unstable_plot_refused(&mut s, id);
 }
@@ -250,6 +263,7 @@ fn circular_tracks_omit_routed_net_attributes_for_joined_and_bridged_copper() {
         before.objects.iter().filter(|(function, _)| *function == Some("Conductor")).map(|(_, object)| object.net.as_deref()).collect();
     assert_eq!(before_nets, BTreeSet::from([Some("ACCEPTED"), Some("")]));
     let join_arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(106),
         layer: top,
         width_nm: 200_000,
@@ -293,6 +307,7 @@ fn circular_tracks_omit_routed_net_attributes_for_joined_and_bridged_copper() {
         .collect();
     assert_eq!(before_nets.len(), 2, "{before_nets:?}");
     let bridge_arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(107),
         layer: top,
         width_nm: 200_000,
@@ -370,6 +385,7 @@ fn circular_export_groups_arcs_once_across_sixty_four_copper_layers() {
     let make_arc = |index: usize, layer: Uuid| {
         let cx = (index as i64) * 1_000;
         ArcTrack {
+            source_radius_cnm: None,
             id: Uuid::from_u128((index + 1) as u128),
             layer,
             width_nm: 200_000,
@@ -463,6 +479,7 @@ fn circular_export_refuses_tracks_whose_copper_layer_left_the_setup() {
         .collect();
     assert_eq!(order.len(), 4);
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(105),
         layer: order[1],
         width_nm: 200_000,

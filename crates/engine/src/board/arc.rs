@@ -68,8 +68,8 @@ impl<'de> Deserialize<'de> for Direction {
     }
 }
 
-/// A circular centerline with round ends and constant width. The circle's squared radius is
-/// derived from `center` and `start`, never a second authored length. Equal endpoints are
+/// A circular centerline with round ends and constant width. Native arcs derive the radius
+/// from `center` and `start`; imports can retain a sub-nm source radius. Equal endpoints are
 /// refused: neither zero sweep nor full circles have an implicit interpretation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +81,15 @@ pub struct ArcTrack {
     pub start: Point,
     pub end: Point,
     pub direction: Direction,
+    /// Source radius in hundredths of a nanometre when integer joints cannot encode it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "source_radius")]
+    pub source_radius_cnm: Option<i64>,
 }
+
+fn source_radius<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
 impl ArcTrack {
     /// The swept centerline length (radius times sweep), rounded to the nanometre; `None`
     /// when the arc's geometry does not resolve.
@@ -89,7 +97,8 @@ impl ArcTrack {
         geometry::ArcGeometry::from_track(self).ok().map(|arc| (arc.radius() * arc.sweep()).round() as i64)
     }
 
-    /// Exact squared radius in nm²; out-of-range center/start coordinates return an error.
+    /// Exact squared center-to-start distance in nm². For imported arcs use
+    /// `ArcGeometry::radius` for the sweep rather than the rounded joint.
     pub fn radius_squared_nm2(&self) -> Result<i128, String> {
         if !crate::wire::valid_point(&self.center) || !crate::wire::valid_point(&self.start) {
             return Err("arc coordinates are out of range".into());
@@ -107,7 +116,18 @@ impl ArcTrack {
         {
             return Err("an arc needs non-nil identities, bounded points and a supported track width".into());
         }
-        validate_arc_geometry(self.center, self.start, self.end)
+        validate_arc_geometry(self.center, self.start, self.end)?;
+        if let Some(radius) = self.source_radius_cnm {
+            let r = i128::from(radius);
+            if r <= 0
+                || [self.start, self.end]
+                    .iter()
+                    .any(|&p| !((r - 100).max(0).pow(2)..=(r + 100).pow(2)).contains(&(squared_distance(self.center, p) * 10_000)))
+            {
+                return Err("arc joints must lie within 1 nm of the source radius".into());
+            }
+        }
+        Ok(())
     }
 
     /// Shift `center`, `start` and `end` by exact integer nanometres, preserving radius and sweep.
@@ -470,6 +490,7 @@ pub(crate) fn schema() -> Value {
         "properties":{"id":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
             "width_nm":{"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM},
             "center":crate::point_schema(),"start":crate::point_schema(),"end":crate::point_schema(),
+            "source_radius_cnm":{"type":"integer","minimum":1},
             "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}});
     for field in INSPECTION_ONLY_FIELDS {
         schema["items"]["properties"][field] = json!({"description":"Board inspection output; ignored."});

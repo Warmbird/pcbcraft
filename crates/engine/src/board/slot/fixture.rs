@@ -227,6 +227,7 @@ fn arc_clipboard_refuses_mixed_slots_without_cutting() {
     let target = view(&session).target;
     let footprint = view(&session).footprints().next().unwrap().id;
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: copper_layers(&session)[0],
         width_nm: 250_000,

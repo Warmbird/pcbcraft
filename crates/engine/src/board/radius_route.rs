@@ -59,6 +59,7 @@ pub fn geometry(spec: Spec, id: Uuid) -> Result<ArcTrack, CommandError> {
     let radius = ((spec.start.x_nm - center.x_nm) as f64).hypot((spec.start.y_nm - center.y_nm) as f64);
     let exact = (center.x_nm as f64 + ex / distance * radius, center.y_nm as f64 + ey / distance * radius);
     let mut arc = ArcTrack {
+        source_radius_cnm: None,
         id,
         layer: spec.layer,
         width_nm: spec.width_nm,

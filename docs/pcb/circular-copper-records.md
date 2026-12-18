@@ -35,8 +35,11 @@ commands and native storage, even if their mathematical value is integral.
 This preserves the existing point parser; JSON Schema's `type: integer` alone
 cannot express that lexical restriction and is not complete numeric equivalence.
 
-The circle is defined by center and start. Its radius is the exact square root
-of their squared integer distance, not an independently editable saved value.
+The circle normally uses the center-to-start distance. Imported arcs may carry
+`source_radius_cnm`, a positive integer radius in hundredths of a nanometre,
+so rounding both joints does not change the sweep's clearance. Each joint must
+lie within 1 nm of that radius. Omit the field to derive a new radius from the
+start when editing the circle.
 The end's radial distance may differ by at most 1 nm, inclusive, to accommodate
 integer endpoints. Validation compares squared integer expressions, not rounded
 radii or trigonometry; accepted coordinates are never snapped or rewritten.
@@ -91,7 +94,7 @@ Board copper connectivity (`copper`, `copper_nets`, `copper_with_nets`),
 ratsnest (`ratsnest`), via inspection (`inspect_vias`) and the engine short
 detection primitive (`copper_shorts`) evaluate exact circular arc contact
 geometry without chord substitution. Contact tests and spatial bounds include
-the end projected onto the start circle as well as the authored round end.
+both joints projected onto the sweep circle as well as the authored round ends.
 Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
 `assignment_mode` and registry `net_state`. Each inspected arc reports the same

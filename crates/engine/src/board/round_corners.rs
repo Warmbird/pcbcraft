@@ -639,7 +639,16 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
     }
     let start = rounded(t_in);
     let end = arc_end(centre_nm, start, t_out);
-    let arc = ArcTrack { id, layer: corner.layer, width_nm: corner.width_nm, center: centre_nm, start, end, direction: corner.direction() };
+    let arc = ArcTrack {
+        source_radius_cnm: None,
+        id,
+        layer: corner.layer,
+        width_nm: corner.width_nm,
+        center: centre_nm,
+        start,
+        end,
+        direction: corner.direction(),
+    };
     arc.validate().map_err(|error| CommandError::InvalidValue {
         reason: "arc_geometry",
         message: format!("the corner at {} cannot take a {radius:.0} nm arc: {error}", at(corner.at)),

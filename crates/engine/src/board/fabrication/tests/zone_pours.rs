@@ -1112,6 +1112,7 @@ fn circular_tracks_require_current_zone_pour_and_export_after_refill() {
     let board = view(&s).target.board;
     let [top, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let arc = ArcTrack {
+        source_radius_cnm: None,
         id: Uuid::from_u128(0xa1c0),
         layer: top,
         width_nm: 200_000,
