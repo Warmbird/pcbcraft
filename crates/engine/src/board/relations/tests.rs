@@ -1884,6 +1884,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     // the check command's exclusive-selection oneOf raised it again to 4.
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
+        let mut expected = prior.clone();
+        upgrade_frozen_addresses(&mut expected["params"]);
+        let prior = &expected;
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
         if name.as_str() == crate::ADD_TRACKS {
@@ -2037,7 +2040,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
             crate::annotation::PREVIEW => {
-                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
+                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":crate::identity::schematic_uuid_schema()});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
                 let options = props["options"]["properties"].as_object_mut().unwrap();
                 assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
@@ -2126,6 +2129,31 @@ fn preview_relation_resolves_schematic_object_uuids() {
         .unwrap();
     s.set_address_mode(previous);
     assert_eq!(v2["relation_preview"]["intent_digest"], by_uuid["relation_preview"]["intent_digest"]);
+}
+
+/// Translate only the frozen schematic address leaves (#499). Keep the original fixture and
+/// compare the entire resulting contract, including footprint handles and non-anchor counters.
+fn upgrade_frozen_addresses(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let prefix = map.get("pattern").and_then(Value::as_str).and_then(|pattern| pattern.strip_suffix("-[1-9][0-9]*$"));
+            if matches!(prefix, Some("^symbol" | "^wire" | "^junction" | "^net-label" | "^component" | "^label" | "^(sheet-symbol|label)")) {
+                *value = crate::identity::schematic_uuid_schema();
+                return;
+            }
+            for (name, field) in map {
+                if matches!(name.as_str(), "component" | "part_instance") && *field == json!({"type":"string"}) {
+                    *field = crate::identity::schematic_uuid_schema();
+                } else if name == "object" && *field == json!({"type":"integer","minimum":1,"maximum":i64::MAX}) {
+                    *field = json!({"type":"string","format":"uuid","pattern":crate::identity::UUID_PATTERN});
+                } else {
+                    upgrade_frozen_addresses(field);
+                }
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(upgrade_frozen_addresses),
+        _ => {}
+    }
 }
 
 /// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
