@@ -85,6 +85,7 @@ enum Action {
     Slice,
     Heal,
     CleanUp,
+    ReplaceText,
     LabelPins,
     AutoHeal,
     LiveErc,
@@ -275,6 +276,13 @@ const CAPTURE: &[Group] = &[
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
             tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
+            tool(
+                Action::ReplaceText,
+                "Find and Replace…",
+                Icon::Text,
+                "Replace text in labels, notes and fields, on one sheet or all of them",
+                Some(keymap::SCHEMATIC_FIND_REPLACE),
+            ),
             arrange_tool(Arrange::Left),
             arrange_tool(Arrange::Right),
             arrange_tool(Arrange::Top),
@@ -375,6 +383,7 @@ impl Action {
                 | Self::Slice
                 | Self::Heal
                 | Self::CleanUp
+                | Self::ReplaceText
                 | Self::LabelPins
                 | Self::AutoHeal
                 | Self::LiveErc
@@ -462,6 +471,7 @@ impl Action {
                 schematic && app.views.active.schematic.tool.is_none() && arrange.available(app.views.active.schematic.selection.symbols.len())
             }
             Self::Slice => schematic && app.views.active.schematic.selected_leg.as_ref().is_some_and(|leg| leg.split.is_some()),
+            Self::ReplaceText => schematic && app.session.project().is_some() && app.views.active.schematic.tool.is_none(),
             Self::LabelPins => {
                 schematic && app.views.active.schematic.tool.is_none() && app.views.active.schematic.selection.single_symbol().is_some()
             }
@@ -755,6 +765,7 @@ impl PcbApp {
                 }
             }
             Action::CleanUp => self.begin_wire_cleanup(),
+            Action::ReplaceText => self.begin_replace_text(),
             Action::LabelPins => self.begin_label_pins(),
             Action::Arrange(arrange) => self.arrange_symbols(arrange),
             Action::AutoHeal => self.preferences.auto_heal_wires = !self.preferences.auto_heal_wires,
