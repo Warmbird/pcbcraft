@@ -1174,12 +1174,7 @@ fn resolve_footprint_step_bytes(
     read_model_record_bytes(target.record, target.storage, Some(project), libraries)
 }
 
-fn resolve_alignment_target(
-    project: &Project,
-    board_id: Option<&str>,
-    fp_id: &str,
-    libraries: &Catalog,
-) -> Result<AlignmentTarget, CommandError> {
+fn resolve_alignment_target(project: &Project, board_id: Option<&str>, fp_id: &str, libraries: &Catalog) -> Result<AlignmentTarget, CommandError> {
     let _target = project.resolve_board(board_id)?;
     let numeric = fp_id
         .strip_prefix("footprint-")
