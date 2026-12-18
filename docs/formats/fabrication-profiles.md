@@ -9,8 +9,7 @@ name or a file path.
 This document defines the portable profile schema (`pcbcraft-fabrication-profile/1`), validation
 rules, canonical JSON import/export (`pcbcraft_engine::board::fabrication_profile::FabricationProfile`),
 project-level immutable pinning (`pcbcraft-project/79`) and single-board profile pinning
-(`pcbcraft-board/95`). Rule-floor resolution, re-pin rule diff previews and DRC rule attribution belong to
-later slices. A board can be [checked against a profile](../manufacturing/fabrication-profile-check.md); see the
+(`pcbcraft-board/95`). A board can also be [checked against a profile](../manufacturing/fabrication-profile-check.md); see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
 ## Canonical units and strict decoding
@@ -125,4 +124,20 @@ later slices. A board can be [checked against a profile](../manufacturing/fabric
 - Saving a project with a nonempty `fabrication_profiles` catalog writes `pcbcraft-project/79`,
   and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/95`. Projects and
   boards that do not use fabrication profiles continue writing their existing formats byte-identically.
+
+## Pinned minima in design checks
+
+The board's exact pinned revision sets a floor for copper spacing, trace width, copper-to-edge
+clearance, annular ring, via land diameter, plated tool drill and hole-to-hole spacing. A missing
+minimum leaves that dimension alone. Finished hole sizes are not tool drills. Preferences and
+maximums are not rewritten. A stricter design or diagnostic limit wins; an equal minimum keeps
+its existing source. No board rules or geometry are edited.
+
+The design-check panel and `pcb.check_design` share the same report. `profile_differences` lists
+one line per looser board default, independent of request overrides. For example, board clearance
+0.100 mm against a 0.150 mm profile gives one comparison and checks copper at 0.150 mm.
+The comparison is advisory, not an extra geometry violation. `sources.clearance_nm` identifies
+the profile UUID and revision when it raises clearance, and findings at that limit include the
+same identity. A stricter local or class clearance is not attributed to the profile. With no
+differences the list is omitted; unpinning restores the ordinary board checks.
   On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.

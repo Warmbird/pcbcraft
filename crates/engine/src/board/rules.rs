@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
+mod profile;
+
 /// Replace the addressed board's defaults, or remove authored defaults with explicit null.
 pub const SET_RULES: &str = "pcb.set_rules";
 /// Hard dimensions accepted as request-local diagnostic overrides.
@@ -384,6 +386,13 @@ pub enum Source {
     Builtin,
     /// Authored default of the addressed board, qualified by the stored rule UUID.
     Board { rule: Uuid },
+    /// Minimum imposed by the board's exact pinned fabrication profile revision.
+    FabricationProfile {
+        profile: Uuid,
+        revision: u32,
+        /// Preserve diagnostic provenance even when the floor supersedes a request.
+        requested: bool,
+    },
     /// Diagnostic override used for this request only.
     Request,
 }
@@ -415,6 +424,10 @@ impl<'a> BoardView<'a> {
 
     /// Resolve supported board defaults without allocation of identities or state changes.
     pub fn effective_rules(self) -> Effective {
+        self.base_rules().with_profile(self.pinned_fabrication_profile())
+    }
+
+    pub(crate) fn base_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
         let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
         let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
@@ -440,7 +453,7 @@ impl<'a> BoardView<'a> {
         {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
-        let mut effective = self.effective_rules();
+        let mut effective = self.base_rules();
         let mut value = json!(effective.values);
         for name in LIMIT_FIELDS {
             if let Some(given) = params.get(*name) {
@@ -486,7 +499,7 @@ impl<'a> BoardView<'a> {
         if self.authored_rules().is_some() {
             effective.values.validate_limits().map_err(CommandError::InvalidParams)?;
         }
-        Ok(effective)
+        Ok(effective.with_profile(self.pinned_fabrication_profile()))
     }
 }
 

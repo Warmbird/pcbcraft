@@ -467,6 +467,9 @@ impl Drc {
                 }
             }
             ui.label(shell::dim(rules));
+            for difference in &report.profile_differences {
+                ui.label(difference);
+            }
             if current {
                 if let Some(hint) = &self.hidden_layers_hint {
                     ui.label(shell::dim(hint));

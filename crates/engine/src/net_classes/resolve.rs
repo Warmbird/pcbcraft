@@ -12,6 +12,7 @@ pub enum Source {
     Builtin,
     Board { rule: Uuid },
     Request,
+    FabricationProfile { profile: Uuid, revision: u32 },
     Class { rule: Uuid, revision: u32 },
 }
 
@@ -307,7 +308,8 @@ impl Project {
     /// defaults replace built-ins as in #242, but cannot weaken class limits. Unknown/foreign IDs
     /// are errors. No net lookup, stackup, revision change or derived geometry is needed.
     pub fn resolve_net_classes(&self, classes: &[Uuid], board: Option<BoardTarget>) -> Result<Resolution, CommandError> {
-        self.resolve_net_classes_with_rules(classes, board, None)
+        let baseline = board.and_then(|target| self.board_view(target)).map(|view| view.effective_rules());
+        self.resolve_net_classes_with_rules(classes, board, baseline.as_ref())
     }
 
     /// Consumer-local diagnostic defaults retain per-property provenance. Applicable class
@@ -351,6 +353,9 @@ impl Project {
                     crate::board::rules::Source::Builtin => Source::Builtin,
                     crate::board::rules::Source::Board { rule } => Source::Board { rule: *rule },
                     crate::board::rules::Source::Request => Source::Request,
+                    crate::board::rules::Source::FabricationProfile { profile, revision, .. } => {
+                        Source::FabricationProfile { profile: *profile, revision: *revision }
+                    }
                 },
             );
             let mut candidates = vec![Contribution { source: base_source, value_nm: base }];
@@ -408,6 +413,7 @@ impl Project {
             Source::Board { rule } => (1, rule),
             Source::Request => (2, Uuid::nil()),
             Source::Class { rule, .. } => (3, rule),
+            Source::FabricationProfile { profile, .. } => (4, profile),
         });
         let mut spacing = objects.iter().map(|object| object.values.get(&Property::ClearanceNm).copied().flatten());
         let (Some(Some(left)), Some(Some(right))) = (spacing.next(), spacing.next()) else {

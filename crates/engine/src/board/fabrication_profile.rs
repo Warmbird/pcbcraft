@@ -20,7 +20,7 @@ mod pinning;
 mod pinning_tests;
 pub mod preparation;
 #[cfg(test)]
-pub(crate) use pinning_tests::install_test_profile;
+pub(crate) use pinning_tests::{install_test_profile, pin_clearance};
 #[cfg(test)]
 mod tests;
 

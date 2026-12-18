@@ -88,7 +88,7 @@ fn full(query: &ClearanceQuery, view: BoardView<'_>) -> Findings {
     let authority = query.authority();
     let mut found = Findings::default();
     for decision in geometry.clearance_pairs(authority.rules().values.clearance_nm, authority.class_rules()) {
-        if let Some(finding) = clearance_finding(query.objects(), decision) {
+        if let Some(finding) = clearance_finding(query.objects(), decision, Some(authority.rules())) {
             found.push(finding);
         }
     }
@@ -243,8 +243,9 @@ fn recheck(prior: &CopperCheck, query: &ClearanceQuery, view: BoardView<'_>) -> 
             if i == j || (j < i && affected.contains(items[j].name.as_str())) {
                 continue;
             }
-            if let Some(finding) =
-                geometry.clearance_decision(i.min(j), i.max(j), clearance, None).and_then(|decision| clearance_finding(items, decision))
+            if let Some(finding) = geometry
+                .clearance_decision(i.min(j), i.max(j), clearance, None)
+                .and_then(|decision| clearance_finding(items, decision, Some(query.authority().rules())))
             {
                 found.push(finding);
             }

@@ -20,7 +20,29 @@ impl Scope {
     }
 }
 
+/// Authored scope selection and the limit after applying the board's fabrication floor.
+#[derive(Clone, Debug)]
+pub struct Resolution<'a> {
+    /// Most specific enabled design rule, if present.
+    pub winner: Option<&'a Rule>,
+    /// Effective limit from the winner or board defaults, raised by any stricter profile minimum.
+    pub value_nm: i64,
+    /// Exact pin responsible for raising the limit, absent for ties and tighter design rules.
+    pub profile: Option<&'a crate::board::fabrication_profile::Adoption>,
+}
+
 impl Project {
+    /// Resolve one dimension for a board object without changing the authored rule or board defaults.
+    pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
+        let winner = self.resolve_design_rule(board, net, kind, mode)?;
+        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        let value_nm = winner.map_or_else(|| kind.value(&view.base_rules().values), |rule| rule.value_nm);
+        if let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm) {
+            return Ok(Resolution { winner, value_nm: minimum, profile: view.fabrication_profile() });
+        }
+        Ok(Resolution { winner, value_nm, profile: None })
+    }
+
     /// Select the most specific enabled rule for one kind. Class membership comes from the
     /// current persistent net, never a caller-supplied class list. An object without a net
     /// matches only board and project scopes. Equal priorities at one level favor the lowest UUID.

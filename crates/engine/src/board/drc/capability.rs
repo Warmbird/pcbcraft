@@ -350,7 +350,7 @@ impl BoardView<'_> {
         }
         if rules.clearance_nm > 0 {
             for decision in geometry.clearance_pairs(rules.clearance_nm, None) {
-                if let Some(finding) = clearance_finding(&geometry.items, decision) {
+                if let Some(finding) = clearance_finding(&geometry.items, decision, None) {
                     found.push(finding);
                 }
             }

@@ -612,6 +612,7 @@ fn source_name(project: &Project, source: &Source) -> String {
     match source {
         Source::Builtin => "Built-in defaults".into(),
         Source::Request => "Request".into(),
+        Source::FabricationProfile { .. } => "Fabrication profile".into(),
         Source::Board { .. } => "Board defaults".into(),
         Source::Class { rule, .. } => project.net_classes().get(*rule).map_or_else(|| "Class".into(), |class| class_label(project, class)),
     }
@@ -645,6 +646,7 @@ fn effective_sources(project: &Project, result: &Resolution, property: Property)
             Source::Builtin => Some("built-in"),
             Source::Board { .. } => Some("board"),
             Source::Request => Some("requested"),
+            Source::FabricationProfile { .. } => Some("fabrication profile"),
             Source::Class { .. } => None,
         });
         match baseline {
@@ -720,6 +722,7 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
                     let identity = match contribution.source {
                         Source::Class { rule, revision } => format!(" · {rule} · r{revision}"),
                         Source::Board { rule } => format!(" · {rule}"),
+                        Source::FabricationProfile { profile, revision } => format!(" · {profile} · r{revision}"),
                         _ => String::new(),
                     };
                     let text = format!(

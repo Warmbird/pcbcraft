@@ -151,6 +151,50 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
+#[test]
+fn pinned_clearance_floor_is_read_only_and_shared_by_job_and_command() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2;
+    // A 0.2 mm track leaves 0.125 mm on each side: legal on the board, not at this fab.
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":200_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    let original = job_report(&s);
+    assert_eq!(count(&original, Kind::Clearance), 0);
+    assert!(json!(original).get("profile_differences").is_none());
+    let profile = crate::board::fabrication_profile::pin_clearance(&mut s, 150_000);
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let report = job_report(&s);
+    assert_eq!(report.rules.clearance_nm, 150_000);
+    assert_eq!(report.profile_differences.len(), 1);
+    assert!(report.profile_differences[0].contains("100000 nm"));
+    assert!(report.profile_differences[0].contains("150000 nm"));
+    assert_eq!(count(&report, Kind::Clearance), 2);
+    for finding in report.violations.iter().filter(|v| v.kind == Kind::Clearance) {
+        assert!(finding.message.contains("0.150 mm"));
+        assert!(finding.message.contains(&format!("fabrication profile {profile} r1")));
+    }
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"], json!(report));
+    assert_eq!(view(&s).check_design(rules), report);
+    assert_eq!(view(&s).resolve_rules(&json!({"clearance_nm":120_000})).unwrap().values.clearance_nm, 150_000);
+    let stricter = view(&s).resolve_rules(&json!({"clearance_nm":170_000})).unwrap();
+    assert_eq!(stricter.values.clearance_nm, 170_000);
+    assert_eq!(stricter.sources["clearance_nm"], crate::board::rules::Source::Request);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":null,"expected_revision":revision})).unwrap();
+    assert_eq!(job_report(&s), original);
+}
+
 /// A routed connection between pads of one net is not a clearance finding, and routing it
 /// removes its unconnected item.
 #[test]

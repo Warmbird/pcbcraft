@@ -319,6 +319,9 @@ pub struct Violation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
+    /// Saved board limits below the pinned fabrication minima, independent of diagnostic overrides.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub profile_differences: Vec<String>,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
@@ -440,6 +443,7 @@ impl Findings {
         });
         Report {
             rules: effective.values,
+            profile_differences: profile_differences(view),
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
@@ -599,13 +603,44 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     }
 }
 
+/// Compare saved defaults even when a request supplies a tighter diagnostic threshold.
+fn profile_differences(view: BoardView<'_>) -> Vec<String> {
+    let Some(profile) = view.pinned_fabrication_profile() else { return Vec::new() };
+    let board = view.base_rules();
+    let mut differences = Vec::new();
+    let mut compare = |field: &str, value: i64| {
+        if let Some(minimum) = profile.minimum(field).filter(|minimum| *minimum > value) {
+            differences.push(format!(
+                "{field}: board {} ({value} nm) < fabrication profile {} r{} minimum {} ({minimum} nm)",
+                mm(value as f64),
+                profile.name,
+                profile.revision,
+                mm(minimum as f64)
+            ));
+        }
+    };
+    for property in crate::net_classes::Property::ALL {
+        compare(property.as_str(), property.value(&board.values));
+    }
+    if let Some(spacing) = board.hole_spacing.hole_to_hole_nm {
+        compare("hole_to_hole_nm", spacing);
+    }
+    differences
+}
+
 /// Use the full check's item order for text and a canonical item key for the report.
-fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
+fn clearance_finding(items: &[Item], decision: super::clearance::Decision, effective: Option<&super::rules::Effective>) -> Option<Violation> {
     if !decision.clearance_violation {
         return None;
     }
     let (a, b) = (&items[decision.first?], &items[decision.second]);
-    let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    let mut message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    if let Some(rules) = effective
+        && decision.clearance_nm == rules.values.clearance_nm
+        && let Some(super::rules::Source::FabricationProfile { profile, revision, .. }) = rules.sources.get("clearance_nm")
+    {
+        message.push_str(&format!(" (fabrication profile {profile} r{revision})"));
+    }
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })
@@ -768,7 +803,7 @@ impl BoardView<'_> {
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
-        let mut effective = self.effective_rules();
+        let mut effective = self.base_rules();
         let supplied = json!(rules);
         let base = json!(effective.values);
         for name in super::rules::LIMIT_FIELDS.iter().chain(super::rules::PREFERENCE_FIELDS) {
@@ -777,7 +812,7 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective, Page::default())
+        self.check_design_resolved(effective.with_profile(self.pinned_fabrication_profile()), Page::default())
     }
 
     /// Clearance findings of routed copper, pads and openings that involve an object for which
@@ -811,7 +846,7 @@ impl BoardView<'_> {
                 if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
                     (decision.first, decision.second) = (Some(decision.second), first);
                 }
-                clearance_finding(&geometry.items, decision)
+                clearance_finding(&geometry.items, decision, Some(&effective))
             });
         let (mut total, mut first) = (0, BTreeMap::new());
         for finding in findings {
@@ -873,7 +908,7 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if let Some(finding) = clearance_finding(items, decision) {
+            if let Some(finding) = clearance_finding(items, decision, Some(&effective)) {
                 found.push(finding);
             }
         }

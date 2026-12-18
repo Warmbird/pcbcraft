@@ -82,6 +82,62 @@ fn assert_unchanged(s: &Session, before: &(Arc<Project>, u64, usize, usize)) {
     assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (before.1, before.2, before.3));
 }
 
+pub(crate) fn pin_clearance(session: &mut Session, minimum: i64) -> Uuid {
+    let board = board_view(session).target.board;
+    let id = Uuid::from_u128(0xfab);
+    let mut content = sample_profile_json(id, 1, "Standard", minimum);
+    content["constraints"] = json!({"copper":{"min_copper_spacing_nm":minimum}});
+    set_profile(session, id, content).unwrap();
+    pin_profile(session, board, json!({"profile":id,"revision":1})).unwrap();
+    id
+}
+
+#[test]
+fn pinned_minima_apply_only_to_corresponding_limits() {
+    let (mut session, board) = project_with_board();
+    let id = Uuid::from_u128(0xfab);
+    let mut content = sample_profile_json(id, 1, "Standard", 200_000);
+    content["constraints"]["holes"]["min_hole_to_hole_clearance_nm"] = json!(120_000);
+    set_profile(&mut session, id, content).unwrap();
+    let original = board_view(&session).effective_rules();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
+    let result = board_view(&session).effective_rules();
+    let mut expected = original.values;
+    expected.min_track_width_nm = 200_000;
+    expected.min_via_diameter_nm = 450_000;
+    expected.min_via_drill_nm = 250_000;
+    assert_eq!(result.values, expected);
+    assert_eq!(result.hole_spacing.hole_to_hole_nm, Some(120_000));
+    for field in ["clearance_nm", "min_annular_ring_nm", "edge_clearance_nm"] {
+        assert_eq!(result.sources[field], original.sources[field]);
+    }
+    for field in ["min_track_width_nm", "min_via_diameter_nm", "min_via_drill_nm", "hole_to_hole_nm"] {
+        assert_eq!(json!(result.sources[field])["profile"], json!(id));
+    }
+}
+
+#[test]
+fn pinned_minimum_preserves_authored_winner_and_round_trips_with_rules() {
+    let (mut session, board) = project_with_board();
+    crate::design_rules::tests::add_project_rule(&mut session);
+    let id = pin_clearance(&mut session, 150_000);
+    set_profile(&mut session, id, sample_profile_json(id, 2, "New revision", 190_000)).unwrap();
+    let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    let project = decode_documents(&documents).unwrap();
+    assert_eq!(project.design_rules()[0].value_nm, 100_000);
+    assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm, 150_000);
+    let before = state(&session);
+    for mode in ["live", "full"] {
+        let query = json!({"resolve":{"board":board,"kind":"clearance_nm","mode":mode}});
+        let result = session.execute(crate::design_rules::INSPECT, &query).unwrap();
+        assert_eq!(result["winner"]["value_nm"], 100_000);
+        assert_eq!(result["effective"]["value_nm"], 150_000);
+        assert_eq!(result["effective"]["fabrication_profile"]["profile"], json!(id));
+        assert_eq!(result["effective"]["fabrication_profile"]["revision"], 1);
+    }
+    assert_unchanged(&session, &before);
+}
+
 pub(crate) fn install_test_profile(session: &mut Session) -> Uuid {
     let id = Uuid::from_u128(0xfab);
     set_profile(session, id, sample_profile_json(id, 1, "Standard", 100_000)).unwrap();

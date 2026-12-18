@@ -417,8 +417,8 @@ resolution. The engine imports and exports standalone
 pins immutable revisions in the project catalog (`pcbcraft-project/79`) via
 `pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
 a board (`pcbcraft-board/95`) via `pcb.pin_fabrication_profile` in one command and
-one undo step. Rule-floor resolution, re-pin rule diff previews and profile-backed
-DRC checks remain planned.
+one undo step. The pinned revision supplies [minimum rule values](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
+for the resolver and design checks.
 
 The portable profile schema covers these groups:
 
@@ -455,8 +455,7 @@ routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
 profile/rule revisions, and invalidate calculations on input changes. The project
-settings UI, offered-stackup adoption, rule-floor resolution, re-pin rule diff
-previews and profile-backed DRC remain planned; pinning a profile revision on a
+settings UI, offered-stackup adoption and re-pin rule diff previews remain planned; pinning a profile revision on a
 board does not mutate design rules, stackup setup, copper geometry or output
 recipes.
 

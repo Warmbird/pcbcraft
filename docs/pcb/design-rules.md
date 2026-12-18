@@ -61,6 +61,10 @@ The most specific term determines the level, regardless of list length or
 additional terms. Within a level, the highest priority wins, then the lowest
 rule UUID. The result contains `revision`, the complete `winner` rule and its
 `level`. With no match, `winner` and `level` are both null.
+If a [pinned fabrication minimum](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
+raises the winning value (or the board default when no rule matches), `effective.value_nm`
+gives the raised limit and `effective.fabrication_profile` gives the exact pin. The
+`winner` still shows the authored rule. Otherwise `effective` is omitted.
 
 ## Commands
 
