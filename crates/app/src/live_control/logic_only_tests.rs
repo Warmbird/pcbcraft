@@ -93,13 +93,10 @@ fn logic_only_pass_publishes_zone_refill() {
     assert_eq!(app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
 }
 
-/// Deferred live fabrication export completes on logic-only passes without a painted frame.
-#[test]
-fn logic_only_pass_answers_fabrication_export() {
-    use pcbcraft_engine::{ADD_DRAWING, EXPORT_FABRICATION, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, board::setup::LayerPurpose};
+/// Create an exportable board and return its fabrication command parameters.
+pub(super) fn prepare_fabrication(app: &mut PcbApp) -> Value {
+    use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, board::setup::LayerPurpose};
 
-    let ctx = egui::Context::default();
-    let mut app = PcbApp::default();
     app.session.apply("project.new", &json!({"create_board":true})).unwrap();
     let revision = app.session.revision();
     app.session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
@@ -124,9 +121,16 @@ fn logic_only_pass_answers_fabrication_export() {
             &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
         )
         .unwrap();
-    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    json!({"board":target.board})
+}
 
-    let params = json!({"board":target.board});
+/// Deferred live fabrication export completes on logic-only passes without a painted frame.
+#[test]
+fn logic_only_pass_answers_fabrication_export() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    let params = prepare_fabrication(&mut app);
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
     let answer = execute_unpainted(&mut app, &ctx, EXPORT_FABRICATION, params.clone()).unwrap();
     let mut headless = Session::default();
     headless.open_snapshot(app.session.snapshot().unwrap());

@@ -1066,7 +1066,8 @@ impl PcbApp {
 
     /// Keep the ordinary live refusal/version order, and capture without running the export.
     pub(super) fn start_remote_fabrication(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
-        let job = (|| {
+        let dispatch_start = request.timing.is_some().then(Instant::now);
+        let owner = (|| {
             let canceled = || Failure::new(ErrorCode::Cancelled, "Fabrication request expired or was revoked");
             let owner = self.fabrication_reply_owner(chat, request.generation()).ok_or_else(canceled)?;
             if !self.fabrication_reply_current(&request, &owner) {
@@ -1077,12 +1078,23 @@ impl PcbApp {
                 return Err(failure);
             }
             check_deferred_version(EXPORT_FABRICATION, call)?;
-            let job = self.session.fabrication_report_job(&call["params"])?;
+            Ok(owner)
+        })();
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let job = owner.and_then(|owner| {
+            let exec_start = request.timing.is_some().then(Instant::now);
+            let job = self.session.fabrication_report_job(&request.body()["params"]["params"]);
+            if let Some(started) = exec_start {
+                request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+            }
+            let job = job?;
             if self.remote_fabrication.queue.busy() {
                 return Err(Failure::new(ErrorCode::Busy, "A live fabrication export is already running; retry after it completes"));
             }
             Ok((owner, job))
-        })();
+        });
         match job {
             Ok((owner, job)) => {
                 self.remote_fabrication.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
@@ -1109,6 +1121,10 @@ impl PcbApp {
         if let Some(completion) = self.remote_fabrication.queue.poll() {
             let valid = current(self);
             if let Some((request, _)) = self.remote_fabrication.request.take() {
+                request.with_timing(|t| {
+                    t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
+                    t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
+                });
                 let result = if !valid || !completion.source.is_current(&self.session) {
                     Err(failure(valid))
                 } else {
@@ -2014,6 +2030,8 @@ fn send_live_reply(
     command: Option<&str>,
     request_bytes: usize,
 ) {
+    // Both normal and deadline-boundary replies use the same budget, excluding the timing envelope.
+    fit_fabrication_preflight(&mut response);
     trace.result(&response);
     if client_requested_timing
         && let Some(fields) = response.as_object_mut()
@@ -2295,8 +2313,7 @@ fn serve_peer(
         };
         match response.recv_timeout(wait) {
             Ok(response) => {
-                let mut response = if deferred { deferred_reply(response, deadline, command.as_deref(), budget) } else { response };
-                fit_fabrication_preflight(&mut response);
+                let response = if deferred { deferred_reply(response, deadline, command.as_deref(), budget) } else { response };
                 let editor_timing = request_timing
                     .as_ref()
                     .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
@@ -5075,6 +5092,25 @@ pub(crate) mod timing_tests {
             drc.details.deferred_run_ns > 0 || drc.details.deferred_queue_wait_ns > 0,
             "deferred design check must populate deferred job timing fields: {drc:?}"
         );
+    }
+
+    #[test]
+    fn live_mcp_records_fabrication_capture_and_worker_time() {
+        let mut app = PcbApp::default();
+        let params = logic_only_tests::prepare_fabrication(&mut app);
+        let transcript = [json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{
+            "command":EXPORT_FABRICATION,"params":params,"inspect":false
+        }}})];
+        let (sink, captured) = TimingSink::memory();
+        let output = run_live_mcp(app.session.snapshot().unwrap(), &transcript, Some(sink), None);
+        let records = captured.lock().unwrap();
+        let export = &records[0];
+        assert!(export.ok, "{}", String::from_utf8_lossy(&output));
+        assert_eq!(export.command.as_deref(), Some(EXPORT_FABRICATION));
+        assert!(export.details.editor_dispatch_ns > 0);
+        assert!(export.details.execute_ns > 0);
+        assert!(export.details.deferred_run_ns > 0);
+        assert!(export.phases.command_execution_ns >= export.details.deferred_run_ns);
     }
 
     /// Cached catalog requests and deferred edits answer the same with timing on and off. The
