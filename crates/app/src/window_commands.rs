@@ -311,6 +311,18 @@ mod live {
     };
     use pcbcraft_chrome::workspace::PanelStyle;
 
+    const REVEAL_SCHEMATIC_OBJECT: &str = "view.reveal_schematic_object";
+    // These two fields have the same exact 0..=u64::MAX wire domain as a remap runtime ID.
+    const REVEAL_ID: pcbcraft_engine::authoring::remap::Scalar = pcbcraft_engine::authoring::remap::Scalar::Runtime;
+    const CANONICAL_UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+
+    /// Read only the lowercase, hyphenated form that schematic inspection reports.
+    fn canonical_uuid(value: &Value) -> Option<uuid::Uuid> {
+        let text = value.as_str()?;
+        let id = uuid::Uuid::parse_str(text).ok()?;
+        (id.hyphenated().to_string() == text).then_some(id)
+    }
+
     /// Read one offered interval, including JSON's whole-number float spellings. Integer
     /// numbers are checked exactly before floating-point values; only 0, 1, 5 and 10 match.
     fn interval_minutes(value: &Value) -> Option<u8> {
@@ -333,6 +345,8 @@ mod live {
         LibraryAction,
         PinRemaps,
         RemapRuntime,
+        RevealId,
+        CanonicalUuid,
         RemapToken,
         PartRecord,
         /// Model record metadata, as `library.prepare_model_import` takes it.
@@ -515,6 +529,8 @@ mod live {
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
                     json!({"type": "integer", "minimum": 0})
                 }
+                Self::RevealId => REVEAL_ID.schema(),
+                Self::CanonicalUuid => json!({"type":"string","format":"uuid","maxLength":36,"pattern":CANONICAL_UUID_PATTERN}),
                 Self::Object => json!({"type":"string","format":"uuid"}),
                 Self::ZipMember => json!({"type":"string","minLength":1,"maxLength":65_535}),
                 Self::Path => json!({"type":"string","minLength":1,"maxLength":4096}),
@@ -604,6 +620,8 @@ mod live {
                 Self::Integer { min, max, step } => value.as_i64().is_some_and(|n| (min..=max).contains(&n) && n % step == 0),
                 Self::Minutes => interval_minutes(value).is_some(),
                 Self::Point => point(value).is_some(),
+                Self::RevealId => REVEAL_ID.parse(value).is_ok(),
+                Self::CanonicalUuid => canonical_uuid(value).is_some(),
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
@@ -634,6 +652,8 @@ mod live {
                 Self::View => "must be a view ID from inspect_editor".to_owned(),
                 Self::Window => "must be a window ID from inspect_editor".to_owned(),
                 Self::Arrangement => "must be an arrangement ID from inspect_editor".to_owned(),
+                Self::RevealId => "must be a canonical decimal string from 0 through 18446744073709551615".into(),
+                Self::CanonicalUuid => "must be a lowercase, hyphenated UUID from schematic inspection".into(),
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
                 Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
@@ -1414,6 +1434,21 @@ mod live {
             title: "Zoom to Selection",
             summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
+        },
+        WindowCommand {
+            id: REVEAL_SCHEMATIC_OBJECT,
+            title: "Reveal Schematic Object",
+            summary: "Reveal a schematic object by UUID. Pan on the next visible canvas paint, so the reply may show the previous center.",
+            params: &[
+                Param { name: "view", summary: "View ID from editor inspection as a decimal string", required: true, kind: Kind::RevealId },
+                Param { name: "uuid", summary: "Lowercase, hyphenated UUID of the schematic object", required: true, kind: Kind::CanonicalUuid },
+                Param {
+                    name: "expected_revision",
+                    summary: "Project revision that produced the result, as a decimal string",
+                    required: true,
+                    kind: Kind::RevealId,
+                },
+            ],
         },
         WindowCommand {
             id: "view.center",
@@ -2556,6 +2591,34 @@ mod live {
             self.bind_editor_host(host);
             act(self);
             self.bind_editor_host(self.views.main);
+        }
+
+        pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
+            use pcbcraft_engine::{CommandError, error_codes::ErrorCode};
+            use pcbcraft_mcp::Failure;
+            check_command(id, params)?;
+            if id != REVEAL_SCHEMATIC_OBJECT {
+                return self.run_window_command(ctx, id, params).map_err(Failure::from);
+            }
+            let invalid = |name| Failure::new(ErrorCode::InvalidParams, format!("Invalid `{name}` for `{id}`"));
+            let view = ViewId(REVEAL_ID.parse(&params["view"]).map_err(|_| invalid("view"))?);
+            let object = canonical_uuid(&params["uuid"]).ok_or_else(|| invalid("uuid"))?;
+            let revision = REVEAL_ID.parse(&params["expected_revision"]).map_err(|_| invalid("expected_revision"))?;
+            self.view_window(view)?;
+            if self.views.view(view).is_some_and(|view| view.auxiliary()) {
+                return Err(Failure::from("Use app.library_view for definition selection and navigation."));
+            }
+            let project = self.session.project().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
+            let current = self.session.revision();
+            if revision != current {
+                return Err(CommandError::StaleRevision { current }.into());
+            }
+            let dest = pcbcraft_engine::schematic::navigation::locate_destination(project, object)
+                .ok_or_else(|| CommandError::NotFound("No live schematic object has this UUID.".into()))?;
+            self.open_search_destination(ctx, view, &dest, false)?;
+            self.sync_library_focus();
+            self.repaint_editors(ctx);
+            Ok(())
         }
 
         /// Validate and run one window command through the handler its control uses. Call it on

@@ -136,12 +136,24 @@ impl PcbApp {
         let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
         let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
             .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
+        self.open_search_destination(ctx, source, &dest, true)
+    }
+
+    pub(super) fn open_search_destination(
+        &mut self,
+        ctx: &egui::Context,
+        source: ViewId,
+        dest: &navigation::Destination,
+        frame: bool,
+    ) -> Result<(), String> {
         let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
         let opened = self.views.open_document(source, target, &self.session).ok_or("The originating pane is no longer available.")?;
         self.views.bind(opened);
         self.select_schematic_target(opened, &dest.target);
         self.views.active.camera.request_center(dest.at);
-        self.frame_browser_pick(ctx);
+        if frame {
+            self.frame_browser_pick(ctx);
+        }
         self.views.bind_main();
         if let Some(host) = self.views.owner(opened) {
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
