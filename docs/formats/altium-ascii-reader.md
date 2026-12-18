@@ -145,7 +145,9 @@ The engine's `board::arc::altium::import_netted_arc` converts one framed ASCII
 maps the copper layer and identity, chooses the traversal, and reconciles the
 net with the board's connected copper. The converter reflects Y about the shared
 origin and projects the radius before rounding endpoints to nanometres. Reverse
-traversal swaps the endpoints without changing the sweep's extent. Unsupported
+traversal swaps the endpoints and direction only if both rounded endpoints have
+exactly the same radius. Otherwise the native track retains source order because
+its start defines the DRC circle; traverse it from end to start instead. Unsupported
 geometry, including full circles, returns an error rather than a straight track.
 This is a record conversion API, not a command to open a complete Altium board.
 

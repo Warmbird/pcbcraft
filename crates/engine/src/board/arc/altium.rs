@@ -6,8 +6,9 @@ use pcbcraft_altium_ascii::framing::Record;
 
 /// One source net index and its validated native circular track. Coordinates use the
 /// same origin, with Altium's upward Y reflected into downward board Y. Altium stores
-/// an increasing angular interval; traversing it backwards swaps *both* ends as well
-/// as the direction. It must not turn a short sweep into its reflex complement.
+/// an increasing angular interval. Clockwise storage is preferred on reverse traversal
+/// only when swapping the rounded endpoints preserves the exact native circle.
+/// Otherwise the caller traverses the returned counterclockwise track end to start.
 pub fn import_netted_arc(
     record: &Record,
     id: Uuid,
@@ -53,10 +54,15 @@ pub fn import_netted_arc(
             }
         }
     }
-    // Reverse only after rounding, so traversal cannot move a joint.
-    if traversal == Direction::Clockwise {
-        std::mem::swap(&mut arc.start, &mut arc.end);
-    }
     arc.validate()?;
+    // The native start defines the DRC radius. Even a sub-nm change can turn
+    // exact clearance into a violation, so keep source order for unequal radii.
+    if traversal == Direction::Clockwise {
+        if super::squared_distance(center, arc.start) == super::squared_distance(center, arc.end) {
+            std::mem::swap(&mut arc.start, &mut arc.end);
+        } else {
+            arc.direction = Direction::Counterclockwise;
+        }
+    }
     Ok((net, arc))
 }

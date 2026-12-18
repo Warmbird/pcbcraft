@@ -22,11 +22,11 @@ fn oblique_ends_round_to_one_valid_circle_in_either_traversal() {
     let import = |direction| altium::import_netted_arc(&row, Uuid::from_u128(1), |_| Some(Uuid::from_u128(2)), direction);
     let (_, forward) = import(Direction::Counterclockwise).unwrap();
     let (_, reverse) = import(Direction::Clockwise).unwrap();
-    assert_eq!((forward.start, forward.end), (reverse.end, reverse.start));
+    assert_eq!(forward, reverse);
     for direction in [Direction::Clockwise, Direction::Counterclockwise] {
         let (net, arc) = import(direction).unwrap();
         assert_eq!(net, 0);
-        assert_eq!(arc.direction, direction);
+        assert_eq!(arc.direction, Direction::Counterclockwise);
         assert_eq!(arc.center, p(0, 0));
         for point in [arc.start, arc.end] {
             assert!(((25_403_302_i128 - 100).pow(2)..=(25_403_302_i128 + 100).pow(2)).contains(&(distance_squared(arc.center, point) * 10_000)));
@@ -101,9 +101,44 @@ fn netted_arcs_match_source_geometry_connectivity_and_drc() {
         let dx = i128::from(arc.center.x_nm) * 100 - cx;
         let dy = i128::from(arc.center.y_nm) * 100 - 1_016_000_000;
         assert!(dx * dx + dy * dy <= 10_000);
-        assert!(((radius - 100).pow(2)..=(radius + 100).pow(2)).contains(&(distance_squared(arc.center, arc.start) * 10_000)));
+        for point in [arc.start, arc.end] {
+            assert!(((radius - 100).pow(2)..=(radius + 100).pow(2)).contains(&(distance_squared(arc.center, point) * 10_000)));
+        }
         assert_eq!(nets[&arc.id], "ACCEPTED");
         assert!(board.tracks().iter().all(|track| copper.tracks[&track.id] == copper.arcs[&arc.id]));
     }
     assert_eq!(reports(&s), baseline);
+    check_bottom_clearance(&mut s, &reference, imported);
+}
+
+fn check_bottom_clearance(s: &mut Session, reference: &[ArcTrack], mut imported: Vec<ArcTrack>) {
+    // A separate copper island across the north extremum: 1_828_800 nm
+    // minus the source radius and two half-widths leaves exactly 254_000 nm.
+    let bottom = &reference[2];
+    let points = [p(8_000_000, 8_331_200), p(9_780_000, 8_331_200)];
+    s.apply(crate::board::track::ADD_TRACKS, &json!({"layer":bottom.layer,"width_nm":304_800,"points":points,"expected_revision":s.revision()}))
+        .unwrap();
+    let reports = |s: &Session| [254_000, 254_001].map(|clearance| s.check_design(&json!({"clearance_nm":clearance})).unwrap());
+    s.apply(SET_ARCS, &params(s, reference)).unwrap();
+    let baseline = reports(s);
+    let id = json!(bottom.id);
+    let line = json!(view(s).tracks().iter().find(|track| track.layer == bottom.layer).unwrap().id);
+    for (report, expected) in baseline.iter().zip([false, true]) {
+        let found = report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "clearance" && v["items"].as_array().is_some_and(|items| items.contains(&id) && items.contains(&line)));
+        assert_eq!(found, expected, "{report}");
+    }
+    let row = Records::new(SOURCE, Dialect::new().with_kind_property("RECORD"), Limits::default()).nth(2).unwrap().unwrap();
+    for direction in [Direction::Counterclockwise, Direction::Clockwise] {
+        let (net, arc) = altium::import_netted_arc(&row, bottom.id, |_| Some(bottom.layer), direction).unwrap();
+        assert_eq!(net, 7);
+        assert_eq!(arc.radius_squared_nm2().unwrap(), 1_270_000_i128.pow(2));
+        imported[2] = arc;
+        s.apply(SET_ARCS, &params(s, &[])).unwrap();
+        s.apply(SET_ARCS, &params(s, &imported)).unwrap();
+        assert_eq!(reports(s), baseline);
+    }
 }
