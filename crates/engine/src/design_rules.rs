@@ -162,6 +162,9 @@ impl Scope {
 
     /// A present term is nonempty, bounded and ascending without repeats.
     fn validate_shape(&self) -> Result<(), String> {
+        if self.layer == Some(Uuid::nil()) {
+            return Err("Expected a non-nil layer UUID.".into());
+        }
         if self.layer.is_some() && self.layer_group.is_some() {
             return Err("Choose either a layer or a layer group.".into());
         }
