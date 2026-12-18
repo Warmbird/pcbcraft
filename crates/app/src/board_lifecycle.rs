@@ -4,7 +4,7 @@ use egui::Ui;
 use pcbcraft_engine::{
     Session,
     board::{
-        lifecycle::{DependencyPath, Finding, Job, Report},
+        lifecycle::{DependencyPath, Finding, Job, Report, Severity},
         view::BoardTarget,
     },
     library::sources::{Key, lifecycle::Disposition},
@@ -105,12 +105,14 @@ pub(super) struct Capture {
     opening: u64,
     revision: u64,
     report: Report,
+    info: usize,
 }
 
 impl Capture {
     /// Keep runtime provenance outside the electrical document and its undo history.
     pub(super) fn new(session: &Session, report: Report) -> Self {
-        Self { opening: session.history_root_revision(), revision: session.revision(), report }
+        let info = report.warnings.iter().filter(|row| row.severity == Severity::Info).count();
+        Self { opening: session.history_root_revision(), revision: session.revision(), report, info }
     }
 
     /// Never show a report for a different board or reopening, even if the UUID is reused.
@@ -120,9 +122,14 @@ impl Capture {
 
     /// Summarize the actual capture rather than implying a later edit was checked.
     pub(super) fn summary(&self, session: &Session) -> String {
-        let count = self.report.warnings.len();
+        let count = self.report.warnings.len() - self.info;
         let stale = if self.revision == session.revision() { "" } else { " (out of date)" };
-        format!("{count} warning{}{stale}", if count == 1 { "" } else { "s" })
+        let warnings = format!("{count} warning{}", if count == 1 { "" } else { "s" });
+        match (self.info, count) {
+            (0, _) => format!("{warnings}{stale}"),
+            (info, 0) => format!("{info} info{stale}"),
+            (info, _) => format!("{info} info, {warnings}{stale}"),
+        }
     }
 
     /// Render visible action rows with full accessible addresses, and show one selected warning's
@@ -168,9 +175,9 @@ fn classification(finding: &Finding) -> &'static str {
         None => "No adopted assessment",
         Some(pin) => match pin.disposition {
             None => "No policy mapping for the adopted state",
-            Some(Disposition::Draft) => "Draft",
-            Some(Disposition::Deprecated) => "Deprecated",
-            Some(Disposition::Obsolete) => "Obsolete",
+            Some(Disposition::Draft) => "Draft (info)",
+            Some(Disposition::Deprecated) => "Deprecated (warning)",
+            Some(Disposition::Obsolete) => "Obsolete (warning)",
             Some(Disposition::Released) => "Released",
         },
     }

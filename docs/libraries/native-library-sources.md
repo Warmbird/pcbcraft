@@ -466,7 +466,7 @@ describes offline pins.
 ## Board and fabrication warnings
 
 The board check card's **Library lifecycle** section and fabrication **Output
-preflight** report advisory warnings for exact revisions in the captured
+preflight** report the same findings and severities for exact revisions in the captured
 project, without refreshing the source. Current board-eligible instances supply
 native part, symbol and assigned footprint revisions. Retained placements can
 supply a recorded exact footprint or the symbol recorded at the accepted board
@@ -475,22 +475,24 @@ under their stable placement ID (`footprint-<id>`) and board reference
 designator. Neither a missing accepted symbol nor a native part revision is
 inferred from a placement without an exact record. Unselected package variants
 and history without a retained placement do not count as current use.
-Activate a warning row to see its exact revision and paths. One warning lists
+Activate a finding row to see its exact revision and paths. One finding lists
 all recorded paths from the same instance or board-only placement to the same
 revision under its adopted assertion and policy. Desired and accepted paths can
 coexist while a board update is pending. Schematic units of one part are not
 separate instances.
 
 - `placed_revision_state` with `state_source: revision_state`: the adopted policy
-  classifies the exact pinned state as draft, deprecated or obsolete. The finding
-  names the instance, revision and state ID.
+  classifies the exact pinned state. Draft is informational (`info`); deprecated
+  and obsolete are non-blocking warnings (`warning`). The finding names the
+  instance, revision and state ID.
 - `library.lifecycle.unknown`: the exact revision has no adopted assessment.
 - `library.lifecycle.unavailable`: an adopted state cannot be evaluated by the
   captured policy (no matching scheme mapping or no mapping for that state).
   This does not assert that any source is offline.
 
-A mapped released state gives no warning. No warning changes placement, saving,
-DRC, or output generation. The report is not written into the project or ZIP.
+A mapped released state gives no finding. The fabrication response includes
+both severities in `preflight_warnings`. None of these findings blocks saving,
+DRC completion, or output generation. The report is not written into the project or ZIP.
 
 ## Find where a revision is used
 

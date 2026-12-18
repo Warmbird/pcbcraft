@@ -54,7 +54,11 @@ fn adopt(session: &mut Session, assertion: &Assertion, policy: Option<Policy>) {
 
 /// Place one instance and its assigned footprint without any lifecycle gate.
 fn place(session: &mut Session, x: i64) -> String {
-    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    place_part(session, "resistor", x)
+}
+
+fn place_part(session: &mut Session, id: &str, x: i64) -> String {
+    let reference = Reference { library: "parts-demo".into(), id: id.into(), revision: 1 };
     let digest = sources::part_digest(session.libraries().resolve_part(&reference).unwrap());
     session
         .apply(
@@ -77,9 +81,12 @@ fn place(session: &mut Session, x: i64) -> String {
 
 /// Load only synthetic source records before building the project through normal commands.
 fn fixture(assertions: &[&Assertion]) -> Session {
+    fixture_with_source(source(), assertions)
+}
+
+fn fixture_with_source(mut documents: sources::Documents, assertions: &[&Assertion]) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let mut documents = source();
     for assertion in assertions {
         documents.insert(format!("lifecycle-assertions/{}.json", assertion.address.id), assertion.encode().unwrap());
     }
@@ -154,7 +161,7 @@ fn non_released_finding_uses_shared_kind() -> Result<(), String> {
     assert_eq!(warning["revision"], json!(draft.target));
     assert_eq!(warning["assertion"], json!(draft.address));
     assert_eq!(warning["state"], "draft");
-    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["severity"], "info");
     assert!(warning.get("rule_id").is_none(), "no second kind for a non-released revision");
     assert_eq!(serde_json::to_value(&capture.warnings).map_err(|error| error.to_string())?, json!(warnings));
     Ok(())
@@ -170,7 +177,7 @@ fn draft_footprint_yields_one_advisory_on_board_and_output() {
     let report = report(&session);
     let [finding] = report.warnings.as_slice() else { panic!("expected one lifecycle warning: {:?}", report.warnings) };
     assert_eq!(finding.code(), PLACED_REVISION_STATE);
-    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.severity, Severity::Info);
     assert_eq!(finding.instance(), component);
     assert_eq!(finding.target(), &draft.target);
     assert_eq!(finding.assessment().and_then(|row| row.disposition), Some(Disposition::Draft));
@@ -183,7 +190,7 @@ fn draft_footprint_yields_one_advisory_on_board_and_output() {
     assert_eq!(prepared.archive.bytes(), session.export_fabrication_archive(&args).unwrap().bytes());
     let command = session.execute(EXPORT_FABRICATION, &args).unwrap();
     assert_eq!(command["fabrication"]["preflight_warnings"], serde_json::to_value(&report.warnings).unwrap());
-    assert_eq!(command["fabrication"]["preflight_warnings"][0]["severity"], "warning");
+    assert_eq!(command["fabrication"]["preflight_warnings"][0]["severity"], "info");
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), history);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
@@ -194,6 +201,47 @@ fn draft_footprint_yields_one_advisory_on_board_and_output() {
     let reopened = offline.prepare_fabrication_export(&args).unwrap();
     assert_eq!(reopened.preflight, report);
     assert_eq!(reopened.archive.bytes(), prepared.archive.bytes());
+}
+
+/// Three distinct parts share released dependencies, so only their adopted part states appear.
+#[test]
+fn mixed_part_severities_survive_offline_board_check_and_export() {
+    let mut documents = source();
+    let mut part: Value = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
+    for id in ["old-resistor", "retired-resistor"] {
+        part["id"] = json!(id);
+        documents.insert(format!("parts/{id}.json"), part.to_string());
+    }
+    let draft = assertion(Kind::Part, "resistor", "new-part", "draft");
+    let deprecated = assertion(Kind::Part, "old-resistor", "old-part", "deprecated");
+    let obsolete = assertion(Kind::Part, "retired-resistor", "retired-part", "obsolete");
+    let symbol = assertion(Kind::Symbol, "resistor", "symbol-review", "released");
+    let footprint = assertion(Kind::Footprint, "resistor-0603", "footprint-review", "released");
+    let pins = [&draft, &deprecated, &obsolete, &symbol, &footprint];
+    let mut session = fixture_with_source(documents, &pins);
+    for pin in pins {
+        adopt(&mut session, pin, None);
+    }
+    place(&mut session, 0);
+    place_part(&mut session, "old-resistor", 4_000_000);
+    place_part(&mut session, "retired-resistor", 8_000_000);
+
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut offline = Session::default();
+    offline.open_snapshot(decode_documents(&docs).unwrap());
+    let capture = report(&offline);
+    assert_eq!(capture.warnings.len(), 3);
+    for (pin, severity) in [(&draft, Severity::Info), (&deprecated, Severity::Warning), (&obsolete, Severity::Warning)] {
+        let row = capture.warnings.iter().find(|row| row.target() == &pin.target).unwrap();
+        assert_eq!(row.code(), PLACED_REVISION_STATE);
+        assert_eq!(row.severity, severity);
+    }
+    let args = json!({"board":capture.board.board});
+    let prepared = offline.prepare_fabrication_export(&args).unwrap();
+    assert_eq!(prepared.preflight, capture);
+    assert!(!prepared.archive.bytes().is_empty());
+    let exported = offline.execute(EXPORT_FABRICATION, &args).unwrap();
+    assert_eq!(exported["fabrication"]["preflight_warnings"], json!(capture.warnings));
 }
 
 /// An outline error still refuses both export paths while the board advisory remains available.
@@ -356,7 +404,7 @@ fn place_board_only(session: &mut Session, reference: &str, x_nm: i64) -> String
 /// fabrication preflight, yields per placement in batched scans, shares the per-scan assessment
 /// cache, and emits zero findings once released.
 #[test]
-fn board_only_placement_warns_for_draft_and_clears_for_released() {
+fn board_only_placement_reports_draft_and_clears_for_released() {
     let draft = assertion(Kind::Footprint, "resistor-0603", "footprint-draft", "draft");
     let released = assertion(Kind::Footprint, "resistor-0603", "footprint-released", "released");
     let mut session = fixture(&[&draft, &released]);
@@ -371,7 +419,7 @@ fn board_only_placement_warns_for_draft_and_clears_for_released() {
         panic!("expected one board-only lifecycle warning: {:?}", capture.warnings);
     };
     assert_eq!(finding.code(), PLACED_REVISION_STATE);
-    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.severity, Severity::Info);
     assert_eq!(finding.instance(), fid1);
     assert_eq!(finding.reference(), "FID1");
     assert_eq!(finding.target(), &draft.target);
@@ -391,7 +439,7 @@ fn board_only_placement_warns_for_draft_and_clears_for_released() {
     assert_eq!(warnings[0]["revision"], json!(draft.target));
     assert_eq!(warnings[0]["assertion"], json!(draft.address));
     assert_eq!(warnings[0]["state"], "draft");
-    assert_eq!(warnings[0]["severity"], "warning");
+    assert_eq!(warnings[0]["severity"], "info");
     assert_eq!(serde_json::to_value(&capture.warnings).unwrap(), json!(warnings));
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
