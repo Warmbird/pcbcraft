@@ -455,9 +455,17 @@ impl Drc {
                 }
                 return;
             };
-            if ran.lifecycle.belongs_to(session, board) {
-                ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
-                ui.separator();
+            // Keep the first electrical finding reachable in short cards. The card body
+            // scrolls, so the lifecycle section can follow the list when space is tight.
+            let lifecycle = |ui: &mut Ui| {
+                if ran.lifecycle.belongs_to(session, board) {
+                    ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
+                    ui.separator();
+                }
+            };
+            let short = area.height() < 320. && ran.report.total > 0;
+            if !short {
+                lifecycle(ui);
             }
             let current = ran.source.revision() == revision && !ran.outdated;
             if !current {
@@ -537,6 +545,9 @@ impl Drc {
                     }
                 }
             });
+            if short {
+                lifecycle(ui);
+            }
         });
         self.rect = rect;
         if collapse {

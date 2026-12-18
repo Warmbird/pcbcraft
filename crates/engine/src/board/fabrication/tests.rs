@@ -4600,7 +4600,8 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     assert_eq!(unchanged(&cfg_b), unchanged(&cfg_base));
     let archive_b = s.export_fabrication_archive(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
     assert!(review::Package::read(archive_b.bytes()).is_ok());
-    let report = s.fabrication_report(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    let reply = s.fabrication_report(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    let report = &reply["fabrication"];
     assert_eq!(report["manifest"]["variant"], json!(variant_b));
     assert_eq!(embedded_manifest(&archive_b), report["manifest"]);
     let default_zip = s.export_fabrication_archive(&json!({})).unwrap();
@@ -4617,7 +4618,8 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     let recipe = Uuid::from_u128(123);
     s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": recipe, "content": cfg, "expected_revision": s.revision()})).unwrap();
     let params = json!({"recipe": recipe, "variant": variant_b});
-    let report = s.fabrication_report(&params).unwrap();
+    let reply = s.fabrication_report(&params).unwrap();
+    let report = &reply["fabrication"];
     // RunRecord flattens its manifest alongside the capture provenance.
     for (field, value) in report["manifest"].as_object().unwrap() {
         assert_eq!(&report["run"][field], value);
