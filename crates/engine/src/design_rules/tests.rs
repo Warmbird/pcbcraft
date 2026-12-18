@@ -271,16 +271,20 @@ fn rules_with_variant() -> Session {
     session
 }
 
+/// A session holds schematic UUIDs and saves the current format; without them, the same
+/// project saves the assembly-variant envelope. Rules survive reopening either one.
 #[test]
 fn rules_survive_reopening_an_assembly_variant_project() {
-    let session = rules_with_variant();
-    let project = session.snapshot().unwrap();
-    let documents = encode_documents(project.clone()).unwrap();
-    assert_eq!(format_of(&documents), crate::persistence::VARIANT_PROJECT_FORMAT);
-    let reopened = decode_documents(&documents).unwrap();
-    assert_eq!(reopened.assembly_variants(), project.assembly_variants());
-    assert_eq!(reopened.design_rules(), project.design_rules());
-    assert_eq!(encode_documents(reopened).unwrap(), documents);
+    let held = rules_with_variant().snapshot().unwrap();
+    let pre_uuid = held.without_held_ids();
+    for (project, format) in [(held, CURRENT_PROJECT_FORMAT), (pre_uuid, crate::persistence::VARIANT_PROJECT_FORMAT)] {
+        let documents = encode_documents(project.clone()).unwrap();
+        assert_eq!(format_of(&documents), format);
+        let reopened = decode_documents(&documents).unwrap();
+        assert_eq!(reopened.assembly_variants(), project.assembly_variants());
+        assert_eq!(reopened.design_rules(), project.design_rules());
+        assert_eq!(encode_documents(reopened).unwrap(), documents);
+    }
 }
 
 #[test]
