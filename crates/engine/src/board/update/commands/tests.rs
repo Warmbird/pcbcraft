@@ -1470,6 +1470,7 @@ fn complete_report_limit_is_enforced_without_retaining_payload() {
     assert_eq!(writer.bytes, MAX_PREVIEW_BYTES);
 }
 
+mod annotation;
 mod eligibility;
 
 /// Build an accepted board of the requested size using only project, schematic and PCB commands.
