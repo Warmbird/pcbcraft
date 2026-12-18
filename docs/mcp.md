@@ -665,11 +665,11 @@ external field solver or controlled document. Every import records required
 provenance (`source`, `source_id`, `source_revision`, `method`, `date`, optional
 `notes`) and binds to the board's current `stack_revision`; stale
 `stack_revision` authority is refused. Stored records report `status: "imported"`
-distinct from PCBCraft-calculated estimates until a physical stackup, dielectric,
-material, copper or solder-mask edit marks them `status: "stale"` while keeping
-their historical provenance. Inspection is allowed in `read_only` scope, supports
-optional `target` band comparison (refusing stale records and unqualified point
-values), and all three commands are identical headless and live and kept with
+distinct from PCBCraft-calculated estimates. A board-wide fingerprint mismatch,
+missing setup or missing referenced copper layer yields `status: "stale"` without
+losing provenance. Inspection is allowed in `read_only` scope. With a `target`,
+inspection succeeds for stale records and unqualified point values but returns
+`band.decision: null` and a reason. All three commands work headless and live and are kept with
 `inspect: false`; see
 [External impedance results](pcb/impedance.md#external-impedance-results).
 

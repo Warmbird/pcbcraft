@@ -174,7 +174,7 @@ Every imported record carries:
   (strictly less than `impedance_milliohm`), `effective_dk_millionths` (above
   `1_000_000`) and `delay_fs_per_mm`.
 - Required `provenance`: `source`, `source_id`, `source_revision`, `method`,
-  `date` (`YYYY-MM-DD`, valid Gregorian date) and optional `notes`.
+  `date` (`YYYY-MM-DD`, Gregorian date with ASCII digits, years 1900–9999) and optional `notes`.
 - `stack_revision`: the board's current canonical electrical stackup
   fingerprint (`v1:<64 hex>`) returned by `pcb.inspect_external_impedance`.
 
@@ -185,17 +185,19 @@ still exists. They are never presented as PCBCraft-calculated estimates.
 
 ### Stackup invalidation and authority
 
-`stack_revision` hashes every electrically relevant part of `BoardSetup`:
-copper layer order and finished copper thickness/tolerances, dielectric
-thickness/tolerances and ply/core constructions, pinned material Dk/Df reports,
-and front/back solder mask thickness and Dk. Display-only edits (such as
-renaming a layer) and copper routing do not change `stack_revision`.
+`stack_revision` hashes the ordered copper and dielectric strata (including
+thicknesses, tolerances and ply/core constructions), both solder mask records
+and the dielectric reports of referenced materials. This includes descriptive
+fields such as dielectric material labels, mask sources and report methods.
+Layer names, layer groups, overall finished board thickness and its tolerance,
+declared minimum board thickness and copper routing are not fingerprint inputs.
 
 - `pcb.import_external_impedance` rejects a stale `stack_revision` before
   mutating the board.
-- Any subsequent stackup, dielectric, material, copper or solder-mask edit
-  changes `stack_revision` and automatically marks affected stored records
-  `status: "stale"` with explicit `stale_reasons`, while preserving the
+- A fingerprint change applies board-wide. Each record whose saved fingerprint
+  differs from the current one reports `status: "stale"`. Missing setup or a
+  missing signal or reference copper layer also makes a record stale.
+  Inspection lists `stale_reasons` while preserving the
   historical values and provenance. Pass `replace_id` with the new
   `stack_revision` to refresh a record in place.
 - Importing and removing are single-step undoable and support `dry_run: true`.

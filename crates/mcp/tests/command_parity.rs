@@ -1313,6 +1313,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
+        "covered by net_registry_tests::external_impedance_shares_live_and_headless_mcp_contracts",
+        &["pcb.import_external_impedance", "pcb.inspect_external_impedance", "pcb.remove_external_impedance"],
+    ),
+    (
         "added on main after this slice; not yet paired",
         &[
             "annotate.preview",
@@ -1343,9 +1347,6 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.edit_relation",
             "pcb.edit_teardrops",
             "pcb.estimate_impedance",
-            "pcb.import_external_impedance",
-            "pcb.inspect_external_impedance",
-            "pcb.remove_external_impedance",
             "pcb.export_assembly",
             "pcb.fanout_pads",
             "pcb.feature_catalog",

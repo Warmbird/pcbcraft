@@ -4,9 +4,9 @@
 //! (`source`, `source_id`, `source_revision`, `method`, `date`, optional `notes`) and the exact
 //! electrical stackup fingerprint (`stack_revision`) active at import time. While the board's
 //! physical stackup matches that fingerprint and all referenced copper layers remain present, the
-//! record reports `status: "imported"`. Any physical stackup, dielectric, material, copper or
-//! solder-mask edit changes the fingerprint and marks the preserved historical record
-//! `status: "stale"` with explicit reasons; display-only layer renames and copper edits do not.
+//! record reports `status: "imported"`. A change to the board-wide [`stack_revision`] marks
+//! all historical records with a different fingerprint `status: "stale"`. The fingerprint covers
+//! strata, masks and referenced dielectric reports, not overall board thickness or layer groups.
 //!
 //! Importing requires a current `stack_revision` matching the board's setup so stale authority is
 //! rejected before mutation. Target-band comparison reuses [`super::compare_to_band`] and never
@@ -95,7 +95,7 @@ pub struct ExternalProvenance {
     pub source_revision: String,
     /// Method used by the external source (for example 2D BEM field solver or fab report).
     pub method: String,
-    /// Calendar date of the external result (`YYYY-MM-DD`).
+    /// Calendar date of the external result (`YYYY-MM-DD`, years 1900 through 9999).
     pub date: String,
     /// Optional short engineering note retained verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::board::setup::present")]
@@ -222,6 +222,9 @@ fn valid_text(value: &str, max_chars: usize) -> bool {
 fn valid_iso_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[..4].iter().chain(&bytes[5..7]).chain(&bytes[8..]).all(u8::is_ascii_digit) {
         return false;
     }
     let Ok(year) = value[0..4].parse::<u32>() else { return false };
@@ -437,20 +440,15 @@ const fn decision_name(decision: BandDecision) -> &'static str {
 }
 
 /// Build the optional band-comparison block for one inspected external impedance record.
-fn band_report(
-    record: &ExternalImpedanceResult,
-    status: ExternalImpedanceStatus,
-    target: ImpedanceInterval,
-    error_bound_millionths: Option<u32>,
-) -> Value {
+fn band_report(record: &ExternalImpedanceResult, stale_reasons: &[String], target: ImpedanceInterval, error_bound_millionths: Option<u32>) -> Value {
     let (target_low, target_high) = target.endpoints();
     let target_json = json!({"min_ohms": target_low, "max_ohms": target_high});
-    if status == ExternalImpedanceStatus::Stale {
+    if !stale_reasons.is_empty() {
         return json!({
             "target_ohms": target_json,
             "interval_ohms": Value::Null,
             "decision": Value::Null,
-            "reason": "imported result is stale: the board stackup changed after import",
+            "reason": format!("imported result is stale: {}", stale_reasons.join("; ")),
         });
     }
     let z_ohms = record.impedance_milliohm as f64 / 1e3;
@@ -509,7 +507,7 @@ fn format_result(
     let layer_name = setup.and_then(|setup| setup.layers().iter().find(|layer| layer.id == record.layer).map(|layer| layer.name.clone()));
     let label = match status {
         ExternalImpedanceStatus::Imported => "imported external value for this cross-section; not computed by PCBCraft",
-        ExternalImpedanceStatus::Stale => "stale imported external value; the board stackup changed after import",
+        ExternalImpedanceStatus::Stale => "stale imported external value; see stale_reasons",
     };
     let mut value = json!({
         "id": record.id,
@@ -545,7 +543,7 @@ fn format_result(
         value["delay_ps_per_mm"] = json!(delay as f64 / 1_000.0);
     }
     if let Some(target) = target {
-        value["band"] = band_report(record, status, target, error_bound_millionths);
+        value["band"] = band_report(record, &stale_reasons, target, error_bound_millionths);
     }
     value
 }

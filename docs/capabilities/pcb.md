@@ -225,8 +225,8 @@
   `pcb.remove_external_impedance` store, inspect and remove impedance results imported from an
   external field solver or document with required provenance (`source`, `source_id`,
   `source_revision`, `method`, `date`) bound to the board's current electrical `stack_revision`.
-  Physical stackup, material, copper or solder-mask edits mark preserved historical results
-  `stale`; imports with stale `stack_revision` are refused. See
+  Results are `stale` if the board-wide fingerprint differs, the setup is missing or a
+  referenced copper layer is absent. Imports with stale `stack_revision` are refused. See
   [External impedance results](../pcb/impedance.md#external-impedance-results).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break

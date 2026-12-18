@@ -189,6 +189,15 @@ fn refuses_invalid_fields_layers_and_stale_stack_authority() {
     let err = s.execute(IMPORT_EXTERNAL_IMPEDANCE, &stale).unwrap_err();
     assert!(err.to_string().contains("stale stack_revision"), "{err}");
 
+    for date in ["2026-+1-05", "2026-01-+5", "2026-+1-+5", "1899-12-31", "1900-02-29"] {
+        let mut bad = base();
+        bad["provenance"]["date"] = json!(date);
+        assert!(s.execute(IMPORT_EXTERNAL_IMPEDANCE, &bad).is_err(), "{date}");
+    }
+    for date in ["1900-01-01", "2000-02-29", "9999-12-31"] {
+        assert!(valid_iso_date(date), "{date}");
+    }
+
     // Bad provenance fields and invalid dates.
     for mut bad in [
         {
@@ -549,6 +558,23 @@ fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     // Header gates: 88 refuses external_impedance_results; 95 without them is refused; 96 is newer.
     let path = test_board_path(&with_import);
     let text = String::from_utf8(with_import[&path].clone()).unwrap();
+    let mut bad_date = with_import.clone();
+    bad_date.insert(path.clone(), text.replacen("2026-12-12", "2026-+1-+5", 1).into_bytes());
+    assert!(decode_documents(&bad_date).unwrap_err().contains("provenance.date"));
+
+    let record = &reopened_session.project().unwrap().board.external_impedance_results[0];
+    let target = ImpedanceInterval::new(45.0, 55.0).unwrap();
+    let missing_setup = format_result(record, None, Some(target), None);
+    assert_eq!(missing_setup["band"]["decision"], Value::Null);
+    assert_eq!(missing_setup["band"]["reason"], "imported result is stale: board has no stackup setup");
+    let mut missing_layer = record.clone();
+    missing_layer.reference_layers = vec![Uuid::from_u128(0xdead)];
+    let missing = format_result(&missing_layer, reopened_session.project().unwrap().board_setup(), Some(target), None);
+    assert!(missing["band"]["reason"].as_str().unwrap().contains("reference copper layer"));
+    assert!(!missing["band"]["reason"].as_str().unwrap().contains("changed"));
+    assert_eq!(missing_setup["stale_reasons"], json!(["board has no stackup setup"]));
+    assert!(!missing_setup["label"].as_str().unwrap().contains("changed"));
+
     let mut as_88 = with_import.clone();
     as_88.insert(path.clone(), text.replacen("pcbcraft-board/95", "pcbcraft-board/88", 1).into_bytes());
     assert!(decode_documents(&as_88).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/95"));

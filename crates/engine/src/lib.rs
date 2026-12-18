@@ -6305,7 +6305,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::impedance::IMPORT_EXTERNAL_IMPEDANCE,
         title: "Import External Impedance",
-        summary: "Import or replace an external impedance result from a field solver or external document with required provenance (source, source_id, source_revision, method, date) bound to the board's current stack_revision. Rejects stale stack_revision authority and invalid layers. Status is reported as imported until a stackup, dielectric, material, copper or solder-mask edit marks the preserved historical record stale. Undoable; supports dry_run.",
+        summary: "Import or replace an external impedance result. Requires provenance and the current stack_revision. A changed fingerprint, missing setup or missing copper layer makes the record stale. Undoable; supports dry_run.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6388,7 +6388,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::impedance::INSPECT_EXTERNAL_IMPEDANCE,
         title: "Inspect External Impedance",
-        summary: "Inspect imported external impedance results on a board together with the board's current stack_revision, each record's provenance, current imported vs stale status, stale reasons and optional band decision against a target band. Read-only.",
+        summary: "Inspect imported impedance results. Reports the current stack_revision, provenance, stale reasons and optional target-band decisions. Read-only.",
         params: &[
             BOARD,
             Param {
@@ -6409,7 +6409,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::impedance::REMOVE_EXTERNAL_IMPEDANCE,
         title: "Remove External Impedance",
-        summary: "Remove one imported external impedance result from a board in one undoable step. Supports dry_run.",
+        summary: "Remove an imported impedance result. Undoable; supports dry_run.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
