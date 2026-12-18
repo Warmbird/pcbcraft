@@ -193,8 +193,14 @@ pub fn open(path: &Path) -> Result<Arc<Project>, String> {
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
+    pcbcraft_engine::persistence::prepare_opened(preview_saved(path)?)
+}
+
+/// Read with the same no-write policy as [`preview`], before opening upgrades can
+/// synthesize data such as an allocation watermark absent from the saved file.
+pub fn preview_saved(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    Ok(project)
 }
 
 /// Preview a project and return the folder the storage reader used, if it was a split project.

@@ -160,7 +160,8 @@ fn with_match(value: &str, possible_match: Option<&str>) -> String {
 
 /// Compare the parts of two versions of the same project and report additions, removals,
 /// property changes and ambiguous pairs. Positions and drawing are not compared. Both
-/// projects are only read. Versions of different projects are refused.
+/// projects are only read. Versions of different projects are refused. Pass decoded
+/// snapshots before opening upgrades so only saved watermarks signal divergence.
 pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     if old.id() != new.id() {
         return Err("the two files are not versions of the same project (their project IDs differ)".into());

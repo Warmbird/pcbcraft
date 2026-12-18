@@ -225,6 +225,48 @@ fn diff_reports_part_edits_and_divergent_same_id_ambiguity() {
     assert!(pair["new"]["symbol"].as_str().unwrap().contains("/capacitor@"));
 }
 
+/// Project/5 did not save allocation watermarks. Reusing the last wire ID for a new
+/// resistor gives reciprocal typed gaps, but must not turn an ordinary rename into ambiguity.
+#[test]
+fn diff_ignores_watermarks_synthesized_when_opening_legacy_files() {
+    use serde_json::{Value, json};
+
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+    let temp = tempfile::tempdir().unwrap();
+    let new = temp.path();
+    for (source, _, _) in listing(&old) {
+        let target = new.join(source.strip_prefix(&old).unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::copy(source, target).unwrap();
+    }
+    let entry = new.join("project.json");
+    let mut project: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+    assert_eq!(project["format"], "pcbcraft-project/5");
+    let sheet_path = new.join(project["sheets"][0]["file"].as_str().unwrap());
+    let mut sheet: Value = serde_json::from_slice(&std::fs::read(&sheet_path).unwrap()).unwrap();
+    assert_eq!(sheet["wires"][0]["id"], 4);
+    sheet["wires"] = json!([]);
+    let symbol = json!({"id":4,"component":4,"unit":"main","x_nm":50800000,"y_nm":0,"rotation":0});
+    sheet["symbols"].as_array_mut().unwrap().push(symbol);
+    let mut added = project["components"][0].clone();
+    added["id"] = json!(4);
+    project["components"][0]["reference_number"] = json!(3);
+    project["components"][0]["reference"] = json!("R3");
+    project["components"].as_array_mut().unwrap().push(added);
+    std::fs::write(entry, serde_json::to_vec(&project).unwrap()).unwrap();
+    std::fs::write(sheet_path, serde_json::to_vec(&sheet).unwrap()).unwrap();
+
+    let output = diff_command(&[old.as_os_str(), new.as_os_str(), OsStr::new("--json")]).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["possible_divergence"], false);
+    assert_eq!(report["ambiguous"], json!([]));
+    assert_eq!(report["parts"][0]["kind"], "changed");
+    assert_eq!(report["parts"][0]["property"], "reference");
+    assert_eq!(report["parts"][0]["new"], "R3");
+    assert_eq!(report["parts"][1]["kind"], "added");
+}
+
 /// 257 components gaining 64 optional fields each exceed the shared 16,384-row limit.
 #[test]
 fn diff_refuses_oversized_reports_without_partial_output() {

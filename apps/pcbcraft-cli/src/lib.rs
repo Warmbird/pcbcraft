@@ -918,11 +918,14 @@ fn diff(old: &Path, new: &Path, json: bool) -> Result<(), String> {
         // (not by folding `..` lexically), and leave ordinary operands to storage unchanged.
         let project = match path.components().next_back() {
             Some(Component::CurDir | Component::ParentDir) => {
-                path.canonicalize().map_err(|error| error.to_string()).and_then(|directory| pcbcraft_storage::preview(&directory))
+                path.canonicalize().map_err(|error| error.to_string()).and_then(|directory| pcbcraft_storage::preview_saved(&directory))
             }
-            _ => pcbcraft_storage::preview(path),
+            _ => pcbcraft_storage::preview_saved(path),
         };
-        project.map_err(|error| format!("could not open {side} {}: {error}", path.display()))
+        // Normalize library addresses, but don't adopt UUIDs: doing so can invent a legacy watermark.
+        project
+            .and_then(pcbcraft_engine::persistence::migrate_bundled_libraries)
+            .map_err(|error| format!("could not open {side} {}: {error}", path.display()))
     };
     let (old, new) = (open("OLD", old)?, open("NEW", new)?);
     let diff = pcbcraft_engine::schematic::diff::compare(&old, &new)?;
