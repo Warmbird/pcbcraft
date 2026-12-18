@@ -365,8 +365,8 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     };
     // A pure union retaining the entire old schema cannot exclude an old input.
     let retained_arm = new_object.len() == 1
-        && !has_default(old)
-        && new_object.get("anyOf").and_then(Value::as_array).is_some_and(|arms| arms.contains(old) && !has_default(new));
+        && matches!(old["type"].as_str(), Some("string" | "integer"))
+        && new_object.get("anyOf").and_then(Value::as_array).is_some_and(|arms| arms.len() >= 2 && arms.contains(old) && !has_default(new));
     if retained_arm || is_disjoint_type_one_of_widening(old, old_object, new_object) {
         walk.push(false, path, format!("changed from {old} to {new}"));
         return;
