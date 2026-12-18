@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use super::Profile;
 use crate::board::clearance::{BoardGeometry, ObjectKind};
+use crate::board::pad_groups::DirectPadTies;
 use crate::board::track::{Copper, IslandBuilder, Land, lands_from_footprints};
+use crate::board::view::ProjectionIndex;
 use crate::board::work::{Progress, Source};
 use crate::{CommandError, Session, schematic::Point};
 
@@ -143,6 +145,8 @@ pub struct WidthCheckJob {
     matched_nodes: HashMap<usize, BTreeSet<usize>>,
     phase: u8,
     cursor: usize,
+    /// The accepted terminal index, built on the first projection batch and kept for the rest.
+    projection: ProjectionIndex,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
     copper: Copper,
@@ -212,11 +216,23 @@ impl WidthCheckJob {
         };
         match self.phase {
             0 => {
+                if self.cursor == 0
+                    && let Err(message) = view.require_post_machining_support().and_then(|()| view.require_pad_group_drc_support())
+                {
+                    self.result = Some(Err(CommandError::Unavailable(message)));
+                    self.phase = 7;
+                    return true;
+                }
                 let chunk = budget.min(32);
-                self.lands.extend(lands_from_footprints(view.footprints_range(self.cursor, chunk)));
+                self.lands.extend(lands_from_footprints(view.footprints_batch(&mut self.projection, self.cursor, chunk)));
                 self.cursor = self.cursor.saturating_add(chunk);
                 if self.cursor < self.source.snapshot.board.footprints.len() {
                     return false;
+                }
+                if let Err(message) = self.lands.iter().try_for_each(Land::validate_material) {
+                    self.result = Some(Err(CommandError::Unavailable(message)));
+                    self.phase = 7;
+                    return true;
                 }
                 self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
                 self.cursor = 0;
@@ -231,7 +247,10 @@ impl WidthCheckJob {
                 if let Some(builder) = self.builder.take() {
                     (self.copper, self.members) = builder.finish(&self.lands, view.tracks(), view.vias());
                 }
-                self.builder = Some(IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members));
+                let ties = DirectPadTies::capture(view);
+                self.builder = Some(
+                    IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members).with_direct_pad_ties(&self.lands, &ties),
+                );
                 self.cursor = 0;
                 self.phase = 2;
                 false
@@ -475,6 +494,7 @@ impl Session {
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -490,6 +510,7 @@ impl Session {
             matched_nodes: HashMap::new(),
             phase,
             cursor: 0,
+            projection: ProjectionIndex::default(),
             lands: Vec::new(),
             builder: None,
             copper: Copper::default(),

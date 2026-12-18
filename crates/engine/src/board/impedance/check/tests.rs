@@ -607,9 +607,9 @@ fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
     let capture = crate::board::update::capture_source(&project).unwrap();
     let expected_num = {
         let registry = Arc::make_mut(&mut project.net_registry);
-        let max_num = registry.records.iter().filter_map(|rec| rec.generated_number).max().unwrap_or(0);
-        let active = registry
-            .records
+        let records = Arc::make_mut(&mut registry.records);
+        let max_num = records.iter().filter_map(|rec| rec.generated_number).max().unwrap_or(0);
+        let active = records
             .iter_mut()
             .find(|rec| matches!(rec.state, crate::nets::State::Active {}) && rec.primary.terminal == "2")
             .expect("promoted unnamed net record");
@@ -622,8 +622,8 @@ fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
             state: crate::nets::State::Retired { snapshot: capture, reason: crate::nets::Retirement::Removed, successors: vec![active_id] },
             ..active.clone()
         };
-        registry.records.push(retired);
-        registry.records.sort_by_key(|rec| rec.id);
+        records.push(retired);
+        records.sort_by_key(|rec| rec.id);
         expected_num
     };
     Arc::make_mut(&mut project.board).baseline = None;

@@ -5,6 +5,7 @@ use super::*;
 use crate::Project;
 use crate::board::definition::{self, FootprintDefinition, RectPad};
 use crate::board::identity::{Ownership, Registration};
+use crate::board::local_nets::{LocalNets, Row as LocalNetRow};
 use crate::board::setup::BoardSetup;
 use crate::board::track::{Track, Via};
 use crate::board::update::{Baseline, NetOrigin, NetState, PartInstanceState, SourceCapture, TerminalKey};
@@ -33,7 +34,9 @@ pub struct Upload {
     sub_index: usize,
     key_cursor: Option<String>,
     id_cursor: Option<u64>,
-    has_via_assignment: bool,
+    /// Board-local nets or explicit via assignments make copper intent depend on the net
+    /// registry and schematic, so those inputs are streamed even for baselined boards.
+    needs_intent: bool,
     wanted_fp_defs: BTreeSet<definition::Key>,
     current_fp_def: Option<(definition::Key, usize)>,
     wanted_sym_defs: BTreeMap<SymDefKey, Arc<SymbolDefinition>>,
@@ -72,7 +75,7 @@ impl WidthCheckJob {
             sub_index: 0,
             key_cursor: None,
             id_cursor: None,
-            has_via_assignment: false,
+            needs_intent: false,
             wanted_fp_defs: BTreeSet::new(),
             current_fp_def: None,
             wanted_sym_defs: BTreeMap::new(),
@@ -198,6 +201,7 @@ impl Upload {
                     baseline_meta,
                 }));
                 self.push_record(&record)?;
+                self.needs_intent = !self.project.board.local_nets.is_empty();
                 self.phase = 1;
                 self.index = 0;
                 Ok(StepOutcome::Done { cost: 1, pads: 0 })
@@ -228,17 +232,24 @@ impl Upload {
                 } else {
                     self.phase = 3;
                     self.index = 0;
+                    self.sub_index = 0;
                 }
                 Ok(StepOutcome::Done { cost: 1, pads: 0 })
             }
-            // Phase 3: through vias; explicit via assignments require schematic/registry input.
+            // Phase 3: through vias, then board-local net rows; explicit via assignments and
+            // local nets require schematic/registry input.
             3 => {
                 if let Some(via) = self.project.board.vias.get(self.index) {
-                    self.has_via_assignment |= via.net_assignment.is_some();
+                    self.needs_intent |= via.net_assignment.is_some();
                     let record = WireRecord::Via(Box::new(via.clone()));
                     self.push_record(&record)?;
                     self.index += 1;
+                } else if let Some(row) = self.project.board.local_nets.rows().get(self.sub_index) {
+                    let record = WireRecord::LocalNet(Box::new(row.clone()));
+                    self.push_record(&record)?;
+                    self.sub_index += 1;
                 } else {
+                    self.sub_index = 0;
                     self.phase = 4;
                     self.index = 0;
                     self.subphase = 0;
@@ -332,19 +343,35 @@ impl Upload {
                     self.current_fp_def = None;
                     return Ok(StepOutcome::Done { cost: 1, pads: 0 });
                 }
-                if let Some(key) = self.wanted_fp_defs.pop_first() {
-                    if let Some(def) = self.project.board.definitions.get(&key) {
-                        let record = WireRecord::FootprintDefHeader(Box::new(WireFootprintDefHeader {
-                            format: def.format.clone(),
-                            library: def.library.clone(),
-                            id: def.id.clone(),
-                            revision: def.revision,
-                            name: def.name.clone(),
-                        }));
-                        self.push_record(&record)?;
-                        self.current_fp_def = Some((key, 0));
+                if let Some(key) = self.wanted_fp_defs.first().cloned() {
+                    let Some(def) = self.project.board.definitions.get(&key) else {
+                        self.wanted_fp_defs.pop_first();
+                        return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    };
+                    let cost = 1 + def_header_items(def) / 16;
+                    if started && cost > budget {
+                        return Ok(StepOutcome::Defer);
                     }
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    self.wanted_fp_defs.pop_first();
+                    let record = WireRecord::FootprintDefHeader(Box::new(WireFootprintDefHeader {
+                        format: def.format.clone(),
+                        library: def.library.clone(),
+                        id: def.id.clone(),
+                        revision: def.revision,
+                        name: def.name.clone(),
+                        non_plated_holes: def.non_plated_holes.clone(),
+                        mechanical_slots: def.mechanical_slots.clone(),
+                        user_layers: def.user_layers.clone(),
+                        layer_artwork: def.layer_artwork.clone(),
+                        process: def.process,
+                        net_ties: def.net_ties.clone(),
+                        jumper_groups: def.jumper_groups.clone(),
+                        outline_cutouts: def.outline_cutouts.clone(),
+                        outline_segments: def.outline_segments.clone(),
+                    }));
+                    self.push_record(&record)?;
+                    self.current_fp_def = Some((key, 0));
+                    return Ok(StepOutcome::Done { cost, pads: 0 });
                 }
                 self.phase = 6;
                 self.index = 0;
@@ -382,7 +409,7 @@ impl Upload {
                         self.sub_index = 0;
                         Ok(StepOutcome::Done { cost: 1, pads: 0 })
                     }
-                } else if self.has_via_assignment {
+                } else if self.needs_intent {
                     self.phase = 7;
                     self.index = 0;
                     Ok(StepOutcome::Done { cost: 1, pads: 0 })
@@ -393,7 +420,7 @@ impl Upload {
             }
             // Phase 7: net registry records (for unbaselined boards or explicit via assignments).
             7 => {
-                if (self.has_via_assignment || self.project.board.baseline.is_none())
+                if (self.needs_intent || self.project.board.baseline.is_none())
                     && let Some(rec) = self.project.net_registry.records.get(self.index)
                 {
                     let record = WireRecord::NetRecord(Box::new(WireNetRecord {
@@ -594,6 +621,19 @@ fn pad_cost(pad: &RectPad) -> usize {
     1 + pad.pad_stack.as_ref().map_or(0, |stack| stack.copper.len())
 }
 
+/// Mechanical, artwork and pad-group entries copied with a footprint definition header. They
+/// decide pad copper, net ties, jumpers and mechanical openings, so the worker needs them.
+fn def_header_items(def: &FootprintDefinition) -> usize {
+    def.non_plated_holes.len()
+        + def.mechanical_slots.len()
+        + def.user_layers.len()
+        + def.layer_artwork.len()
+        + def.net_ties.len()
+        + def.jumper_groups.len()
+        + def.outline_cutouts.len()
+        + def.outline_segments.len()
+}
+
 fn next_str_entry<'a, V>(map: &'a BTreeMap<String, V>, cursor: Option<&str>) -> Option<(&'a String, &'a V)> {
     match cursor {
         None => map.iter().next(),
@@ -657,6 +697,15 @@ struct WireFootprintDefHeader {
     id: String,
     revision: u32,
     name: String,
+    non_plated_holes: Vec<definition::CircularNpth>,
+    mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    user_layers: Vec<crate::board::user_artwork::Layer>,
+    layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    process: Option<crate::board::pad_process::Process>,
+    net_ties: Vec<crate::board::pad_groups::Group>,
+    jumper_groups: Vec<crate::board::pad_groups::Group>,
+    outline_cutouts: Vec<Vec<Point>>,
+    outline_segments: Vec<Vec<Point>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -779,6 +828,7 @@ enum WireRecord {
     Profile(Box<Profile>),
     Track(Box<Track>),
     Via(Box<Via>),
+    LocalNet(Box<LocalNetRow>),
     FootprintHeader(Box<WireFootprintHeader>),
     FootprintMapping { terminal: String, pads: PadIds },
     FootprintPadOverride(Box<WirePadOverride>),
@@ -819,6 +869,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
     let mut profiles = Vec::new();
     let mut tracks = Vec::new();
     let mut vias = Vec::new();
+    let mut local_rows: Vec<LocalNetRow> = Vec::new();
     let mut footprints: Vec<Footprint> = Vec::new();
     let mut by_component = BTreeMap::new();
     let mut resolved_refs: Vec<(u64, String)> = Vec::new();
@@ -853,6 +904,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
             WireRecord::Profile(profile) => profiles.push(*profile),
             WireRecord::Track(track) => tracks.push(*track),
             WireRecord::Via(via) => vias.push(*via),
+            WireRecord::LocalNet(row) => local_rows.push(*row),
             WireRecord::FootprintHeader(h) => {
                 let h = *h;
                 let index = footprints.len();
@@ -906,13 +958,28 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                         license: String::new(),
                         source: definition::Source { kind: String::new(), reference: String::new(), locator: String::new() },
                         pads: Vec::new(),
-                        non_plated_holes: Vec::new(),
+                        non_plated_holes: h.non_plated_holes,
+                        mechanical_slots: h.mechanical_slots,
+                        user_layers: h.user_layers,
+                        layer_artwork: h.layer_artwork,
+                        fields: Vec::new(),
+                        process: h.process,
+                        net_ties: h.net_ties,
+                        jumper_groups: h.jumper_groups,
+                        rule_areas: Vec::new(),
+                        assets: Vec::new(),
+                        imported_body_models: Vec::new(),
+                        reference_images: Vec::new(),
+                        outline_cutouts: h.outline_cutouts,
+                        outline_segments: h.outline_segments,
                         graphics: Vec::new(),
                         artwork: Vec::new(),
                         silkscreen: Vec::new(),
                         reference: None,
                         reference_offset: None,
+                        assembly_label: None,
                         orientation: None,
+                        courtyard_required: false,
                     },
                 ));
             }
@@ -959,6 +1026,8 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                         behavior: h.behavior,
                         defaults: None,
                         category: None,
+                        source: None,
+                        simulation: None,
                         reference_prefix: h.reference_prefix,
                         value: h.value,
                         pins: Vec::new(),
@@ -1000,7 +1069,12 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 let wire = *wire;
                 let [a, b] = wire.endpoints;
                 let sheet = raw_sheets.last_mut().ok_or("sheet wire without sheet header")?;
-                sheet.wires.push(Wire { ordinal: wire.ordinal, endpoints: [a.into_endpoint()?, b.into_endpoint()?], bends: wire.bends });
+                sheet.wires.push(Wire {
+                    ordinal: wire.ordinal,
+                    endpoints: [a.into_endpoint()?, b.into_endpoint()?],
+                    bends: wire.bends,
+                    locked: false,
+                });
             }
             WireRecord::SheetJunction { id, at } => {
                 let sheet = raw_sheets.last_mut().ok_or("sheet junction without sheet header")?;
@@ -1056,8 +1130,10 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 value: part.value,
                 designator_locked: false,
                 metadata: Default::default(),
+                simulation_source: None,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             },
         );
     }
@@ -1097,7 +1173,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         out
     };
 
-    let board = Board {
+    let mut board = Board {
         ownership,
         baseline: baseline.map(Arc::new),
         setup: header.setup,
@@ -1109,6 +1185,9 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         by_component,
         ..Board::default()
     };
+    if !local_rows.is_empty() {
+        board.local_nets = Arc::new(LocalNets::from_rows(local_rows, &board)?);
+    }
 
     Ok(Project {
         name: String::new(),
@@ -1119,20 +1198,31 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(board),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
+        model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
+        via_contacts: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: header.circuit_use,
-        net_registry: Arc::new(crate::nets::Registry { records: net_records, pairs: Arc::default() }),
+        net_registry: Arc::new(crate::nets::Registry { records: Arc::new(net_records), pairs: Arc::default() }),
+        net_records_proof: Default::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
+        assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: false,
