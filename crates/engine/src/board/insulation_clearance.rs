@@ -1,6 +1,7 @@
 //! Case-A air-clearance sizing from a user-supplied spacing table. No geometry or compliance verdict.
 
 use super::spacing_tables::{FieldCondition, LoadedSpacingTableSet, OvervoltageCategory, PollutionDegree, RowProvenance, SurfaceKind, TableKind};
+use crate::creepage::InsulationType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImpulseBasis {
@@ -10,17 +11,11 @@ pub enum ImpulseBasis {
     RequiredMv(u64),
 }
 
+/// Project-supplied preferred series and multiplier for peak and nonpreferred impulses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Insulation<'a> {
-    Functional,
-    Basic,
-    Supplementary,
-    /// Also used for double insulation that cannot be tested separately. The project supplies
-    /// the complete preferred series and multiplier for peak and nonpreferred impulses.
-    Reinforced {
-        preferred_mv: &'a [u64],
-        multiplier_ppm: u32,
-    },
+pub struct Reinforcement<'a> {
+    pub preferred_mv: &'a [u64],
+    pub multiplier_ppm: u32,
 }
 
 /// Resolved pair inputs. Zero frequency means known DC, not an unknown frequency.
@@ -32,7 +27,9 @@ pub struct ClearanceInput<'a> {
     pub altitude_m: u32,
     pub pollution_degree: PollutionDegree,
     pub surface: SurfaceKind,
-    pub insulation: Insulation<'a>,
+    pub insulation: InsulationType,
+    /// Required only for reinforced insulation. Double insulation needs separate resolution.
+    pub reinforcement: Option<Reinforcement<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +42,7 @@ pub enum ClearanceError {
     UnsupportedFrequency,
     UnsupportedPollutionDegree,
     OutOfTable(TableKind),
+    UnresolvedDoubleInsulation,
     InvalidReinforcement,
     NoHigherPreferredImpulse,
     Overflow,
@@ -53,6 +51,8 @@ pub enum ClearanceError {
 /// Retain the actual source rows, including both candidates even when one does not govern.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClearanceDerivation<'a> {
+    pub method: &'static str,
+    pub coverage: &'static str,
     pub dataset_sha256: &'a str,
     pub synthetic: bool,
     pub mains_row: Option<&'a RowProvenance>,
@@ -98,7 +98,7 @@ pub fn derive<'a>(dataset: Option<&'a LoadedSpacingTableSet>, input: ClearanceIn
         return Err(ClearanceError::MissingVoltage);
     }
     let (base_impulse_mv, mains_row) = match input.impulse {
-        ImpulseBasis::Mains { .. } if input.insulation == Insulation::Functional => return Err(ClearanceError::FunctionalRequiresPairImpulse),
+        ImpulseBasis::Mains { .. } if input.insulation == InsulationType::Functional => return Err(ClearanceError::FunctionalRequiresPairImpulse),
         ImpulseBasis::Mains { line_to_neutral_mv: 0, .. } | ImpulseBasis::RequiredMv(0) => return Err(ClearanceError::MissingVoltage),
         ImpulseBasis::Mains { line_to_neutral_mv, category } => {
             let row = tables
@@ -111,7 +111,9 @@ pub fn derive<'a>(dataset: Option<&'a LoadedSpacingTableSet>, input: ClearanceIn
         ImpulseBasis::RequiredMv(value) => (value, None),
     };
     let (required_impulse_mv, required_peak_mv) = match input.insulation {
-        Insulation::Reinforced { preferred_mv, multiplier_ppm } => {
+        InsulationType::Double => return Err(ClearanceError::UnresolvedDoubleInsulation),
+        InsulationType::Reinforced => {
+            let Reinforcement { preferred_mv, multiplier_ppm } = input.reinforcement.ok_or(ClearanceError::InvalidReinforcement)?;
             if multiplier_ppm <= UNITY || preferred_mv.is_empty() || preferred_mv[0] == 0 || preferred_mv.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(ClearanceError::InvalidReinforcement);
             }
@@ -121,7 +123,12 @@ pub fn derive<'a>(dataset: Option<&'a LoadedSpacingTableSet>, input: ClearanceIn
             };
             (impulse, scale_up(input.governing_peak_mv, multiplier_ppm)?)
         }
-        _ => (base_impulse_mv, input.governing_peak_mv),
+        InsulationType::Functional | InsulationType::Basic | InsulationType::Supplementary => {
+            if input.reinforcement.is_some() {
+                return Err(ClearanceError::InvalidReinforcement);
+            }
+            (base_impulse_mv, input.governing_peak_mv)
+        }
     };
     // A surface-specific series overrides the generic series as a whole. Do not silently
     // fall back to a different series if the selected one runs out of voltage coverage.
@@ -158,6 +165,8 @@ pub fn derive<'a>(dataset: Option<&'a LoadedSpacingTableSet>, input: ClearanceIn
     let governing = impulse.clearance_nm.max(peak_clearance_nm);
     let required_clearance_nm = i64::try_from(scale_up(governing.unsigned_abs(), altitude_factor_ppm)?).map_err(|_| ClearanceError::Overflow)?;
     Ok(ClearanceDerivation {
+        method: ClearanceDerivation::METHOD,
+        coverage: "One pair, inhomogeneous field, supplied rows only; no geometry, creepage or compliance check",
         dataset_sha256: dataset.checksum_sha256(),
         synthetic: tables.metadata.synthetic,
         mains_row,

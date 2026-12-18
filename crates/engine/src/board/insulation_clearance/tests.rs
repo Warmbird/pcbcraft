@@ -36,14 +36,40 @@ fn basic() -> ClearanceInput<'static> {
         altitude_m: 321,
         pollution_degree: PollutionDegree::Two,
         surface: SurfaceKind::Other,
-        insulation: Insulation::Basic,
+        insulation: InsulationType::Basic,
+        reinforcement: None,
     }
+}
+
+#[test]
+fn stored_pair_supplies_clearance_vocabulary() -> Result<(), ClearanceError> {
+    let pair: crate::creepage::InsulationRequirement = serde_json::from_value(json!({
+        "class_a": "00000000-0000-0000-0000-000000000001",
+        "class_b": "00000000-0000-0000-0000-000000000002",
+        "insulation": "supplementary", "pollution_degree": 2, "overvoltage_category": "III"
+    }))
+    .unwrap();
+    let input = ClearanceInput {
+        impulse: ImpulseBasis::Mains { line_to_neutral_mv: 97_000, category: pair.overvoltage_category.unwrap() },
+        pollution_degree: pair.pollution_degree.unwrap().into(),
+        insulation: pair.insulation,
+        ..basic()
+    };
+    let data = dataset();
+    assert_eq!(derive(Some(&data), input)?.required_clearance_nm, 973);
+    let double = ClearanceInput { insulation: InsulationType::Double, ..input };
+    assert_eq!(derive(Some(&data), double), Err(ClearanceError::UnresolvedDoubleInsulation));
+    let reinforced = ClearanceInput { insulation: InsulationType::Reinforced, ..input };
+    assert_eq!(derive(Some(&data), reinforced), Err(ClearanceError::InvalidReinforcement));
+    Ok(())
 }
 
 #[test]
 fn names_source_rows_and_rounds_up_before_altitude() -> Result<(), ClearanceError> {
     let data = dataset();
     let out = derive(Some(&data), basic())?;
+    assert_eq!(out.method, ClearanceDerivation::METHOD);
+    assert_eq!(out.coverage, "One pair, inhomogeneous field, supplied rows only; no geometry, creepage or compliance check");
     assert!(out.synthetic);
     assert_eq!(out.dataset_sha256, data.checksum_sha256());
     assert_eq!(out.mains_row.unwrap().row_ref, "m");
@@ -62,7 +88,7 @@ fn names_source_rows_and_rounds_up_before_altitude() -> Result<(), ClearanceErro
 #[test]
 fn functional_pair_and_surface_series_do_not_fall_back() -> Result<(), ClearanceError> {
     let data = dataset();
-    let input = ClearanceInput { insulation: Insulation::Functional, surface: SurfaceKind::PrintedWiring, ..basic() };
+    let input = ClearanceInput { insulation: InsulationType::Functional, surface: SurfaceKind::PrintedWiring, ..basic() };
     assert_eq!(derive(Some(&data), input), Err(ClearanceError::FunctionalRequiresPairImpulse));
     let out = derive(Some(&data), ClearanceInput { impulse: ImpulseBasis::RequiredMv(271_000), ..input })?;
     assert_eq!(out.mains_row, None);
@@ -77,7 +103,13 @@ fn functional_pair_and_surface_series_do_not_fall_back() -> Result<(), Clearance
 #[test]
 fn reinforcement_uses_project_series_or_rounded_up_multiplier() -> Result<(), ClearanceError> {
     let data = dataset();
-    let input = ClearanceInput { insulation: Insulation::Reinforced { preferred_mv: &[271_000, 361_000], multiplier_ppm: 1_250_001 }, ..basic() };
+    let input = ClearanceInput {
+        insulation: InsulationType::Reinforced,
+        reinforcement: Some(Reinforcement { preferred_mv: &[271_000, 361_000], multiplier_ppm: 1_250_001 }),
+        ..basic()
+    };
+    let inconsistent = ClearanceInput { insulation: InsulationType::Basic, ..input };
+    assert_eq!(derive(Some(&data), inconsistent), Err(ClearanceError::InvalidReinforcement));
     let out = derive(Some(&data), input)?;
     assert_eq!(out.required_impulse_mv, 361_000);
     assert_eq!(out.required_peak_mv, 88_751);

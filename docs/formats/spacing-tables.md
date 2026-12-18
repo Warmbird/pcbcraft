@@ -19,10 +19,16 @@ printed-wiring exceptions in that series. For reinforced insulation the caller a
 the preferred impulse series and multiplier in ppm. The next preferred value applies on an
 exact match; otherwise the multiplier applies. The peak always uses that multiplier for reinforcement.
 
+Use the declared insulation type and overvoltage category directly. Convert a present
+integer pollution degree with `Into`; resolve missing inputs before sizing. Supply
+`Reinforcement` only for reinforced insulation. A double declaration alone does not
+specify how to assess its barriers and returns `UnresolvedDoubleInsulation`.
+
 The engine rounds impulse and altitude up to the first covering row. It interpolates peak
 clearance linearly, rounding up to whole nm (below the first row it uses that row), then applies
 the altitude factor to the larger distance, rounding up again. Missing coverage above a series
-is an error. The result identifies the dataset digest, synthetic flag and contributing rows.
+is an error. The result names the method and coverage and identifies the dataset digest,
+synthetic flag and contributing rows.
 The user is responsible for table completeness and applicability. This is not a board check,
 creepage measurement or compliance verdict. It does not change authored declarations or add
 GUI table selection.

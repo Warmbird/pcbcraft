@@ -33,6 +33,8 @@ unverified status.
 
 - `creepage.set_requirement`: takes `expected_revision`, `class_a`, `class_b`,
   `requirement` (object, or `{}` / `null` to clear), and optional `dry_run`.
+  Every nonempty object must name a valid `insulation` string. Optional fields
+  may be `null` to indicate missing values; a null-only object is not a clear.
   Validates atomically in one Undo step; invalid inputs and stale revisions
   leave prior state and history untouched. Over MCP, repeated JSON keys in the
   request are refused with `invalid_params`.
