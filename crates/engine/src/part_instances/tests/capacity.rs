@@ -301,7 +301,7 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
     // Component and placement IDs both have constant widths throughout this fixture. The two
     // documents have the same record framing after the first assignment; measure that delta.
     let first = 1000;
-    let count = 800;
+    let count = 1000;
     let parts = Arc::make_mut(&mut project.components);
     parts.clear();
     let mut units = Vec::new();
@@ -310,6 +310,9 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
         units.push(crate::SymbolPlacement { ordinal: id + count, component: id, ..placement.clone() });
     }
     Arc::make_mut(&mut project.sheets)[0].symbols = Arc::new(units);
+    // The parts and placements above bypass commands, so give every live object its UUID as
+    // a command-built project holds them; the encoder refuses a project where only some have one.
+    let mut project = Project::clone(&project.without_held_ids().holding_ids());
     project.numeric_id_high_water = Some(project.highest_id());
     let path = project.board_document_path().unwrap_or_else(|| ENTRY_POINT.into());
     let insert = |project: &mut Project, choice: &crate::board::assignment::Assignment, id| {
@@ -371,7 +374,8 @@ fn large_maps_preflight_unrouted_board_and_schematic_choice_documents() {
         assert!(saved[&path].len() <= MAX_DOCUMENT_BYTES && saved[&path].len() > MAX_DOCUMENT_BYTES - 24_000);
         drop(saved);
         params["component"] = json!(format!("component-{}", id + 1));
-        let reason = if board { "board document exceeds the 16 MiB limit" } else { "encoded document exceeds its size limit" };
+        let board_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024));
+        let reason = if board { board_limit.as_str() } else { "encoded document exceeds its size limit" };
         refuse_choice_overflow(&mut session, ASSIGN_FOOTPRINT, params, reason);
         if board {
             refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}), reason);
@@ -478,7 +482,10 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     assert!(pads.validate(&json!(balls(MAX_PADS))).is_ok());
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let mut params = json!({"component":"component-1","library":"grid","definition":"bga-1024","definition_revision":1,
+    // Commands resolve a component's UUID before checking the mapping, so address a live part.
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let mut params = json!({"component":component,"library":"grid","definition":"bga-1024","definition_revision":1,
         "mapping":entries(MAX_TERMINALS + 1),"expected_revision":session.revision()});
     let command = crate::board::assignment::ASSIGN_FOOTPRINT;
     assert!(matches!(session.apply(command, &params), Err(crate::CommandError::InvalidParams(message))

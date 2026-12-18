@@ -1,13 +1,11 @@
-//! Read-only comparison of parts, part properties and pin-to-net connections in two versions
-//! of one project.
+//! Read-only comparison of the parts and part properties in two versions of one project.
 //!
-//! Parts are matched by component ID (`component-N`), and nets are paired by persistent net ID
-//! and member pins rather than by net name. The comparison reads two decoded projects, writes
-//! nothing and stores nothing new.
+//! Parts are matched by component ID (`component-N`). The comparison reads two decoded
+//! projects, writes nothing and stores nothing new.
 
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
 };
 
 use serde::Serialize;
@@ -15,7 +13,11 @@ use uuid::Uuid;
 
 use crate::{
     Project,
-    netlist::{Component, ComponentKind, Net},
+    identity::Kind,
+    netlist::{
+        Component, ComponentKind,
+        compare::{ByteBudget, MAX_REPORT_BYTES, MAX_REPORT_ROWS},
+    },
     schematic::fields::{Metadata, STANDARD},
 };
 
@@ -25,26 +27,16 @@ pub const FORMAT: &str = "pcbcraft-schematic-diff/1";
 /// Explanation attached to an ambiguous same-ID match.
 const AMBIGUOUS_REASON: &str = "same component ID, but both reference and symbol differ";
 
-/// Every part and pin-to-net difference between an old and a new version, in component ID order.
+const DIVERGENCE_REASON: &str = "same component ID, but reference or symbol differs and allocation watermarks suggest divergence";
+const LIMIT_ERROR: &str = "Schematic diff report exceeds its size limit (16 MiB or 16,384 entries).";
+
+/// Each section is in component ID order.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Diff {
     format: &'static str,
     pub parts: Vec<PartRow>,
-    pub connections: Vec<ConnectionRow>,
-}
-
-/// One pin whose net membership changed between the old and new versions.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct ConnectionRow {
-    pub component: String,
-    /// The reference in the new version.
-    pub reference: String,
-    /// The logical terminal number, as the netlist exports it.
-    pub terminal: String,
-    /// The net's display name in the old version, or null when unconnected or unplaced.
-    pub old: Option<String>,
-    /// The net's display name in the new version, or null when unconnected or unplaced.
-    pub new: Option<String>,
+    pub ambiguous: Vec<PartRow>,
+    pub possible_divergence: bool,
 }
 
 /// One part added or removed, one property changed on a matched part, or a matched pair that
@@ -81,8 +73,7 @@ pub enum PartRow {
         old: Option<String>,
         new: Option<String>,
     },
-    /// Same component ID, but both the reference and the symbol differ: the two versions may
-    /// have given the same ID to different parts, so the pair is listed and not merged.
+    /// The two versions may have given the same ID to different parts.
     Ambiguous {
         component: String,
         /// Why the two same-ID parts were not merged as edits.
@@ -108,11 +99,17 @@ impl Diff {
 
     /// Render one line per row, or a single line saying that nothing differs.
     pub fn to_text(&self) -> String {
-        if self.parts.is_empty() && self.connections.is_empty() {
-            return "No differences.\n".into();
-        }
         let mut text = String::new();
-        for row in &self.parts {
+        if self.possible_divergence {
+            text.push_str("Allocation watermarks suggest possible divergence.\n");
+        }
+        if self.parts.is_empty() && self.ambiguous.is_empty() {
+            text.push_str("No part differences.\n");
+        }
+        for (index, row) in self.parts.iter().chain(&self.ambiguous).enumerate() {
+            if index == self.parts.len() {
+                text.push_str("Ambiguous matches:\n");
+            }
             let (kind, reference, component, detail) = match row {
                 PartRow::Added { component, reference, value, possible_match } => {
                     ("Added", reference.as_str(), component, with_match(value, possible_match.as_deref()))
@@ -130,28 +127,27 @@ impl Diff {
                     format!("old: {} ({})  new: {} ({}); {reason}", old.reference, old.symbol, new.reference, new.symbol),
                 ),
             };
-            let line = format!("{kind:<10} {reference:<8} {component:<14} {detail}");
-            text.push_str(line.trim_end());
-            text.push('\n');
-        }
-        for row in &self.connections {
-            let detail = format!("Pin {}: {} -> {}", row.terminal, shown_net(row.old.as_deref()), shown_net(row.new.as_deref()));
-            let line = format!("{:<10} {:<8} {:<14} {detail}", "Connection", row.reference.as_str(), row.component);
-            text.push_str(line.trim_end());
+            if detail.is_empty() {
+                text.push_str(format!("{kind:<10} {reference:<8} {component}").trim_end());
+            } else {
+                text.push_str(&format!("{kind:<10} {reference:<8} {component:<14} {detail}"));
+            }
             text.push('\n');
         }
         text
     }
 }
 
-/// Show an absent property as `(none)`.
-fn shown(value: Option<&str>) -> &str {
-    value.unwrap_or("(none)")
-}
-
-/// Show an unconnected or unplaced pin's net as `(unconnected)`.
-fn shown_net(value: Option<&str>) -> &str {
-    value.unwrap_or("(unconnected)")
+/// Show an absent property as unquoted `(none)`, and quote empty, whitespace-padded,
+/// sentinel or quote/backslash-containing present values so distinct saved values stay distinct.
+fn shown(value: Option<&str>) -> Cow<'_, str> {
+    match value {
+        None => Cow::Borrowed("(none)"),
+        Some(text) if text.is_empty() || text.trim() != text || text == "(none)" || text.contains('"') || text.contains('\\') => {
+            Cow::Owned(format!("{text:?}"))
+        }
+        Some(text) => Cow::Borrowed(text),
+    }
 }
 
 /// Append the possible counterpart of an added or removed part to its value.
@@ -162,34 +158,63 @@ fn with_match(value: &str, possible_match: Option<&str>) -> String {
     }
 }
 
-/// Compare the parts and pin-to-net connections of two versions of the same project and report
-/// additions, removals, property changes, ambiguous pairs and pin net-membership changes.
-/// Positions and drawing are not compared. Both projects are only read. Versions of different
-/// projects are refused.
+/// Compare the parts of two versions of the same project and report additions, removals,
+/// property changes and ambiguous pairs. Positions and drawing are not compared. Both
+/// projects are only read. Versions of different projects are refused. Pass decoded
+/// snapshots before opening upgrades so only saved watermarks signal divergence.
 pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     if old.id() != new.id() {
         return Err("the two files are not versions of the same project (their project IDs differ)".into());
     }
     let old_side = Side::read(old)?;
     let new_side = Side::read(new)?;
-    Ok(diff_sides(&old_side, &new_side))
+    diff_sides(&old_side, &new_side, possible_divergence(old, new))
+}
+
+/// Only reciprocal gaps in already allocated ID ranges suggest separate histories.
+fn possible_divergence(old: &Project, new: &Project) -> bool {
+    let (Some(old_mark), Some(new_mark)) = (old.numeric_id_high_water, new.numeric_id_high_water) else { return false };
+    let keys = |project: &Project| {
+        project.object_keys().filter(|(kind, _)| matches!(kind, Kind::PartInstance | Kind::Symbol | Kind::Wire)).collect::<BTreeSet<_>>()
+    };
+    let (a, b) = (keys(old), keys(new));
+    a.difference(&b).any(|&(_, id)| id <= new_mark) && b.difference(&a).any(|&(_, id)| id <= old_mark)
 }
 
 /// Compare two already-read project sides. Kept separate from [`Side::read`] so the matching
-/// and indexing logic can be exercised directly at large part and net counts.
-fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
+/// and indexing logic can be exercised directly at large part counts.
+fn diff_sides(old_side: &Side, new_side: &Side, possible_divergence: bool) -> Result<Diff, String> {
+    let mut diff = Diff { format: FORMAT, parts: Vec::new(), ambiguous: Vec::new(), possible_divergence };
+    // Charge the JSON envelope and CLI newline, then each escaped row and its separator.
+    let mut bytes = ByteBudget(MAX_REPORT_BYTES - 1);
+    serde_json::to_writer(&mut bytes, &diff).map_err(|_| LIMIT_ERROR)?;
     let mut rows = Vec::<(u64, PartRow)>::new();
+    let mut push = |ordinal, row| -> Result<(), String> {
+        if rows.len() + diff.ambiguous.len() >= MAX_REPORT_ROWS {
+            return Err(LIMIT_ERROR.into());
+        }
+        let ambiguous = matches!(row, PartRow::Ambiguous { .. });
+        let separator = if ambiguous { !diff.ambiguous.is_empty() } else { !rows.is_empty() };
+        bytes.0 = bytes.0.checked_sub(usize::from(separator)).ok_or(LIMIT_ERROR)?;
+        serde_json::to_writer(&mut bytes, &row).map_err(|_| LIMIT_ERROR)?;
+        if ambiguous {
+            diff.ambiguous.push(row);
+        } else {
+            rows.push((ordinal, row));
+        }
+        Ok(())
+    };
+    let mut changes = Vec::new();
     let mut removed = Vec::new();
     let mut added = Vec::new();
-    let mut matched = Vec::new();
     for (ordinal, before) in &old_side.parts {
         match new_side.parts.get(ordinal) {
             None => removed.push(*ordinal),
             Some(after) => {
-                if !is_ambiguous(&before.netlist, &after.netlist) {
-                    matched.push(*ordinal);
+                compare_part(old_side, before, new_side, after, possible_divergence, &mut |row| changes.push(row));
+                for row in changes.drain(..) {
+                    push(*ordinal, row)?;
                 }
-                compare_part(old_side, before, new_side, after, &mut |row: PartRow| rows.push((*ordinal, row)));
             }
         }
     }
@@ -201,7 +226,7 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
     for ordinal in &removed {
         let part = &old_side.parts[ordinal];
         let possible_match = added_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
-        rows.push((
+        push(
             *ordinal,
             PartRow::Removed {
                 component: part.netlist.id.clone(),
@@ -209,12 +234,12 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
                 value: part.netlist.value.clone(),
                 possible_match,
             },
-        ));
+        )?;
     }
     for ordinal in &added {
         let part = &new_side.parts[ordinal];
         let possible_match = removed_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
-        rows.push((
+        push(
             *ordinal,
             PartRow::Added {
                 component: part.netlist.id.clone(),
@@ -222,18 +247,20 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
                 value: part.netlist.value.clone(),
                 possible_match,
             },
-        ));
+        )?;
     }
     // Rows of one component keep their property order; components appear in ID order.
     rows.sort_by_key(|(ordinal, _)| *ordinal);
-    let connections = compare_connections(old_side, new_side, &matched);
-    Diff { format: FORMAT, parts: rows.into_iter().map(|(_, row)| row).collect(), connections }
+    diff.parts = rows.into_iter().map(|(_, row)| row).collect();
+    if diff.to_text().len() > MAX_REPORT_BYTES {
+        return Err(LIMIT_ERROR.into());
+    }
+    Ok(diff)
 }
 
-/// One version's parts, nets and sheet names, read once from its netlist export.
+/// One version's parts, with the sheet names that unit rows display.
 struct Side<'a> {
     parts: BTreeMap<u64, Part<'a>>,
-    nets: Vec<Net>,
     sheets: BTreeMap<Uuid, &'a str>,
 }
 
@@ -262,7 +289,7 @@ impl<'a> Side<'a> {
             parts.insert(instance.ordinal, Part { netlist, metadata: &instance.metadata });
         }
         let sheets = project.sheets().map(|sheet| (sheet.target.id(), sheet.name)).collect();
-        Ok(Self { parts, nets: export.netlist.nets, sheets })
+        Ok(Self { parts, sheets })
     }
 
     /// Render a unit's placement, including the sheet ID when the name is ambiguous.
@@ -279,20 +306,16 @@ fn unit_placement<'a>(part: &'a Component, unit: &str) -> Option<(Uuid, &'a str)
     part.units.iter().find(|entry| entry.unit == unit).map(|entry| (entry.sheet, entry.symbol.as_str()))
 }
 
-/// Whether two same-ID parts differ in both reference and symbol and must stay unmerged.
-fn is_ambiguous(old: &Component, new: &Component) -> bool {
-    old.reference != new.reference && old.definition != new.definition
-}
-
-/// Report each changed property of a matched pair, or the pair as ambiguous when both its
-/// reference and its symbol differ.
-fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: &mut dyn FnMut(PartRow)) {
+/// Report changes only if the identity match is sufficiently certain.
+fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, diverged: bool, push: &mut dyn FnMut(PartRow)) {
     let component = &new.netlist.id;
     let (a, b) = (&old.netlist, &new.netlist);
-    if is_ambiguous(a, b) {
+    let reference_changed = a.reference != b.reference;
+    let symbol_changed = a.definition != b.definition;
+    if (reference_changed && symbol_changed) || (diverged && (reference_changed || symbol_changed)) {
         push(PartRow::Ambiguous {
             component: component.clone(),
-            reason: AMBIGUOUS_REASON.into(),
+            reason: if diverged { DIVERGENCE_REASON } else { AMBIGUOUS_REASON }.into(),
             old: Identity { reference: a.reference.clone(), symbol: old.symbol() },
             new: Identity { reference: b.reference.clone(), symbol: new.symbol() },
         });
@@ -372,195 +395,6 @@ fn first_by_identity<'a>(ordinals: &[u64], side: &'a Side<'a>) -> BTreeMap<(&'a 
 /// The default display name of a standard field ID.
 fn standard_name(id: &str) -> Option<&'static str> {
     STANDARD.iter().find(|(key, _)| *key == id).map(|(_, name)| *name)
-}
-
-type TerminalKey<'a> = (&'a str, &'a str);
-
-/// Map each connected terminal to its net index on one side.
-fn net_places(nets: &[Net]) -> BTreeMap<TerminalKey<'_>, usize> {
-    let mut places = BTreeMap::new();
-    for (index, net) in nets.iter().enumerate() {
-        for terminal in &net.terminals {
-            places.entry((terminal.part.as_str(), terminal.terminal.as_str())).or_insert(index);
-        }
-    }
-    places
-}
-
-/// Sorted, deduplicated terminals of `net` belonging to non-ambiguous matched parts.
-fn comparable_members<'a>(net: &'a Net, comparable: &BTreeSet<&str>) -> Vec<TerminalKey<'a>> {
-    let mut members: Vec<TerminalKey<'a>> = net
-        .terminals
-        .iter()
-        .filter(|terminal| comparable.contains(terminal.part.as_str()))
-        .map(|terminal| (terminal.part.as_str(), terminal.terminal.as_str()))
-        .collect();
-    members.sort_unstable();
-    members.dedup();
-    members
-}
-
-/// Pair each old net with at most one new net, never by name alone:
-/// 1. Equal persistent net ID (`Net::id`).
-/// 2. Identical non-empty set of comparable member terminals.
-/// 3. Greedily by most shared comparable terminals, breaking ties by smallest union size,
-///    then by matching display name, then by earlier old and new net index.
-fn pair_nets(old_nets: &[Net], new_nets: &[Net], new_places: &BTreeMap<TerminalKey<'_>, usize>, comparable: &BTreeSet<&str>) -> Vec<Option<usize>> {
-    let mut pairs = vec![None; old_nets.len()];
-    let mut taken = vec![false; new_nets.len()];
-
-    // 1. Persistent net UUIDs.
-    let mut new_by_id = BTreeMap::new();
-    for (index, net) in new_nets.iter().enumerate() {
-        if let Some(id) = net.id {
-            new_by_id.entry(id).or_insert(index);
-        }
-    }
-    for (pair, net) in pairs.iter_mut().zip(old_nets) {
-        if let Some(&new_index) = net.id.and_then(|id| new_by_id.get(&id))
-            && let Some(slot) = taken.get_mut(new_index)
-            && !*slot
-        {
-            *pair = Some(new_index);
-            *slot = true;
-        }
-    }
-
-    // 2. Identical non-empty comparable member terminal sets.
-    let old_members: Vec<Vec<TerminalKey<'_>>> = old_nets
-        .iter()
-        .enumerate()
-        .map(|(index, net)| if pairs.get(index).copied().flatten().is_none() { comparable_members(net, comparable) } else { Vec::new() })
-        .collect();
-    let new_members: Vec<Vec<TerminalKey<'_>>> = new_nets
-        .iter()
-        .enumerate()
-        .map(|(index, net)| if !taken.get(index).copied().unwrap_or(true) { comparable_members(net, comparable) } else { Vec::new() })
-        .collect();
-    let mut by_members = BTreeMap::<&[TerminalKey<'_>], VecDeque<usize>>::new();
-    for (index, members) in new_members.iter().enumerate() {
-        if !members.is_empty() && !taken.get(index).copied().unwrap_or(true) {
-            by_members.entry(members.as_slice()).or_default().push_back(index);
-        }
-    }
-    for (old_index, members) in old_members.iter().enumerate() {
-        if members.is_empty() || pairs.get(old_index).copied().flatten().is_some() {
-            continue;
-        }
-        if let Some(new_index) = by_members.get_mut(members.as_slice()).and_then(VecDeque::pop_front)
-            && let Some(slot) = taken.get_mut(new_index)
-            && !*slot
-            && let Some(pair) = pairs.get_mut(old_index)
-        {
-            *pair = Some(new_index);
-            *slot = true;
-        }
-    }
-
-    // 3. Greedy maximum overlap over comparable terminals, indexed via `new_places`.
-    let mut overlaps = Vec::new();
-    for (old_index, members) in old_members.iter().enumerate() {
-        if members.is_empty() || pairs.get(old_index).copied().flatten().is_some() {
-            continue;
-        }
-        let mut shared = BTreeMap::<usize, usize>::new();
-        for key in members {
-            if let Some(&new_index) = new_places.get(key)
-                && !taken.get(new_index).copied().unwrap_or(true)
-            {
-                *shared.entry(new_index).or_default() += 1;
-            }
-        }
-        let old_size = members.len();
-        let old_name = old_nets.get(old_index).map(|net| net.name.as_str()).unwrap_or_default();
-        for (new_index, count) in shared {
-            let new_size = new_members.get(new_index).map_or(0, Vec::len);
-            let union = old_size.saturating_add(new_size).saturating_sub(count);
-            let name_differs = new_nets.get(new_index).is_none_or(|net| net.name.as_str() != old_name);
-            overlaps.push((Reverse(count), union, name_differs, old_index, new_index));
-        }
-    }
-    overlaps.sort_unstable();
-    for (_, _, _, old_index, new_index) in overlaps {
-        if pairs.get(old_index).copied().flatten().is_none()
-            && !taken.get(new_index).copied().unwrap_or(true)
-            && let (Some(pair), Some(slot)) = (pairs.get_mut(old_index), taken.get_mut(new_index))
-        {
-            *pair = Some(new_index);
-            *slot = true;
-        }
-    }
-    pairs
-}
-
-/// Format a net's display name, disambiguating with its persistent ID or side-qualified net
-/// ordinal when two distinct unpaired nets share the same display text.
-fn show_net(net: &Net, index: usize, side: &str, disambiguate: bool) -> String {
-    if !disambiguate {
-        return net.name.clone();
-    }
-    match net.id {
-        Some(id) => format!("{} [{id}]", net.name),
-        None => format!("{} [{side} net #{}]", net.name, index + 1),
-    }
-}
-
-/// Compare pin-to-net membership for every non-ambiguous matched part, in ascending component
-/// ID order and native terminal order.
-fn compare_connections(old_side: &Side, new_side: &Side, matched: &[u64]) -> Vec<ConnectionRow> {
-    if matched.is_empty() {
-        return Vec::new();
-    }
-    let comparable: BTreeSet<&str> = matched.iter().filter_map(|ordinal| new_side.parts.get(ordinal).map(|part| part.netlist.id.as_str())).collect();
-    let old_places = net_places(&old_side.nets);
-    let new_places = net_places(&new_side.nets);
-    let pairs = pair_nets(&old_side.nets, &new_side.nets, &new_places, &comparable);
-
-    let mut rows = Vec::new();
-    for ordinal in matched {
-        let (Some(old_part), Some(new_part)) = (old_side.parts.get(ordinal), new_side.parts.get(ordinal)) else {
-            continue;
-        };
-        let component = new_part.netlist.id.as_str();
-        let mut seen = BTreeSet::new();
-        let mut terminals: Vec<&str> = Vec::new();
-        for terminal in &new_part.netlist.terminals {
-            if seen.insert(terminal.terminal.as_str()) {
-                terminals.push(terminal.terminal.as_str());
-            }
-        }
-        for terminal in &old_part.netlist.terminals {
-            if seen.insert(terminal.terminal.as_str()) {
-                terminals.push(terminal.terminal.as_str());
-            }
-        }
-        for terminal in terminals {
-            let key = (component, terminal);
-            let old_net = old_places.get(&key).copied();
-            let new_net = new_places.get(&key).copied();
-            let same = match (old_net, new_net) {
-                (None, None) => true,
-                (Some(old_index), Some(new_index)) => pairs.get(old_index).copied().flatten() == Some(new_index),
-                _ => false,
-            };
-            if !same {
-                let mut old_name = old_net.and_then(|index| old_side.nets.get(index).map(|net| show_net(net, index, "old", false)));
-                let mut new_name = new_net.and_then(|index| new_side.nets.get(index).map(|net| show_net(net, index, "new", false)));
-                if old_name == new_name {
-                    old_name = old_net.and_then(|index| old_side.nets.get(index).map(|net| show_net(net, index, "old", true)));
-                    new_name = new_net.and_then(|index| new_side.nets.get(index).map(|net| show_net(net, index, "new", true)));
-                }
-                rows.push(ConnectionRow {
-                    component: new_part.netlist.id.clone(),
-                    reference: new_part.netlist.reference.clone(),
-                    terminal: terminal.to_owned(),
-                    old: old_name,
-                    new: new_name,
-                });
-            }
-        }
-    }
-    rows
 }
 
 #[cfg(test)]

@@ -55,7 +55,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     let mut previous_instances: Value = serde_json::from_slice(&before_recipes[&path]).unwrap();
     previous_instances["format"] = json!("pcbcraft-instances/9");
     before_recipes.insert(path.clone(), serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&before_recipes).unwrap()).unwrap(), empty);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&before_recipes).unwrap()).unwrap()).unwrap(), empty);
 
     let revision = set(&mut session, ID, &content).unwrap();
     assert_eq!(set(&mut session, ID, &content).unwrap(), revision);
@@ -76,7 +76,7 @@ fn recipe_round_trips_and_undo_restores_recipe_free_bytes() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
     let mut previous_recipe_format = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/62"));
     previous_recipe_format.insert(path, serde_json::to_vec(&previous_instances).unwrap());
-    assert_eq!(encode_documents(decode_documents(&previous_recipe_format).unwrap()).unwrap(), saved);
+    assert_eq!(encode_documents(crate::persistence::adopt_object_ids(decode_documents(&previous_recipe_format).unwrap()).unwrap()).unwrap(), saved);
     let packed = decode_packed(&encode_packed(project.clone()).unwrap()).unwrap();
     assert_eq!(packed.project.output_recipes(), project.output_recipes());
     assert_eq!(packed.documents, saved);
@@ -256,7 +256,8 @@ fn recipe_and_designator_lock_share_the_current_format() {
     };
     let format = |documents: &Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
     set(&mut session, ID, &content).unwrap();
-    let recipes_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let recipes_snapshot = session.snapshot().unwrap();
+    let recipes_only = encode_documents(recipes_snapshot.clone()).unwrap();
     assert_eq!(format(&recipes_only), crate::persistence::CURRENT_PROJECT_FORMAT);
 
     lock(&mut session, true);
@@ -272,28 +273,31 @@ fn recipe_and_designator_lock_share_the_current_format() {
     assert_eq!(packed.project.output_recipes().len(), 1);
     assert_eq!(packed.documents, both);
 
-    // The older lock headers refuse recipes.
+    // Historical envelopes never stored schematic UUIDs. Keep the current round-trip and undo
+    // assertions on the original bytes, and exercise the legacy recipe rules separately.
+    let recipes_without_ids = encode_documents(recipes_snapshot.without_held_ids()).unwrap();
+    let both_without_ids = encode_documents(project.without_held_ids()).unwrap();
     for header in ["pcbcraft-project/51", "pcbcraft-project/56"] {
-        let downgraded = replace_entry(&both, |entry| entry["format"] = json!(header));
+        let downgraded = legacy_recipe_documents(&both_without_ids, header);
         assert!(decode_documents(&downgraded).err().unwrap().contains("output_recipes requires project format"), "{header}");
     }
-    // Files saved earlier as project/47 (recipes) or /57 (recipes and a lock) still open, and the
-    // next save writes the current format with the same records.
-    for (header, current) in [("pcbcraft-project/47", &recipes_only), ("pcbcraft-project/57", &both)] {
+    // Files saved earlier as project/47 (recipes) or /57 (recipes and a lock) still open, and
+    // re-encoding the raw snapshot writes the current format with the same records.
+    for (header, current) in [("pcbcraft-project/47", &recipes_without_ids), ("pcbcraft-project/57", &both_without_ids)] {
         let old = legacy_recipe_documents(current, header);
         let reopened = decode_documents(&old).unwrap();
         assert_eq!(reopened.output_recipes(), project.output_recipes(), "{header}");
         assert_eq!(&encode_documents(reopened).unwrap(), current, "{header}");
     }
     // Those envelopes keep their own rules: recipes are required, /47 refuses locks and /57 requires one.
-    let missing = replace_entry(&both, |entry| {
-        entry["format"] = json!("pcbcraft-project/57");
+    let locked_legacy = legacy_recipe_documents(&both_without_ids, "pcbcraft-project/57");
+    let missing = replace_entry(&locked_legacy, |entry| {
         entry.as_object_mut().unwrap().remove("output_recipes");
     });
     assert!(decode_documents(&missing).err().unwrap().contains("formats 47, 57 and 60 require it"));
-    let locked = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/47"));
+    let locked = legacy_recipe_documents(&both_without_ids, "pcbcraft-project/47");
     assert_eq!(decode_documents(&locked).unwrap_err(), "project.json: designator_locked not allowed in pcbcraft-project/47.");
-    let unlocked = replace_entry(&recipes_only, |entry| entry["format"] = json!("pcbcraft-project/57"));
+    let unlocked = legacy_recipe_documents(&recipes_without_ids, "pcbcraft-project/57");
     assert!(decode_documents(&unlocked).err().unwrap().contains("at least one true"));
 
     set(&mut session, ID, &Value::Null).unwrap();
@@ -313,7 +317,8 @@ fn recipe_refuses_native_project_overflow_without_publishing() {
     use crate::{persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
 
     let (mut session, content) = fixture();
-    for index in 0..140 {
+    let padding_parts = MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) as i64;
+    for index in 0..padding_parts {
         let position = json!({"definition":"resistor","x_nm":(index % 16) * 10 * crate::schematic::GRID_NM,
             "y_nm":(index / 16) * 10 * crate::schematic::GRID_NM,"expected_revision":session.revision()});
         session.apply(crate::PLACE_SYMBOL, &position).unwrap();
@@ -679,13 +684,9 @@ fn recipe_edits_succeed_on_board_with_arcs() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    let add_track = json!({
-        "board": board,
-        "layer": layer,
-        "width_nm": 250_000,
-        "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
-    });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::ADD_TRACKS, add_track), crate::board::arc::UNSUPPORTED);
+    // Merging a straight run is still unsupported on a board with circular copper.
+    let merge = json!({"board": board, "tracks": [Uuid::from_u128(1), Uuid::from_u128(2)]});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::board::track::MERGE_TRACKS, merge), crate::board::arc::UNSUPPORTED);
 }
 
 /// Output recipes remain editable on boards containing teardrops, while copper geometry commands

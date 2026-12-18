@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Project, Session,
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
+    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed, encode_without_object_ids},
     selection::Selection,
 };
 use serde_json::{Value, json};
@@ -103,7 +103,8 @@ fn automatic_numbering_and_idempotent_promotion_are_read_only_on_inspection() {
     let typed = project.net_registry.record(id).unwrap().primary.clone();
     apply(&mut session, PROMOTE, json!({"anchor":typed}));
     assert_eq!(session.revision(), revision);
-    assert!(session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).is_err());
+    let error = session.apply(PROMOTE, &json!({"anchor":pins[0],"expected_revision":revision-1})).unwrap_err();
+    assert!(matches!(&error, crate::CommandError::StaleRevision { current } if *current == revision), "{error}");
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
     round_trip(&session);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), docs);
@@ -264,6 +265,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);
@@ -303,6 +306,29 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+
+    // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let mut block = Session::default();
+    block.apply("project.new", &json!({})).unwrap();
+    apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
+    let request = json!({"name":"Registry cap fixture","expected_revision":block.revision()});
+    let text = block.execute(crate::clipboard::blocks::CAPTURE, &request).unwrap()["block"].clone();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+
+        let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+    }
 }
 
 /// Named singleton records arise on authoring, survive renames, and become retired context when
@@ -656,9 +682,10 @@ fn net_appearance_respects_board_instances_format() {
     let project = session.project().unwrap();
     let target = serde_json::to_value(ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: id }).unwrap();
     apply(&mut session, SET_APPEARANCE, json!({"target":target,"appearance":{"color":[255,128,0]}}));
-    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    // This fixture substitutes historical headers, which cannot carry schematic UUIDs.
+    let saved = encode_without_object_ids(session.project().unwrap());
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     let instances_path = crate::persistence::test_board_path(&saved).replace("board.json", "instances.json");
     let instances: Value = serde_json::from_slice(&saved[&instances_path]).unwrap();
     assert_eq!(instances["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -683,7 +710,7 @@ fn net_appearance_respects_board_instances_format() {
     let board = session.project().unwrap().boards().next().unwrap();
     let content = json!({"board":board.target.board,"name":"Prototype","units":"mm","file_stem":"prototype","gerber_layers":[],"drill":true});
     apply(&mut session, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":Uuid::from_u128(1),"content":content}));
-    let combined = encode_documents(session.snapshot().unwrap()).unwrap();
+    let combined = encode_without_object_ids(session.project().unwrap());
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.output_recipes().len(), 1);
     assert!(reopened.net_registry.has_appearance());

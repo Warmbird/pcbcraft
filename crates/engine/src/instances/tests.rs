@@ -44,7 +44,7 @@ fn current_folder_migration_preserves_payloads_and_inspected_legacy_ids() {
     let migrated = Arc::new(a.with_sheet_occurrences().unwrap());
     assert_eq!(migrated.sheet_instances(), a.sheet_instances());
     let after = encode_documents(migrated.clone()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&after[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&after[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     assert_eq!(migrated.board_document_path(), a.board_document_path());
     for (path, bytes) in &before {
         if path != ENTRY_POINT {
