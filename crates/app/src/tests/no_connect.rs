@@ -1919,7 +1919,7 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     }
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(128).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
