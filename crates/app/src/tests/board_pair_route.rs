@@ -200,6 +200,29 @@ fn start_pair_at(h: &mut Harness<'_, PcbApp>, origin: Point) {
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin].as_slice()));
 }
 
+/// The pair pickup uses the bound signal row, not the first row in the catalog.
+#[test]
+fn impedance_profile_supplies_pair_width_and_gap() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    let class = super::board_tracks::classify_route(&mut h, "Pair profile", json!({}));
+    let layers: Vec<_> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[{"id":"00000000-0000-0000-0000-000000000042","name":"USB","classes":[class],
+            "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+            "layers":[{"signal":layers[1],"dimensions":{"width_nm":150000,"gap_nm":240000}},
+                      {"signal":layers[0],"dimensions":{"width_nm":170000,"gap_nm":320000}}]}],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    start_pair(&mut h);
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.size(Size::Width), 170_000);
+    assert_eq!(pair.size(Size::Gap), 320_000);
+}
+
 /// Where the pair joins above the left part, then on up, across and down into the right part.
 const VERTICES: [(i64, i64); 3] = [(0, -1_270_000), (0, -2_540_000), (PITCH, -2_540_000)];
 

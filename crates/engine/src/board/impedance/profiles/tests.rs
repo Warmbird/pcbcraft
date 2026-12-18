@@ -863,7 +863,7 @@ mod bindings {
             .execute(crate::board::route::PLAN_ROUTE, &json!({"from":at,"to":{"x_nm":at.x_nm,"y_nm":at.y_nm + 2_000_000},"layer":copper[0]}))
             .unwrap();
         assert_eq!(l1_plan["route_plan"]["width_nm"], json!(150000));
-        let board_default = s.project().unwrap().board.effective_rules().values.preferred_track_width_nm;
+        let board_default = view(&s).effective_rules().values.preferred_track_width_nm;
         let widths = route(&mut s, &copper, None).unwrap();
         assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], board_default)]);
         // From the via on L3, route planning picks the bound L3 profile width directly.

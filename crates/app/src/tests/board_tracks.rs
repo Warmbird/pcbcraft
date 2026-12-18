@@ -815,7 +815,7 @@ fn x_routes_between_pads_in_one_undoable_command() {
 }
 
 /// Author classes through the shared command path until #303 provides editor controls.
-fn classify_route(h: &mut Harness<'_, PcbApp>, name: &str, rules: Value) -> Uuid {
+pub(super) fn classify_route(h: &mut Harness<'_, PcbApp>, name: &str, rules: Value) -> Uuid {
     let previous: BTreeSet<_> = h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
     let revision = h.state().session.revision();
     h.state_mut().run(pcbcraft_engine::net_classes::CREATE, &json!({"name":name,"rules":rules,"expected_revision":revision}));
