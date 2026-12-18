@@ -802,7 +802,9 @@ fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catal
 
     let dm_xy = dm[0].hypot(dm[1]);
     let dt_xy = dt[0].hypot(dt[1]);
-    let rotation_mdeg = if (dm[2] - dt[2]).abs() <= 1.0 && dm_xy >= 1.0 && dt_xy >= 1.0 {
+    // Yaw preserves elevation, not just Z displacement when the spans differ in length.
+    let elevation_delta = dm[2].atan2(dm_xy) - dt[2].atan2(dt_xy);
+    let rotation_mdeg = if elevation_delta.abs() <= f64::EPSILON && dm_xy >= 1.0 && dt_xy >= 1.0 {
         let yaw = dt[1].atan2(dt[0]) - dm[1].atan2(dm[0]);
         let z = radians_to_mdeg(yaw);
         RotationMdeg { x: 0, y: 0, z }

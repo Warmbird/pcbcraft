@@ -182,6 +182,43 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
     assert_eq!(with_sf["max_residual_nm"], 0);
 }
 
+#[test]
+fn align_two_points_corrects_inclination_even_when_z_deltas_nearly_match() {
+    let mut session = Session::default();
+    let origin = json!({"x_nm": 0, "y_nm": 0, "z_nm": 0});
+    for (mx, mz, tx, tz, mismatch) in [(10_000, 10_000_000, 1_000_000, 10_000_000, 49_871), (1, 8_000_000, 4_000, 7_999_999, 0)] {
+        // Both rotations are about Y only. Allow half a millidegree of rounding over
+        // the model span, plus 3 nm for translation, endpoint and distance rounding.
+        let slack = (mx as f64).hypot(mz as f64) * 0.0005_f64.to_radians() + 3.0;
+        for anchor in ["midpoint", "first"] {
+            let result = session
+                .execute(
+                    ALIGN_TWO_POINTS,
+                    &json!({
+                        "model_points": [origin, {"x_nm": mx, "y_nm": 0, "z_nm": mz}],
+                        "target_points": [origin, {"x_nm": tx, "y_nm": 0, "z_nm": tz}],
+                        "anchor": anchor,
+                        "dry_run": true
+                    }),
+                )
+                .unwrap();
+            assert_eq!(result["distance_mismatch_nm"], mismatch);
+            let transform = parse_alignment(&result).unwrap().to_transform();
+            let p0 = transform.apply_point_nm([0; 3]);
+            let p1 = transform.apply_point_nm([mx, 0, mz]);
+            let r0 = vec_len(p0.map(|v| v as f64));
+            let r1 = vec_len([(p1[0] - tx) as f64, p1[1] as f64, (p1[2] - tz) as f64]);
+            assert_eq!(result["residuals_nm"], json!([r0.round() as i64, r1.round() as i64]));
+            if anchor == "first" {
+                assert_eq!(p0, [0; 3]);
+                assert!(r1 <= f64::from(mismatch) + slack, "{result}");
+            } else {
+                assert!(r0.max(r1) <= f64::from(mismatch) / 2.0 + slack, "{result}");
+            }
+        }
+    }
+}
+
 /// Acceptance test 4: `model.align_two_points` refuses span mismatch beyond `tolerance_nm`
 /// (default 0.05 mm), splits pitch mismatch symmetrically under `midpoint` when within tolerance,
 /// pins point 1 to 0 nm under `first`, and refuses coincident model or target points.
