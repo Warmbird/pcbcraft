@@ -2596,7 +2596,6 @@ mod live {
         pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
             use pcbcraft_engine::{CommandError, error_codes::ErrorCode};
             use pcbcraft_mcp::Failure;
-            check_command(id, params)?;
             if id != REVEAL_SCHEMATIC_OBJECT {
                 return self.run_window_command(ctx, id, params).map_err(Failure::from);
             }

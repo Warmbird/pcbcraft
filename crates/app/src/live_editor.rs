@@ -182,6 +182,7 @@ impl Editor for LiveEditor<'_> {
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            crate::window_commands::check_command(id, params)?;
             self.app.run_live_window_command(self.ctx, id, params)
         }
         #[cfg(target_arch = "wasm32")]
