@@ -329,6 +329,7 @@ enum ParamKind {
     BlockFootprintIds,
     CircleFootprintIds,
     PartIds,
+    BoardUpdateChangeIds,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -1143,6 +1144,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
                 "minItems":2,
@@ -2171,6 +2173,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
@@ -2265,6 +2268,7 @@ impl ParamKind {
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
+            Self::BoardUpdateChangeIds => Err("must be an array of unique positive board update change IDs"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::CircleFootprintIds => Err("must contain 2 to 512 unique placed footprint IDs"),
             Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
@@ -4022,7 +4026,17 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            board::relations::commands::REMAP_CHOICES,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to omit; when supplied, blocked changes are skipped when preparing relation details",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     Command {
         id: PREVIEW_REFERENCE_RENAME,
@@ -4038,8 +4052,20 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
-        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN, board::relations::commands::ACCEPT_LOSS, board::relations::commands::CONFIRM_REMAPS],
+        summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. Stale, replaced or foreign-session tokens are refused.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            UPDATE_PLAN_TOKEN,
+            board::relations::commands::ACCEPT_LOSS,
+            board::relations::commands::CONFIRM_REMAPS,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to omit; when supplied, blocked changes are skipped",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
@@ -11631,12 +11657,35 @@ impl Session {
         self.prepare_with_reconcile(project, input, Project::reconcile_nets)
     }
 
+    /// Share full edit preparation while allowing callers that run `encode_documents`
+    /// themselves to avoid encoding the board document twice.
+    pub(crate) fn prepare_with_board_check(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, check_board_size, Project::reconcile_nets)
+    }
+
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
     /// (for example carrying relocated label anchors across a sheet merge).
     fn prepare_with_reconcile(
         &self,
         project: Project,
         input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, true, reconcile)
+    }
+
+    /// Shared preparation with an optional board size check and a caller-supplied net
+    /// reconciliation step.
+    fn prepare_with_board_check_and_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
@@ -11654,18 +11703,26 @@ impl Session {
         } else {
             relations::Disclosure::default()
         };
+        let check_size = |project: &Project| {
+            if check_board_size {
+                Self::check_snapshot_size(self.project.as_deref(), project, outer)
+            } else {
+                board::zones::validate(project).map_err(CommandError::InvalidParams)?;
+                board::teardrop::validate(project).map_err(CommandError::InvalidParams)
+            }
+        };
         let certify = input.review || disclosure.affected;
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+            phase_timing::timed("size_check", || check_size(&project))?;
         }
         let project = phase_timing::timed("watermark", || self.retain_allocation_watermark(Arc::new(project)));
         let digest = if certify {
             Some(phase_timing::timed("certify", || relations::certify(project.clone()))?)
         } else {
             if !native {
-                phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+                phase_timing::timed("size_check", || check_size(&project))?;
             }
             None
         };
