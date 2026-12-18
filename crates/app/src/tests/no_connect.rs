@@ -121,7 +121,7 @@ fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == Tokens::get().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
                 {
                     Some(*points)
                 }
@@ -969,7 +969,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · {} · {}", pcbcraft_engine::erc::NO_CONNECT.title, pcbcraft_engine::erc::POWER_NETS.title));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Pin-type and interface conflicts · Power and ground nets"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -985,6 +987,53 @@ fn erc_dialog_current_state_lists_the_session_report() {
     open_erc(&mut h);
     assert!(!Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "the button always runs a fresh check");
     h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// A pair of outputs is visible from Analyze without opening MCP. Editing hides the stale conflict.
+#[test]
+fn erc_dialog_shows_current_pin_conflicts_only() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for x in [0, 50_800_000] {
+        app.run(PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let project = app.session.project().unwrap();
+    let output = |index: usize| project.symbols()[index].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap().inspect();
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":output(0),"to":output(1),"expected_revision":app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (ran, _) = h.state().session.erc_report().unwrap();
+    let conflicts = ran.pin_conflict().unwrap();
+    assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
+    let revision = ran.revision;
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Pin-type and interface conflicts · Power and ground nets"
+    ));
+    let label = format!("error · output:output · {}", conflicts.findings[0].net);
+    h.get_by_label_contains(&label);
+    h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
+    assert!(h.query_by_label("No problems found.").is_none());
+    let pcbcraft_engine::erc::pin_conflict::Endpoint::Pin { appearances, .. } = &conflicts.findings[0].members[0].endpoint else {
+        panic!("expected an output pin");
+    };
+    let expected = &appearances[0];
+    click(&mut h, "Show pin conflict 1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let active = &h.state().views.active;
+    assert_eq!(active.target(), Some(crate::editor_view::DocumentTarget::Sheet(expected.sheet)));
+    assert!(active.schematic.selection.symbols.contains(&expected.symbol));
+    let center = active.camera.center();
+    assert!(center.x_nm.abs_diff(expected.at.x_nm) < 100 && center.y_nm.abs_diff(expected.at.y_nm) < 100);
+    assert_eq!(h.state().session.revision(), revision);
+    open_erc(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert!(h.query_by_label_contains(&label).is_none());
+    assert!(h.query_by_label("Show pin conflict 1").is_none());
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
 }
 
 /// An edit while the dialog is open makes the report stale: no finding rows, navigation or
@@ -1070,8 +1119,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {} · {}", read["revision"], erc::NO_CONNECT.title, erc::POWER_NETS.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1306,6 +1356,40 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
 }
 
 /// Undriven power rails appear in the ERC dialog even when no-connect has zero findings or

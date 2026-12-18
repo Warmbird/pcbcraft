@@ -313,7 +313,7 @@ impl Project {
     /// changes no project data, history or revision.
     pub fn check_power_nets(&self, revision: u64) -> Report {
         let electrical = self.borrowed_electrical_connectivity();
-        let wired_nets = self.wired_net_indices(electrical);
+        let wired_nets = self.wired_nets(electrical);
         let net_ids = self.persistent_net_ids().unwrap_or_default();
         let mut net_id_to_index: BTreeMap<Uuid, usize> = BTreeMap::new();
         for (net_index, maybe_id) in net_ids.iter().enumerate() {
