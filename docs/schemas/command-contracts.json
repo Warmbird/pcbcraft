@@ -13717,6 +13717,50 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "placement_columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "enum": [
+                    "reference",
+                    "value",
+                    "footprint",
+                    "x_mm",
+                    "y_mm",
+                    "rotation_deg",
+                    "side",
+                    "component_id"
+                  ],
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "field"
+              ],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
           "variant": {
             "oneOf": [
               {
@@ -13927,6 +13971,40 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "test_netlist": {
                     "type": "boolean"
@@ -27688,6 +27766,40 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "test_netlist": {
                     "type": "boolean"

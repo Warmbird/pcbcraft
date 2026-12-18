@@ -536,11 +536,7 @@ fn bom_table_compares_with_a_saved_file() {
     assert!(h.query_by_label_contains(&error).is_none(), "so did the chooser's error");
 }
 
-/// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
-/// exports the ZIP whose placement file live MCP returns for that `assembly_profile`, and the
-/// default None keeps the generic rows.
-#[test]
-fn bom_export_applies_the_chosen_assembly_profile() {
+fn bottom_profile_fixture<'a>() -> (Harness<'a, PcbApp>, &'static str) {
     let mut h = live_harness();
     let footprint = h.state().session.project().and_then(|project| project.boards().next()).and_then(|board| board.footprints().next()).unwrap().id;
     edit(&mut h, pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":5_000_000,"y_nm":0,"rotation":0,"side":"back"}));
@@ -552,6 +548,15 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     let preview = command(&mut h, pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE, params.clone()).unwrap();
     params["acceptance"] = preview["acceptance"].clone();
     command(&mut h, pcbcraft_engine::ADOPT_ASSEMBLY_PROFILE, params).unwrap();
+    (h, id)
+}
+
+/// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
+/// exports the ZIP whose placement file live MCP returns for that `assembly_profile`, and the
+/// default None keeps the generic rows.
+#[test]
+fn bom_export_applies_the_chosen_assembly_profile() {
+    let (mut h, id) = bottom_profile_fixture();
     let generic = mcp_archive(&mut h);
     let corrected = export_archive(&mut h, json!({"assembly_profile":id}));
     assert_ne!(corrected, generic, "the bottom part is read from below");
@@ -569,6 +574,208 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     live_click(&mut h, "dialog:bom:assembly");
     assert_eq!(h.state().message, None);
     assert_eq!(captured(&h).1, corrected);
+}
+
+#[test]
+fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and_zip() {
+    let (mut h, profile) = bottom_profile_fixture();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let saved = "00000000-0000-0000-0000-000000001273";
+    let plain = "00000000-0000-0000-0000-000000001274";
+    let stale = "00000000-0000-0000-0000-000000001275";
+    for (id, name, revision) in [(saved, "bottom", 1), (plain, "plain", 0), (stale, "stale", 2)] {
+        let mut content = json!({"name":name,"board":board,"units":"mm","file_stem":name,"gerber_layers":[],"drill":true});
+        if revision != 0 {
+            content["assembly_profile"] = json!({"profile":profile,"revision":revision});
+        }
+        edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    }
+    let generic = command(&mut h, EXPORT_ASSEMBLY, json!({})).unwrap();
+    let corrected = command(&mut h, EXPORT_ASSEMBLY, json!({"assembly_profile":profile})).unwrap();
+    let generic = &generic["assembly"]["placement_preview"]["contents"];
+    let corrected = &corrected["assembly"]["placement_preview"]["contents"];
+    assert_ne!(generic, corrected);
+    let expected = export_archive(&mut h, json!({"recipe":saved}));
+    let plain_archive = export_archive(&mut h, json!({"recipe":plain}));
+    let generic_archive = export_archive(&mut h, json!({}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    let select = |h: &mut Harness<'_, PcbApp>, field: &str, id: &str| {
+        live_click(h, &format!("dialog:bom:{field}"));
+        live_click(h, &format!("dialog:bom:{field}:{id}"));
+    };
+    let check = |h: &Harness<'_, PcbApp>, label: &str, contents: &Value| {
+        assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Profile").value().as_deref(), Some(label));
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        assert_eq!(table.placement_preview_csv, contents.as_str().unwrap());
+    };
+    select(&mut h, "recipe", saved);
+    select(&mut h, "profile", profile);
+    select(&mut h, "profile", "");
+    check(&h, "Recipe default (Bottom view, revision 1)", corrected);
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, expected);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    for (next, archive) in [(plain, plain_archive), ("", generic_archive)] {
+        select(&mut h, "profile", profile);
+        select(&mut h, "recipe", next);
+        check(&h, "None (generic rows)", generic);
+        live_click(&mut h, "dialog:bom:assembly");
+        assert_eq!(captured(&h).1, archive);
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+        h.run();
+        select(&mut h, "recipe", saved);
+    }
+    select(&mut h, "profile", profile);
+    select(&mut h, "recipe", stale);
+    assert!(h.query_by_label_contains("not adopted by this board").is_some());
+    select(&mut h, "profile", profile);
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":stale,"content":null}));
+    check(&h, "None (generic rows)", generic);
+}
+
+#[test]
+fn bom_reopens_with_reset_recipe_columns_but_keeps_unsaved_edits() {
+    let (mut h, _) = bottom_profile_fixture();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let id = "00000000-0000-0000-0000-000000001276";
+    let reset = json!({"name":"layout","board":board,"units":"mm","file_stem":"layout","gerber_layers":[],"drill":true});
+    let mut custom = reset.clone();
+    custom["placement_columns"] = json!([{"field":"reference","title":"Part"},{"field":"side","title":"Layer"}]);
+    let save = |h: &mut Harness<'_, PcbApp>, content: &Value| {
+        edit(h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    };
+    let preview = |h: &Harness<'_, PcbApp>| {
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        table.placement_preview_csv.clone()
+    };
+    save(&mut h, &custom);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{id}"));
+    assert!(preview(&h).starts_with("Part,Layer\r\n"));
+    live_click(&mut h, "dialog:bom:close");
+
+    // Output Setup saves the same recipe without placement_columns when reset.
+    save(&mut h, &reset);
+    let expected = command(&mut h, EXPORT_ASSEMBLY, json!({"recipe":id,"dry_run":true})).unwrap();
+    let expected_csv = expected["assembly"]["placement_preview"]["contents"].as_str().unwrap();
+    let archive = export_archive(&mut h, json!({"recipe":id}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(preview(&h), expected_csv);
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, archive);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    save(&mut h, &custom);
+    live_click(&mut h, "dialog:bom:column:side:up");
+    assert!(preview(&h).starts_with("Layer,Part\r\n"));
+    live_click(&mut h, "dialog:bom:close");
+    save(&mut h, &reset);
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(preview(&h).starts_with("Layer,Part\r\n"));
+    live_click(&mut h, "dialog:bom:columns:save");
+    assert!(h.state().message.is_none());
+    live_click(&mut h, "dialog:bom:close");
+    save(&mut h, &reset);
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(preview(&h), expected_csv);
+}
+
+/// Issue #1272 GUI + live MCP parity: picking a saved JLC recipe in the BOM dialog shows a live
+/// placement CSV preview whose first 5 rows equal the exported assembly ZIP's placement file
+/// byte for byte and match live MCP; editing column order, inclusion and titles updates the
+/// preview live and saves back to the recipe.
+#[test]
+fn bom_dialog_placement_columns_and_live_preview_match_written_zip() {
+    let mut h = live_harness();
+    let resistor = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    for i in 0..6 {
+        edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":((i as i64) + 2) * 10_000_000,"y_nm":20_000_000}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let component = h.state().session.project().unwrap().symbols().iter().find(|s| s.id() == symbol).unwrap().component_id();
+        edit(
+            &mut h,
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        edit(
+            &mut h,
+            pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+            json!({"component":component,"x_nm":((i as i64) + 1) * 4_000_000,"y_nm":-(((i as i64) + 1) * 2_000_000)}),
+        );
+    }
+
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let recipe_id = "00000000-0000-0000-0000-000000001272";
+    let recipe_content = json!({
+        "name": "JLC Assembly",
+        "board": board,
+        "units": "mm",
+        "file_stem": "jlc-board",
+        "gerber_layers": [],
+        "drill": true,
+        "placement_columns": [
+            {"field": "reference", "title": "Designator"},
+            {"field": "x_mm", "title": "Mid X"},
+            {"field": "y_mm", "title": "Mid Y"},
+            {"field": "side", "title": "Layer"},
+            {"field": "rotation_deg", "title": "Rotation"},
+        ],
+    });
+    edit(&mut h, pcbcraft_engine::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe_id,"content":recipe_content}));
+    let expected_mcp = export_archive(&mut h, json!({"recipe":recipe_id}));
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{recipe_id}"));
+    let preview_csv = match &h.state().dialog {
+        Dialog::Bom(table) => table.placement_preview_csv.clone(),
+        other => panic!("expected BOM dialog, got {other:?}"),
+    };
+    assert!(preview_csv.starts_with("Designator,Mid X,Mid Y,Layer,Rotation\r\n"), "{preview_csv:?}");
+    assert!(h.query_by_label_contains("Designator,Mid X,Mid Y,Layer,Rotation").is_some());
+
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(h.state().message, None);
+    let (name, archive) = captured(&h);
+    assert_eq!(name, "jlc-board-assembly.zip");
+    assert_eq!(archive, expected_mcp);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes().to_vec())).unwrap();
+    let mut written = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut written).unwrap();
+    assert!(written.as_bytes().starts_with(preview_csv.as_bytes()));
+    let preview_lines: Vec<&str> = preview_csv.split_inclusive("\r\n").collect();
+    let written_lines: Vec<&str> = written.split_inclusive("\r\n").collect();
+    assert_eq!(preview_lines.len(), 6, "header + first 5 placed parts");
+    assert_eq!(preview_lines[..5], written_lines[..5], "first 5 rows equal written file byte for byte");
+    assert_eq!(preview_lines[..6], written_lines[..6], "header + 5 part rows equal written file byte for byte");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    // Move Rotation up before Layer and save back to the recipe; preview updates live and matches ZIP.
+    live_click(&mut h, "dialog:bom:column:rotation_deg:up");
+    let reordered_preview = match &h.state().dialog {
+        Dialog::Bom(table) => table.placement_preview_csv.clone(),
+        other => panic!("expected BOM dialog, got {other:?}"),
+    };
+    assert!(reordered_preview.starts_with("Designator,Mid X,Mid Y,Rotation,Layer\r\n"), "{reordered_preview:?}");
+    live_click(&mut h, "dialog:bom:columns:save");
+    assert_eq!(h.state().message, None);
+    let saved_columns = h.state().session.project().unwrap().output_recipes()[0].content.placement_columns.as_ref().unwrap();
+    assert_eq!(saved_columns[3].field, pcbcraft_engine::board::assembly::PlacementField::RotationDeg);
+    assert_eq!(saved_columns[4].field, pcbcraft_engine::board::assembly::PlacementField::Side);
+
+    live_click(&mut h, "dialog:bom:assembly");
+    let (_, reordered_archive) = captured(&h);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(reordered_archive.bytes().to_vec())).unwrap();
+    let mut reordered_written = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut reordered_written).unwrap();
+    assert!(reordered_written.as_bytes().starts_with(reordered_preview.as_bytes()));
 }
 
 /// Opening a project with two placed R5s keeps native save and duplicate repair available, while

@@ -943,7 +943,11 @@ false, written only when true) adds the
 [bare-board test netlist](../manufacturing/test-netlist.md). `origin` may specify a
 board-zero, outline-lower-left or bounded integer-nanometre point anchor; omitted
 means use the board origin. `assembly_profile` may name a non-nil profile UUID
-and positive `revision`. Layer and profile references record intent, not a
+and positive `revision`. `placement_columns` may list 1–8 distinct placement
+fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`,
+`side`, `component_id`) in authored order, each with an optional trimmed
+non-control `title` of 1–64 characters and distinct written CSV headers; omitted
+when default so existing recipes keep their bytes. Layer and profile references record intent, not a
 resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
