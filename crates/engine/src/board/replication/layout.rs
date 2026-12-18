@@ -610,7 +610,6 @@ fn copy_copper(
                 id: crate::fresh_id()?,
                 locked: false,
                 stitch_group: None,
-                pad_stack: None,
                 test_points: Default::default(),
                 at,
                 net_assignment,
@@ -619,6 +618,7 @@ fn copy_copper(
             let there = vias.entry((at.x_nm, at.y_nm)).or_default();
             let same = |(via, on): &&mut PlacedVia| {
                 (via.diameter_nm, via.drill_nm, via.protection) == (copy.diameter_nm, copy.drill_nm, copy.protection)
+                    && via.pad_stack == copy.pad_stack
                     && (via.net_assignment == copy.net_assignment && on.is_none()
                         || *on == Some(net) && (copy.net_assignment.is_none() || via.net_assignment.is_some()))
             };

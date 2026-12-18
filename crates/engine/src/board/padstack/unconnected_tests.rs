@@ -194,6 +194,31 @@ fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
     // Redo -> In1 loses its land again.
     session.apply("edit.redo", &Value::Null).unwrap();
     assert_in1_unconnected(&session);
+
+    // A foreign pour must clear the drill barrel, not the missing annulus. At a
+    // 0.20 mm clearance its edge is just outside 0.35 mm, not 0.50 mm.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let fp = view(&session).footprints().next().unwrap();
+    let pad = fp.pads.iter().find(|pad| pad.net.is_some()).unwrap();
+    let address = format!("{}:{}", fp.id, pad.number);
+    let target = view(&session).net_class_target_for_copper(&address).unwrap().unwrap();
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": inner2, "target": target, "options": ZoneOptions::default(),
+                "points": [pt(17_000_000, 17_000_000), pt(23_000_000, 17_000_000), pt(23_000_000, 23_000_000), pt(17_000_000, 23_000_000)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session.execute(REFILL_ZONES, &json!({})).unwrap();
+    let fill = view(&session).filled_zones().unwrap().unwrap();
+    let covered =
+        |offset| fill.zones[0].islands.iter().any(|island| island.region.contains([via_at.x_nm + offset, via_at.y_nm]).unwrap() == Some(true));
+    assert!(!covered(340_000));
+    assert!(covered(400_000));
+    assert_in1_connected(&session);
 }
 
 /// Opposite-net track near an unconnected inner layer neither falsely connects nor triggers

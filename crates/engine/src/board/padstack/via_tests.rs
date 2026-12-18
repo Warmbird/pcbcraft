@@ -141,10 +141,10 @@ fn per_layer_via_pad_stack_format_95_round_trip_and_strict_gating() {
     assert_eq!(
         inspected[0]["resolved_lands"],
         json!([
-            {"layer": front, "connected": false, "land": {"shape": "circle", "diameter_nm": 800_000}},
-            {"layer": inner1, "connected": false, "land": {"shape": "circle", "diameter_nm": 500_000}},
-            {"layer": inner2, "connected": false, "land": "none"},
-            {"layer": back, "connected": false, "land": {"shape": "circle", "diameter_nm": 600_000}}
+            {"layer": front, "connected": false, "reason": "unconnected", "state": "land", "land": {"shape": "circle", "diameter_nm": 800_000}},
+            {"layer": inner1, "connected": false, "reason": "unconnected", "state": "land", "land": {"shape": "circle", "diameter_nm": 500_000}},
+            {"layer": inner2, "connected": false, "reason": "unconnected", "state": "none", "land": "none"},
+            {"layer": back, "connected": false, "reason": "unconnected", "state": "land", "land": {"shape": "circle", "diameter_nm": 600_000}}
         ])
     );
 
