@@ -406,7 +406,8 @@ layer IDs. Importing a profile without groups clears the draft’s named groups.
 Earlier board and profile headers reject the field even when empty.
 Layer UUIDs and revision-checked candidates are the boundary for future external
 parametric/simulation adapters, not a live SolidCraft or FieldCraft connection.
-No rule-scope selector consumes these groups yet.
+[Scoped design rules](design-rules.md) can select a derived group by name or a
+user-defined group by UUID with `layer_group`.
 
 ## Silkscreen and portable setup profiles
 

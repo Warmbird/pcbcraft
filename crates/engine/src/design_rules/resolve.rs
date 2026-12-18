@@ -97,6 +97,9 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         mode: String,
     }
     let Raw { board, net, layer, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    if layer == Some(Uuid::nil()) {
+        return Err("Expected a non-nil layer UUID.".into());
+    }
     let mode = match mode.as_str() {
         "live" => Mode::Live,
         "full" => Mode::Full,
