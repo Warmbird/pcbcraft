@@ -985,8 +985,13 @@ fn board_rule_area_checks_and_repours_foreign_islands_and_tracks() {
         let v = view(&s);
         let geometry = BoardGeometry::new(v);
         let problems = diagnostics_for_fill(v, &geometry, rules, &original);
-        assert_eq!(problems.iter().any(|p| p.message.contains("another zone's clearance")), layer == front, "{problems:?}");
-        assert_eq!(problems.iter().any(|p| p.message.contains("another net's clearance")), layer == front, "{problems:?}");
+        for text in ["another zone's clearance", "another net's clearance"] {
+            let mut messages = problems.iter().filter(|p| p.message.contains(text)).peekable();
+            assert_eq!(messages.peek().is_some(), layer == front, "{problems:?}");
+            for problem in messages {
+                assert!(problem.message.ends_with("(rule area \"Pour\" requires 500000 nm)"), "{problem:?}");
+            }
+        }
         let fresh = compute(v).unwrap();
         assert!(fresh.zones.iter().all(|zone| !zone.islands.is_empty()));
         let checked = diagnostics_for_fill(v, &geometry, rules, &fresh);

@@ -578,16 +578,22 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     }
 }
 
+/// Credit only the area that raised the minimum, for both object and filled-copper checks.
+pub(super) fn with_rule_area(message: String, area: Option<&str>, clearance_nm: i64) -> String {
+    match area {
+        Some(area) => format!("{message} (rule area {area:?} requires {clearance_nm} nm)"),
+        None => message,
+    }
+}
+
 /// Use the full check's item order for text and a canonical item key for the report.
 fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
     if !decision.clearance_violation {
         return None;
     }
     let (a, b) = (&items[decision.first?], &items[decision.second]);
-    let mut message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
-    if let Some(area) = decision.violation_area {
-        message = format!("{message} (rule area {area:?} requires {} nm)", decision.clearance_nm);
-    }
+    let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    let message = with_rule_area(message, decision.violation_area.as_deref(), decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })

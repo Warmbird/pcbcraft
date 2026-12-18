@@ -1046,8 +1046,11 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                     });
                 }
                 let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
-                let required =
-                    |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer])).clearance_nm;
+                let required = |foreign| super::rule_area::resolve(areas, rules.clearance_nm, (bounds, &[zone.layer]), (foreign, &[zone.layer]));
+                let clearance_message = |text: &str, rule: super::rule_area::Explanation<'_>| {
+                    let message = layer_message(view, authored, zone.layer, text.into());
+                    super::drc::with_rule_area(message, rule.area.map(|area| area.name.as_str()), rule.clearance_nm)
+                };
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.
@@ -1057,12 +1060,13 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         continue;
                     }
                     for foreign in &other.islands {
-                        let minimum = required(foreign.region.bounds_nm().ok_or("Retained island has no bounds.")?);
+                        let rule = required(foreign.region.bounds_nm().ok_or("Retained island has no bounds.")?);
+                        let minimum = rule.clearance_nm;
                         if minimum > guaranteed && tighter_zone_violation(&island.region, &foreign.region, minimum)? {
                             problems.push(Problem {
                                 kind: ProblemKind::Clearance,
                                 zone: zone.id,
-                                message: layer_message(view, authored, zone.layer, "Filled copper violates another zone's clearance.".into()),
+                                message: clearance_message("Filled copper violates another zone's clearance.", rule),
                                 at: authored.points[0],
                                 items: vec![other.id.to_string()],
                             });
@@ -1091,7 +1095,12 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                 }
                 for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
                     let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
-                    let minimum = if other.object.mechanical { rules.clearance_nm } else { required(other.object.contour.bounds()) };
+                    let rule = if other.object.mechanical {
+                        super::rule_area::Explanation { clearance_nm: rules.clearance_nm, area: None }
+                    } else {
+                        required(other.object.contour.bounds())
+                    };
+                    let minimum = rule.clearance_nm;
                     if minimum > guaranteed
                         && near(bounds, other.object.contour.bounds(), minimum as f64 + cuts::BOUND_RESERVE_NM)
                         && intersects_copper(&island.region, &other.object.contour, minimum)
@@ -1100,7 +1109,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,
                             zone: zone.id,
-                            message: layer_message(view, authored, zone.layer, "Filled copper violates another net's clearance.".into()),
+                            message: clearance_message("Filled copper violates another net's clearance.", rule),
                             at: other.object.at,
                             items: vec![other.object.name.clone()],
                         });
