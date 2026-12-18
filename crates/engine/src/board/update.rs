@@ -26,10 +26,10 @@ pub const INITIALIZE_BASELINE: &str = "pcb.initialize_update_baseline";
 mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
-pub(crate) use commands::CachedPlan;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalSafety};
+pub(crate) use commands::{CachedPlan, parse_exclude_changes};
 mod selection;
 pub use selection::ChangeChoice;
 
@@ -44,6 +44,8 @@ pub(crate) const DISPLAY_FORMAT: &str = "pcbcraft-board-baseline/4";
 pub(crate) const NET_ORIGIN_FORMAT: &str = "pcbcraft-board-baseline/5";
 /// Bound decoded history independently of the live component count.
 pub const MAX_BASELINE_BYTES: usize = 16 * 1024 * 1024;
+/// Bound accepted net records in both the baseline codec and selective-update checks.
+pub(super) const MAX_BASELINE_NETS: usize = MAX_SYMBOLS * 64;
 
 /// Bound serialization as bytes are produced, including very large individual net records.
 struct BaselineWriter {
@@ -290,6 +292,26 @@ fn origin_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Ne
 /// An omitted name preserves legacy input; an explicit null is never a presentation record.
 fn display_name_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// The accepted net of every terminal of one baseline, with owned keys so a job that projects
+/// footprints in batches can build it once and keep it between steps.
+#[derive(Debug)]
+pub(crate) struct TerminalNets {
+    baseline: Arc<Baseline>,
+    nets: BTreeMap<u64, BTreeMap<String, usize>>,
+}
+
+impl TerminalNets {
+    /// Whether this lookup was built from exactly `baseline`, not an equal-looking copy.
+    pub(crate) fn is_for(&self, baseline: &Arc<Baseline>) -> bool {
+        Arc::ptr_eq(&self.baseline, baseline)
+    }
+
+    /// The accepted net index of one component terminal.
+    pub(crate) fn get(&self, component: u64, terminal: &str) -> Option<usize> {
+        self.nets.get(&component)?.get(terminal).copied()
+    }
 }
 
 /// A proposed or accepted immutable logical input for one addressed physical board.
@@ -578,6 +600,27 @@ impl Baseline {
             .collect()
     }
 
+    /// Build the same terminal lookup as [`Self::terminal_net_index`] with owned keys, bound to
+    /// this baseline, so a resumable job can keep it across bounded steps instead of
+    /// rebuilding it for every batch.
+    pub(crate) fn terminal_nets(self: &Arc<Self>) -> TerminalNets {
+        let mut nets: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+        for ((component, terminal), index) in self.terminal_net_index() {
+            nets.entry(component).or_default().insert(terminal.to_owned(), index);
+        }
+        TerminalNets { baseline: Arc::clone(self), nets }
+    }
+
+    /// Resolve frozen selector name by accepted-net index without synthetic fallback text.
+    /// Unnamed pad-only, legacy or fallback nets have no selector name.
+    pub(crate) fn resolved_net_name(&self, index: usize) -> Option<String> {
+        let net = self.nets.get(index)?;
+        if let Some(display) = &net.display_name {
+            return (!matches!(display.as_str(), "Unconnected" | "Unresolved net") || !net.names.is_empty()).then(|| display.clone());
+        }
+        net.names.iter().min().cloned()
+    }
+
     /// Resolve frozen presentation by accepted-net index. Older baselines use their smallest
     /// authored name or historical reference/designator, without consulting pending schematic data.
     pub(crate) fn net_name(&self, index: usize) -> Option<String> {
@@ -697,6 +740,13 @@ pub enum Blocker {
 }
 
 impl Blocker {
+    /// The stable part whose change is unavailable.
+    pub fn component(&self) -> u64 {
+        match *self {
+            Self::MissingPackage { component } | Self::PadOverrideConflict { component, .. } => component,
+        }
+    }
+
     /// Explain why Apply refused. Missing-package callers retain their existing recovery wording.
     fn refusal(&self, missing_package: &str) -> String {
         match self {
@@ -707,13 +757,21 @@ impl Blocker {
             }
         }
     }
+}
 
-    /// The stable part whose change is unavailable.
-    pub fn component(&self) -> u64 {
-        match *self {
-            Self::MissingPackage { component } | Self::PadOverrideConflict { component, .. } => component,
-        }
-    }
+/// A net from a baseline saved before display names or net origins were stored. Its terminals
+/// and authored names are unchanged, so applying the update only completes its record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetPromotion {
+    pub terminals: Vec<TerminalKey>,
+    /// The name the board shows now.
+    pub from: String,
+    /// The name it shows after Apply. Equal to `from` when only the origin was missing.
+    pub to: String,
+    /// Set for an unnamed net with one terminal whose accepted origin is unknown: the origin
+    /// in the current schematic, which Apply records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records_origin: Option<NetOrigin>,
 }
 
 /// Deterministic differences between accepted and proposed logical inputs.
@@ -722,6 +780,10 @@ pub struct Preview {
     pub components: Vec<ComponentChange>,
     pub removed_nets: Vec<NetState>,
     pub added_nets: Vec<NetState>,
+    /// Older records that Apply completes without changing a connection. Left out of the report
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted_nets: Vec<NetPromotion>,
     pub blockers: Vec<Blocker>,
 }
 
@@ -729,7 +791,11 @@ impl Preview {
     /// Report whether no physical/electrical change awaits acceptance. Live
     /// reference/value changes and a new capture UUID alone do not create updates.
     pub fn is_noop(&self) -> bool {
-        self.components.is_empty() && self.removed_nets.is_empty() && self.added_nets.is_empty() && self.blockers.is_empty()
+        self.components.is_empty()
+            && self.removed_nets.is_empty()
+            && self.added_nets.is_empty()
+            && self.promoted_nets.is_empty()
+            && self.blockers.is_empty()
     }
 }
 
@@ -769,9 +835,38 @@ pub fn preview(accepted: &Baseline, proposed: &Baseline) -> Result<Preview, Stri
     }
     let (before, after) = (shown_nets(accepted), shown_nets(proposed));
     let (old, new): (BTreeSet<_>, BTreeSet<_>) = (before.iter().collect(), after.iter().collect());
-    let removed_nets = accepted.nets.iter().zip(&before).filter(|(_, shown)| !new.contains(shown)).map(|(net, _)| net.clone()).collect();
-    let added_nets = proposed.nets.iter().zip(&after).filter(|(_, shown)| !old.contains(shown)).map(|(net, _)| net.clone()).collect();
-    Ok(Preview { components: changes, removed_nets, added_nets, blockers })
+    let mut removed_nets: Vec<_> = accepted.nets.iter().zip(&before).filter(|(_, shown)| !new.contains(shown)).map(|(net, _)| net.clone()).collect();
+    let mut added_nets: Vec<_> = proposed.nets.iter().zip(&after).filter(|(_, shown)| !old.contains(shown)).map(|(net, _)| net.clone()).collect();
+    let current: BTreeMap<&[TerminalKey], usize> = proposed.nets.iter().enumerate().map(|(index, net)| (net.terminals.as_slice(), index)).collect();
+    let promoted_nets: Vec<_> = accepted
+        .nets
+        .iter()
+        .zip(&before)
+        .filter(|(_, shown)| !new.contains(shown))
+        .filter_map(|(net, shown)| {
+            let index = *current.get(net.terminals.as_slice())?;
+            promotion(net, shown.3.as_deref()?, &proposed.nets[index], after[index].3.as_deref()?)
+        })
+        .collect();
+    let promoted: BTreeSet<_> = promoted_nets.iter().map(|net| net.terminals.as_slice()).collect();
+    removed_nets.retain(|net| !promoted.contains(net.terminals.as_slice()));
+    added_nets.retain(|net| !promoted.contains(net.terminals.as_slice()));
+    Ok(Preview { components: changes, removed_nets, added_nets, promoted_nets, blockers })
+}
+
+/// The promotion of an accepted net to its proposed record with the same terminals, or `None`
+/// when they differ in more than what an older baseline could not store. `from` and `to` are the
+/// names the board shows for them. A stored name or origin that changes is an ordinary change.
+fn promotion(accepted: &NetState, from: &str, proposed: &NetState, to: &str) -> Option<NetPromotion> {
+    let renamed = accepted.display_name.is_none() || from == to;
+    let origin_known = accepted.accepted_origin().is_some();
+    let same_origin = !origin_known || accepted.origin == proposed.origin;
+    (accepted.terminals == proposed.terminals && accepted.names == proposed.names && renamed && same_origin).then(|| NetPromotion {
+        terminals: accepted.terminals.clone(),
+        from: from.into(),
+        to: to.into(),
+        records_origin: if origin_known { None } else { proposed.accepted_origin() },
+    })
 }
 
 /// Add placement checks to the logical review. Both the cached preview and
@@ -811,6 +906,16 @@ fn shown_nets(baseline: &Baseline) -> Vec<ShownNet<'_>> {
 /// placements are refused without a partial candidate. A compatible revision
 /// keeps its board-local pad overrides, and an incompatible one is refused.
 pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<(Project, Baseline), String> {
+    build_full_candidate(project, accepted, proposed, true)
+}
+
+/// Build a complete physical candidate for previewing relation effects without refusing
+/// locked removals, so the caller can still review choices and exclude locked removals.
+pub(super) fn apply_candidate_for_preview(project: &Project, accepted: &Baseline, proposed: &Baseline) -> Result<Project, String> {
+    build_full_candidate(project, accepted, proposed, false).map(|(next, _)| next)
+}
+
+fn build_full_candidate(project: &Project, accepted: &Baseline, proposed: &Baseline, check_locks: bool) -> Result<(Project, Baseline), String> {
     #[cfg(test)]
     super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let target = project.boards().next().map(|board| board.target).ok_or("no physical board is available")?;
@@ -830,33 +935,48 @@ pub fn apply_candidate(project: &Project, accepted: &Baseline, proposed: &Baseli
     if plan.is_noop() {
         return Ok((project.clone(), accepted.clone()));
     }
-    let removed_placements = plan.components.iter().filter_map(|change| {
-        let ComponentChange::Removed { component } = change else { return None };
-        #[cfg(test)]
-        REMOVAL_PLACEMENT_LOOKUPS.set(REMOVAL_PLACEMENT_LOOKUPS.get() + 1);
-        project.board.footprints().get(*project.board.by_component.get(component)?)
-    });
-    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    if check_locks {
+        require_unlocked_removals(project, accepted, proposed)?;
+    }
     Ok((install_candidate(project, proposed, false)?, proposed.clone()))
 }
 
 /// Build a detached subset of a current, session-owned plan and check its pinned assets.
 /// The Apply command checks the bounded native encoding before publishing the candidate.
 fn apply_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
-    validate_predecessor(project, accepted)?;
+    build_selected_candidate(project, accepted, selected, true)
+}
+
+/// Build a detached subset candidate for previewing relation effects without refusing
+/// locked removals; Apply still enforces locks before publishing.
+pub(super) fn apply_selected_candidate_for_preview(project: &Project, accepted: &Baseline, selected: &Baseline) -> Result<Project, String> {
+    build_selected_candidate(project, accepted, selected, false)
+}
+
+fn build_selected_candidate(project: &Project, accepted: &Baseline, selected: &Baseline, check_locks: bool) -> Result<Project, String> {
+    #[cfg(test)]
+    super::relations::probes::hit(super::relations::probes::Op::BuildEco);
     let plan = preview_for_board(&project.board, accepted, selected)?;
     if let Some(blocker) = plan.blockers.first() {
         return Err(blocker.refusal("board update has unresolved package assignments"));
     }
+    validate_predecessor(project, accepted)?;
     selected.validate_assets(project)?;
-    // Selected removals follow the same Apply-time lock rule as a complete update.
-    let removed_placements = project
-        .board
-        .footprints()
-        .iter()
-        .filter(|footprint| footprint.schematic_owner().is_some_and(|owner| !selected.components.contains_key(&owner)));
-    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())?;
+    if check_locks {
+        require_unlocked_removals(project, accepted, selected)?;
+    }
     install_candidate(project, selected, true)
+}
+
+/// Refuse removal of any locked schematic-owned placement present in `accepted` and
+/// absent from `target`. Looks up only proposed removals via `by_component`.
+pub(super) fn require_unlocked_removals(project: &Project, accepted: &Baseline, target: &Baseline) -> Result<(), String> {
+    let removed_placements = accepted.components.keys().filter(|id| !target.components.contains_key(id)).filter_map(|component| {
+        #[cfg(test)]
+        REMOVAL_PLACEMENT_LOOKUPS.set(REMOVAL_PLACEMENT_LOOKUPS.get() + 1);
+        project.board.footprints().get(*project.board.by_component.get(component)?)
+    });
+    super::transform::require_unlocked_placements(project, removed_placements.map(Some)).map_err(|error| error.to_string())
 }
 
 /// An update must not overwrite geometry whose package contradicts its predecessor.

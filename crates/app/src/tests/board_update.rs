@@ -180,68 +180,29 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     assert_eq!(h.state().session.project().unwrap().footprint_assignments()[1]["pending_update"], true);
 }
 
-/// Require explicit confirmation in a short host and clear it after changing checked rows.
+/// Before the first accepted baseline, unplaced additions cannot bypass Update PCB via Place footprints.
 #[test]
-fn over_limit_removals_require_fresh_dialog_confirmation() {
+fn unplaced_additions_cannot_resume_placement_before_first_acceptance() {
     let mut h = fixture(true);
-    let session = &mut h.state_mut().session;
-    let package = session.project().unwrap().footprint_catalog().into_iter().find(|pkg| pkg.id == "resistor-0402").unwrap();
-    for index in 1..12 {
-        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-        let component = session.project().unwrap().components().last().unwrap().id();
-        session
-            .apply(
-                ASSIGN_FOOTPRINT,
-                &json!({"component":component,"library":package.library,"definition":package.id,
-            "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
-            )
-            .unwrap();
-    }
-    session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
-    let symbols: Vec<_> = session.project().unwrap().symbols().iter().take(11).map(|symbol| symbol.id()).collect();
-    for symbol in symbols {
-        session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
-    }
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    h.set_size(egui::vec2(620.0, 650.0));
-    h.run();
+    add_assigned_resistor(&mut h);
+    let no_baseline =
+        |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().footprint_assignments().iter().all(|a| a.get("pending_update").is_none());
+    assert!(no_baseline(&h));
+    let before = h.state().session.revision();
     open(&mut h);
-    let confirm = "Confirm part removals";
-    let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
-    let primary = "Update PCB";
-    h.get_by_label("This update would remove 11 of 12 accepted parts (limit 10). Uncheck removals or confirm to continue.");
-    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
-    h.key_press(Key::Enter);
-    h.run();
-    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("2 footprints ready to place").is_none());
 
-    click(&mut h, confirm);
-    h.run();
-    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
-    click(&mut h, first);
-    h.run();
-    assert!(h.query_by_label(confirm).is_none());
-    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
-    click(&mut h, first);
-    h.run();
-    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
-    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Add footprint R2: basic-components / resistor-0603 · r4.");
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("1 footprint ready to place").is_none());
 
-    click(&mut h, confirm);
-    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
-    h.get_by_label(confirm).focus();
-    h.run();
-    h.key_press(Key::Space);
-    h.run();
-    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
-    h.key_press(Key::Space);
-    h.run();
-    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
-    click(&mut h, "Place new footprints after updating");
-    click(&mut h, primary);
-    assert_eq!(h.state().session.revision(), revision + 1);
-    assert_eq!(h.state().session.project().unwrap().footprint_assignments().len(), 1);
+    click(&mut h, "Add footprint R1: basic-components / resistor-0402 · r4.");
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert_eq!(h.state().session.revision(), before);
+    assert!(no_baseline(&h));
+    assert!(h.state().views.active.board.placement.is_none());
 }
 
 /// Returning from a package correction cannot silently approve a previously unchecked change.
@@ -267,6 +228,33 @@ fn package_correction_requires_fresh_selection_review() {
     let assignments = h.state().session.project().unwrap().footprint_assignments();
     assert_eq!(assignments[0]["pending_update"], true);
     assert_eq!(assignments[1]["pending_update"], false);
+}
+
+/// A board saved before display names were stored lists its generated net name as a rename, and
+/// Apply accepts it in one step.
+#[test]
+fn a_legacy_net_name_is_reviewed_as_a_rename() {
+    let mut h = super::board_tracks::routable();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let (format, name) = ("pcbcraft-board-baseline/4", "\"display_name\":\"Net-0001\",");
+    let bytes = documents.values_mut().find(|bytes| String::from_utf8_lossy(bytes).contains(format)).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(text.matches(name).count(), 1, "{text}");
+    *bytes = text.replace(format, "pcbcraft-board-baseline/3").replace(name, "").into_bytes();
+    h.state_mut().session.open_snapshot(decode_documents(&documents).unwrap());
+    h.run();
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Rename net R1.1 → Net-0001 — R1.1, R2.1.");
+    assert!(h.query_by_label_contains("previous connections").is_none());
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!((h.state().message.as_ref(), h.state().session.revision()), (None, revision + 1));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("PCB is up to date.");
 }
 
 /// A package change lists all incompatible placed-pad overrides and disables Apply.
@@ -1103,6 +1091,55 @@ fn selective_apply_applied_skipped_label_state() {
     h.get_by_label("1 footprint ready to place");
 }
 
+/// A rename alone is checked by default, and deferring it disables Apply.
+#[test]
+fn selective_apply_legacy_rename_checkbox() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    let revision = h.state().session.revision();
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, row);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, row);
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// The checked rename remains applicable beside an unrelated missing package.
+#[test]
+fn legacy_rename_with_independent_blocker() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0}));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    assert!(h.query_by_label(row).is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
 /// Stop on the dialog error when a legacy baseline with a blocker refuses adding a net.
 #[test]
 fn selective_apply_legacy_baseline_refusal_state() {
@@ -1145,7 +1182,7 @@ fn selective_apply_legacy_baseline_refusal_state() {
     edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":third,"terminal":"1"},"to":{"symbol":fourth,"terminal":"1"}}));
     open(&mut h);
     click(&mut h, "Update PCB");
-    h.get_by_label("Resolve blocked changes and apply the whole update once to record net names, then select changes");
+    h.get_by_label("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names.");
     assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
 }
 
@@ -1205,4 +1242,68 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     open(&mut h);
     h.get_by_label(&long_label);
     assert!(h.query_by_label(short_label).is_none());
+}
+
+/// Require explicit confirmation in a short host and clear it after changing checked rows.
+#[test]
+fn over_limit_removals_require_fresh_dialog_confirmation() {
+    let mut h = fixture(true);
+    let session = &mut h.state_mut().session;
+    let package = session.project().unwrap().footprint_catalog().into_iter().find(|pkg| pkg.id == "resistor-0402").unwrap();
+    for index in 1..12 {
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,
+            "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().take(11).map(|symbol| symbol.id()).collect();
+    for symbol in symbols {
+        session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    }
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    h.set_size(egui::vec2(620.0, 650.0));
+    h.run();
+    open(&mut h);
+    let confirm = "Confirm part removals";
+    let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
+    let primary = "Update PCB";
+    h.get_by_label("This update would remove 11 of 12 accepted parts (limit 10). Uncheck removals or confirm to continue.");
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, confirm);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.query_by_label(confirm).is_none());
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, confirm);
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    h.get_by_label(confirm).focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, primary);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().footprint_assignments().len(), 1);
 }

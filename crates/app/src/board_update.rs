@@ -6,7 +6,7 @@ use pcbcraft_chrome::{pcb_update as form, shell};
 use pcbcraft_engine::{
     APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, Project,
     board::{
-        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetState, Package},
+        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
         view::BoardTarget,
     },
 };
@@ -454,13 +454,7 @@ impl PcbApp {
     /// accepted assignments for a disposable group placement. Cancelling placement retains them.
     fn begin_updated_footprints(&mut self, edit: &Edit, ctx: &egui::Context) -> Result<(), String> {
         let project = self.session.project().ok_or("No project is open.")?;
-        let components: Vec<_> = project
-            .footprint_assignments()
-            .into_iter()
-            .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
-            .filter_map(|a| a["component"].as_str().map(str::to_owned))
-            .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
-            .collect();
+        let components = ready_to_place(project);
         let board = edit.board.ok_or("The board is unavailable.")?;
         let candidate = if components.is_empty() {
             None
@@ -628,6 +622,12 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             );
         }
     }
+    for net in &preview.changes.promoted_nets {
+        rows.push(
+            ReportRow::new(form::Kind::Action, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None)
+                .with_choice(choices.next()),
+        );
+    }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
     }
@@ -654,27 +654,45 @@ fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing
 /// Display terminal membership in a captured connection group using board annotations.
 fn net_label(preview: &BoardUpdatePreview<'_>, net: &NetState) -> String {
     let name = net.display_name.clone().unwrap_or_else(|| if net.names.is_empty() { "Unresolved net".into() } else { net.names.join(", ") });
-    let terminals = net
-        .terminals
-        .iter()
-        .map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{name}: {terminals}")
+    format!("{name}: {}", terminals_label(preview, &net.terminals))
+}
+
+/// `R1.1, R2.2` for the terminals of one net.
+fn terminals_label(preview: &BoardUpdatePreview<'_>, terminals: &[TerminalKey]) -> String {
+    terminals.iter().map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal)).collect::<Vec<_>>().join(", ")
+}
+
+/// A net whose older record gets its current name, and for a single pin of unknown origin what
+/// Apply records about it.
+fn promotion_label(preview: &BoardUpdatePreview<'_>, net: &NetPromotion) -> String {
+    let terminals = terminals_label(preview, &net.terminals);
+    let mut text = if net.from == net.to {
+        format!("Net {} — {terminals}.", net.to)
+    } else {
+        format!("Rename net {} → {} — {terminals}.", net.from, net.to)
+    };
+    match net.records_origin {
+        Some(NetOrigin::Schematic) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is now."),
+        Some(NetOrigin::PadOnly) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is not now."),
+        None => {}
+    }
+    text
+}
+
+/// Unplaced board-eligible components already accepted in the board baseline.
+fn ready_to_place(project: &Project) -> Vec<String> {
+    project
+        .footprint_assignments()
+        .into_iter()
+        .filter(|assignment| assignment["placed"] == false && assignment["pending_update"] == false && assignment["pending_removal"] != true)
+        .filter_map(|assignment| assignment["component"].as_str().map(str::to_owned))
+        .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
+        .collect()
 }
 
 /// New accepted packages remain unplaced; each action enters the existing explicit placement tool.
 fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action, show_empty: bool) {
-    let assignments = project.footprint_assignments();
-    let unplaced: Vec<_> = assignments
-        .iter()
-        .filter(|assignment| {
-            assignment["placed"] == false
-                && assignment["pending_removal"] != true
-                && assignment["pending_update"] != true
-                && assignment["component"].as_str().and_then(component_number).is_some_and(|id| project.component_is_board_eligible(id))
-        })
-        .collect();
+    let unplaced = ready_to_place(project);
     if unplaced.is_empty() {
         if show_empty {
             ui.label("No unplaced footprints.");
