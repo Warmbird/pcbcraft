@@ -33,6 +33,14 @@ fn conflict(session: &mut Session) -> Option<Value> {
     let rule = rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
     let findings = rule["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
     assert!(findings.len() <= 1, "{findings:?}");
+    let drivers = rules.iter().find(|rule| rule["rule"] == "multiply_driven").unwrap();
+    let check = &drivers["result"]["multiply_driven_check"];
+    assert_eq!(check["total_findings"], findings.len());
+    assert_eq!(check["findings"].as_array().unwrap().len(), findings.len());
+    if let Some(pin) = findings.first() {
+        assert_eq!(check["findings"][0]["conflicting_pairs"], json!(["output:output"]));
+        assert_eq!(check["findings"][0]["severity"], pin["severity"]);
+    }
     findings.into_iter().next()
 }
 
@@ -57,6 +65,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     let finding = conflict(&mut session).unwrap();
     assert_eq!((finding["cell"].as_str(), finding["severity"].as_str()), (Some("output:output"), Some("error")));
     assert!(finding.get("customized").is_none());
+    let default_errors = session.erc_report().unwrap().0.total_errors();
 
     let revision = session.revision();
     let reply = set(&mut session, "output:output", "warning");
@@ -69,6 +78,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     let finding = conflict(&mut session).unwrap();
     assert_eq!((finding["severity"].as_str(), finding["customized"].as_bool()), (Some("warning"), Some(true)));
     assert_eq!(finding["reason"], json!(ConflictTable::default_reason(OUTPUT, OUTPUT)));
+    assert_eq!(session.erc_report().unwrap().0.total_errors() + 2, default_errors);
 
     set(&mut session, "output:output", "ok");
     assert!(conflict(&mut session).is_none());
@@ -77,6 +87,7 @@ fn project_table_sets_finding_severity_and_undo_restores_the_default() {
     session.execute("edit.undo", &json!({})).unwrap();
     assert!(session.project().unwrap().erc_pin_conflicts().is_default());
     assert_eq!(conflict(&mut session).unwrap()["severity"], "error");
+    assert_eq!(session.erc_report().unwrap().0.total_errors(), default_errors);
     session.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(conflict(&mut session).unwrap()["severity"], "warning");
 }

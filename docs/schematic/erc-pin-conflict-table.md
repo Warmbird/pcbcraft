@@ -10,8 +10,8 @@ pairs).
 > **Scope and status:** This document defines the default conflict table data
 > model, its documented rationale, and the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs` (evaluated by `schematic.run_erc`).
-> `multiply_driven` separately summarizes driver conflicts once per resolved net
-> using the default table. For `pin_conflict`, each project stores its own table and edits it with one command
+> `multiply_driven` summarizes driver conflicts once per resolved net.
+> Both rules use the same project table, editable with one command
 > ([below](#project-table)). The per-pin "electrical type not set" warning for
 > connected `unspecified` pins and the GUI grid editor remain follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
@@ -171,8 +171,9 @@ of `schematic.run_erc` using the project's table:
 ## Project table
 
 Each project carries its own table, which starts as the default matrix above.
-`pin_conflict` evaluates the project's table, so the table travels with the project file
-and not with the installation.
+`pin_conflict` and `multiply_driven` use the table stored in the project file,
+not an installation setting. Setting `output:output` to `ok`, for example,
+removes that pair from both checks without silencing other conflicts on the net.
 
 `schematic.set_erc_pin_conflict` edits it. With `expected_revision` set to the
 current revision, pass `{"cell":"output:output","severity":"warning"}` to change

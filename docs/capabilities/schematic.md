@@ -232,7 +232,7 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
 without a parent placement. It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
-against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
+against the project's [pin-type conflict table](../schematic/erc-pin-conflict-table.md), reporting
 one warning or error per conflicting net. Use **Show** to navigate to a receiver
 or a conflicting driver. The `pin_conflict` rule reports each conflicting type
 pair in the project's table, including sheet-local interface conflicts, with navigable endpoints.

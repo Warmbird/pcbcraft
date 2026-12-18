@@ -619,14 +619,27 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     let execute = |s: &mut Session, command: &str, params: Value| {
         crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":params,"inspect":false})).unwrap()
     };
-    // Severity of the single pin-conflict finding of a fresh run.
-    let rerun = |s: &mut Session| {
+    // The cell finding and the net summary must follow the same project override.
+    let rerun = |s: &mut Session, severity: &str| {
         let ran = execute(s, erc::RUN, json!({}));
         let rules = ran["erc_report"]["rules"].as_array().unwrap();
         let rule = rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
         let check = &rule["result"]["pin_conflict_check"];
-        assert_eq!((check["total_findings"].as_u64(), check["findings"][0]["cell"].as_str()), (Some(1), Some("output:output")));
-        check["findings"][0]["severity"].as_str().unwrap().to_owned()
+        let drivers = rules.iter().find(|rule| rule["rule"] == "multiply_driven").unwrap();
+        let summary = &drivers["result"]["multiply_driven_check"];
+        assert_eq!(summary["total_errors"], usize::from(severity == "error"));
+        for result in [check, summary] {
+            let count = usize::from(severity != "ok");
+            assert_eq!(result["total_findings"], count);
+            assert_eq!(result["findings"].as_array().unwrap().len(), count);
+            if count != 0 {
+                assert_eq!(result["findings"][0]["severity"], severity);
+            }
+        }
+        if severity != "ok" {
+            assert_eq!(check["findings"][0]["cell"], "output:output");
+            assert_eq!(summary["findings"][0]["conflicting_pairs"], json!(["output:output"]));
+        }
     };
     let saved_entry = |s: &Session| String::from_utf8(encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT].clone()).unwrap();
     let mut s = Session::default();
@@ -638,7 +651,7 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     let out = |index: usize| project.symbols()[index].terminals().into_iter().find(|terminal| terminal.number() == "OUT").unwrap().inspect();
     let params = json!({"from":out(0),"to":out(1),"expected_revision":s.revision()});
     s.apply(CONNECT_PINS, &params).unwrap();
-    assert_eq!(rerun(&mut s), "error");
+    rerun(&mut s, "error");
     let default_entry = saved_entry(&s);
 
     let revision = s.revision();
@@ -651,7 +664,7 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(prepare_opened(decode_documents(&saved).unwrap()).unwrap());
-    assert_eq!(rerun(&mut reopened), "warning");
+    rerun(&mut reopened, "warning");
 
     // The first changed cell adds one table entry and selects the ERC envelope.
     let expected_header = default_entry.replace("pcbcraft-project/68", "pcbcraft-project/79");
@@ -664,6 +677,7 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     // Editing that cell again in the reopened project changes exactly one line of the file.
     let revision = reopened.revision();
     execute(&mut reopened, erc::SET_PIN_CONFLICT, json!({"cell":"output:output","severity":"ok","expected_revision":revision}));
+    rerun(&mut reopened, "ok");
     let edited = saved_entry(&reopened);
     let changed: Vec<_> = entry.lines().zip(edited.lines()).filter(|(before, after)| before != after).collect();
     assert_eq!(entry.lines().count(), edited.lines().count());
@@ -671,7 +685,7 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
 
     // Undo in the editing session restores the default severity and the default file.
     execute(&mut s, "edit.undo", json!({}));
-    assert_eq!(rerun(&mut s), "error");
+    rerun(&mut s, "error");
     assert_eq!(saved_entry(&s), default_entry);
 }
 
