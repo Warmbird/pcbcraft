@@ -4172,8 +4172,13 @@ mod copper_tests {
                 .map(|i| {
                     let mut track = seed.clone();
                     track.id = uuid::Uuid::from_u128(i as u128);
-                    track.start.y_nm += i * 180_000;
-                    track.end.y_nm += i * 180_000;
+                    // Keep all 10,000 segments separate and within the native coordinate limit.
+                    let dx = (i - 1) % 100 * 2_000_000;
+                    let dy = (i - 1) / 100 * 1_000_000;
+                    track.start.x_nm += dx;
+                    track.end.x_nm += dx;
+                    track.start.y_nm += dy;
+                    track.end.y_nm += dy;
                     track
                 })
                 .collect::<Vec<_>>()

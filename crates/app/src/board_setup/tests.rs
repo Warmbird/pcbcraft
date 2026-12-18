@@ -47,7 +47,7 @@ fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
     click(&mut h, "Board setup");
     click(&mut h, "Apply board setup");
     let before = h.state().session.inspect();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     click(&mut h, "Add profile");
     replace(&mut h, "Profile name", " Target 50 ");
@@ -71,7 +71,7 @@ fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().impedance_profiles()[0].name, "Target 50");
     assert_eq!(h.state().session.revision(), before["revision"].as_u64().unwrap() + 1);
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     h.get_by_label("Target 50");
     click(&mut h, "Close");
     click(&mut h, "Undo");
@@ -103,7 +103,7 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
     h.state_mut().apply_workspace(view, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
     h.run();
     let expected = h.state().views.view(view).unwrap().input(&h.state().session).unwrap();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     assert_eq!(h.state().rule_dialog_source(), Some(expected));
     h.state_mut().begin_board_setup(view);
