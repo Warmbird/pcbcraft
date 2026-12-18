@@ -1590,10 +1590,13 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
         assert_eq!(findings[index].net_id.is_some(), rail == "+3V3");
         h.query_all_by_label("Mark externally supplied").nth(index).unwrap().click();
         h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, "Supply reason").click();
+        h.run();
         h.get_by_role_and_label(egui::Role::TextInput, "Supply reason").type_text("bench supply");
         h.run();
+        assert!(!h.get_by_label("Add external source").accesskit_node().is_disabled());
         click(&mut h, "Add external source");
-        assert_eq!(h.state().session.revision(), before.revision + 1);
+        assert_eq!(h.state().session.revision(), before.revision + 1, "{rail}: {:?}", h.state().message);
         assert_eq!(h.state().session.erc_report().unwrap().1, erc::Status::Stale);
         open_erc(&mut h);
         let shown = h.state().session.erc_report().unwrap().0;
