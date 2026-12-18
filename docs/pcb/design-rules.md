@@ -70,13 +70,17 @@ not router or DRC enforcement or proof of electrical performance.
 ## Allowed via types
 
 Use `rules.set_vias` from the shared engine or MCP with the same project,
-board, revision and owner fields as `rules.set_layers`. Supply `vias` instead
+revision and owner fields as `rules.set_layers`. Supply `vias` instead
 of `layers`, for example `["through", "blind"]`. The four intent categories
 are `through`, `blind`, `buried` and `microvia` (a separate process category,
 not implicitly included in blind or buried). `[]` clears just the via policy.
-A board is required, but its stack and process profile need not yet exist.
+Omit `board` to set a project-wide net or net class target, even before the
+first board exists. Creating the board preserves those sources. Supply `board`
+to edit a separate board-specific target. Region owners always need a board.
 
-`rules.inspect_vias` accepts the same query as `rules.inspect_layers`. The
+`rules.inspect_vias` without `board` lists project sources only. Select a
+board to include its sources too; `regions` requires this selection. Each
+source reports its board UUID or `null` for project intent. The
 `allowed_vias` intersection starts with all four categories and narrows with
 each applicable source. A through-only class and a buried-only region conflict.
 No selection or an applicable source requiring review gives `null`, not a

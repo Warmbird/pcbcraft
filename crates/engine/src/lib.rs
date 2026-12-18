@@ -6016,11 +6016,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::layers::SET_VIAS,
         title: "Set Allowed Via Types",
-        summary: "Set allowed via types. An empty list clears the owner's policy.",
+        summary: "Set allowed via types. An empty list clears the owner's policy in the specified scope.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
-            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param {
+                name: "board",
+                kind: ParamKind::DesignRuleId,
+                required: false,
+                summary: "Board UUID; required for regions, omit for project intent",
+            },
             Param { name: "kind", kind: ParamKind::LayerPolicyKind, required: true, summary: "Policy owner type" },
             Param { name: "owner", kind: ParamKind::DesignRuleId, required: true, summary: "Net, class or rule area UUID" },
             Param { name: "vias", kind: ParamKind::ViaTypes, required: true, summary: "Allowed via types; [] clears" },
@@ -6029,10 +6034,10 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::layers::INSPECT_VIAS,
         title: "Inspect Allowed Via Types",
-        summary: "Inspect via type policies. Intersect net, class and selected region sets.",
+        summary: "Inspect via type policies. Intersect project and selected board sources.",
         params: &[
             Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
-            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param { name: "board", kind: ParamKind::DesignRuleId, required: false, summary: "Include this board's sources; required for regions" },
             Param { name: "net", kind: ParamKind::DesignRuleId, required: false, summary: "Current persistent net UUID" },
             Param { name: "regions", kind: ParamKind::PolicyIds, required: false, summary: "Applicable rule area UUIDs" },
         ],

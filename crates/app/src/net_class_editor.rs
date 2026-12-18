@@ -413,7 +413,9 @@ impl Edit {
     // Capture once per selection or owned revision, never rebuild connectivity each frame.
     fn refresh_vias(&mut self) {
         self.via_report = match (self.project.board_target(), &self.target) {
-            (Some(board), Some(ClassTarget::Persistent { net, .. })) => Some(self.project.via_policy(board.board, *net).map_err(|e| e.to_string())),
+            (board, Some(ClassTarget::Persistent { net, .. })) => {
+                Some(self.project.via_policy(board.map(|b| b.board), *net).map_err(|e| e.to_string()))
+            }
             _ => None,
         };
     }
@@ -447,7 +449,8 @@ impl Edit {
                     ""
                 };
                 ui.label(format!(
-                    "{} {}: {}{status}",
+                    "{} {} {}: {}{status}",
+                    if row["board"].is_null() { "Project" } else { "Board" },
                     row["kind"].as_str().unwrap_or_default(),
                     row["owner"].as_str().unwrap_or_default(),
                     types(&row["vias"])

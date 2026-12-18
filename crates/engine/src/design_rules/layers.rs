@@ -1,4 +1,4 @@
-//! Board-qualified allowed copper and via type sets. An owner is a key, never a display name.
+//! Board-qualified copper sets and project or board via type sets. An owner is a key, never a display name.
 use super::{MAX_RULES, Project, Session, Uuid, Value, json};
 use crate::{CommandError, board::setup::LayerPurpose, nets::State};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ pub const SET: &str = "rules.set_layers";
 /// List policies and intersect the ones applicable to an explicit context.
 pub const INSPECT: &str = "rules.inspect_layers";
 
-/// Replace or clear one board-qualified via type policy.
+/// Replace or clear one project or board via type policy.
 pub const SET_VIAS: &str = "rules.set_vias";
 /// Inspect via type intent, not fabrication capability.
 pub const INSPECT_VIAS: &str = "rules.inspect_vias";
@@ -46,7 +46,8 @@ enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
-    board: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    board: Option<Uuid>,
     kind: Kind,
     owner: Uuid,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -59,10 +60,10 @@ pub(crate) struct Policy {
 
 impl Policy {
     pub(crate) fn referenced_net(&self, board: Uuid) -> Option<Uuid> {
-        (self.board == board && self.kind == Kind::Net).then_some(self.owner)
+        (self.board.is_none_or(|id| id == board) && self.kind == Kind::Net).then_some(self.owner)
     }
 
-    fn key(&self) -> (Uuid, Kind, Uuid) {
+    fn key(&self) -> (Option<Uuid>, Kind, Uuid) {
         (self.board, self.kind, self.owner)
     }
 }
@@ -90,7 +91,8 @@ fn decode_set(value: Value, via_policy: bool) -> Result<Vec<Policy>, String> {
     let policies: Vec<Policy> = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if policies.windows(2).any(|pair| pair[0].key() >= pair[1].key())
         || policies.iter().any(|p| {
-            p.board.is_nil()
+            p.board.is_some_and(|board| board.is_nil())
+                || (p.board.is_none() && (!via_policy || p.kind == Kind::Region))
                 || p.owner.is_nil()
                 || (p.layers.is_empty() && p.vias.is_empty())
                 || p.vias.windows(2).any(|pair| pair[0] >= pair[1])
@@ -106,7 +108,7 @@ fn decode_set(value: Value, via_policy: bool) -> Result<Vec<Policy>, String> {
 }
 
 pub(crate) fn validate_boards(project: &Project, policies: &[Policy]) -> Result<(), String> {
-    if policies.iter().any(|policy| !project.boards().any(|view| view.target.board == policy.board)) {
+    if policies.iter().any(|policy| policy.board.is_some_and(|board| !project.boards().any(|view| view.target.board == board))) {
         return Err("Routing policy names an unknown board.".into());
     }
     Ok(())
@@ -128,27 +130,33 @@ fn id(params: &Value, field: &str) -> Result<Uuid, CommandError> {
 
 struct Context<'a> {
     project: &'a Project,
-    board: Uuid,
+    board: Option<Uuid>,
     copper: BTreeSet<Uuid>,
     regions: BTreeSet<Uuid>,
 }
 
 impl<'a> Context<'a> {
-    fn new(project: &'a Project, params: &Value) -> Result<Self, CommandError> {
-        let board = id(params, "board")?;
+    fn new(project: &'a Project, params: &Value, via_policy: bool) -> Result<Self, CommandError> {
         if project.id() != id(params, "project")? {
             return Err(CommandError::InvalidParams("Foreign routing policy project.".into()));
         }
+        if via_policy && params.get("board").is_none() {
+            if params["kind"] == "region" || params.get("regions").is_some() {
+                return Err(CommandError::InvalidParams("Rule regions require a board.".into()));
+            }
+            return Ok(Self { project, board: None, copper: BTreeSet::new(), regions: BTreeSet::new() });
+        }
+        let board = id(params, "board")?;
         let view = project.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
         let copper = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let regions = view.authored_rules().into_iter().flat_map(|rules| &rules.rule_areas).map(|area| area.id).collect();
-        Ok(Self { project, board, copper, regions })
+        Ok(Self { project, board: Some(board), copper, regions })
     }
 
     fn active(&self, kind: Kind, owner: Uuid) -> bool {
         match kind {
             Kind::Net => {
-                self.project.net_scope().id == self.board
+                self.board.is_none_or(|board| self.project.net_scope().id == board)
                     && self.project.net_registry.record(owner).is_some_and(|r| matches!(r.state, State::Active {}))
             }
             Kind::NetClass => self.project.net_classes().get(owner).is_some(),
@@ -161,7 +169,7 @@ impl Session {
     pub(crate) fn set_policy(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        let context = Context::new(project, params)?;
+        let context = Context::new(project, params, command == SET_VIAS)?;
         let board = context.board;
         let kind: Kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let owner = id(params, "owner")?;
@@ -177,7 +185,7 @@ impl Session {
             policies.remove(position.map_err(|_| CommandError::InvalidParams("No policy to clear.".into()))?);
         } else {
             if !context.active(kind, owner) || layers.iter().any(|layer| !context.copper.contains(layer)) {
-                return Err(CommandError::InvalidParams("Choose a current owner and valid routing targets on this board.".into()));
+                return Err(CommandError::InvalidParams("Choose a current owner and valid routing targets in this scope.".into()));
             }
             let endpoints = if kind == Kind::Net {
                 Some(project.routing_endpoints([owner])?.remove(&owner).ok_or_else(|| CommandError::Unavailable("Missing net endpoints.".into()))?)
@@ -210,14 +218,18 @@ impl Session {
 }
 
 impl Project {
-    /// Inspect saved via type sources and their intersection for the given board and net.
-    pub fn via_policy(&self, board: Uuid, net: Uuid) -> Result<Value, CommandError> {
-        self.routing_policy(&json!({"project":self.id(), "board":board, "net":net}), true)
+    /// Inspect project via targets for a net, including board sources when selected.
+    pub fn via_policy(&self, board: Option<Uuid>, net: Uuid) -> Result<Value, CommandError> {
+        let mut params = json!({"project":self.id(), "net":net});
+        if let Some(board) = board {
+            params["board"] = json!(board);
+        }
+        self.routing_policy(&params, true)
     }
 
     fn routing_policy(&self, params: &Value, via_policy: bool) -> Result<Value, CommandError> {
         let project = self;
-        let context = Context::new(project, params)?;
+        let context = Context::new(project, params, via_policy)?;
         let mut targets = BTreeSet::new();
         let mut inherited = BTreeSet::new();
         if params.get("net").is_some() {
@@ -244,7 +256,7 @@ impl Project {
             }
         }
         let policies = if via_policy { &project.routing_vias } else { &project.routing_layers };
-        let rows = policies.iter().filter(|p| p.board == context.board);
+        let rows = policies.iter().filter(|p| p.board.is_none() || p.board == context.board);
         let endpoints = project.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
         let mut allowed = context.copper.clone();
         let mut vias = BTreeSet::from(VIA_TYPES);
@@ -268,6 +280,7 @@ impl Project {
             }
             let mut source = json!({"kind":p.kind,"owner":p.owner,"applies":applies,"requires_review":review});
             if via_policy {
+                source["board"] = json!(p.board);
                 source["vias"] = json!(p.vias);
             } else {
                 source["layers"] = json!(p.layers);

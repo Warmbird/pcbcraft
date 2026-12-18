@@ -399,8 +399,9 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
         Zone,
         Layers,
         Vias,
+        ProjectVias,
     }
-    for kind in [Authored::Appearance, Authored::Class, Authored::Zone, Authored::Layers, Authored::Vias] {
+    for kind in [Authored::Appearance, Authored::Class, Authored::Zone, Authored::Layers, Authored::Vias, Authored::ProjectVias] {
         let (mut session, sheet1, sheet2, r1_pin1, gnd_id, _) = two_sheet_gnd_fixture();
         if matches!(kind, Authored::Zone | Authored::Layers) {
             apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
@@ -424,9 +425,12 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
                 apply(&mut session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class_id]}));
             }
             Authored::Zone => add_zone_on_net(&mut session, anon_id),
-            Authored::Vias => {
+            Authored::Vias | Authored::ProjectVias => {
                 let project = session.project().unwrap();
-                let policy = json!({"project":project.id(),"board":project.net_scope().id,"kind":"net","owner":anon_id,"vias":["through"]});
+                let mut policy = json!({"project":project.id(),"kind":"net","owner":anon_id,"vias":["through"]});
+                if matches!(kind, Authored::Vias) {
+                    policy["board"] = json!(project.net_scope().id);
+                }
                 apply(&mut session, crate::design_rules::layers::SET_VIAS, policy);
             }
             Authored::Layers => {
@@ -451,11 +455,11 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
                 State::Retired { reason: Retirement::Merged, successors, .. } if successors == &vec![merged]
             ));
         }
-        if matches!(kind, Authored::Layers | Authored::Vias) {
+        if matches!(kind, Authored::Layers | Authored::Vias | Authored::ProjectVias) {
             let project = session.project().unwrap();
             let query = json!({"project":project.id(),"board":project.net_scope().id,"net":merged});
             let inspect =
-                if matches!(kind, Authored::Vias) { crate::design_rules::layers::INSPECT_VIAS } else { crate::design_rules::layers::INSPECT };
+                if matches!(kind, Authored::Layers) { crate::design_rules::layers::INSPECT } else { crate::design_rules::layers::INSPECT_VIAS };
             let reply = session.execute(inspect, &query).unwrap();
             assert_eq!(reply["sources"].as_array().unwrap().len(), 1);
             let source = &reply["sources"][0];

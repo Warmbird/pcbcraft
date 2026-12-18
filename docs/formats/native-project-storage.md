@@ -1513,9 +1513,12 @@ see [allowed routing layers](../pcb/design-rules.md#allowed-routing-layers).
 
 ### Allowed via types
 
-`routing_vias_v1` is an independent optional list in the current project
-header, omitted when empty. It follows the same 1024-entry limit, board and
-owner ordering, and net endpoint fingerprint rules as `routing_layers_v1`.
+`routing_vias_v1` is an independent optional list in the same project headers
+as `routing_layers_v1`, omitted when empty. It follows the same 1024-entry
+limit, owner ordering and net endpoint fingerprint rules. Project-wide net
+and net class records omit `board` and sort before board-qualified records
+(in board UUID order). Explicit `null` is invalid. Region records require a
+board UUID. Creating the first board does not rewrite project-wide keys.
 Instead of `layers`, each record carries `vias`: a nonempty unique subset in
 canonical order `through`, `blind`, `buried`, `microvia`. Unknown types and
 out-of-order entries are rejected. Absence adds no restriction and older

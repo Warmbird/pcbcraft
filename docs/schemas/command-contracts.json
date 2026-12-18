@@ -31399,8 +31399,7 @@
           }
         },
         "required": [
-          "project",
-          "board"
+          "project"
         ],
         "type": "object"
       }
@@ -31525,7 +31524,6 @@
         "required": [
           "expected_revision",
           "project",
-          "board",
           "kind",
           "owner",
           "vias"

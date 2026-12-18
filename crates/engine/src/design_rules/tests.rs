@@ -280,6 +280,7 @@ fn rules_survive_reopening_an_assembly_variant_project() {
     let layer = crate::board::track::tests::copper_layers(&session)[0];
     let id = session.project().unwrap().id();
     edit(&mut session, layers::SET, json!({"project":id,"board":board,"kind":"net_class","owner":owner,"layers":[layer]})).unwrap();
+    edit(&mut session, layers::SET_VIAS, json!({"project":id,"kind":"net_class","owner":owner,"vias":["blind"]})).unwrap();
     let project = session.snapshot().unwrap();
     let documents = encode_documents(project.clone()).unwrap();
     assert_eq!(format_of(&documents), crate::persistence::VARIANT_PROJECT_FORMAT);
@@ -287,6 +288,7 @@ fn rules_survive_reopening_an_assembly_variant_project() {
     assert_eq!(reopened.assembly_variants(), project.assembly_variants());
     assert_eq!(reopened.design_rules(), project.design_rules());
     assert_eq!(reopened.routing_layers, project.routing_layers);
+    assert_eq!(reopened.routing_vias, project.routing_vias);
     assert_eq!(encode_documents(reopened).unwrap(), documents);
 }
 
@@ -424,6 +426,50 @@ fn policy_fixture() -> (Session, Uuid, Uuid, Uuid, Uuid, Value) {
     let target = json!({"kind":"persistent","project":project,"scope":registry["scope"],"net":net});
     edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
     (s, project, board, class, area, net)
+}
+
+#[test]
+fn schematic_via_targets_survive_first_board_and_intersect_with_board_sources() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":false})).unwrap();
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0})).unwrap();
+    let class = class(&mut s, "Signals");
+    let project = s.project().unwrap().id();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let net = &registry["nets"][0]["id"];
+    let target = json!({"kind":"persistent","project":project,"scope":registry["scope"],"net":net});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let query = json!({"project":project,"net":net});
+    let mut policy = json!({"project":project,"kind":"net","owner":net,"vias":["through","blind"]});
+    edit(&mut s, layers::SET_VIAS, policy.clone()).unwrap();
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"net_class","owner":class,"vias":["through","buried"]})).unwrap();
+    let before = s.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(before["allowed_vias"], json!(["through"]));
+    assert_eq!(before["evaluation"], "not_evaluated");
+    assert_eq!(before["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(s.project().unwrap().via_policy(None, serde_json::from_value(net.clone()).unwrap()).unwrap()["sources"], before["sources"]);
+    assert!(edit(&mut s, layers::SET_VIAS, json!({"project":project,"kind":"region","owner":class,"vias":["through"]})).is_err());
+    assert!(s.execute(layers::INSPECT_VIAS, &json!({"project":project,"regions":[]})).is_err());
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    assert!(entry["routing_vias_v1"][0].get("board").is_none());
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
+    s.open_snapshot(reopened);
+    edit(&mut s, crate::board::identity::CREATE_BOARD, json!({})).unwrap();
+    let board = board_id(&s);
+    let board_query = json!({"project":project,"board":board,"net":net});
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &board_query).unwrap()["sources"], before["sources"]);
+    policy["board"] = json!(board);
+    policy["vias"] = json!(["blind"]);
+    edit(&mut s, layers::SET_VIAS, policy).unwrap();
+    let combined = s.execute(layers::INSPECT_VIAS, &board_query).unwrap();
+    assert_eq!(combined["conflict"], true);
+    assert_eq!(combined["sources"][2]["board"], json!(board));
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["sources"], before["sources"]);
+    let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_packed(&packed).unwrap().project);
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &board_query).unwrap()["sources"], combined["sources"]);
 }
 
 #[test]
