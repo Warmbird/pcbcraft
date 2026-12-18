@@ -183,6 +183,8 @@ impl CheckJob {
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
+            mask_openings: None,
+            mask_bridge_check: None,
             completed_violations: None,
             holes: Vec::new(),
             hole_check: None,
