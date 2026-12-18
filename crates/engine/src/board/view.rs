@@ -615,6 +615,12 @@ impl<'a> BoardView<'a> {
     pub fn parse_net_anchor(self, anchor: &serde_json::Value) -> Result<crate::nets::Anchor, crate::CommandError> {
         crate::nets::Anchor::from_command_value(self.project, anchor)
     }
+
+    /// Read-only view of the project's defined net classes.
+    pub fn net_classes(self) -> &'a crate::net_classes::Catalog {
+        self.project.net_classes()
+    }
+
     /// Display name of the addressed board; identity never depends on this label.
     pub fn name(self) -> &'a str {
         match &self.project.board.ownership {
