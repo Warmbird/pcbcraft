@@ -21,16 +21,16 @@ pub enum PinState {
     Absent,
     Unplaced,
     Unconnected,
-    Net { name: String, index: usize },
+    Net { name: String, side: &'static str, index: usize },
 }
 
 impl PinState {
-    fn display(&self, side: &str) -> String {
+    fn display(&self) -> String {
         match self {
             Self::Absent => "(absent)".into(),
             Self::Unplaced => "(unplaced)".into(),
             Self::Unconnected => "(unconnected)".into(),
-            Self::Net { name, index } => format!("{name:?} [{side} #{index}]"),
+            Self::Net { name, side, index } => format!("{name:?} [{side} #{index}]"),
         }
     }
 }
@@ -46,17 +46,17 @@ pub struct NetTie {
 
 type Key<'a> = (&'a str, &'a str);
 
-fn net(list: &Netlist, index: usize) -> PinState {
-    PinState::Net { name: list.nets[index].name.clone(), index }
+fn net(list: &Netlist, side: &'static str, index: usize) -> PinState {
+    PinState::Net { name: list.nets[index].name.clone(), side, index }
 }
 
 // Index only addresses, not repeated copies of potentially long net names.
-fn states(list: &Netlist) -> impl Fn(Key<'_>) -> PinState {
+fn states(list: &Netlist, side: &'static str) -> impl Fn(Key<'_>) -> PinState {
     let locations = places(list);
     let pins: BTreeSet<_> =
         list.components.iter().flat_map(|part| part.terminals.iter().map(move |pin| (part.id.as_str(), pin.terminal.as_str()))).collect();
     move |key| match locations.get(&key) {
-        Some(&Place::Net(index)) => net(list, index),
+        Some(&Place::Net(index)) => net(list, side, index),
         Some(Place::Unconnected) => PinState::Unconnected,
         _ if pins.contains(&key) => PinState::Unplaced,
         _ => PinState::Absent,
@@ -100,8 +100,8 @@ impl Diff {
                 changed.insert((part, pin));
             }
         }
-        let before = states(old);
-        let after = states(new);
+        let before = states(old, "old");
+        let after = states(new, "new");
         let existing: BTreeSet<_> = old.components.iter().map(|p| p.id.as_str()).collect();
         for part in &new.components {
             let id = part.id.as_str();
@@ -121,10 +121,10 @@ impl Diff {
         }
         for tie in report.overlap_ties {
             let row = NetTie {
-                old: net(old, tie.found),
-                new: net(new, tie.expected),
-                other_old: tie.other_found.into_iter().map(|i| net(old, i)).collect(),
-                other_new: tie.other_expected.into_iter().map(|i| net(new, i)).collect(),
+                old: net(old, "old", tie.found),
+                new: net(new, "new", tie.expected),
+                other_old: tie.other_found.into_iter().map(|i| net(old, "old", i)).collect(),
+                other_new: tie.other_expected.into_iter().map(|i| net(new, "new", i)).collect(),
             };
             append(&mut self.net_ties, row, &mut bytes, &mut remaining)?;
         }
@@ -141,17 +141,16 @@ impl Diff {
                 row.reference,
                 row.component,
                 row.terminal,
-                row.old.display("old"),
-                row.new.display("new")
+                row.old.display(),
+                row.new.display()
             ));
         }
         for tie in &self.net_ties {
-            let alternatives =
-                tie.other_old.iter().map(|p| p.display("old")).chain(tie.other_new.iter().map(|p| p.display("new"))).collect::<Vec<_>>();
+            let alternatives = tie.other_old.iter().chain(&tie.other_new).map(PinState::display).collect::<Vec<_>>();
             text.push_str(&format!(
                 "Ambiguous net pairing: {} -> {}; equal overlap: {}\n",
-                tie.old.display("old"),
-                tie.new.display("new"),
+                tie.old.display(),
+                tie.new.display(),
                 alternatives.join(", ")
             ));
         }

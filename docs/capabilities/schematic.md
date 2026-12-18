@@ -105,12 +105,13 @@
 
 - Read-only [`pcbcraft-cli diff`](../schematic/diff.md) compares two saved versions of one
   project. It reports parts added and removed and changes to reference, value, kind, symbol,
-  unit placement, optional fields and attributes. Parts are matched by component ID, with
+  unit placement, optional fields, attributes and pin connections. It flags tied net matches.
+  Parts are matched by component ID, with
   ambiguous matches reported separately with both candidates and why the match is uncertain.
 
 ### Remaining scope
 
-- Pin and net changes, boards and layout, and editor and MCP access are not included.
+- Boards and layout, and editor and MCP access are not included.
 
 ## Wiring
 

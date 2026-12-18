@@ -1,7 +1,7 @@
 # Schematic diff
 
 `pcbcraft-cli diff` compares two saved versions of one project and lists the
-parts that were added, removed or changed. Both versions are opened as read-only
+parts and pin connections that changed. Both versions are opened as read-only
 previews. A preview may briefly probe an existing folder lock, but it creates no
 lock, holds none while reading project files, and does not recover an interrupted
 save or write project data. An older save of unchanged content reports nothing.
@@ -19,7 +19,8 @@ goes to stdout as text, or as one JSON object with `--json`.
 - **1:** An input could not be opened (the message names `OLD` or `NEW` and no
   report is printed), the project IDs differ, the report exceeds 16,384 rows
   or 16 MiB, or netlist export or report output failed. The limits apply across
-  both sections. An oversized report is refused, not truncated.
+  all sections. The underlying netlist comparison has the same limits, including
+  its notes. An oversized report is refused, not truncated.
 - **2:** The arguments are invalid.
 
 ```text
@@ -40,7 +41,7 @@ Component IDs are project counters, so two copies edited separately can give the
 same ID to different parts. The report doesn't merge such cases:
 
 - A same-ID pair whose reference and symbol both differ is listed as
-  `ambiguous`, with both identities and the reason the match is uncertain,
+  `ambiguous`, with both identities, their pin numbers and the reason the match is uncertain,
   instead of as edits.
 - If both versions save an ID allocation watermark, the comparison looks in
   each version for a part, symbol or wire missing from the other version with
@@ -62,7 +63,7 @@ section when needed. Each section is in component ID order. Each row has a `kind
 | `added` | `component`, `reference`, `value`, optional `possible_match` | The part exists only in `NEW`. |
 | `removed` | `component`, `reference`, `value`, optional `possible_match` | The part exists only in `OLD`. |
 | `changed` | `component`, `reference` (in `NEW`), `property`, `label`, `old`, `new` | One property of a matched part differs. `old` or `new` is null when the property is absent on that side. |
-| `ambiguous` | `component`, `reason`, `old` and `new`, each with `reference` and `symbol` | The same ID names what may be two different parts, with the reason the match is uncertain. |
+| `ambiguous` | `component`, `reason`, `old` and `new`, each with `reference`, `symbol` and `pins` | The same ID names what may be two different parts, with the reason the match is uncertain. |
 
 A `changed` row's `property` is one of:
 
@@ -78,8 +79,35 @@ A `changed` row's `property` is one of:
 | `attribute:<attribute>` | `true` or `false` for `do_not_populate`, `exclude_from_bom`, `exclude_from_board`, `exclude_from_simulation` or `exclude_from_position_files`. |
 
 The JSON object is
-`{"format":"pcbcraft-schematic-diff/1","parts":[...],"ambiguous":[...],"possible_divergence":false}`. The `format` tag names
-this report, not a saved document format. With no differences, the text form is
-`No part differences.` and both arrays are empty.
+`{"format":"pcbcraft-schematic-diff/1","parts":[...],"ambiguous":[...],"possible_divergence":false,"connections":[...],"net_ties":[...]}`.
+The `format` tag names this report, not a saved document format. With no
+differences, the text form is `No differences.` and all arrays are empty.
 
-Pin and net changes, and boards and layout, are not part of this report.
+## Pin connections
+
+Each `connections` row identifies a matched `component`, its new `reference`,
+and a `terminal` number. `old` and `new` describe the pin in each version:
+
+- `{"state":"net","name":"CLK","side":"old","index":2}` names a net with its zero-based
+  index in that version's netlist export. The side and index distinguish even
+  nets with identical display names. Indices are not persistent IDs.
+- `{"state":"unconnected"}` means the pin is placed but open.
+- `{"state":"unplaced"}` means the pin exists but its unit is not placed.
+- `{"state":"absent"}` means the symbol lacks that pin, for example before
+  a revision added it.
+
+```text
+Connection R1       component-1    Pin 1: "CLK" [old #2] -> (unconnected)
+```
+
+The [netlist comparison](../formats/netlist-format.md#net-membership-changes)
+pairs nets by persistent ID, then identical terminals, then shared terminals.
+Renaming or adding labels or rerouting wires without changing connectivity
+produces no pin rows. Ambiguous components contribute neither pairing evidence
+nor connection rows. Added and removed parts have their own part rows.
+
+When overlap alone decides a pairing and another candidate shared as many
+terminals, `net_ties` lists the selected `old` and `new` nets and the alternative
+`other_old` and `other_new` nets. Text marks the pairing as ambiguous. The pin
+rows use the deterministic choice, not proof of which pin originally moved.
+Boards and layout are not compared.

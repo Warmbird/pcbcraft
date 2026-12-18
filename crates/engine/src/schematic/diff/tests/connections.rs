@@ -149,6 +149,27 @@ fn revision_gains_and_loses_open_pins() {
 }
 
 #[test]
+fn ambiguous_pins_do_not_break_an_overlap_tie() {
+    let project = two_net_fixture().0.snapshot().unwrap();
+    let mut old = project.netlist().unwrap().netlist;
+    for net in &mut old.nets {
+        net.id = None;
+    }
+    let mut new = old.clone();
+    let second = new.nets.pop().unwrap();
+    new.nets[0].terminals.extend(second.terminals);
+    // Remove one R1 pin on the new side. Counting R1 would now favor one old net.
+    let removed = new.nets[0].terminals.remove(0);
+    let mut diff = compare(&project, &project).unwrap();
+    let candidate = || Identity { reference: "?".into(), symbol: "?".into(), pins: vec!["1".into(), "2".into()] };
+    diff.ambiguous.push(PartRow::Ambiguous { component: removed.part.clone(), reason: AMBIGUOUS_REASON.into(), old: candidate(), new: candidate() });
+    diff.compare_connections(&mut old, &mut new).unwrap();
+    assert_eq!(diff.net_ties.len(), 1);
+    assert_eq!(diff.connections.len(), 2);
+    assert!(diff.connections.iter().all(|row| row.component != removed.part));
+}
+
+#[test]
 fn equal_overlap_candidates_and_same_name_moves_are_distinct() {
     let project = two_net_fixture().0.snapshot().unwrap();
     let mut old = project.netlist().unwrap().netlist;
@@ -164,6 +185,11 @@ fn equal_overlap_candidates_and_same_name_moves_are_distinct() {
     assert_eq!(diff.connections.len(), 2);
     assert!(diff.connections.iter().all(|p| p.old != p.new));
     assert!(diff.to_text().contains("\"BUS\" [old #0] -> \"BUS\" [new #1]"));
+    new.nets.reverse();
+    let mut reordered = compare(&project, &project).unwrap();
+    reordered.compare_connections(&mut old, &mut new).unwrap();
+    assert!(reordered.to_text().contains("\"BUS\" [old #0] -> \"BUS\" [new #0]"));
+    assert!(reordered.connections.iter().all(|p| p.old != p.new));
     // A merge leaves two equally plausible predecessors for the sole new net.
     let second = new.nets.pop().unwrap();
     new.nets[0].terminals.extend(second.terminals);
