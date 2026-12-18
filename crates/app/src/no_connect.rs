@@ -302,6 +302,7 @@ fn rule_label(rule: &str) -> &'static str {
         "dangling_wire" => "Unterminated wire end",
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
+        erc::hierarchy_pairing::BUS_MEMBER_MISMATCH => "Bus width or members do not match",
         _ => "Unconnected pin",
     }
 }
@@ -352,7 +353,7 @@ impl PcbApp {
         rows
     }
 
-    /// Convert unmatched hierarchical label findings into navigable report rows naming the label and sheet path.
+    /// Convert hierarchy pairing findings into navigable report rows naming the label and sheet path.
     fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
         report
             .findings

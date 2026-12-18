@@ -1368,6 +1368,37 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
 }
 
+/// A bus width mismatch names the child label and navigates to it, not to an unconnected pin.
+#[test]
+fn erc_dialog_shows_bus_mismatch_and_navigates() {
+    use pcbcraft_engine::{hierarchy, net_labels};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(hierarchy::CREATE_CHILD, &json!({"sheet":main.id(),"name":"Sub","x_nm":10_160_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(
+        hierarchy::ADD_LABEL,
+        &json!({"sheet":sub.id(),"name":"USB{DP DM}","bus":true,"direction":"bidirectional","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+    );
+    let root = app.session.project().unwrap().for_sheet(main).unwrap();
+    let at = root.sheet_pins(&root.sheet_symbols()[0]).next().unwrap().at;
+    app.run(
+        net_labels::ADD,
+        &json!({"sheet":main.id(),"name":"USB{DP}","style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":app.session.revision()}),
+    );
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("USB{DP DM} (Sub) · Bus width or members do not match");
+    click(&mut h, "Show USB{DP DM} (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+}
+
 /// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
 /// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
 #[test]

@@ -455,6 +455,38 @@ fn bus_hierarchical_labels_cannot_end_wires() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// A wire through the old anchor connects even without a label endpoint.
+#[test]
+fn child_label_on_wire_segment_cannot_become_bus() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":20*G,"y_nm":10*G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":{"x_nm":-5*G,"y_nm":0},"to":{"x_nm":5*G,"y_nm":0},"bends":[]}));
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":0,"y_nm":0}));
+    let before = s.snapshot().unwrap();
+    let sheet = before.for_sheet(child).unwrap();
+    let id = sheet.hierarchical_labels()[0].id;
+    let ends = sheet.wires()[0].endpoints();
+    assert!(!ends.contains(&WireEndpoint::Label(id)));
+    let nets = before.electrical_connectivity();
+    let net = nets.net_index_for_endpoint(ends[0]).unwrap();
+    assert_eq!(nets.net_index_for_endpoint(WireEndpoint::Label(id)), Some(net));
+    let revision = s.revision();
+    for y in [0, 5 * G] {
+        let convert = json!({
+            "sheet":child.id(),"id":format!("label-{id}"),"name":"SIG{A B}","direction":"input",
+            "x_nm":0,"y_nm":y,"bus":true,"expected_revision":revision
+        });
+        assert!(matches!(
+            s.apply(hierarchy::EDIT_LABEL, &convert),
+            Err(CommandError::InvalidParams(reason)) if reason == "a hierarchical label touching an electrical contact cannot become a bus"
+        ));
+        assert_eq!(s.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+}
+
 /// Old anchors remain protected even if the edit tries to change their positions. Exercise
 /// net labels and power terminals at both ends of a scalar interface, without any wires.
 #[test]

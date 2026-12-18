@@ -432,9 +432,15 @@ impl Project {
     }
 
     /// Check both old scalar anchors before a conversion can move or remove them.
-    fn interface_has_named_contact(&self, label: &Label) -> bool {
+    fn interface_has_implicit_contact(&self, label: &Label) -> bool {
         let child = self.sheet_target();
+        // A child label also joins a wire passing through its anchor. Explicit endpoints
+        // have a separate validation error, including those on the parent sheet pin.
         self.has_named_marker_at(label.at)
+            || self
+                .wires()
+                .iter()
+                .any(|wire| !wire.endpoints().contains(&WireEndpoint::Label(label.id)) && wire::path_contains_point(&self.wire_path(wire), label.at))
             || self.parent_sheet(child).and_then(|target| self.for_sheet(target)).is_some_and(|parent| {
                 parent
                     .subsheets
@@ -694,7 +700,7 @@ impl Session {
                         if !old.imported_aliases.is_empty() {
                             return Err(CommandError::InvalidParams("a hierarchical label with imported aliases cannot become a bus".into()));
                         }
-                        if project.interface_has_named_contact(old) {
+                        if project.interface_has_implicit_contact(old) {
                             return Err(CommandError::InvalidParams(
                                 "a hierarchical label touching an electrical contact cannot become a bus".into(),
                             ));
