@@ -43,11 +43,6 @@ pub fn check_version(command: &str, stated: &Value, current: u32) -> Result<(), 
     if stated == u64::from(current) { Ok(()) } else { Err(crate::CommandError::VersionMismatch { command: command.to_owned(), stated, current }) }
 }
 
-/// Pinned and unpinned requests both keep legacy inputs during the compatibility window.
-pub const fn address_mode(_stated: &Value) -> crate::identity::AddressMode {
-    crate::identity::AddressMode::HandleOrUuid
-}
-
 /// A still-supported command or top-level parameter announced for removal in a later release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deprecation {

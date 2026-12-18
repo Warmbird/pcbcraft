@@ -82,7 +82,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
-            "Provide either a terminal with the inspected symbol UUID or a board pad address.",
+            "Provide either a terminal with the inspected symbol UUID or a board pad address. A symbol-N handle is also accepted but deprecated.",
             json!({"terminal":pcbcraft_engine::board::correspondence::CommandTerminal::schema(),"pad":{"type":"object"}}),
             &[],
             Effect::ReadOnly,
@@ -90,7 +90,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "resolve_counterparts",
             "Resolve all linked pins and pads",
-            "Read complete accepted pin/pad correspondence or an explicit unavailable status at expected_revision. Source is a terminal with project/sheet/symbol UUIDs and a terminal token, or a pad with project/board/footprint/pad; include kind: terminal or pad. Does not apply pending board updates.",
+            "Read complete accepted pin/pad correspondence or an explicit unavailable status at expected_revision. Source is a terminal with project/sheet/symbol UUIDs and a terminal token, or a pad with project/board/footprint/pad; include kind: terminal or pad. A symbol-N handle is also accepted but deprecated. Does not apply pending board updates.",
             json!({"source":pcbcraft_engine::board::correspondence::Source::command_schema(),"expected_revision":{"type":"integer","minimum":0}}),
             &["source", "expected_revision"],
             Effect::ReadOnly,

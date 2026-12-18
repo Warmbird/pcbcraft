@@ -1122,7 +1122,7 @@ impl PcbApp {
             request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
         }
         let exec_start = timed.then(Instant::now);
-        let job = with_request_address_mode(&mut self.session, request.body(), |session| kind.capture(session, &call["params"]));
+        let job = kind.capture(&mut self.session, &call["params"]);
         if let Some(started) = exec_start {
             request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
         }
@@ -1232,10 +1232,7 @@ impl PcbApp {
         }
         let exec_start = timed.then(Instant::now);
         let job = if command == APPLY_FOOTPRINT_REVISION {
-            with_request_address_mode(&mut self.session, request.body(), |session| {
-                session.prepare_footprint_revision(&request.body()["params"]["params"])
-            })
-            .map(|job| RemoteEditJob::Footprint(Box::new(job)))
+            self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else if matching_groups::is_edit(&command) {
             self.session
                 .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
@@ -1245,9 +1242,7 @@ impl PcbApp {
                 let params = request.take_command_params();
                 self.session.prepare_copper_edit_owned(&command, params)
             } else {
-                with_request_address_mode(&mut self.session, request.body(), |session| {
-                    session.prepare_copper_edit(&command, &request.body()["params"]["params"])
-                })
+                self.session.prepare_copper_edit(&command, &request.body()["params"]["params"])
             };
             prepared.map(|job| {
                 let job = if Self::inspect_via_array(&command, &request) { job.with_via_inspection() } else { job };
@@ -1790,14 +1785,6 @@ impl PcbApp {
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
-}
-
-/// Keep both address forms available during deferred request preparation.
-fn with_request_address_mode<T>(session: &mut Session, body: &Value, prepare: impl FnOnce(&mut Session) -> T) -> T {
-    let previous = session.set_address_mode(pcbcraft_engine::command_api::address_mode(&body["params"]["version"]));
-    let result = prepare(session);
-    session.set_address_mode(previous);
-    result
 }
 
 impl Drop for LiveControl {
@@ -3137,7 +3124,7 @@ mod copper_tests {
 
     /// The current pin accepts both numeric and permanent net owners on the deferred path.
     #[test]
-    fn deferred_copper_follows_the_stated_address_version() {
+    fn deferred_copper_accepts_counter_and_uuid_anchors() {
         use pcbcraft_engine as engine;
         let (mut app, ctx, body) = fixture();
         let board = body["params"]["params"]["board"].clone();
@@ -3177,7 +3164,6 @@ mod copper_tests {
                 app.poll_remote_copper(&ctx);
             }
             assert_eq!(reply.try_recv().unwrap()["result"]["revision"], revision + 1, "version {version}");
-            assert_eq!(app.session.address_mode(), engine::identity::AddressMode::HandleOrUuid);
             let project = app.session.project().unwrap();
             let vias = project.board_view(project.board_target().unwrap()).unwrap().inspect_vias();
             assert_eq!(vias.len(), 1);

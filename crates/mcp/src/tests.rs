@@ -3042,7 +3042,23 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     let tool = tool_definitions().into_iter().find(|tool| tool["name"] == "resolve_counterparts").unwrap();
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(tool["annotations"]["destructiveHint"], false);
-    assert_eq!(tool["inputSchema"]["properties"]["source"]["oneOf"][0]["properties"]["symbol"]["format"], "uuid");
+}
+
+/// Both tools advertise the canonical handle pattern (symbol-1, not symbol-02) alongside the UUID.
+#[test]
+fn cross_probe_and_resolve_counterparts_publish_both_symbol_forms() {
+    let reply = rpc(&mut server(), "tools/list", json!({}));
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let properties = |name: &str| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"]["properties"];
+    let terminal = &properties("cross_probe")["terminal"];
+    let source = &properties("resolve_counterparts")["source"]["oneOf"][0];
+    let expected = json!({"anyOf":[
+        {"type":"string","pattern":"^symbol-[1-9][0-9]*$","deprecated":true},
+        pcbcraft_engine::identity::schematic_uuid_schema()
+    ]});
+    for input in [terminal, source] {
+        assert_eq!(input["properties"]["symbol"], expected);
+    }
 }
 
 /// Live and headless queries use the same resolver without invoking editor commands or edits.
@@ -3121,6 +3137,11 @@ fn resolve_counterparts_agrees_through_headless_and_live_dispatch() {
     expected_raw["source"] = raw["source"].clone();
     assert_eq!(headless.call("project.resolve_counterparts", raw.clone()).unwrap(), expected_raw);
     assert_eq!(call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":raw})).unwrap(), expected_raw);
+    for (input, expected) in [(&params, &actual), (&raw, &expected_raw)] {
+        let mut timing = crate::timing::EditorTiming::default();
+        let timed = crate::backend::call_session_timed(&mut editor.0, "project.resolve_counterparts", input, &mut timing).unwrap();
+        assert_eq!(&timed, expected);
+    }
     let mut absent_raw = params.clone();
     absent_raw["source"]["symbol"] = json!("symbol-9999");
     let headless_missing = headless.call("project.resolve_counterparts", absent_raw.clone()).unwrap();

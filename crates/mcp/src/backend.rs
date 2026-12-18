@@ -919,8 +919,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 command_api::check_version(id, &params["version"], api_version)?;
             }
             if should_execute_without_inspection(id, params) {
-                let mut result = with_address_mode(session, &params["version"], |session| session.execute_without_inspection(id, &params["params"]))
-                    .map_err(Failure::from)?;
+                let mut result = session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)?;
                 if id == pcbcraft_engine::board::identity::CREATE_BOARD
                     && let Some(next) = session.create_board_next()
                 {
@@ -928,7 +927,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 }
                 Ok(result)
             } else {
-                with_address_mode(session, &params["version"], |session| session.execute(id, &params["params"])).map_err(Failure::from)
+                session.execute(id, &params["params"]).map_err(Failure::from)
             }
         }
         "project.inspect" => {
@@ -940,24 +939,19 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             let revision = params["expected_revision"]
                 .as_u64()
                 .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "expected_revision must be an unsigned integer"))?;
-            let mut result = session
-                .inspect_command_counterparts(&params["source"], revision)
-                .map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
-            result["revision"] = json!(session.revision());
-            result["opening"] = json!(session.history_root_revision());
-            Ok(result)
+            resolve_counterparts(session, &params["source"], revision)
         }
         "editor.inspect" => Err(needs_live_editor("Editor inspection")),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown method `{method}`"))),
     }
 }
 
-/// Accept both forms for public requests and restore the session’s previous policy.
-fn with_address_mode<T>(session: &mut Session, version: &Value, run: impl FnOnce(&mut Session) -> T) -> T {
-    let previous = session.set_address_mode(command_api::address_mode(version));
-    let result = run(session);
-    session.set_address_mode(previous);
-    result
+/// Both timing paths resolve public addresses and report the same snapshot metadata.
+fn resolve_counterparts(session: &Session, source: &Value, revision: u64) -> Result<Value, Failure> {
+    let mut result = session.inspect_command_counterparts(source, revision).map_err(|message| Failure::new(ErrorCode::InvalidParams, message))?;
+    result["revision"] = json!(session.revision());
+    result["opening"] = json!(session.history_root_revision());
+    Ok(result)
 }
 
 /// Read `project.inspect`'s optional `board_view` projection and `effective_fields` flag
@@ -1007,14 +1001,13 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
 
             if without_inspection {
                 let exec_start = Instant::now();
-                let mut result =
-                    match with_address_mode(session, &params["version"], |session| session.execute_without_inspection(id, &params["params"])) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
-                            return Err(Failure::from(error));
-                        }
-                    };
+                let mut result = match session.execute_without_inspection(id, &params["params"]) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                        return Err(Failure::from(error));
+                    }
+                };
                 if id == pcbcraft_engine::board::identity::CREATE_BOARD
                     && let Some(next) = session.create_board_next()
                 {
@@ -1025,15 +1018,14 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
             } else {
                 let exec_start = Instant::now();
                 let mut inspect_ns: u64 = 0;
-                let result = with_address_mode(session, &params["version"], |session| {
-                    session.execute_with_inspector(id, &params["params"], |session| {
+                let result = session
+                    .execute_with_inspector(id, &params["params"], |session| {
                         let inspect_start = Instant::now();
                         let value = session.inspect();
                         inspect_ns = inspect_ns.saturating_add(elapsed_ns(inspect_start));
                         value
                     })
-                })
-                .map_err(Failure::from);
+                    .map_err(Failure::from);
                 let wall_ns = elapsed_ns(exec_start);
                 timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(inspect_ns));
                 timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(inspect_ns);
@@ -1059,13 +1051,6 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
         }
         "project.resolve_counterparts" => {
             let dispatch_start = Instant::now();
-            let source = match pcbcraft_engine::board::correspondence::Source::parse(&params["source"]) {
-                Ok(source) => source,
-                Err(message) => {
-                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
-                    return Err(Failure::new(ErrorCode::InvalidParams, message));
-                }
-            };
             let Some(revision) = params["expected_revision"].as_u64() else {
                 timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
                 return Err(Failure::new(ErrorCode::InvalidParams, "expected_revision must be an unsigned integer"));
@@ -1073,11 +1058,9 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
 
             let exec_start = Instant::now();
-            let mut result = session.resolve_counterparts(source, revision).inspect();
-            result["revision"] = json!(session.revision());
-            result["opening"] = json!(session.history_root_revision());
+            let result = resolve_counterparts(session, &params["source"], revision);
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
-            Ok(result)
+            result
         }
         "editor.inspect" => Err(needs_live_editor("Editor inspection")),
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("unknown method `{method}`"))),

@@ -8169,7 +8169,8 @@ pub struct Session {
     relocated_net_anchors: BTreeMap<nets::Anchor, nets::Anchor>,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
-    /// Schematic address policy for this session.
+    /// Test-only strict resolution checks.
+    #[cfg(test)]
     address_mode: identity::AddressMode,
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
@@ -8212,6 +8213,7 @@ impl Default for Session {
             defer_net_reconciliation: false,
             relocated_net_anchors: BTreeMap::new(),
             observer: None,
+            #[cfg(test)]
             address_mode: identity::AddressMode::HandleOrUuid,
             wire_lineage: None,
             net_names_lost: Vec::new(),
@@ -8232,13 +8234,9 @@ impl Session {
         self.project.clone()
     }
 
-    /// Return the session’s schematic address policy.
-    pub const fn address_mode(&self) -> identity::AddressMode {
-        self.address_mode
-    }
-
-    /// Choose which schematic addresses following commands accept, returning the previous mode.
-    pub fn set_address_mode(&mut self, mode: identity::AddressMode) -> identity::AddressMode {
+    /// Choose which schematic addresses a test accepts, returning the previous mode.
+    #[cfg(test)]
+    fn set_address_mode(&mut self, mode: identity::AddressMode) -> identity::AddressMode {
         std::mem::replace(&mut self.address_mode, mode)
     }
 
@@ -9925,9 +9923,13 @@ impl Session {
     /// Resolve public UUID arguments to the private counter addresses used by handlers.
     fn resolve_object_uuids<'a>(&self, id: &str, params: &'a Value) -> Result<std::borrow::Cow<'a, Value>, CommandError> {
         let Some(command) = command(id) else { return Ok(std::borrow::Cow::Borrowed(params)) };
-        identity::resolve_uuid_params(self.project.as_deref(), params, self.address_mode, |name| {
-            command.params.iter().find(|param| param.name == name).map(|param| param.kind.schema())
-        })
+        identity::resolve_uuid_params(
+            self.project.as_deref(),
+            params,
+            #[cfg(test)]
+            self.address_mode,
+            |name| command.params.iter().find(|param| param.name == name).map(|param| param.kind.schema()),
+        )
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
@@ -11004,7 +11006,13 @@ impl Session {
     /// An edit that publishes nothing changes no document, so it skips both project encodes.
     /// A previewed edit that would leave a named net unnamed adds `net_names_lost`.
     fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        let mut candidate = Self { project: self.project.clone(), revision: self.revision, address_mode: self.address_mode, ..Self::default() };
+        let mut candidate = Self {
+            project: self.project.clone(),
+            revision: self.revision,
+            #[cfg(test)]
+            address_mode: self.address_mode,
+            ..Self::default()
+        };
         let mut params = params.clone();
         params["dry_run"] = json!(false);
         candidate.apply(id, &params)?;

@@ -157,7 +157,11 @@ UUID support for selection is deferred.
 UUID (or a canonical `symbol-N` display handle during the compatibility window)
 and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
 
-The kinds without a persistent UUID are footprint instance and library item, plus
+Mixed handle fields that also target objects without permanent IDs (such as
+`text-N` notes) keep their entire display-handle vocabulary. A UUID cannot
+replace every alternative in such a field.
+
+Other kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the
 schematic scheme in a later change.
 

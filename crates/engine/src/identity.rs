@@ -470,12 +470,10 @@ impl Project {
     }
 }
 
-/// Which schematic addresses a command accepts.
-///
-/// Project commands accept both display handles and permanent UUIDs. Strict mode is
-/// available to internal callers but is not selected by an API version pin.
+/// Tests can require UUIDs to catch accidental fallback to display handles.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AddressMode {
+pub(crate) enum AddressMode {
     /// A display handle or a permanent UUID.
     #[default]
     HandleOrUuid,
@@ -494,17 +492,19 @@ fn parse_net_anchor_owner(value: &Value) -> Result<(crate::nets::AnchorKind, Uui
     Ok((kind, uuid))
 }
 
-/// Resolve public UUID addresses while leaving ordinary strings and other fields alone. Under
-/// [`AddressMode::HandleOrUuid`] an address that is not a UUID, and a net anchor whose owner is
-/// a counter, pass through unchanged for the handler's own checks.
+/// Resolve public UUID addresses while leaving ordinary strings and other fields alone.
+/// Display handles and numeric anchor owners pass through for the handler's own checks.
 /// Each lookup, including nested selections and endpoints, reads the snapshot's reverse index.
 pub(crate) fn resolve_uuid_params<'a>(
     project: Option<&Project>,
     params: &'a Value,
-    mode: AddressMode,
+    #[cfg(test)] mode: AddressMode,
     schema: impl Fn(&str) -> Option<Value>,
 ) -> Result<Cow<'a, Value>, CommandError> {
+    #[cfg(test)]
     let handles = mode == AddressMode::HandleOrUuid;
+    #[cfg(not(test))]
+    let handles = true;
     map_address_params(
         params,
         schema,
@@ -690,7 +690,8 @@ pub(crate) fn handle_kinds(pattern: &str) -> Vec<Kind> {
         Some(group) => group.split('|').map(|name| format!("{name}-")).collect(),
         None => vec![stem.to_owned()],
     };
-    Kind::ALL.into_iter().filter(|kind| prefixes.iter().any(|prefix| prefix == kind.prefix())).collect()
+    // Do not widen or deprecate a whole mixed handle field if one kind (e.g. text) has no UUID.
+    prefixes.iter().map(|prefix| Kind::ALL.into_iter().find(|kind| prefix == kind.prefix())).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// The public spelling of a permanent schematic UUID.

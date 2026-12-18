@@ -248,8 +248,9 @@ that reaches the version check returns `invalid_params` on the live endpoint.
 
 This build serves API 4 only. With that pin or without a pin, project commands
 accept permanent schematic `uuid` values alongside display handles and numeric
-net-anchor owners. The legacy forms are deprecated, not removed. Prefer the
-canonical lowercase UUID from inspection. Window selection still uses display
+net-anchor owners. Discovery marks the legacy `anyOf` arm with
+`"deprecated": true`. Using that form produces no execution warning. Prefer
+the canonical lowercase UUID from inspection. Window selection still uses display
 handles; see [object identity](../formats/object-identity.md#gaps-and-limits).
 
 A known, routable project, window or `ui.` command with a version this build does
@@ -290,7 +291,8 @@ replacement is a command id or parameter name, or `null` when there is none.
 Marking a deprecation changes discovery and its catalog revision, not the
 command contract snapshot or the API version.
 
-A successful call that uses something deprecated still returns its ordinary
+A successful call using a command or top-level parameter in the deprecation
+table still returns its ordinary
 result as the first MCP text part. A second text part carries
 `{"warnings": [...]}`, and `structuredContent` carries
 `{"result": <the result>, "warnings": [...]}`. Each entry has `code`
@@ -300,7 +302,8 @@ explicitly counts as use even when its value is `null` and the command accepts
 it. The live endpoint puts `warnings` beside `result`; failures and successes
 without warnings keep their previous execution reply shape. The
 `deprecation_warnings` capability indicates support. No production command or
-parameter is deprecated yet.
+top-level parameter is in the table yet. The address alternatives described
+above are marked in discovery only.
 
 ## Error codes
 

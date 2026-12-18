@@ -177,6 +177,16 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
 }
 
 #[test]
+fn mixed_handle_fields_require_uuid_support_for_every_kind() {
+    let mut schema = serde_json::json!({"type":"string","pattern":"^(net-label|label|text|component)-[1-9][0-9]*$"});
+    let original = schema.clone();
+    assert!(!crate::offer_object_uuids(&mut schema));
+    assert_eq!(schema, original);
+    assert!(handle_kinds(original["pattern"].as_str().unwrap()).is_empty());
+    assert_eq!(handle_kinds("^(sheet-symbol|label)-[1-9][0-9]*$").len(), 2);
+}
+
+#[test]
 fn parse_handle_requires_canonical_positive_display_handles() {
     assert_eq!(Kind::Symbol.parse_handle("symbol-1"), Some(1));
     assert_eq!(Kind::Symbol.parse_handle("symbol-9999"), Some(9999));
