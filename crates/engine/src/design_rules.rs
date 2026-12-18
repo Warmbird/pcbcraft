@@ -467,6 +467,13 @@ pub(crate) fn draft_schema() -> Value {
         },
         "required":["name"],
         "if":{"required":["values"]},"then":{"maxProperties":2},
+        "else":{
+            "if":{"required":["scope"],"properties":{"scope":{"required":["class_pair"]}}},
+            "then":{"properties":{
+                "kind":{"const":Property::ClearanceNm.as_str()},
+                "enabled":{"const":{"live":true,"full":true}}
+            }}
+        },
         "oneOf":[
             {"required":["values"]},
             {"required":["kind","scope","priority","enabled","value_nm"]},
