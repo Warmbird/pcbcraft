@@ -1781,7 +1781,8 @@ fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
         let mut set = clear.clone();
         set["requirement"] = json!({"insulation":"basic"});
         let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute",
-            "arguments":{"command":creepage::SET_REQUIREMENT,"inspect":false,"params":clear}}}).to_string();
+            "arguments":{"command":creepage::SET_REQUIREMENT,"inspect":false,"params":clear}}})
+        .to_string();
         let wrappers = line.replace(&clear.to_string(), &format!(r#"{set},"params":{clear}"#));
         let nested = line.replace("null", r#"{"insulation":"basic","pollution_degree":1,"pollution_degree":2}"#);
         for duplicate in [wrappers, nested] {
