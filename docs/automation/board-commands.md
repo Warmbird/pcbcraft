@@ -265,7 +265,8 @@ The rules, in this order, are:
   with exact `total_findings` and `total_errors`.
 
 - `multi_unit_consistency`: `result.multi_unit_consistency` contains errors for
-  conflicting values (`unit_value_mismatch`), footprints (`unit_footprint_mismatch`)
+  conflicting symbol or selected part identities (`unit_part_mismatch`, with `part_labels`),
+  values (`unit_value_mismatch`), footprints (`unit_footprint_mismatch`)
   or shared-pin nets (`shared_pin_net_conflict`). Findings list the affected parts,
   units and placed appearances with sheet, symbol and position. The report retains
   at most 256 detailed findings with an exact `total_findings`.

@@ -1,4 +1,4 @@
-//! Multi-unit consistency checks: value, footprint and shared-pin net agreement across units.
+//! Multi-unit consistency checks: part identity, value, footprint and shared-pin net agreement across units.
 
 use super::{Batch, references};
 use crate::{
@@ -8,6 +8,8 @@ use crate::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// Claimants disagree on the pinned symbol or selected part identity.
+pub const UNIT_PART_MISMATCH: &str = "unit_part_mismatch";
 /// Units claiming the same multi-unit reference carry different part values.
 pub const UNIT_VALUE_MISMATCH: &str = "unit_value_mismatch";
 /// Units claiming the same multi-unit reference carry different footprints.
@@ -36,6 +38,8 @@ pub struct Finding {
     pub reference: String,
     pub parts: Vec<String>,
     pub units: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_labels: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -100,32 +104,52 @@ impl SharedPinGraph {
 
 /// Evaluate multi-unit consistency across all sheets of `project`. Read-only and deterministic.
 ///
-/// Multi-unit parts sharing a case-sensitive annotated reference must agree on value and assigned
+/// Keep selection identity independent of package and value. Quote free-form manufacturer
+/// fields so different field boundaries cannot produce the same label.
+fn part_label(part: &PartInstance) -> String {
+    let symbol = &part.definition;
+    let mut label = format!("{}/{}@{}", symbol.library, symbol.id, symbol.revision);
+    if let Some(selection) = &part.part {
+        let definition = &selection.resolved.definition;
+        label.push_str(&format!(" · {}/{}@{}", definition.library, definition.id, definition.revision));
+        if let Some(maker) = &selection.manufacturer {
+            label.push_str(&format!(" · {:?} {:?}", maker.manufacturer, maker.mpn));
+        }
+    }
+    label
+}
+
+/// Multi-unit parts sharing a case-sensitive annotated reference must agree on part, value and assigned
 /// footprint. Any multi-unit part or shared reference whose shared logical pin is externally
 /// connected on more than one unit must connect those appearances to the same net.
 pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
     let mut annotated: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
     let mut unannotated: Vec<&PartInstance> = Vec::new();
-    let mut multi_unit_ordinals: HashSet<u64> = HashSet::new();
+    // Discover multi-unit references first: a single-unit claimant may precede its
+    // multi-unit peer, but single-unit-only duplicates belong to the reference rule.
     for part in project.components.values() {
         batch.item().await;
-        if part.definition.units.len() <= 1 {
-            continue;
-        }
-        multi_unit_ordinals.insert(part.ordinal);
-        let reference = part.reference();
-        if references::is_unannotated(reference) {
-            unannotated.push(part);
-        } else {
-            annotated.entry(reference).or_default().push(part);
+        if part.definition.units.len() > 1 {
+            if references::is_unannotated(part.reference()) {
+                unannotated.push(part);
+            } else {
+                annotated.entry(part.reference()).or_default();
+            }
         }
     }
-    if multi_unit_ordinals.is_empty() {
+    if annotated.is_empty() && unannotated.is_empty() {
         return report;
     }
-
-    let by_part = placed_symbols_by_part(project, &multi_unit_ordinals, batch).await;
+    let mut ordinals: HashSet<_> = unannotated.iter().map(|part| part.ordinal).collect();
+    for part in project.components.values() {
+        batch.item().await;
+        if let Some(group) = annotated.get_mut(part.reference()) {
+            group.push(part);
+            ordinals.insert(part.ordinal);
+        }
+    }
+    let by_part = placed_symbols_by_part(project, &ordinals, batch).await;
 
     let mut needs_shared_pin_graph = false;
     for parts in annotated.values() {
@@ -161,66 +185,50 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
     for (reference, parts) in annotated {
         batch.item().await;
         if parts.len() >= 2 {
+            let mut identities = BTreeSet::new();
             let mut values: BTreeSet<&str> = BTreeSet::new();
             let mut raw_footprints: BTreeSet<Option<String>> = BTreeSet::new();
             for part in &parts {
                 batch.item().await;
+                identities.insert(part_label(part));
                 values.insert(part.value());
                 raw_footprints.insert(footprint_label(project, part));
             }
-            let value_mismatch = values.len() >= 2;
-            let footprint_mismatch = raw_footprints.len() >= 2;
-            if value_mismatch || footprint_mismatch {
+            for (rule, distinct) in
+                [(UNIT_PART_MISMATCH, identities.len()), (UNIT_VALUE_MISMATCH, values.len()), (UNIT_FOOTPRINT_MISMATCH, raw_footprints.len())]
+            {
+                if distinct < 2 {
+                    continue;
+                }
                 if report.findings.len() >= MAX_FINDINGS {
-                    if value_mismatch {
-                        report.record_overflow();
-                    }
-                    if footprint_mismatch {
-                        report.record_overflow();
-                    }
-                } else {
-                    let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
-                    let group_symbols = collect_group_symbols(&parts, &by_part);
-                    let group_units = distinct_units(&group_symbols);
-                    let appearances = symbol_appearances(&group_symbols);
-                    if value_mismatch {
-                        report.push(Finding {
-                            key: format!("{UNIT_VALUE_MISMATCH}/{reference}/{}", ids.join(",")),
-                            rule: UNIT_VALUE_MISMATCH,
-                            severity: "error",
-                            reference: reference.to_owned(),
-                            parts: ids.clone(),
-                            units: group_units.clone(),
-                            values: values.into_iter().map(str::to_owned).collect(),
-                            footprints: Vec::new(),
-                            terminal: None,
-                            nets: Vec::new(),
-                            appearances: appearances.clone(),
-                        });
-                    }
-                    if footprint_mismatch {
-                        if report.findings.len() >= MAX_FINDINGS {
-                            report.record_overflow();
-                        } else {
-                            let mut footprints: Vec<String> =
-                                raw_footprints.into_iter().map(|label| label.unwrap_or_else(|| "(none)".to_owned())).collect();
-                            footprints.sort();
-                            report.push(Finding {
-                                key: format!("{UNIT_FOOTPRINT_MISMATCH}/{reference}/{}", ids.join(",")),
-                                rule: UNIT_FOOTPRINT_MISMATCH,
-                                severity: "error",
-                                reference: reference.to_owned(),
-                                parts: ids,
-                                units: group_units,
-                                values: Vec::new(),
-                                footprints,
-                                terminal: None,
-                                nets: Vec::new(),
-                                appearances,
-                            });
-                        }
+                    report.record_overflow();
+                    continue;
+                }
+                let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
+                let symbols = collect_group_symbols(&parts, &by_part);
+                let mut finding = Finding {
+                    key: format!("{rule}/{reference}/{}", ids.join(",")),
+                    rule,
+                    severity: "error",
+                    reference: reference.to_owned(),
+                    parts: ids,
+                    units: distinct_units(&symbols),
+                    appearances: symbol_appearances(&symbols),
+                    part_labels: Vec::new(),
+                    values: Vec::new(),
+                    footprints: Vec::new(),
+                    terminal: None,
+                    nets: Vec::new(),
+                };
+                match rule {
+                    UNIT_PART_MISMATCH => finding.part_labels.extend(identities.iter().cloned()),
+                    UNIT_VALUE_MISMATCH => finding.values.extend(values.iter().map(|value| (*value).to_owned())),
+                    _ => {
+                        finding.footprints.extend(raw_footprints.iter().map(|label| label.as_deref().unwrap_or("(none)").to_owned()));
+                        finding.footprints.sort();
                     }
                 }
+                report.push(finding);
             }
         }
         if let Some(shared) = shared_graph.as_mut() {
@@ -249,7 +257,7 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
     report
 }
 
-/// Collect placed symbols for multi-unit parts only, ordered by sheet order and symbol ordinal.
+/// Collect placed symbols for all claimants, ordered by sheet order and symbol ordinal.
 async fn placed_symbols_by_part<'a>(
     project: &'a Project,
     multi_unit_ordinals: &HashSet<u64>,
@@ -407,6 +415,7 @@ async fn check_shared_pins(
             reference: reference.to_owned(),
             parts: part_ids.to_vec(),
             units,
+            part_labels: Vec::new(),
             values: Vec::new(),
             footprints: Vec::new(),
             terminal: Some(terminal),

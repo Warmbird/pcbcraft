@@ -7155,4 +7155,28 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), revision)).unwrap());
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // Ordinary field edits enforce uniqueness. Load a saved duplicate instead, with a
+    // single-unit claimant and matching values, to isolate the part-identity diagnostic.
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents};
+    s.apply(PLACE_RESISTOR, &json!({"x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let other_id = s.project().unwrap().symbols()[2].component_id();
+    let mut documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry = documents.get_mut(ENTRY_POINT).unwrap();
+    let mut root: serde_json::Value = serde_json::from_slice(entry).unwrap();
+    for component in root["components"].as_array_mut().unwrap() {
+        component["reference"] = json!("U1");
+        component["value"] = json!("same");
+    }
+    *entry = serde_json::to_vec(&root).unwrap();
+    s.open_snapshot(decode_documents(&documents).unwrap());
+    let ran = call(&mut s, erc::RUN);
+    let findings = &ran["erc_report"]["rules"][6]["result"]["multi_unit_consistency"]["findings"];
+    let mismatch = &findings[0];
+    assert_eq!(mismatch["rule"], erc::multi_unit::UNIT_PART_MISMATCH);
+    assert_eq!(mismatch["severity"], "error");
+    assert_eq!(mismatch["parts"], json!([part_id, other_id]));
+    assert_eq!(mismatch["appearances"][2]["part"], other_id);
+    assert_eq!(mismatch["part_labels"].as_array().unwrap().len(), 2);
+    assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }

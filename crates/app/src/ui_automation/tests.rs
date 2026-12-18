@@ -4578,6 +4578,7 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
         reference: "U1".into(),
         parts: parts.clone(),
         units: vec!["a".into()],
+        part_labels: Vec::new(),
         values: vec!["NE5532".into(), "TL072".into()],
         footprints: Vec::new(),
         terminal: None,

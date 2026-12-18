@@ -955,6 +955,39 @@ fn pin_by_number(symbol: &crate::schematic::SymbolPlacement, number: &str) -> cr
     symbol.terminals().into_iter().find(|terminal| terminal.number() == number).unwrap()
 }
 
+#[test]
+fn multi_unit_part_mismatch_with_equal_values_and_no_footprints() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-identities","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-gate.json":dual_gate_symbol_json(),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    for (id, x) in [("dual-gate", 0), ("dual-amplifier", 50_800_000)] {
+        let definition = s.libraries.symbol("parts-demo", id, 1).unwrap();
+        let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+        s.apply(PLACE_SYMBOL, &json!({"library":"parts-demo","definition":id,"definition_revision":1,"definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        part.reference = "U1".into();
+        part.value = "same".into();
+    }
+    let report = run(&project, s.revision());
+    let check = report.multi_unit_consistency().unwrap();
+    assert_eq!(check.total_findings, 1);
+    let finding = &check.findings[0];
+    assert_eq!(finding.rule, multi_unit::UNIT_PART_MISMATCH);
+    assert_eq!(finding.part_labels, ["parts-demo/dual-amplifier@1", "parts-demo/dual-gate@1"]);
+    assert_eq!(finding.appearances.len(), 2);
+    assert_eq!(finding.parts, project.components().map(|part| part.id()).collect::<Vec<_>>());
+}
+
 /// Units A/B of U1 with values 74HC00 and 74HC02 produce a value mismatch error naming both
 /// units; shared pin 7 connected to two different nets produces a conflict error naming both nets.
 #[test]

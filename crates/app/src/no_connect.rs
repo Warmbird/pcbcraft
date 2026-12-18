@@ -291,6 +291,7 @@ fn show_multi_unit_row(
         MultiUnitRow::Finding(finding) => {
             let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
             let detail = match finding.rule {
+                erc::multi_unit::UNIT_PART_MISMATCH => format!("{name} ({})", finding.part_labels.join(" vs ")),
                 erc::multi_unit::UNIT_VALUE_MISMATCH => {
                     let values =
                         finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
@@ -568,6 +569,7 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::references::DUPLICATE_REFERENCE => "Duplicate reference designator",
         erc::references::UNANNOTATED_REFERENCE => "Unannotated reference designator",
+        erc::multi_unit::UNIT_PART_MISMATCH => "Unit part mismatch",
         erc::multi_unit::UNIT_VALUE_MISMATCH => "Unit value mismatch",
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Unit footprint mismatch",
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin wired to conflicting nets",

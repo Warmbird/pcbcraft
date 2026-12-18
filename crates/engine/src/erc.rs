@@ -132,7 +132,7 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: Ki
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: Kind::HierarchyPairing };
 
-/// The multi-unit consistency rule: value, footprint and shared-pin agreement across units.
+/// The multi-unit consistency rule: part, value, footprint and shared-pin agreement across units.
 pub const MULTI_UNIT_CONSISTENCY: Rule = Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", kind: Kind::MultiUnitConsistency };
 
 /// Warn once per resolved net containing inputs but no driver.
@@ -161,7 +161,7 @@ pub enum RuleResult {
     HierarchyPairing(hierarchy_pairing::Report),
     /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
-    /// Multi-unit value, footprint and shared-pin consistency findings.
+    /// Multi-unit part, value, footprint and shared-pin consistency findings.
     MultiUnitConsistency(multi_unit::Report),
     /// Input nets without a driving terminal.
     UndrivenInputCheck(undriven_input::Report),
