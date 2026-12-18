@@ -1500,7 +1500,8 @@ recipes; project/47 and /57 refuse pin functions.
 
 ### Allowed routing layers
 
-The current project header accepts `routing_layers_v1` in `project.json`.
+`pcbcraft-project/68` and its supported extensions (including `/69` for
+assembly variants) accept `routing_layers_v1` in `project.json`.
 Omit it when empty. The list has at most 1024 entries ordered by board UUID,
 owner kind (`net`, `net_class`, `region` in that order) and owner UUID. Each
 key appears once with 1–64 distinct ascending copper UUIDs in `layers`.
@@ -1522,8 +1523,9 @@ headers without via targets retain their original meaning.
 
 ### Design rule records
 
-`pcbcraft-project/68` may carry an optional `design_rules` record in
-`project.json`, after the net-class catalog, with format
+`pcbcraft-project/68` and its supported extensions (including `/69` for assembly
+variants) may carry an optional `design_rules` record in `project.json`, after
+the net-class catalog, with format
 `pcbcraft-design-rules/1` and at least one rule. It adds no project format
 number. Each rule stores its UUID, revision, name, kind, scope,
 integer-nanometre value, priority and live/full enabling, one rule per line in
