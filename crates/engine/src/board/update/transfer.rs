@@ -56,29 +56,20 @@ impl DirectiveReview {
                         self.rule(next, proposed.board, directive, *property, *value_nm, *priority)?;
                     }
                     Entry::Class { class } => self.membership(next, directive.net, *class),
-                    _ => {
-                        let kind = match entry {
-                            Entry::Pair { negative, name, gap_nm } => {
-                                self.pair(next, directive.net, *negative, name, *gap_nm)?;
-                                "pair"
-                            }
-                            Entry::Reference { net } => {
-                                self.messages.push(format!("{}: reference {net} UNRESOLVED — connected return copper not verified.", directive.net));
-                                "reference"
-                            }
-                            Entry::Impedance { target_milliohms } => {
-                                self.messages.push(format!(
-                                    "{}: {target_milliohms} mΩ UNRESOLVED — requires a layer, dielectric data, reference and trace geometry.",
-                                    directive.net
-                                ));
-                                "impedance"
-                            }
-                            _ => unreachable!(),
-                        };
-                        if requested.insert((directive.net, kind), entry).is_some_and(|old| old != entry) {
-                            self.conflicts.push(format!("Conflicting {kind} targets on net {}.", directive.net));
-                        }
-                        electrical.entries.push(entry.clone());
+                    Entry::Pair { negative, name, gap_nm } => {
+                        self.pair(next, directive.net, *negative, name, *gap_nm)?;
+                        self.electrical(&mut requested, &mut electrical, "pair", entry);
+                    }
+                    Entry::Reference { net } => {
+                        self.messages.push(format!("{}: reference {net} UNRESOLVED — connected return copper not verified.", directive.net));
+                        self.electrical(&mut requested, &mut electrical, "reference", entry);
+                    }
+                    Entry::Impedance { target_milliohms } => {
+                        self.messages.push(format!(
+                            "{}: {target_milliohms} mΩ UNRESOLVED — requires a layer, dielectric data, reference and trace geometry.",
+                            directive.net
+                        ));
+                        self.electrical(&mut requested, &mut electrical, "impedance", entry);
                     }
                 }
             }
@@ -100,6 +91,20 @@ impl DirectiveReview {
             self.conflicts.push(reason);
         }
         Ok(())
+    }
+
+    /// Keep one electrical target per net and kind; a differing repeat is a conflict.
+    fn electrical<'a>(
+        &mut self,
+        requested: &mut BTreeMap<(Uuid, &'static str), &'a Entry>,
+        electrical: &mut Directive,
+        kind: &'static str,
+        entry: &'a Entry,
+    ) {
+        if requested.insert((electrical.net, kind), entry).is_some_and(|old| old != entry) {
+            self.conflicts.push(format!("Conflicting {kind} targets on net {}.", electrical.net));
+        }
+        electrical.entries.push(entry.clone());
     }
 
     fn rule(

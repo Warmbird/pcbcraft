@@ -35,7 +35,7 @@ fn directive_fixture() -> (Session, Value) {
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let ids = stage_parts(&mut session, 6, true);
     let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
-    for pair in symbols.chunks_exact(2) {
+    for pair in symbols.as_chunks::<2>().0 {
         edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"}}));
     }
     edit(&mut session, crate::net_classes::CREATE, json!({"name":"Fast","rules":{}}));
