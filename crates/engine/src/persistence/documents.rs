@@ -593,6 +593,8 @@ struct ProjectDocument {
     #[serde(default, deserialize_with = "present")]
     design_rules: Option<crate::design_rules::Record>,
     #[serde(default, deserialize_with = "present")]
+    schematic_directives: Option<Vec<crate::directives::Directive>>,
+    #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
     footprint_choices: Option<Vec<crate::board::assignment::Assignment>>,
@@ -1149,6 +1151,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && project.design_rules.is_some() {
         return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
     }
+    if project.schematic_directives.as_ref().is_some_and(|list| !current_format || list.is_empty()) {
+        return Err(format!("{ENTRY_POINT}: schematic_directives requires a nonempty list in {CURRENT_PROJECT_FORMAT}"));
+    }
+    let directives = project.schematic_directives.take().unwrap_or_default();
     let design_rules = project.design_rules.take().map(crate::design_rules::decode).transpose()?.unwrap_or_default();
     let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
         Some(bytes) if current_format => crate::library::sources::inventory::LocalLibrary::decode(bytes)?,
@@ -1814,6 +1820,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -3105,6 +3112,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     project_data.design_rules = Arc::new(design_rules);
+    crate::directives::validate(project_data, &directives).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    project_data.schematic_directives = Arc::new(directives);
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3842,6 +3851,7 @@ impl DocumentsEncoder {
                     let has_profiles = !p.assembly_profiles.is_empty();
                     crate::design_rules::validate(p, &p.design_rules)?;
                     let has_rules = !p.design_rules.is_empty();
+                    crate::directives::validate(p, p.schematic_directives())?;
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -3917,6 +3927,9 @@ impl DocumentsEncoder {
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.
                         writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
+                    }
+                    if !p.schematic_directives().is_empty() {
+                        writeln!(self.bytes, "  \"schematic_directives\": {},", json(&p.schematic_directives())?).map_err(|e| e.to_string())?;
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.

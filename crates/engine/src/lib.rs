@@ -17,6 +17,7 @@ pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
 pub mod design_rules;
+pub mod directives;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -7731,6 +7732,8 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
     design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    /// Project-owned schematic intent keyed by stable directive UUID.
+    schematic_directives: Arc<Vec<directives::Directive>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -8851,6 +8854,8 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "schematic_directives":p.schematic_directives(),
+                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.has_inactive_target(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -10343,6 +10348,7 @@ impl Session {
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     design_rules: Arc::default(),
+                    schematic_directives: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),

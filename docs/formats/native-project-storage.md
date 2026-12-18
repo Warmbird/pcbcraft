@@ -1512,6 +1512,30 @@ not know it refuse it as an unknown field. A project without rules writes no
 record, so its bytes do not change. The legacy single-document encoder refuses
 to discard rules. See [design rules](../pcb/design-rules.md).
 
+### Schematic routing directives
+
+The same current project envelope supports an optional `schematic_directives`
+array in `project.json`. Omit it when empty. Store up to 1024 declarations in
+ascending, unique, non-nil `id` UUID order. Each object has `id`, `net` (a
+persistent net UUID in this project's registry), and `entries` (1–16 objects):
+
+- `kind: "rule"`: `property`, integer `value_nm` in the design rule property's
+  range, and `priority` (unsigned 32-bit). One per property.
+- `kind: "class"`: `class`, an existing net-class UUID. One per class.
+- `kind: "pair"`: `negative`, a distinct net UUID, `name` (1–200 trimmed
+  characters without controls), and positive integer `gap_nm` up to the
+  clearance limit. The directive's net is positive. At most one pair.
+- `kind: "reference"`: `net`, a required reference net UUID distinct from
+  either signal member. At most one reference.
+
+`Session::set_schematic_directives` replaces the declarations for a specific
+project and revision in one undo step. Project inspection exposes the records
+and lists directives with ambiguous or retired targets in
+`directives_needing_review`. Never substitute a matching name or a successor.
+A class must be removed from declarations before deleting it. These are
+unverified requests, not applied board rules, memberships, differential pairs
+or evidence of a filled plane. Selection copies do not carry them.
+
 ### Intentional no-connect records
 
 Project/19 extends the existing occurrence and optional net-registry homes with

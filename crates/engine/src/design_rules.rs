@@ -24,7 +24,7 @@ pub const REMOVE: &str = "rules.remove";
 pub const INSPECT: &str = "rules.inspect";
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
-fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+pub(crate) fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     struct MapOnly<T>(std::marker::PhantomData<T>);
     impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
         type Value = T;
@@ -186,7 +186,7 @@ pub struct Draft {
 }
 
 // The wire format is a string, not Serde's alternate externally tagged unit-variant object.
-fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
     Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }

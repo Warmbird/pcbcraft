@@ -218,6 +218,7 @@ impl Fragment {
         fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
         fragment.design_rules = Arc::default();
+        fragment.schematic_directives = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
@@ -828,6 +829,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
+    geometry.schematic_directives = Arc::default();
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
