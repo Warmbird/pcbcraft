@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:footprint:22",
-  "title": "PCBcraft footprint definition with unconnected inner-layer pad policy, format 22",
-  "description": "The format 21 vocabulary plus optional unconnected_inner policy on through-hole pad stacks. A format 22 definition has at least one pad carrying pad_stack.unconnected_inner; definitions without one keep format 21.",
+  "title": "PCBcraft canonical published footprint definition, format 22",
+  "description": "The current footprint write format: format 21 plus optional courtyard height bands on courtyard graphics and artwork and the optional courtyard_required flag. The engine checks the label stroke against its height, height order, and geometry and reference relationships.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -24,128 +24,217 @@
       "assets"
     ]
   },
+  "anyOf": [
+    {
+      "required": [
+        "reference_images"
+      ]
+    },
+    {
+      "properties": {
+        "pads": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "non_plated_holes"
+      ]
+    },
+    {
+      "required": [
+        "layer_artwork"
+      ]
+    },
+    {
+      "required": [
+        "artwork"
+      ]
+    },
+    {
+      "required": [
+        "silkscreen"
+      ]
+    },
+    {
+      "required": [
+        "outline_cutouts"
+      ]
+    },
+    {
+      "required": [
+        "outline_segments"
+      ]
+    },
+    {
+      "required": [
+        "rule_areas"
+      ]
+    },
+    {
+      "required": [
+        "mechanical_slots"
+      ]
+    },
+    {
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "contains": {
+            "required": [
+              "layer",
+              "visible"
+            ],
+            "properties": {
+              "visible": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "format": {
       "const": "pcbcraft-footprint/22"
     },
     "library": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/library"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/library"
     },
     "id": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/id"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/id"
     },
     "revision": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/revision"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/revision"
     },
     "name": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/name"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/name"
     },
     "license": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/license"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/license"
     },
     "source": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/source"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/source"
     },
     "non_plated_holes": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes"
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/non_plated_holes"
     },
     "graphics": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/graphics"
-    },
-    "artwork": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/artwork"
-    },
-    "silkscreen": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/silkscreen"
-    },
-    "reference": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference"
-    },
-    "reference_offset": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference_offset"
-    },
-    "orientation": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/orientation"
-    },
-    "pads": {
       "type": "array",
-      "minItems": 1,
-      "maxItems": 1024,
+      "maxItems": 64,
       "items": {
-        "$ref": "#/$defs/pad"
-      },
-      "contains": {
-        "$ref": "#/$defs/unconnected_inner_pad"
+        "$ref": "#/$defs/graphic_rectangle"
       }
     },
-    "user_layers": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/user_layers"
+    "artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/artwork"
+      }
     },
-    "layer_artwork": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/layer_artwork"
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/silkscreen"
     },
-    "outline_cutouts": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_cutouts"
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference"
     },
-    "outline_segments": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_segments"
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference_offset"
     },
-    "mechanical_slots": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/mechanical_slots"
-    },
-    "fields": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/fields"
-    },
-    "process": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/process"
-    },
-    "assets": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/assets"
-    },
-    "imported_body_models": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/imported_body_models"
-    },
-    "reference_images": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference_images"
-    },
-    "net_ties": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/net_ties"
-    },
-    "jumper_groups": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/jumper_groups"
-    },
-    "rule_areas": {
-      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/rule_areas"
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/orientation"
     },
     "assembly_label": {
       "$ref": "urn:pcbcraft:schema:footprint:21#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "const": true
+    },
+    "pads": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/pads"
+    },
+    "user_layers": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/user_layers"
+    },
+    "layer_artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/layer_artwork"
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/mechanical_slots"
+    },
+    "fields": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/fields"
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/rule_areas"
     }
   },
   "$defs": {
-    "pad": {
+    "height": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000000
+    },
+    "has_height": {
+      "anyOf": [
+        {
+          "required": [
+            "height_min_nm"
+          ]
+        },
+        {
+          "required": [
+            "height_max_nm"
+          ]
+        }
+      ]
+    },
+    "graphic_rectangle": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "number",
-        "x_nm",
-        "y_nm",
+        "purpose",
+        "center",
         "width_nm",
         "height_nm",
-        "shape",
-        "copper"
+        "rotation"
       ],
       "properties": {
-        "id": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/local_id"
+        "purpose": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/purpose"
         },
-        "number": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/pad_number"
-        },
-        "x_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/coordinate"
-        },
-        "y_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/coordinate"
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
         },
         "width_nm": {
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
@@ -153,263 +242,56 @@
         "height_nm": {
           "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
         },
-        "shape": {
-          "enum": [
-            "rectangle",
-            "rounded_rectangle",
-            "circle",
-            "oval",
-            "polygon"
-          ]
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
         },
-        "polygon": {
-          "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/polygon"
+        "height_min_nm": {
+          "$ref": "#/$defs/height"
         },
-        "copper": {
-          "enum": [
-            "component_side",
-            "all_copper"
-          ]
-        },
-        "corner_radius_nm": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 50000000
-        },
-        "drill_nm": {
-          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
-        },
-        "pad_stack": {
-          "$ref": "#/$defs/pad_stack"
-        },
-        "machining": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/machining_operations"
-        },
-        "plated_slot": {
-          "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
-        },
-        "process": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/process"
+        "height_max_nm": {
+          "$ref": "#/$defs/height"
         }
       },
-      "allOf": [
-        {
-          "not": {
-            "required": [
-              "drill_nm",
-              "plated_slot"
-            ]
-          }
-        },
-        {
-          "if": {
-            "anyOf": [
-              {
-                "required": [
-                  "drill_nm"
-                ]
-              },
-              {
-                "required": [
-                  "plated_slot"
-                ]
-              }
-            ]
-          },
-          "then": {
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "machining"
-            ]
-          },
-          "then": {
-            "required": [
-              "drill_nm"
-            ]
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "shape": {
-                "const": "rounded_rectangle"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "corner_radius_nm"
-            ],
-            "properties": {
-              "corner_radius_nm": {
-                "minimum": 1
-              }
-            }
-          },
-          "else": {
-            "properties": {
-              "corner_radius_nm": {
-                "const": 0
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "pad_stack"
-            ],
-            "properties": {
-              "pad_stack": {
-                "required": [
-                  "opposite_paste_openings"
-                ]
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "required": [
-              "pad_stack"
-            ],
-            "properties": {
-              "pad_stack": {
-                "required": [
-                  "unconnected_inner"
-                ]
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "copper": {
-                "const": "all_copper"
-              }
-            }
+      "if": {
+        "$ref": "#/$defs/has_height"
+      },
+      "then": {
+        "properties": {
+          "purpose": {
+            "const": "courtyard"
           }
         }
-      ]
+      }
     },
-    "unconnected_inner": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "same"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "none"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "land"
-          ],
-          "properties": {
-            "kind": {
-              "const": "shape"
-            },
-            "land": {
-              "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/offset_land"
-            }
-          }
-        }
-      ]
-    },
-    "pad_stack": {
+    "artwork": {
       "type": "object",
       "additionalProperties": false,
-      "required": [],
-      "properties": {
-        "copper": {
-          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack/properties/copper"
-        },
-        "unconnected_inner": {
-          "$ref": "#/$defs/unconnected_inner"
-        },
-        "mounting_mask": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
-        },
-        "mounting_paste": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
-        },
-        "opposite_mask": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
-        },
-        "opposite_paste": {
-          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
-        },
-        "mounting_paste_openings": {
-          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/paste_openings"
-        },
-        "opposite_paste_openings": {
-          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/paste_openings"
-        }
-      },
-      "minProperties": 1,
-      "allOf": [
-        {
-          "not": {
-            "required": [
-              "mounting_paste",
-              "mounting_paste_openings"
-            ]
-          }
-        },
-        {
-          "not": {
-            "required": [
-              "opposite_paste",
-              "opposite_paste_openings"
-            ]
-          }
-        }
-      ]
-    },
-    "unconnected_inner_pad": {
-      "description": "A through-hole pad whose stack defines an unconnected_inner policy.",
       "required": [
-        "pad_stack"
+        "purpose",
+        "graphic"
       ],
       "properties": {
-        "pad_stack": {
-          "required": [
-            "unconnected_inner"
-          ]
+        "purpose": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/purpose"
+        },
+        "graphic": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic"
+        },
+        "height_min_nm": {
+          "$ref": "#/$defs/height"
+        },
+        "height_max_nm": {
+          "$ref": "#/$defs/height"
+        }
+      },
+      "if": {
+        "$ref": "#/$defs/has_height"
+      },
+      "then": {
+        "properties": {
+          "purpose": {
+            "const": "courtyard"
+          }
         }
       }
     }

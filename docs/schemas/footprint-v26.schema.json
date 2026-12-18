@@ -1,0 +1,421 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:26",
+  "title": "PCBcraft footprint definition with unconnected inner lands, format 26",
+  "description": "At least one through-hole stack has an inner land policy. Finished hole properties are optional.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "reference_images": [
+      "assets"
+    ]
+  },
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/26"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/source"
+    },
+    "non_plated_holes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes/items"
+          },
+          {
+            "$ref": "#/$defs/toleranced_hole"
+          }
+        ]
+      }
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/orientation"
+    },
+    "pads": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1024,
+      "items": {
+        "$ref": "#/$defs/pad"
+      },
+      "contains": {
+        "$ref": "#/$defs/unconnected_inner_pad"
+      }
+    },
+    "user_layers": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/user_layers"
+    },
+    "layer_artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/layer_artwork"
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/mechanical_slots"
+    },
+    "fields": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/fields"
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area"
+          },
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:24#/$defs/pad_net_rule_area"
+          }
+        ]
+      },
+      "description": "Copper and placement restrictions. An area may let the nets of named pads through."
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "$ref": "urn:pcbcraft:schema:footprint:24#/properties/courtyard_required"
+    }
+  },
+  "$defs": {
+    "tolerance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plus_nm",
+        "minus_nm"
+      ],
+      "properties": {
+        "plus_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "minus_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "plus_nm": {
+              "minimum": 1
+            }
+          }
+        },
+        {
+          "properties": {
+            "minus_nm": {
+              "minimum": 1
+            }
+          }
+        }
+      ],
+      "description": "Allowed deviation of the finished diameter, or of the finished width of a slot. The engine also checks that minus_nm is smaller than the hole."
+    },
+    "finished_hole": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "tolerance": {
+          "$ref": "#/$defs/tolerance"
+        },
+        "press_fit": {
+          "const": true,
+          "description": "A contact is pressed into the plated hole without solder."
+        }
+      }
+    },
+    "toleranced_hole": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "center",
+        "diameter_nm",
+        "finished_hole"
+      ],
+      "properties": {
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes/items/properties/center"
+        },
+        "diameter_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes/items/properties/diameter_nm"
+        },
+        "machining": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes/items/properties/machining"
+        },
+        "finished_hole": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tolerance"
+          ],
+          "properties": {
+            "tolerance": {
+              "$ref": "#/$defs/tolerance"
+            }
+          }
+        }
+      }
+    },
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape",
+        "copper"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/number"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/center"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/width_nm"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/height_nm"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/rotation"
+        },
+        "shape": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/shape"
+        },
+        "copper": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/copper"
+        },
+        "corner_radius_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/corner_radius_nm"
+        },
+        "drill_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/drill_nm"
+        },
+        "pad_stack": {
+          "$ref": "#/$defs/pad_stack"
+        },
+        "machining": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/machining"
+        },
+        "plated_slot": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/plated_slot"
+        },
+        "process": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/properties/process"
+        },
+        "finished_hole": {
+          "$ref": "#/$defs/finished_hole"
+        }
+      },
+      "allOf": [
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/0"
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/1"
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/2"
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/3"
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/4"
+        },
+        {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/5"
+        }
+      ]
+    },
+    "unconnected_inner": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "same"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "land"
+          ],
+          "properties": {
+            "kind": {
+              "const": "shape"
+            },
+            "land": {
+              "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/offset_land"
+            }
+          }
+        }
+      ]
+    },
+    "pad_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "copper": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack/properties/copper"
+        },
+        "unconnected_inner": {
+          "$ref": "#/$defs/unconnected_inner"
+        },
+        "mounting_mask": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "mounting_paste": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "opposite_mask": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "opposite_paste": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "mounting_paste_openings": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/paste_openings"
+        },
+        "opposite_paste_openings": {
+          "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/paste_openings"
+        }
+      },
+      "minProperties": 1,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "mounting_paste",
+              "mounting_paste_openings"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "opposite_paste",
+              "opposite_paste_openings"
+            ]
+          }
+        }
+      ]
+    },
+    "unconnected_inner_pad": {
+      "description": "A through-hole pad whose stack defines an unconnected_inner policy.",
+      "required": [
+        "pad_stack"
+      ],
+      "properties": {
+        "pad_stack": {
+          "required": [
+            "unconnected_inner"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -100,6 +100,8 @@ impl<'a> Land<'a> {
 enum EndKind {
     TrackStart,
     TrackEnd,
+    ArcStart,
+    ArcEnd,
     Via,
 }
 
@@ -145,8 +147,8 @@ struct Ends {
 }
 
 impl Ends {
-    /// Index only straight track caps and through vias. The shared bounds lookup prunes
-    /// unrelated copper without a net or DRC pass; standalone arc ends are outside this preview.
+    /// Index the end caps of straight and circular tracks, and through vias. The shared bounds
+    /// lookup prunes unrelated copper without a net or DRC pass.
     fn new(board: &Board) -> Self {
         let order = board.setup.as_ref().map(super::padstack::copper_order).unwrap_or_default();
         let copper: Vec<_> = board
@@ -161,6 +163,15 @@ impl Ends {
                     radius: track.width_nm as f64 / 2.,
                 })
             })
+            .chain(board.arcs.iter().flat_map(|arc| {
+                [(EndKind::ArcStart, arc.start), (EndKind::ArcEnd, arc.end)].map(|(kind, at)| End {
+                    kind,
+                    id: arc.id,
+                    layer: Some(arc.layer),
+                    at,
+                    radius: arc.width_nm as f64 / 2.,
+                })
+            }))
             .chain(board.vias.iter().flat_map(|via| {
                 if via.has_pad_stack() && !order.is_empty() {
                     via.conductive_layer_groups(&order)
