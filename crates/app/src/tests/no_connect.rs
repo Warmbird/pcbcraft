@@ -1624,6 +1624,8 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
     connect(&mut app, (0, "+"), (1, "3"));
     connect(&mut app, (0, "-"), (1, "4"));
     connect(&mut app, (0, "OUT"), (1, "3"));
+    // Drive the inverting input too, so only the two supply warnings remain.
+    connect(&mut app, (0, "OUT"), (1, "4"));
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
