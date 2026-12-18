@@ -56,6 +56,13 @@ pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
     Ok(policies)
 }
 
+pub(crate) fn validate_boards(project: &Project, policies: &[Policy]) -> Result<(), String> {
+    if policies.iter().any(|policy| !project.boards().any(|view| view.target.board == policy.board)) {
+        return Err("Routing policy names an unknown board.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_layers(value: &Value) -> Option<Vec<Uuid>> {
     let values = value.as_array()?;
     if values.len() > 64 {

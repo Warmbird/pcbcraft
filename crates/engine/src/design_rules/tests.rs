@@ -342,6 +342,31 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
 }
 
 #[test]
+fn routing_layers_retained_net_requires_review_after_endpoint_change() {
+    let mut s = board_fixture();
+    for x in [0, 10_000_000, 20_000_000] {
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    let connect = |index: usize| json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[index],"terminal":"1"}});
+    edit(&mut s, crate::CONNECT_PINS, connect(1)).unwrap();
+    edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let project = s.project().unwrap().id();
+    let board = board_id(&s);
+    let net = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["id"].clone();
+    let layer = crate::board::track::tests::copper_layers(&s)[0];
+    let query = json!({"project":project,"board":board,"net":net});
+    edit(&mut s, layers::SET, json!({"project":project,"board":board,"kind":"net","owner":net,"layers":[layer]})).unwrap();
+    edit(&mut s, crate::CONNECT_PINS, connect(2)).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["requires_review"], true);
+    let saved = encode_packed(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["allowed_layers"], json!([layer]));
+    s.open_snapshot(decode_packed(&saved).unwrap().project);
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["requires_review"], true);
+}
+
+#[test]
 fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
     let mut s = routed_fixture();
     let board = board_id(&s);

@@ -1820,7 +1820,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
-        routing_layers: routing_layers.into(),
+        routing_layers: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -3115,6 +3115,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     project_data.design_rules = Arc::new(design_rules);
+    crate::design_rules::layers::validate_boards(project_data, &routing_layers)?;
+    project_data.routing_layers = routing_layers.into();
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3925,6 +3927,7 @@ impl DocumentsEncoder {
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
                     }
                     if !p.routing_layers.is_empty() {
+                        crate::design_rules::layers::validate_boards(p, &p.routing_layers)?;
                         writeln!(self.bytes, "  \"routing_layers_v1\": {},", serde_json::to_string(&p.routing_layers).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())?;
                     }
