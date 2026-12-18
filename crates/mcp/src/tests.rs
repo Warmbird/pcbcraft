@@ -622,7 +622,9 @@ fn erc_pin_conflict_table_edit_saves_reopens_and_undoes_through_mcp() {
     // Severity of the single pin-conflict finding of a fresh run.
     let rerun = |s: &mut Session| {
         let ran = execute(s, erc::RUN, json!({}));
-        let check = &ran["erc_report"]["rules"][3]["result"]["pin_conflict_check"];
+        let rules = ran["erc_report"]["rules"].as_array().unwrap();
+        let rule = rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
+        let check = &rule["result"]["pin_conflict_check"];
         assert_eq!((check["total_findings"].as_u64(), check["findings"][0]["cell"].as_str()), (Some(1), Some("output:output")));
         check["findings"][0]["severity"].as_str().unwrap().to_owned()
     };
