@@ -128,7 +128,7 @@ fn width_harness() -> (Harness<'static, PcbApp>, String) {
         for index in 0..2 {
             session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
         }
-        let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+        let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component_id())).collect();
         session
             .apply(
                 CONNECT_PINS,
@@ -137,7 +137,7 @@ fn width_harness() -> (Harness<'static, PcbApp>, String) {
             .unwrap();
         let definition = session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
         for (index, (_, component)) in symbols.iter().enumerate() {
-            let part = format!("component-{component}");
+            let part = component.clone();
             session
                 .apply(
                     ASSIGN_FOOTPRINT,

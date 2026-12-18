@@ -2225,7 +2225,7 @@ fn headless_impedance_width_check_is_read_only_and_keeps_report_without_inspect(
     for index in 0..2 {
         editor.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":editor.revision()})).unwrap();
     }
-    let symbols: Vec<_> = editor.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+    let symbols: Vec<_> = editor.project().unwrap().symbols().iter().map(|s| (s.id(), s.component_id())).collect();
     editor
         .apply(
             CONNECT_PINS,
@@ -2234,7 +2234,7 @@ fn headless_impedance_width_check_is_read_only_and_keeps_report_without_inspect(
         .unwrap();
     let definition = editor.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
     for (index, (_, component)) in symbols.iter().enumerate() {
-        let part = format!("component-{component}");
+        let part = component.clone();
         editor
             .apply(
                 ASSIGN_FOOTPRINT,

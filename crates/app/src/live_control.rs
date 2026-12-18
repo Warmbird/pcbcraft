@@ -2582,7 +2582,7 @@ mod checker_tests {
         for index in 0..2 {
             app.session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
         }
-        let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+        let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component_id())).collect();
         app.session
             .apply(
                 CONNECT_PINS,
@@ -2591,7 +2591,7 @@ mod checker_tests {
             .unwrap();
         let definition = app.session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
         for (index, (_, component)) in symbols.iter().enumerate() {
-            let part = format!("component-{component}");
+            let part = component.clone();
             app.session
                 .apply(
                     ASSIGN_FOOTPRINT,
