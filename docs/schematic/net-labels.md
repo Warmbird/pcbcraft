@@ -113,7 +113,7 @@ Whole-project inspection includes each bus label's name and range.
 `schematic.inspect_bus_members` takes a bus net label's `id` and the sheet UUID
 when the project has multiple sheets; `schematic.inspect_bus_entry` takes a
 hierarchical bus label's `label-N` ID on the child or its pin's ID on the
-parent. Both queries report `mismatches` for missing or ambiguous crossings.
+parent. Both queries report `mismatches` for missing, reordered or ambiguous crossings.
 They return the members in written order, with the net each one joins on that
 sheet. A member has a `null` net when no ordinary label, hierarchical label or
 power symbol of that name exists there.
@@ -166,8 +166,9 @@ returns the sheet's buses, entries, bus groups with their labels and members,
 and each entry's `status`, `member` and the names involved. Whole-project
 inspection lists `buses`, and `bus_entries` with each entry's status.
 
-Not yet supported: taps from one bus to another bus, buses passed through
-hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`. Buses
+[Hierarchical labels and sheet pins](hierarchical-sheets.md) carry vectors and named groups.
+KiCad import supports named groups on local bus labels, but not imported bus ports.
+Taps between buses and anonymous groups such as `{SDA SCL}` are not supported. Buses
 and entries are also not part of the shared item selection yet, so box
 selection, group moves, copy and paste, and Move to New Sheet leave them out.
 

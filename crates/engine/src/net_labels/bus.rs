@@ -229,10 +229,18 @@ fn parent_members(parent_buses: &[(&Label, &ParsedBus)], child_bus: &ParsedBus) 
     if parent_buses.is_empty() {
         return child_bus.members.iter().map(|member| (member.local.clone(), BTreeSet::from([member.qualified.clone()]))).collect();
     }
-    let child_names: BTreeSet<_> = child_bus.members.iter().map(|member| member.local.as_str()).collect();
+    // Split declarations contribute positions in written order. Repeating a local name
+    // adds a candidate at its existing position, not another slot. An empty set denotes
+    // a member present on both sides but at incompatible positions.
+    let mut positions = BTreeMap::new();
     let mut candidates = BTreeMap::<_, BTreeSet<_>>::new();
-    for member in parent_buses.iter().flat_map(|(_, bus)| &bus.members).filter(|member| child_names.contains(member.local.as_str())) {
-        candidates.entry(member.local.clone()).or_default().insert(member.qualified.clone());
+    for member in parent_buses.iter().flat_map(|(_, bus)| &bus.members) {
+        let next = positions.len();
+        let position = *positions.entry(&member.local).or_insert(next);
+        let names = candidates.entry(member.local.clone()).or_default();
+        if child_bus.members.get(position).is_some_and(|child| child.local == member.local) {
+            names.insert(member.qualified.clone());
+        }
     }
     candidates
 }
@@ -248,6 +256,8 @@ fn pair_mismatches(parent_bus: &ParsedBus, child_bus: &ParsedBus, candidates: &B
     for member in &parent_bus.members {
         if !child_bus.members.iter().any(|child| child.local == member.local) {
             mismatches.push((member.local.clone(), "missing_in_child"));
+        } else if candidates.get(&member.local).is_some_and(BTreeSet::is_empty) {
+            mismatches.push((member.local.clone(), "position_mismatch"));
         } else if candidates.get(&member.local).is_some_and(|names| names.len() > 1) {
             mismatches.push((member.local.clone(), "ambiguous_in_parent"));
         }

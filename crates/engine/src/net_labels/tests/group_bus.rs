@@ -60,6 +60,14 @@ fn group_bus_through_sheet_entry_and_mismatch_undo() {
     assert_ne!(graph.net_for(p_dp).unwrap(), graph.net_for(p_dm).unwrap());
     assert!(s.project().unwrap().netlist().unwrap().netlist.nets.iter().all(|net| !net.names.iter().any(|name| name.contains('{'))));
 
+    let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = persistence::decode_documents(&documents).unwrap();
+    let restored = reopened.electrical_connectivity();
+    assert_eq!(restored.net_for(p_dp), restored.net_for(c_dp));
+    assert_eq!(restored.net_for(p_dm), restored.net_for(c_dm));
+    assert_ne!(restored.net_for(p_dp), restored.net_for(p_dm));
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), documents);
+
     let parent_view = s.project().unwrap().for_sheet(parent).unwrap().inspect_schematic();
     let parent_bus = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":parent_bus_id})).unwrap();
     assert!(parent_bus.get("mismatches").is_none());
@@ -293,22 +301,21 @@ fn saved_p1_vector_with_brace_prefix_reopens() {
     assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
 }
 
-/// Cross-sheet bus members match by local member name, never by position: reversing the child's
-/// member order (`USB{DM DP}`) still joins `USB.DP` to `DP` and `USB.DM` to `DM` with no mismatch.
+/// Reordering the child must neither cross-wire the pair nor silently ignore the order.
 #[test]
-fn group_bus_matches_by_member_name_not_position() {
+fn group_bus_requires_matching_position_and_name() {
     let (mut s, parent, child, child_bus_id, _, [p_dp, p_dm, c_dp, c_dm]) = usb_sheet_fixture();
     apply(
         &mut s,
         hierarchy::EDIT_LABEL,
         json!({"sheet":child.id(),"id":child_bus_id,"name":"USB{DM DP}","direction":"bidirectional","x_nm":0,"y_nm":-10*G,"bus":true}),
     );
-    assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
+    assert_eq!(sorted_net_names(&s), ["DM", "DP", "USB.DM", "USB.DP"]);
     let graph = s.project().unwrap().electrical_connectivity();
-    assert_eq!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
-    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    assert_eq!(BTreeSet::from([p_dp, p_dm, c_dp, c_dm].map(|pin| graph.net_for(pin).unwrap())).len(), 4);
     let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
-    assert!(pin.get("mismatches").is_none());
+    assert_eq!(pin["mismatches"][0]["reason"], "position_mismatch");
+    assert_eq!(crate::erc::hierarchy_pairing::check(s.project().unwrap(), s.revision()).total_findings, 1);
 }
 
 /// A group bus may include vector items (`DATA{D[0..3] CLK}`), expanding to `DATA.D0..DATA.D3` and

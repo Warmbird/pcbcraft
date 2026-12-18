@@ -72,7 +72,9 @@ On the parent sheet, a bus label placed exactly at the pin takes precedence. If
 there is none there, parent bus labels with the same group name or vector prefix
 are used. If no parent bus label matches either rule, the entry's own spelling
 supplies the qualified parent names (such as `USB.DP` and `USB.DM`). The matching
-child anchors use the local member names `DP` and `DM`, never their positions.
+child anchors use the local names `DP` and `DM` in those same positions.
+A reordered member stays disconnected and reports `position_mismatch`.
+Split declarations contribute members in order of first appearance.
 Neither the bus hierarchical label nor its parent sheet entry can end a
 single-net wire. An ordinary port cannot become a bus while a wire ends on it,
 a net label or power symbol touches either side, or it has repeated anchors from
