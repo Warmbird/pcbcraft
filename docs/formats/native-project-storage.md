@@ -263,10 +263,11 @@ net-class definition, stored as an optional `authored_intent` field under the
 introduced in `pcbcraft-project/68`. Board-owned
 net intent requires `pcbcraft-instances/12`; schematic-only net intent stays
 under `schematic_instances.net_registry`. The project envelope versions class
-intent too, so the nested `pcbcraft-net-classes/1` header is unchanged. Class
-[thermal settings](net-classes.md#class-thermal-settings) select the nested
-`pcbcraft-net-classes/2` header only while a class has them. Project/75 required
-these settings; /76, /78 and /79 allow them without requiring them. There is no
+intent too: it does not alter the [net-class catalog format](net-classes.md#class-to-class-clearance).
+Class [thermal settings](net-classes.md#class-thermal-settings) select the nested
+`pcbcraft-net-classes/2` header unless class-to-class clearance entries select
+`pcbcraft-net-classes/6`. Project/75 required these settings; /76, /78 and /79
+allow them without requiring them. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
 The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
