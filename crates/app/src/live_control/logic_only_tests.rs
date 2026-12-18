@@ -114,17 +114,8 @@ fn logic_only_pass_answers_fabrication_export() {
     let revision = app.session.revision();
     app.session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision})).unwrap();
     let target = app.session.project().unwrap().board_target().unwrap();
-    let outline = app
-        .session
-        .project()
-        .unwrap()
-        .board_view(target)
-        .unwrap()
-        .layers()
-        .iter()
-        .find(|layer| layer.purpose == LayerPurpose::Outline)
-        .unwrap()
-        .id;
+    let outline =
+        app.session.project().unwrap().board_view(target).unwrap().layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let p = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
     let revision = app.session.revision();
     app.session
