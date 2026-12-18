@@ -474,3 +474,38 @@ fn scales_across_max_sheets_and_six_levels() {
     let parents = BTreeMap::from([(a, b), (b, a)]);
     assert_eq!(sheet_path_for(b, &names, &parents).as_ref(), "A/B");
 }
+
+/// Across the combined ERC registry, a sheet interface never acts as a duplicate physical driver:
+/// a clean parent-output to child-input boundary passes all three pin rules, a lone child output
+/// behind an input label triggers only `boundary_direction`, and adding a parent output triggers
+/// `multiply_driven` with exactly the two physical drivers.
+#[test]
+fn erc_run_keeps_boundary_direction_distinct_from_driver_rules() {
+    let (mut s, main, child) = hierarchy(&[]);
+    let sig = add_label(&mut s, child, "SIG", "input", 0);
+    let main_drv = place(&mut s, main, 0);
+    wire(&mut s, main, main_drv, "1", json!({"sheet_pin": format!("label-{sig}")}));
+    let child_in = place(&mut s, child, 25_400_000);
+    wire(&mut s, child, child_in, "2", json!({"label": format!("label-{sig}")}));
+    let clean = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(clean.boundary_direction().unwrap().total_findings, 0);
+    assert_eq!(clean.undriven_input().unwrap().total_findings, 0);
+    assert_eq!(clean.multiply_driven().unwrap().total_findings, 0);
+
+    let (mut s, main, child) = hierarchy(&[]);
+    let sig = add_label(&mut s, child, "SIG", "input", 0);
+    let child_drv = place(&mut s, child, 25_400_000);
+    wire(&mut s, child, child_drv, "1", json!({"label": format!("label-{sig}")}));
+    let lone = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(lone.boundary_direction().unwrap().total_findings, 1);
+    assert_eq!(lone.undriven_input().unwrap().total_findings, 0);
+    assert_eq!(lone.multiply_driven().unwrap().total_findings, 0, "the interface is not a second physical driver");
+
+    let main_drv = place(&mut s, main, 0);
+    wire(&mut s, main, main_drv, "1", json!({"sheet_pin": format!("label-{sig}")}));
+    let both = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(both.boundary_direction().unwrap().total_findings, 1);
+    let contention = both.multiply_driven().unwrap();
+    assert_eq!(contention.total_findings, 1);
+    assert_eq!(contention.findings[0].total_drivers, 2);
+}

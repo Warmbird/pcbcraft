@@ -8,10 +8,11 @@ plus the 5 hierarchical sheet interface directions from
 pairs).
 
 > **Scope and status:** This document describes the default conflict table data
-> model and its documented rationale. Boundary direction ERC uses the defaults to
-> check pins on each distinct side of a placed interface. If the sides remain connected
-> after cutting the interface, [one check covers the shared net](hierarchical-sheets.md).
-> General per-net ERC evaluation, project-file
+> model and its documented rationale. The `multiply_driven` rule evaluates driver
+> pairs per resolved net, and boundary direction ERC uses the defaults to check
+> pins on each distinct side of a placed interface (if the sides remain connected
+> after cutting the interface, [one check covers the shared net](hierarchical-sheets.md)).
+> Other type conflicts, project-file
 > storage and editing commands, the per-pin "electrical type not set" warning
 > for connected `unspecified` pins and the GUI grid editor remain follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
