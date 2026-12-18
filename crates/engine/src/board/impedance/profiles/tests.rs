@@ -828,6 +828,33 @@ mod bindings {
     }
 
     #[test]
+    fn terminal_via_needs_a_destination_width_only_when_routing_onward() {
+        let (mut s, copper, class) = routed();
+        apply(
+            &mut s,
+            crate::net_classes::UPDATE,
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":170000,"preferred_track_width_nm":PREFERRED}}),
+        )
+        .unwrap();
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let at = start(&s);
+        let via = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
+        let end = Point { x_nm: via.x_nm + 3_000_000, y_nm: via.y_nm };
+        let mut params = json!({"layer":copper[0],"points":[at,via],"layer_changes":[{"at":1,"layer":copper[2]}],
+            "via_diameter_nm":600000,"via_drill_nm":300000});
+        apply(&mut s, crate::ADD_TRACKS, params.clone()).unwrap();
+        assert!(view(&s).tracks().iter().any(|t| t.layer == copper[0] && t.end == via && t.width_nm == 190_000));
+        assert!(view(&s).vias().iter().any(|v| v.at == via));
+        s.apply("edit.undo", &json!({})).unwrap();
+        params["points"] = json!([at, via, end]);
+        let error = apply(&mut s, crate::ADD_TRACKS, params.clone()).unwrap_err().to_string();
+        assert!(error.contains("minimum"), "{error}");
+        params["width_nm"] = json!(250_000);
+        apply(&mut s, crate::ADD_TRACKS, params).unwrap();
+        assert!(view(&s).tracks().iter().any(|t| t.layer == copper[2] && t.end == end && t.width_nm == 250_000));
+    }
+
+    #[test]
     fn bound_profile_respects_class_minimum_empty_class_rules_and_target_only_fallback() {
         let (mut s, copper, class) = routed();
         // Profile L3 width (160k) below class minimum (170k) refuses cleanly without mutating state.

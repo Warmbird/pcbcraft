@@ -128,6 +128,14 @@ impl Draft {
         policy.track_width(explicit, Some(id)).map_err(|error| error.to_string())
     }
 
+    /// A draft may end on a via even if its destination has no legal default width.
+    fn continuation_error(&self, explicit: Option<i64>, fallback: i64) -> Option<String> {
+        if self.changes.last().is_some_and(|(at, _)| *at + 1 == self.points.len()) {
+            return self.layer_width(&self.layer, explicit, fallback).err();
+        }
+        None
+    }
+
     /// Attach a requested via only to a nonempty route without a via at that vertex already.
     fn changes_for_path(&self, points: usize, via_layer: Option<&str>) -> Vec<(usize, String)> {
         let mut changes = self.changes.clone();
@@ -1927,6 +1935,14 @@ pub(super) fn interact(
                 draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
             }
         }
+        if (place || next_section || via || via_side.is_some() || matches!(action, Some(RouteAction::NextSection | RouteAction::Via)))
+            && action != Some(RouteAction::Finish)
+            && let Some(draft) = &state.draft
+            && let Some(error) = draft.continuation_error(state.width_override, state.width_nm)
+        {
+            out.error = Some(error);
+            return out;
+        }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
             if let Some(pointer) = pointer {
@@ -1970,10 +1986,6 @@ pub(super) fn interact(
             state.preview_target = Some((at, contact.is_some()));
             let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
-            if let Err(error) = draft.layer_width(&next, state.width_override, state.width_nm) {
-                out.error = Some(error);
-                return out;
-            }
             if let Some(policy) = &draft.via_rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
                     Ok((diameter, drill)) => {
@@ -2008,6 +2020,10 @@ pub(super) fn interact(
             if let Some(draft) = &state.draft
                 && draft.points.last() != Some(&at)
             {
+                if let Some(error) = draft.continuation_error(state.width_override, state.width_nm) {
+                    out.error = Some(error);
+                    return out;
+                }
                 state.planning.request(
                     draft,
                     view.target,
@@ -2920,6 +2936,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     let Some(draft) = &state.draft else {
         return;
     };
+    if draft.continuation_error(state.width_override, state.width_nm).is_some() {
+        return;
+    }
     if !state.radius.active {
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();

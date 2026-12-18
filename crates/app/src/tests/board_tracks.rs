@@ -10090,6 +10090,49 @@ fn opposite_silk_precedes_active_track() {
     assert!(silk < order(path[0], path[1]));
 }
 
+/// A destination width below the class minimum blocks the next leg, not the via itself.
+#[test]
+fn interactive_terminal_via_can_finish_without_a_legal_destination_width() {
+    let mut h = routable_with("resistor-0805");
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    let class = classify_route(&mut h, "Pair", json!({"min_track_width_nm":170_000,"preferred_track_width_nm":200_000}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"expected_revision":revision,"profiles":[{
+            "id":Uuid::from_u128(42),"name":"Single 50","classes":[class],
+            "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
+            "layers":[{"signal":top,"dimensions":{"width_nm":190000}},{"signal":bottom,"dimensions":{"width_nm":160000}}]
+        }]}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    let start = airwires(&h)[0].from.position;
+    let near = at(&h, Point { x_nm: start.x_nm, y_nm: -2_540_000 });
+    let via = h.state().views.active.camera.snap(near, h.get_by_label("PCB canvas").rect());
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, start);
+    click_route(&mut h, via);
+    via_at(&mut h, via);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    click_route(&mut h, Point { x_nm: via.x_nm + 2_540_000, y_nm: via.y_nm });
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("minimum")));
+    assert_eq!(h.state().session.revision(), revision);
+    h.key_press(Key::Enter);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while h.state().session.revision() == revision {
+        assert!(std::time::Instant::now() < deadline, "terminal via did not publish: {:?}", h.state().message);
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(vias(&h).len(), 1);
+    assert_eq!(vias(&h)[0].at, via);
+    assert!(!tracks(&h).is_empty());
+    assert!(tracks(&h).iter().all(|track| track.layer.to_string() == top && track.width_nm == 190_000));
+}
+
 /// Interactive routing updates the active width on layer changes, restores it on Backspace,
 /// publishes per-layer profile widths across Top, Bottom and L3, and keeps an explicit ribbon
 /// override uniform even when it matches the starting layer's profile width.

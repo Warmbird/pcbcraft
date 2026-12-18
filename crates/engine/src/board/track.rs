@@ -2347,7 +2347,10 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 widths.resize(change.at, width_on(current)?);
                 current = change.layer;
             }
-            widths.resize(points.len() - 1, width_on(current)?);
+            // A terminal via has no outgoing segment that needs a width.
+            if widths.len() < points.len() - 1 {
+                widths.resize(points.len() - 1, width_on(current)?);
+            }
             widths
         };
         first_segment_width_nm = widths.first().copied();

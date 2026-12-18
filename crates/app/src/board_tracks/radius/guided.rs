@@ -350,6 +350,12 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
             state.preparation.cancel();
             return out;
         }
+        if let Some(error) = draft.continuation_error(state.width_override, state.width_nm) {
+            if clicked {
+                out.error = Some(error);
+            }
+            return out;
+        }
         state.preview_target = Some((spec.to, false));
         state.planning.request(
             draft,

@@ -510,17 +510,15 @@ impl PcbApp {
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
-                                        let width = match draft.layer_width(&next, tracks.width_override, tracks.width_nm) {
-                                            Ok(width) => width,
-                                            Err(error) => {
-                                                self.message = Some(error);
-                                                tracks.draft = Some(draft);
-                                                return;
-                                            }
-                                        };
-                                        if width != tracks.width_nm {
+                                        // Preserve the incoming widths even if the user must choose an
+                                        // explicit width before continuing on the destination layer.
+                                        let width = draft.layer_width(&next, tracks.width_override, tracks.width_nm);
+                                        if width.as_ref() != Ok(&tracks.width_nm) {
                                             draft.segment_widths.get_or_insert_with(|| vec![tracks.width_nm; index]);
-                                            tracks.width_nm = width;
+                                        }
+                                        match width {
+                                            Ok(width) => tracks.width_nm = width,
+                                            Err(error) => self.message = Some(error),
                                         }
                                         draft.changes.push((index, next.clone()));
                                         draft.layer = next.clone();
