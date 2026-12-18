@@ -3,7 +3,7 @@
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
     INSPECT_LAYER_GROUPS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text,
-    command, erc,
+    command, creepage, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -139,6 +139,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | creepage::INSPECT_REQUIREMENTS
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT

@@ -35,6 +35,7 @@ pub mod footprint_rule_area;
 pub mod geometry;
 pub mod identity;
 pub mod impedance;
+pub mod insulation_clearance;
 pub mod land_pattern;
 mod library_migration;
 pub(crate) mod local_nets;

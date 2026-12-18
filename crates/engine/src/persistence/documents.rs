@@ -81,6 +81,8 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with optional page references and required pairwise insulation requirements.
+pub const INSULATION_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -423,6 +425,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
+                    | INSULATION_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
@@ -439,8 +442,10 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+            || (matches!(
+                header.format.as_str(),
+                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | INSULATION_PROJECT_FORMAT
+            ) && header.simulation_setup == Some(true))
     })
 }
 
@@ -466,11 +471,14 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    insulation: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.page_references {
+    if needs.insulation {
+        INSULATION_PROJECT_FORMAT
+    } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
     } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
@@ -515,6 +523,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_thermal: project.net_classes.has_thermal(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        insulation: !project.insulation_requirements.is_empty(),
     })
 }
 
@@ -587,6 +596,8 @@ struct ProjectDocument {
     schematic_instances: Option<StoredInstances>,
     #[serde(default, deserialize_with = "present")]
     net_classes: Option<crate::net_classes::Catalog>,
+    #[serde(default, deserialize_with = "crate::creepage::stored_requirements")]
+    insulation_requirements: Option<Vec<crate::creepage::InsulationRequirement>>,
     #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
@@ -715,7 +726,8 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | INSULATION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1040,15 +1052,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
     // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
+    let insulation_format = project.format == INSULATION_PROJECT_FORMAT;
+    let insulation_requirements = match (insulation_format, project.insulation_requirements.take()) {
+        (true, Some(requirements)) if !requirements.is_empty() => requirements,
+        (false, None) => Vec::new(),
+        _ => {
+            return Err(format!(
+                "{ENTRY_POINT}: insulation_requirements requires {INSULATION_PROJECT_FORMAT} and a nonempty list; {INSULATION_PROJECT_FORMAT} requires it."
+            ));
+        }
+    };
     // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
     // Project/75 accepts every project/74 record, each of them optional, and requires a class
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
     // `page_references`.
-    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    let page_reference_format = insulation_format || project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (true, None) if insulation_format => None,
         (false, None) => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
@@ -1057,8 +1080,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | INSULATION_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | INSULATION_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1262,6 +1285,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             return Err("Empty net-class catalogs must be omitted.".into());
         }
         catalog.definitions.sort_by_key(|class| class.id);
+    }
+    if !insulation_requirements.is_empty() {
+        let Some(catalog) = net_classes.as_ref() else {
+            return Err(format!("{ENTRY_POINT}: insulation_requirements requires a net_classes catalog."));
+        };
+        crate::creepage::validate_stored(&insulation_requirements, catalog).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     }
     if !no_connect_format && project.components.iter().any(|part| part.no_connects.is_some()) {
         return Err(format!("{ENTRY_POINT}: no_connects are not allowed in {incoming_format}."));
@@ -1792,6 +1821,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        insulation_requirements: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -2991,6 +3021,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if let Some(catalog) = net_classes {
         project_data.net_classes = Arc::new(catalog);
     }
+    if !insulation_requirements.is_empty() {
+        project_data.insulation_requirements = Arc::new(insulation_requirements);
+    }
     if let Some(catalog) = part_groups {
         project_data.part_groups = Arc::new(catalog);
     }
@@ -3208,7 +3241,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
+    const NEWEST: &'static str = INSULATION_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3727,6 +3760,8 @@ impl DocumentsEncoder {
                     }
                     p.net_classes.validate()?;
                     let has_classes = !p.net_classes.definitions.is_empty();
+                    crate::creepage::validate_stored(&p.insulation_requirements, &p.net_classes)?;
+                    let has_insulation_requirements = !p.insulation_requirements.is_empty();
                     if self.header.has_bindings && !has_classes {
                         return Err("Net class assignments require their class catalog.".into());
                     }
@@ -3792,6 +3827,7 @@ impl DocumentsEncoder {
                         class_thermal: p.net_classes.has_thermal(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        insulation: has_insulation_requirements,
                     });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3811,6 +3847,14 @@ impl DocumentsEncoder {
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
+                    }
+                    if has_insulation_requirements {
+                        self.bytes.extend_from_slice(b"  \"insulation_requirements\": [\n");
+                        for (index, requirement) in p.insulation_requirements.iter().enumerate() {
+                            let comma = if index + 1 == p.insulation_requirements.len() { "" } else { "," };
+                            writeln!(self.bytes, "    {}{comma}", json(requirement)?).map_err(|e| e.to_string())?;
+                        }
+                        self.bytes.extend_from_slice(b"  ],\n");
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.

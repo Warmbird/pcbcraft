@@ -16,6 +16,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+pub mod creepage;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -574,6 +575,8 @@ enum ParamKind {
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
+    /// Optional pairwise insulation requirement object, or null to clear.
+    InsulationRequirement,
     /// Requested current in exact amperes for the track-capacity analysis.
     CurrentAmpere,
     /// Load pads with currents for the voltage-drop analysis.
@@ -1001,6 +1004,7 @@ impl ParamKind {
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
+            Self::InsulationRequirement => creepage::requirement_schema(),
             Self::CurrentAmpere => board::power::current_schema(),
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
@@ -1722,6 +1726,7 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::InsulationRequirement => creepage::validate_requirement_param(value),
             Self::CurrentAmpere => board::power::validate_current(value),
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
@@ -7060,6 +7065,33 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[INTENT_VERSION, INTENT_TARGET],
     },
     Command {
+        id: creepage::SET_REQUIREMENT,
+        title: "Set Insulation Requirement",
+        summary: "Set or clear a pairwise net-class insulation requirement. Validated atomically in one undo step without verifying spacing.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "class_a", kind: ParamKind::ClassId, required: true, summary: "First net-class UUID; pair order is canonicalized" },
+            Param { name: "class_b", kind: ParamKind::ClassId, required: true, summary: "Second distinct net-class UUID" },
+            Param {
+                name: "requirement",
+                kind: ParamKind::InsulationRequirement,
+                required: true,
+                summary: "Requirement object, or empty/null to clear",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate and preview without changing the project" },
+        ],
+    },
+    Command {
+        id: creepage::INSPECT_REQUIREMENTS,
+        title: "Inspect Insulation Requirements",
+        summary: "Inspect pairwise net-class insulation requirements. Reports per-field provenance and explicit unverified status.",
+        params: &[
+            Param { name: "class", kind: ParamKind::ClassId, required: false, summary: "Optional single net-class UUID filter" },
+            Param { name: "class_a", kind: ParamKind::ClassId, required: false, summary: "Optional first net-class UUID (with class_b)" },
+            Param { name: "class_b", kind: ParamKind::ClassId, required: false, summary: "Optional second net-class UUID (with class_a)" },
+        ],
+    },
+    Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
         summary: "Replace a net's complete class set, promoting an eligible derived target in the same undo step. An empty set removes assignments.",
@@ -7533,6 +7565,8 @@ pub struct Project {
     net_records_proof: nets::RecordsProofCache,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
+    /// Authored pairwise insulation requirements keyed by sorted distinct net-class UUID pairs.
+    insulation_requirements: Arc<Vec<creepage::InsulationRequirement>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -8365,6 +8399,8 @@ impl Session {
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::SET
             | nets::intent::INSPECT
+            | creepage::SET_REQUIREMENT
+            | creepage::INSPECT_REQUIREMENTS
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
@@ -8658,6 +8694,7 @@ impl Session {
                 "schematic": if p.sheets.len()==1 {p.inspect_schematic()} else {Value::Null},
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
+            if !p.insulation_requirements.is_empty() { inspected["insulation_requirements"] = json!(p.inspect_insulation_requirements_list()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
@@ -8784,6 +8821,14 @@ impl Session {
         }
         if id == nets::intent::SET {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
+        }
+        if id == creepage::INSPECT_REQUIREMENTS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_insulation_requirements(params);
+        }
+        if id == creepage::SET_REQUIREMENT && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.preview_set_insulation_requirement(params);
         }
         if is_document_preview(id, params) {
             return self.preview_edit(id, params);
@@ -9939,6 +9984,8 @@ impl Session {
                 | nets::FIND_CLASS_CANDIDATES
                 | nets::intent::SET
                 | nets::intent::INSPECT
+                | creepage::SET_REQUIREMENT
+                | creepage::INSPECT_REQUIREMENTS
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
@@ -10085,6 +10132,7 @@ impl Session {
                     net_registry: Arc::default(),
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
+                    insulation_requirements: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -10124,6 +10172,10 @@ impl Session {
             nets::intent::SET => self.set_electrical_intent(params)?,
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
+            }
+            creepage::SET_REQUIREMENT => self.set_insulation_requirement(params)?,
+            creepage::INSPECT_REQUIREMENTS => {
+                self.inspect_insulation_requirements(params)?;
             }
             nets::SET_CLASSES => self.set_net_classes(params)?,
             nets::FIND_CLASS_CANDIDATES => {
