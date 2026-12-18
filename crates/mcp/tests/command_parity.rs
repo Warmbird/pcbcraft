@@ -395,12 +395,29 @@ impl Coverage {
                         assert_eq!(list_parameters(&mut pair), expected, "{id} did not store the requested value");
                     } else if let Some(before) = &variants_before {
                         assert_ne!(*before, list_variants(&mut pair), "{id} did not change variants");
+                    } else if id == engine::erc::SET_PIN_CONFLICT {
+                        // Project inspection omits the ERC table. Check both stored tables directly.
+                        use engine::erc::{ConflictPair, ConflictSeverity};
+                        let cell = ConflictPair::parse_key(params["cell"].as_str().unwrap()).unwrap();
+                        let severity = ConflictSeverity::parse(params["severity"].as_str().unwrap()).unwrap();
+                        let mut expected = fixture.project().unwrap().erc_pin_conflicts().clone();
+                        assert_ne!(expected.get(cell.first(), cell.second()), severity);
+                        expected.set(cell.first(), cell.second(), severity);
+                        for snapshot in [pair.headless.project().unwrap(), pair.live.0.snapshot().unwrap()] {
+                            assert_eq!(snapshot.erc_pin_conflicts(), &expected);
+                        }
+                        assert_eq!(before["project"], after["project"]);
                     } else {
                         assert_ne!(before["project"], after["project"], "{id} did not change the project");
                     }
                     let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
                     assert_eq!(undone["project"], before["project"], "{id} was not undone in one step");
                     assert_eq!(undone["can_undo"], false, "{id} added extra history");
+                    if id == engine::erc::SET_PIN_CONFLICT {
+                        for snapshot in [pair.headless.project().unwrap(), pair.live.0.snapshot().unwrap()] {
+                            assert_eq!(snapshot.erc_pin_conflicts(), fixture.project().unwrap().erc_pin_conflicts());
+                        }
+                    }
                     if let Some(before) = variants_before {
                         assert_eq!(list_variants(&mut pair), before, "{id} variant change was not undone in one step");
                     }
@@ -620,7 +637,11 @@ fn schematic_cases(coverage: &mut Coverage) {
                 json!({"id":bus,"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":50_800_000,"y_nm":-25_400_000}],"expected_revision":null}),
             ),
             ("schematic.set_bus_entry", Edit, json!({"id":entry,"x_nm":5_080_000,"y_nm":-25_400_000,"direction":"up_left","expected_revision":null})),
-            ("schematic.set_erc_pin_conflict", Edit, json!({"cell":"output:output","severity":"warning","expected_revision":null})),
+            (
+                engine::erc::SET_PIN_CONFLICT,
+                EditReport("erc_pin_conflict_change"),
+                json!({"cell":"output:output","severity":"warning","expected_revision":null}),
+            ),
             ("schematic.set_graphic", Edit, json!({"id":graphic,"stroke_width_nm":254_000,"expected_revision":null})),
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),
