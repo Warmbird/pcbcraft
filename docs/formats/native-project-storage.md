@@ -2862,3 +2862,11 @@ model storage settings and assets from format 72. Projects with no sheet setup u
 format. Project formats 75 and 76 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
+
+## Drawing layer purposes
+
+Board setup layers may use the [mechanical drawing roles](../technical-layers.md).
+The sided purposes `assembly` and `body_3d` use the existing layer record and
+board header. The reader treats an unrecognized purpose as `user`, retains its
+original spelling on save and reports the layer name and token in
+`project.board.layer_warnings`. This does not permit user layers in the copper stack.

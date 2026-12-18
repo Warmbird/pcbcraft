@@ -11625,10 +11625,18 @@
                         "adhesive",
                         "fabrication",
                         "courtyard",
+                        "assembly",
+                        "body_3d",
                         "outline",
                         "mechanical",
                         "user"
                       ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "maxLength": 40,
+                      "minLength": 1,
+                      "pattern": "^[a-z][a-z0-9_]*$",
                       "type": "string"
                     },
                     "side": {
@@ -14517,10 +14525,18 @@
                         "adhesive",
                         "fabrication",
                         "courtyard",
+                        "assembly",
+                        "body_3d",
                         "outline",
                         "mechanical",
                         "user"
                       ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "maxLength": 40,
+                      "minLength": 1,
+                      "pattern": "^[a-z][a-z0-9_]*$",
                       "type": "string"
                     },
                     "side": {
@@ -17228,10 +17244,18 @@
                         "adhesive",
                         "fabrication",
                         "courtyard",
+                        "assembly",
+                        "body_3d",
                         "outline",
                         "mechanical",
                         "user"
                       ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "maxLength": 40,
+                      "minLength": 1,
+                      "pattern": "^[a-z][a-z0-9_]*$",
                       "type": "string"
                     },
                     "side": {
@@ -26135,10 +26159,18 @@
                         "adhesive",
                         "fabrication",
                         "courtyard",
+                        "assembly",
+                        "body_3d",
                         "outline",
                         "mechanical",
                         "user"
                       ],
+                      "type": "string"
+                    },
+                    "role": {
+                      "maxLength": 40,
+                      "minLength": 1,
+                      "pattern": "^[a-z][a-z0-9_]*$",
                       "type": "string"
                     },
                     "side": {
