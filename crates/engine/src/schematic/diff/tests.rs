@@ -1,3 +1,4 @@
+mod connections;
 use super::*;
 use crate::{DELETE_SYMBOL, MOVE_SYMBOL, PLACE_SYMBOL, PLACE_UNIT, SET_SYMBOL_FIELDS, Session, persistence, sheets::CREATE_SHEET};
 use serde_json::{Value, json};
@@ -65,7 +66,7 @@ fn one_value_change_and_one_added_part_are_the_only_rows() {
     let diff = compare(&reopen(&before), &reopen(&after)).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&diff.to_json().unwrap()).unwrap(),
-        json!({"format":"pcbcraft-schematic-diff/1","ambiguous":[],"possible_divergence":false,"parts":[
+        json!({"format":"pcbcraft-schematic-diff/1","ambiguous":[],"possible_divergence":false,"connections":[],"net_ties":[],"parts":[
             {"kind":"changed","component":resistor.id(),"reference":resistor.reference(),"property":"value","label":"Value",
                 "old":resistor.value(),"new":"22k"},
             {"kind":"added","component":added.id(),"reference":added.reference(),"value":added.value()}
@@ -92,8 +93,11 @@ fn identical_versions_report_nothing() {
     let project = fixture().snapshot().unwrap();
     let diff = compare(&project, &reopen(&project)).unwrap();
     assert!(diff.parts.is_empty());
-    assert_eq!(diff.to_json().unwrap(), r#"{"format":"pcbcraft-schematic-diff/1","parts":[],"ambiguous":[],"possible_divergence":false}"#);
-    assert_eq!(diff.to_text(), "No part differences.\n");
+    assert_eq!(
+        diff.to_json().unwrap(),
+        r#"{"format":"pcbcraft-schematic-diff/1","parts":[],"ambiguous":[],"possible_divergence":false,"connections":[],"net_ties":[]}"#
+    );
+    assert_eq!(diff.to_text(), "No differences.\n");
 }
 
 /// Moving a symbol is not reported; reference, optional fields and attributes are property rows.
@@ -165,6 +169,9 @@ fn same_id_with_new_reference_and_symbol_is_ambiguous() {
     assert!(diff.parts.is_empty());
     assert_eq!(*component, a.id());
     assert_eq!(reason, AMBIGUOUS_REASON);
+    assert_eq!(was.pins, ["1", "2"]);
+    assert_eq!(now.pins, ["1", "2"]);
+    assert!(diff.connections.is_empty());
     assert_eq!((was.reference.as_str(), now.reference.as_str()), (a.reference(), b.reference()));
     assert!(was.symbol.contains("/resistor@") && now.symbol.contains("/capacitor@"), "{diff:?}");
     let json = serde_json::from_str::<Value>(&diff.to_json().unwrap()).unwrap();
@@ -411,6 +418,11 @@ fn unit_placements_on_distinct_same_named_sheets_are_reported() {
         (project, sheet.id(), page.symbols()[0].id())
     };
     let ((old, old_sheet, old_symbol), (new, new_sheet, new_symbol)) = (fork(), fork());
+    let placed = compare(&root, &old).unwrap();
+    assert!(!placed.connections.is_empty());
+    assert!(placed.connections.iter().all(|p| p.old == PinState::Unplaced && p.new == PinState::Unconnected));
+    let unplaced = compare(&old, &root).unwrap();
+    assert!(unplaced.connections.iter().all(|p| p.new == PinState::Unplaced && p.old == PinState::Unconnected));
     assert_ne!(old_sheet, new_sheet);
     assert_eq!(old_symbol, new_symbol);
 

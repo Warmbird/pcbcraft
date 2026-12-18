@@ -51,6 +51,17 @@ pub struct Comparison<'a> {
     /// net whose terminal set differs, including terminals of added or removed parts. Each one
     /// summarizes rows already in `differences`, so it never changes `matches`.
     pub net_changes: Vec<NetChange<'a>>,
+    /// Equal-overlap alternatives for schematic comparisons, not part of the file report.
+    #[serde(skip)]
+    pub(crate) overlap_ties: Vec<OverlapTie>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverlapTie {
+    pub expected: usize,
+    pub found: usize,
+    pub other_expected: Vec<usize>,
+    pub other_found: Vec<usize>,
 }
 
 /// How one paired net's terminals differ, read from the file to the design: `gained` are the
@@ -297,7 +308,7 @@ impl<'a> Report<'a> {
 
 /// Where a terminal is in one document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Place {
+pub(crate) enum Place {
     Net(usize),
     Unconnected,
     Unlisted,
@@ -307,7 +318,7 @@ type Key<'a> = (&'a str, &'a str);
 
 /// Each listed terminal's place; a terminal listed twice keeps its first place, although
 /// [`Netlist::parse`] refuses such documents.
-fn places(netlist: &Netlist) -> BTreeMap<Key<'_>, Place> {
+pub(crate) fn places(netlist: &Netlist) -> BTreeMap<Key<'_>, Place> {
     let mut places = BTreeMap::new();
     for (index, net) in netlist.nets.iter().enumerate() {
         for terminal in &net.terminals {
@@ -330,7 +341,7 @@ fn members(net: &Net) -> BTreeSet<Key<'_>> {
 /// pair with the fewest unshared terminals wins, then the earlier expected and the earlier found
 /// net. This is deterministic tie-breaking, not a recovery of missing net identity.
 /// Returns the found index for each expected net.
-fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_>, Place>) -> Vec<Option<usize>> {
+fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_>, Place>) -> (Vec<Option<usize>>, Vec<OverlapTie>) {
     let mut pairs = vec![None; expected.nets.len()];
     let mut taken = vec![false; found.nets.len()];
     let mut by_id = BTreeMap::new();
@@ -377,13 +388,29 @@ fn pair_nets(expected: &Netlist, found: &Netlist, found_places: &BTreeMap<Key<'_
         }));
     }
     overlaps.sort_unstable();
-    for (_, _, expected_index, found_index) in overlaps {
-        if pairs[expected_index].is_none() && !taken[found_index] {
-            pairs[expected_index] = Some(found_index);
-            taken[found_index] = true;
+    // Keep equal-count alternatives on either side, including candidates taken by
+    // an earlier tie-break. Each overlap edge is indexed once in each direction.
+    let mut by_expected = BTreeMap::<_, Vec<usize>>::new();
+    let mut by_found = BTreeMap::<_, Vec<usize>>::new();
+    for &(count, _, a, b) in &overlaps {
+        by_expected.entry((a, count)).or_default().push(b);
+        by_found.entry((b, count)).or_default().push(a);
+    }
+    let mut ties = Vec::new();
+    for (count, _, a, b) in overlaps {
+        if pairs[a].is_none() && !taken[b] {
+            pairs[a] = Some(b);
+            taken[b] = true;
+            let mut other_found = by_expected.remove(&(a, count)).unwrap_or_default();
+            let mut other_expected = by_found.remove(&(b, count)).unwrap_or_default();
+            other_found.retain(|&index| index != b);
+            other_expected.retain(|&index| index != a);
+            if !other_found.is_empty() || !other_expected.is_empty() {
+                ties.push(OverlapTie { expected: a, found: b, other_expected, other_found });
+            }
         }
     }
-    pairs
+    (pairs, ties)
 }
 
 /// Identify a terminal's place without copying a potentially long net name.
@@ -423,7 +450,7 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
     let expected_ids: BTreeSet<_> = expected.components.iter().map(|component| component.id.as_str()).collect();
     let expected_places = places(expected);
     let found_places = places(found);
-    let pairs = pair_nets(expected, found, &found_places);
+    let (pairs, overlap_ties) = pair_nets(expected, found, &found_places);
     let mut paired = vec![false; found.nets.len()];
     for component in &expected.components {
         let Some(other) = found_parts.get(component.id.as_str()) else {
@@ -507,6 +534,7 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
         differences: report.differences,
         notes: report.notes,
         net_changes: report.net_changes,
+        overlap_ties,
     })
 }
 

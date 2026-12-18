@@ -103,7 +103,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     for (directory, operand) in [(folder.clone(), "."), (folder.join("sheets"), ".."), (folder.clone(), "sheets/..")] {
         let plain = diff_command(&[project.as_os_str(), OsStr::new(operand)]).current_dir(directory).output().unwrap();
         assert!(plain.status.success(), "{operand}: {}", text(&plain.stderr));
-        assert_eq!(text(&plain.stdout), "No part differences.\n");
+        assert_eq!(text(&plain.stdout), "No differences.\n");
         assert!(plain.stderr.is_empty());
     }
     for args in [
@@ -114,7 +114,10 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     ] {
         let output = diff_command(&args).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[],\"ambiguous\":[],\"possible_divergence\":false}\n");
+        assert_eq!(
+            text(&output.stdout),
+            "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[],\"ambiguous\":[],\"possible_divergence\":false,\"connections\":[],\"net_ties\":[]}\n"
+        );
     }
     assert_eq!(listing(&folder), before);
 

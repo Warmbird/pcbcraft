@@ -1,7 +1,10 @@
-//! Read-only comparison of the parts and part properties in two versions of one project.
+//! Read-only comparison of parts, properties and pin connections in two versions of one project.
 //!
 //! Parts are matched by component ID (`component-N`). The comparison reads two decoded
 //! projects, writes nothing and stores nothing new.
+
+mod connections;
+pub use connections::{ConnectionRow, NetTie, PinState};
 
 use std::{
     borrow::Cow,
@@ -15,7 +18,7 @@ use crate::{
     Project,
     identity::Kind,
     netlist::{
-        Component, ComponentKind,
+        Component, ComponentKind, Netlist,
         compare::{ByteBudget, MAX_REPORT_BYTES, MAX_REPORT_ROWS},
     },
     schematic::fields::{Metadata, STANDARD},
@@ -37,6 +40,8 @@ pub struct Diff {
     pub parts: Vec<PartRow>,
     pub ambiguous: Vec<PartRow>,
     pub possible_divergence: bool,
+    pub connections: Vec<ConnectionRow>,
+    pub net_ties: Vec<NetTie>,
 }
 
 /// One part added or removed, one property changed on a matched part, or a matched pair that
@@ -89,6 +94,7 @@ pub struct Identity {
     pub reference: String,
     /// The symbol as `library/id@revision`.
     pub symbol: String,
+    pub pins: Vec<String>,
 }
 
 impl Diff {
@@ -103,8 +109,8 @@ impl Diff {
         if self.possible_divergence {
             text.push_str("Allocation watermarks suggest possible divergence.\n");
         }
-        if self.parts.is_empty() && self.ambiguous.is_empty() {
-            text.push_str("No part differences.\n");
+        if self.parts.is_empty() && self.ambiguous.is_empty() && self.connections.is_empty() && self.net_ties.is_empty() {
+            text.push_str("No differences.\n");
         }
         for (index, row) in self.parts.iter().chain(&self.ambiguous).enumerate() {
             if index == self.parts.len() {
@@ -124,7 +130,15 @@ impl Diff {
                     "Ambiguous",
                     "",
                     component,
-                    format!("old: {} ({})  new: {} ({}); {reason}", old.reference, old.symbol, new.reference, new.symbol),
+                    format!(
+                        "old: {} ({})  new: {} ({}); {reason}\n  old pins: {}\n  new pins: {}",
+                        old.reference,
+                        old.symbol,
+                        new.reference,
+                        new.symbol,
+                        old.pins.join(", "),
+                        new.pins.join(", ")
+                    ),
                 ),
             };
             if detail.is_empty() {
@@ -134,6 +148,7 @@ impl Diff {
             }
             text.push('\n');
         }
+        self.write_connections(&mut text);
         text
     }
 }
@@ -159,16 +174,20 @@ fn with_match(value: &str, possible_match: Option<&str>) -> String {
 }
 
 /// Compare the parts of two versions of the same project and report additions, removals,
-/// property changes and ambiguous pairs. Positions and drawing are not compared. Both
+/// property changes, pin connections and ambiguous pairs. Positions and drawing are not compared. Both
 /// projects are only read. Versions of different projects are refused. Pass decoded
 /// snapshots before opening upgrades so only saved watermarks signal divergence.
 pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     if old.id() != new.id() {
         return Err("the two files are not versions of the same project (their project IDs differ)".into());
     }
-    let old_side = Side::read(old)?;
-    let new_side = Side::read(new)?;
-    diff_sides(&old_side, &new_side, possible_divergence(old, new))
+    let mut before = old.netlist()?.netlist;
+    let mut after = new.netlist()?.netlist;
+    let old_side = Side::read(old, &before)?;
+    let new_side = Side::read(new, &after)?;
+    let mut diff = diff_sides(&old_side, &new_side, possible_divergence(old, new))?;
+    diff.compare_connections(&mut before, &mut after)?;
+    Ok(diff)
 }
 
 /// Only reciprocal gaps in already allocated ID ranges suggest separate histories.
@@ -184,7 +203,8 @@ fn possible_divergence(old: &Project, new: &Project) -> bool {
 /// Compare two already-read project sides. Kept separate from [`Side::read`] so the matching
 /// and indexing logic can be exercised directly at large part counts.
 fn diff_sides(old_side: &Side, new_side: &Side, possible_divergence: bool) -> Result<Diff, String> {
-    let mut diff = Diff { format: FORMAT, parts: Vec::new(), ambiguous: Vec::new(), possible_divergence };
+    let mut diff =
+        Diff { format: FORMAT, parts: Vec::new(), ambiguous: Vec::new(), possible_divergence, connections: Vec::new(), net_ties: Vec::new() };
     // Charge the JSON envelope and CLI newline, then each escaped row and its separator.
     let mut bytes = ByteBudget(MAX_REPORT_BYTES - 1);
     serde_json::to_writer(&mut bytes, &diff).map_err(|_| LIMIT_ERROR)?;
@@ -280,12 +300,11 @@ impl Part<'_> {
 
 impl<'a> Side<'a> {
     /// Export the components once and pair each with its stored metadata.
-    fn read(project: &'a Project) -> Result<Self, String> {
-        let export = project.netlist()?;
-        let mut by_id: BTreeMap<String, Component> = export.netlist.components.into_iter().map(|c| (c.id.clone(), c)).collect();
+    fn read(project: &'a Project, export: &Netlist) -> Result<Self, String> {
+        let mut by_id: BTreeMap<_, _> = export.components.iter().map(|c| (c.id.as_str(), c)).collect();
         let mut parts = BTreeMap::new();
         for instance in project.components() {
-            let netlist = by_id.remove(&instance.id()).ok_or("a component is missing from the netlist export")?;
+            let netlist = by_id.remove(instance.id().as_str()).ok_or("a component is missing from the netlist export")?.clone();
             parts.insert(instance.ordinal, Part { netlist, metadata: &instance.metadata });
         }
         let sheets = project.sheets().map(|sheet| (sheet.target.id(), sheet.name)).collect();
@@ -316,8 +335,8 @@ fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, diverg
         push(PartRow::Ambiguous {
             component: component.clone(),
             reason: if diverged { DIVERGENCE_REASON } else { AMBIGUOUS_REASON }.into(),
-            old: Identity { reference: a.reference.clone(), symbol: old.symbol() },
-            new: Identity { reference: b.reference.clone(), symbol: new.symbol() },
+            old: Identity { reference: a.reference.clone(), symbol: old.symbol(), pins: a.terminals.iter().map(|t| t.terminal.clone()).collect() },
+            new: Identity { reference: b.reference.clone(), symbol: new.symbol(), pins: b.terminals.iter().map(|t| t.terminal.clone()).collect() },
         });
         return;
     }
