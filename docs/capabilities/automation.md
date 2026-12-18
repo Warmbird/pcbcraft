@@ -22,6 +22,10 @@
   changes, and `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON
   format 2.
 
+- `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report, and
+  `pcbcraft-cli export` writes a saved output recipe's ZIP. Both leave the project unchanged. See
+  [checks and outputs from the command line](../automation/command-line-checks.md).
+
 ### Remaining scope
 
 - Headless sessions are separate from the open GUI.
@@ -29,11 +33,11 @@
 ## Implementation notes
 
 The engine's [object-query API](../design/object-queries.md) provides bounded boolean
-syntax and read-only filtering of tracks and through vias by kind, layer, net,
-and containment or contact with a rectangle on an explicitly addressed board
-snapshot. A project or sheet query filters
-schematic parts by kind, value, reference or footprint definition ID and groups
-their placed units under one part UUID. Both results are ordered and support
+syntax and read-only filtering of straight tracks, circular arcs and through vias
+by kind, layer, net, and containment or contact with a rectangle on an explicitly
+addressed board snapshot. A project or sheet
+query filters schematic parts by kind, value, reference or footprint definition ID and
+groups their placed units under one part UUID. Both results are ordered and support
 in-process paging with revision checks. The parser accepts numeric property
 comparisons, but neither evaluator applies them. These Rust APIs do not expose
 object selection, polygon predicates or search UI.
@@ -44,6 +48,10 @@ canvases publish targets; specialized widgets may still require coordinates.
 `ui.project` turns a model point in a schematic, PCB or definition view into
 window coordinates for a click. `ui.resize` requests a reproducible native window
 size before a recording, and `ui.window` reports the measured result.
+`ui.screenshot` returns a size-bounded PNG of the main editor window, or one view
+cropped from it, as MCP image content with the view's model-to-pixel mapping;
+headless MCP renders a [schematic sheet or the PCB layout](../automation/headless-mcp.md#pictures)
+without the editor window. A picture of symbol definitions without the window remains open ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)).
 Pointer, key, text and scroll operations use normal UI handling and report
 completion or cancellation through a bounded ticket. Input supports the original
 native window, its split panes and detached editor windows. This does not record

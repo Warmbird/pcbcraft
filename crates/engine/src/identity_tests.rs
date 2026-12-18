@@ -615,6 +615,9 @@ fn with_saved_uuids(documents: &Documents, uuid_of: impl Fn(identity::Key) -> uu
             _ => continue,
         };
         let mut value: Value = serde_json::from_slice(bytes).unwrap();
+        if path == ENTRY_POINT {
+            value["format"] = json!(crate::persistence::CURRENT_PROJECT_FORMAT);
+        }
         for (list, kind) in lists {
             for record in value.get_mut(*list).and_then(Value::as_array_mut).into_iter().flatten() {
                 let counter = record["id"].as_u64().unwrap();
@@ -626,8 +629,9 @@ fn with_saved_uuids(documents: &Documents, uuid_of: impl Fn(identity::Key) -> uu
     documents
 }
 
-/// Every saved object keeps its UUID across native opens and archive conversion. The saved UUID
-/// names the object in commands after reopen.
+/// Every saved object keeps its UUID across native opens, archive conversion, display-handle
+/// edits, and undo/redo; inspection reports each UUID and `resolve_object_uuid` resolves it
+/// after reopen.
 #[test]
 fn schematic_object_ids_survive_save_reopen_and_conversion() {
     let mut session = fixture();
@@ -749,7 +753,7 @@ fn schematic_uuids_preserve_profiles_and_membership_encodings() {
                 }
 
                 let entry: Value = serde_json::from_slice(&old[ENTRY_POINT]).unwrap();
-                assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                assert_eq!(entry["format"], "pcbcraft-project/68");
                 let opened = persistence::adopt_object_ids(decode_documents(&old).unwrap()).unwrap();
                 let allocated = object_ids(&opened);
                 let upgraded = encode_documents(opened).unwrap();
@@ -885,10 +889,10 @@ fn malformed_saved_object_ids_are_refused() {
         }
     };
     const FORM: &str = "uuid must be a lower-case hyphenated UUID";
-    const ALL_OR_NONE: &str = "every record needs a uuid, or none may have one";
+    const REQUIRED: &str = "requires a uuid on every";
     type Change = Box<dyn Fn(&mut Value)>;
     let cases: Vec<(&str, &str, Change)> = vec![
-        ("missing", ALL_OR_NONE, Box::new(|value| _ = value["symbols"][0].as_object_mut().unwrap().remove("uuid"))),
+        ("missing", REQUIRED, Box::new(|value| _ = value["symbols"][0].as_object_mut().unwrap().remove("uuid"))),
         ("null", FORM, Box::new(|value| value["symbols"][0]["uuid"] = Value::Null)),
         ("nil", "has a nil uuid", Box::new(|value| value["symbols"][0]["uuid"] = json!(uuid::Uuid::nil()))),
         ("braced", FORM, Box::new(|value| value["symbols"][0]["uuid"] = json!(format!("{{{}}}", uuid::Uuid::from_u128(7))))),
@@ -918,45 +922,58 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format.
-    let error = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/25"));
+    // Component UUIDs require the current project format (project/79); older formats including
+    // 68 and 75 refuse them, and format 80 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
-    assert!(error.contains(&component_requirement), "{error}");
+    for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75"] {
+        let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
+        assert!(error.contains(&component_requirement), "{older}: {error}");
+    }
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/80"));
+    assert!(
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/80; this version reads formats up to pcbcraft-project/79."),
+        "{future}"
+    );
     let project_id = project.id.to_string();
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = json!(project_id)).contains("an object uuid repeats a project or sheet id"));
     let component = serde_json::from_slice::<Value>(&valid[ENTRY_POINT]).unwrap()["components"][0]["uuid"].clone();
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
-    assert!(edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/23")).contains(&component_requirement));
-    assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(ALL_OR_NONE));
+    assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid leaves sheets that have them: all or none across the project.
+    // Removing every component uuid in project/79 is refused because project/79 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("every schematic object record needs a uuid, or none may have one"), "{error}");
+    assert!(error.contains("pcbcraft-project/79 requires a uuid on every component"), "{error}");
 
-    // An older project header refuses sheet uuids. Every record of the sheet carries one, so
-    // the all-or-none rule cannot be what refuses it; the project format is.
+    // Labeling a UUID-less document set as project/79 is also refused.
+    let mut mislabeled = documents.clone();
+    let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
+    entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);
+    mislabeled.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let error = decode_documents(&mislabeled).unwrap_err();
+    assert!(error.contains(REQUIRED), "{error}");
+
+    // Older project headers (including 16 and 68) refuse sheet uuids even when components lack them.
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({}));
     apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
-    let mut old = persistence::historical_documents(session.snapshot().unwrap(), "pcbcraft-project/16");
-    assert!(!decode_documents(&old).unwrap().saves_object_ids());
-    let sheet = old.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
-    let mut value: Value = serde_json::from_slice(&old[&sheet]).unwrap();
-    for record in ["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"] {
-        for item in value.get_mut(record).and_then(Value::as_array_mut).into_iter().flatten() {
-            item["uuid"] = json!(uuid::Uuid::from_u64_pair(0x0190_0000_0000_7abc, 0x8000_0000_0000_0000 | item["id"].as_u64().unwrap() << 3));
+    for older_format in ["pcbcraft-project/16", "pcbcraft-project/68"] {
+        let mut old = persistence::historical_documents(session.snapshot().unwrap(), older_format);
+        assert!(!decode_documents(&old).unwrap().saves_object_ids());
+        let sheet = old.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+        let mut value: Value = serde_json::from_slice(&old[&sheet]).unwrap();
+        for record in ["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"] {
+            for item in value.get_mut(record).and_then(Value::as_array_mut).into_iter().flatten() {
+                item["uuid"] = json!(uuid::Uuid::from_u64_pair(0x0190_0000_0000_7abc, 0x8000_0000_0000_0000 | item["id"].as_u64().unwrap() << 3));
+            }
         }
+        old.insert(sheet.clone(), serde_json::to_vec(&value).unwrap());
+        let error = decode_documents(&old).unwrap_err();
+        assert!(error.contains(&format!("object uuids require {}", persistence::CURRENT_PROJECT_FORMAT)), "{older_format}: {error}");
     }
-    old.insert(sheet.clone(), serde_json::to_vec(&value).unwrap());
-    let error = decode_documents(&old).unwrap_err();
-    assert!(
-        error.contains(&format!("object uuids require {}", persistence::CURRENT_PROJECT_FORMAT)) && !error.contains("or none may have one"),
-        "{error}"
-    );
 }
 
 /// The current sheet format carries permanent UUIDs with or without paper, and both forms
@@ -1081,7 +1098,7 @@ fn schematic_commands_require_permanent_uuids() {
         let params = json!({"sheet":root,"symbol":text,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
         session.apply(MOVE_SYMBOL, &params).unwrap_err()
     };
-    // Command API version 2 addressing: a display handle is refused like any other non-UUID.
+    // Strict addressing: a display handle is refused like any other non-UUID.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     for text in [format!("symbol-{symbol}"), id.to_string().to_uppercase(), id.braced().to_string(), wire.to_string()] {
         assert!(matches!(refused(&mut session, text.clone()), CommandError::InvalidParams(_)), "{text}");
@@ -1124,7 +1141,7 @@ fn wire_and_selection_addresses_are_uuid_only() {
     let symbols = &before["project"]["schematic"]["symbols"];
     let mut connect = json!({"from":{"symbol":symbols[0]["uuid"],"terminal":"2"},
         "to":{"symbol":symbols[1]["id"],"terminal":"1"},"expected_revision":session.revision()});
-    // Command API version 2 addressing refuses the display handle; accepted calls use the default.
+    // Strict addressing refuses the display handle; accepted calls use the default.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     assert!(matches!(session.execute(CONNECT_PINS, &connect), Err(CommandError::InvalidParams(_))));
     session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
@@ -1144,29 +1161,30 @@ fn wire_and_selection_addresses_are_uuid_only() {
     assert!(session.project().unwrap().wires().is_empty());
 }
 
-/// Both direct and nested address schemas require UUIDs, not handles or dual branches.
+/// Direct and nested schemas advertise both forms and mark the legacy arm deprecated.
 #[test]
-fn published_schematic_address_schemas_require_uuids() {
+fn published_schematic_address_schemas_offer_uuids() {
     let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
     let symbol = &schema["params"]["properties"]["symbol"];
     let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
     let mut without_prose = symbol.as_object().unwrap().clone();
     assert!(without_prose.remove("description").unwrap().as_str().unwrap().contains("UUID"));
-    assert_eq!(Value::Object(without_prose), corpus["schema"]);
+    assert_eq!(symbol["anyOf"][0], json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$","deprecated":true}));
+    assert_eq!(symbol["anyOf"][1], corpus["schema"]);
     let items = crate::command(DELETE_ITEMS).unwrap().to_json();
-    assert_eq!(items["params"]["properties"]["items"]["properties"]["wires"]["items"], corpus["schema"]);
+    assert_eq!(items["params"]["properties"]["items"]["properties"]["wires"]["items"]["anyOf"][1], corpus["schema"]);
     let rename = crate::command("project.rename").unwrap().to_json();
     assert_eq!(rename["params"]["properties"]["name"], json!({"type":"string","description":"The project's name"}));
 }
 
-/// The published UUID-only schema and commands agree
+/// The published UUID arm and commands agree
 /// with every row of that corpus for the same live symbol. A format validator can independently
 /// check the shared JSON corpus without adding a schema dependency to the engine.
 #[test]
 fn published_uuid_spelling_corpus_matches_runtime() {
     let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
     let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
-    assert_eq!(schema["params"]["properties"]["symbol"]["pattern"], corpus["schema"]["pattern"]);
+    assert_eq!(schema["params"]["properties"]["symbol"]["anyOf"][1]["pattern"], corpus["schema"]["pattern"]);
     let mut session = fixture();
     let project = session.snapshot().unwrap();
     let symbol = project.symbols()[0].ordinal;
@@ -1193,17 +1211,19 @@ fn published_uuid_spelling_corpus_matches_runtime() {
 /// one that holds no schema, so no handle can sit where the walk does not look.
 #[test]
 fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
-    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf"];
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf", "allOf"];
     const NO_SCHEMA: &[&str] = &[
         "type",
         "description",
         "title",
+        "deprecated",
         "pattern",
         "format",
         "enum",
         "const",
         "required",
         "default",
+        "examples",
         "minimum",
         "maximum",
         "exclusiveMinimum",
@@ -1217,9 +1237,10 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "minProperties",
         "maxProperties",
     ];
-    // Keywords whose contents cannot place a value: `not` only excludes values and
-    // `dependentRequired` lists parameter names.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired"];
+    // Keywords whose contents cannot place a value: `not` only excludes values,
+    // `dependentRequired` lists parameter names, `propertyNames` constrains map keys,
+    // and `if`/`then`/`else` express cross-field predicates on declared properties.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then", "else"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };
@@ -1233,7 +1254,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
                         continue;
                     }
                 }
-                ("enum" | "const" | "required" | "default", _) => {}
+                ("enum" | "const" | "required" | "default" | "examples", _) => {}
                 (key, _) if NO_HANDLE.contains(&key) => {}
                 _ => keywords(value, into),
             }

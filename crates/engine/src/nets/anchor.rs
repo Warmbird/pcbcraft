@@ -154,6 +154,6 @@ pub(crate) fn schema() -> serde_json::Value {
         "kind":{"type":"string","enum":["label","port","terminal"]},
         "project":{"type":"string","format":"uuid"},
         "scope":{"type":"object","properties":{"kind":{"type":"string","enum":["board","schematic"]},"id":{"type":"string","format":"uuid"}},"required":["kind","id"],"additionalProperties":false},
-        "occurrence":{"type":"string","format":"uuid"},"object":{"type":"string","format":"uuid","pattern":crate::identity::UUID_PATTERN},"terminal":{"type":"string","maxLength":256}
+        "occurrence":{"type":"string","format":"uuid"},"object":crate::identity::address_schema(serde_json::json!({"type":"integer","minimum":1,"maximum":crate::MAX_OBJECT_ID})),"terminal":{"type":"string","maxLength":256}
     },"required":["kind","project","scope","occurrence","object","terminal"],"additionalProperties":false})
 }

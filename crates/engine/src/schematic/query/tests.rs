@@ -1,5 +1,8 @@
 use super::*;
-use crate::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, PLACE_UNIT, SET_SYMBOL_FIELDS, persistence::encode_documents};
+use crate::{
+    ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_UNIT, SET_SYMBOL_FIELDS, identity::ObjectIds,
+    persistence::encode_documents,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -70,6 +73,91 @@ fn value_and_footprint_match_symbol_ids_across_two_sheets() {
     assert_eq!(result.parts().len(), 1);
     assert_eq!(result.parts()[0].units[0].sheet, other);
     assert!(s.query_schematic_parts(target, r#"value = "10k" and footprint = "RESISTOR-0402""#).unwrap().parts().is_empty());
+}
+
+/// Only a complete legacy placement supplies a fallback, and a different authored choice wins.
+#[test]
+fn legacy_placement_is_only_a_fallback_for_footprint_queries() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let project = s.snapshot().unwrap();
+    let unit = &project.symbols()[0];
+    let component = unit.component;
+    let target = Target::Project(project.id());
+    let expected = PartMatch {
+        id: project.object_uuid(Kind::PartInstance, component).unwrap(),
+        units: vec![UnitMatch { sheet: project.sheet_target(), id: project.object_uuid(Kind::Symbol, unit.ordinal).unwrap() }],
+    };
+    let assign = |s: &mut Session, name| {
+        let definition = crate::board::definition::basic_components(name).unwrap();
+        edit(
+            s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":unit.component_id(),"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    };
+    assign(&mut s, "resistor-0402");
+    edit(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":unit.component_id(),"x_nm":0,"y_nm":0}));
+    edit(&mut s, INITIALIZE_UPDATE_BASELINE, json!({}));
+
+    // Reproduce a legacy snapshot: a real physical placement survives without a desired assignment.
+    let mut legacy = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut legacy.board);
+    assert!(board.assignments.remove(&component).is_some());
+    let placement = &board.footprints()[0];
+    assert_eq!(placement.component, component);
+    assert!(placement.library.is_some() && placement.mapping.is_some());
+    let accepted = placement.clone();
+    let legacy = Arc::new(legacy);
+    s.open_snapshot(legacy.clone());
+    let old = r#"footprint = "resistor-0402""#;
+    let new = r#"footprint = "resistor-0603""#;
+    assert_eq!(s.query_schematic_parts(target, old).unwrap().parts(), std::slice::from_ref(&expected));
+    assert!(s.query_schematic_parts(target, new).unwrap().parts().is_empty());
+
+    assign(&mut s, "resistor-0603");
+    let project = s.project().unwrap();
+    assert_eq!(project.package_assignments()[&component].definition, "resistor-0603");
+    assert_eq!(project.board.footprints(), [accepted]);
+    assert_eq!(s.query_schematic_parts(target, new).unwrap().parts(), &[expected]);
+    assert!(s.query_schematic_parts(target, old).unwrap().parts().is_empty());
+
+    // Use raw snapshots for partially populated records, which authored placement commands disallow.
+    for keep_library in [true, false] {
+        let mut incomplete = (*legacy).clone();
+        let placement = &mut Arc::make_mut(&mut incomplete.board).footprints_mut()[0];
+        if keep_library {
+            placement.mapping = None;
+        } else {
+            placement.library = None;
+        }
+        s.open_snapshot(Arc::new(incomplete));
+        assert!(s.query_schematic_parts(target, old).unwrap().parts().is_empty(), "library present: {keep_library}");
+    }
+}
+
+/// Missing package intent is not the empty string, including through quoted property aliases.
+#[test]
+fn missing_footprint_is_distinct_from_empty_text() {
+    let (s, _, other) = fixture();
+    let p = s.project().unwrap();
+    let view = p.for_sheet(other).unwrap();
+    let unit = view.symbols().iter().find(|unit| unit.position.x_nm == 50_000_000).unwrap();
+    assert!(!p.package_assignments().contains_key(&unit.component));
+    let id = p.object_uuid(Kind::PartInstance, unit.component).unwrap();
+    let reference = view.reference(unit);
+    assert!(!reference.is_empty());
+    let target = Target::Project(p.id());
+    for reference_field in ["part_reference", r#"property("part_reference")"#] {
+        let selector = format!("{reference_field} = {}", json!(reference));
+        let matches = |text: &str| s.query_schematic_parts(target, text).unwrap().parts().iter().map(|part| part.id).collect::<Vec<_>>();
+        assert_eq!(matches(&selector), [id]);
+        for footprint_field in ["footprint", r#"property("footprint")"#] {
+            assert!(matches(&format!(r#"{selector} and {footprint_field} = """#)).is_empty());
+            assert_eq!(matches(&format!(r#"{selector} and {footprint_field} != """#)), [id]);
+        }
+    }
 }
 
 /// Units on separate authored sheets return one part identity, not duplicate instances.
@@ -201,6 +289,69 @@ fn full_schematic_pages_match_authored_parts_and_refuse_after_edit() {
     assert_eq!(result.page(&session, 1_500, first.next.as_ref()).unwrap_err(), query::paging::Error::StaleRevision);
 }
 
+/// Refuse when only the last matched unit lacks an ID, even after collecting earlier matches.
+#[test]
+fn isolated_missing_unit_uuid_refuses_without_changing_history() {
+    let (mut s, root, _) = fixture();
+    let tip = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let prior = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    let complete = s.snapshot().unwrap();
+    let bytes = encode_documents(complete.clone()).unwrap();
+    let target = Target::Project(complete.id());
+    let last = complete.all_symbols().last().unwrap();
+    let missing = (Kind::Symbol, last.ordinal);
+    let all = s.query_schematic_parts(target, "true").unwrap();
+    assert_eq!(all.parts().iter().map(|part| part.units.len()).sum::<usize>(), 7);
+
+    // Inject just one missing UUID without using a write command or resetting the fixture's history.
+    let ids = ObjectIds::from_records(complete.object_keys().filter(|&key| key != missing).map(|key| (key, complete.object_ids.get(key).unwrap())))
+        .unwrap();
+    let before = Arc::new(Project { object_ids: Arc::new(ids), ..(*complete).clone() });
+    assert_eq!(before.object_ids.get(missing), None);
+    for key in complete.object_keys().filter(|&key| key != missing) {
+        assert_eq!(before.object_ids.get(key), complete.object_ids.get(key));
+    }
+    s.project = Some(before.clone());
+    let revision = s.revision();
+    assert!(!s.query_schematic_parts(Target::Sheet(root), "true").unwrap().parts().is_empty());
+    assert_eq!(s.query_schematic_parts(target, "true").unwrap_err(), Error::MissingObjectIdentity);
+    let after = s.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(after.clone()).unwrap_err(), format!("{} has no uuid", last.id()));
+    // A partial table cannot be saved. Restore only the identity table in a disposable copy
+    // to compare every encodable byte without repairing the live test snapshot.
+    let encodable = Arc::new(Project { object_ids: complete.object_ids.clone(), ..(*after).clone() });
+    assert_eq!(encode_documents(encodable).unwrap(), bytes);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), prior);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), tip);
+}
+
+/// At the same revision on the same immutable snapshot, only session identity distinguishes results.
+#[test]
+fn schematic_query_result_is_foreign_at_equal_revision_on_same_snapshot() {
+    let (source, root, _) = fixture();
+    let snapshot = source.snapshot().unwrap();
+    let mut first = Session::default();
+    let mut second = Session::default();
+    first.open_snapshot(snapshot.clone());
+    second.open_snapshot(snapshot.clone());
+    assert!(Arc::ptr_eq(&snapshot, &first.snapshot().unwrap()));
+    assert!(Arc::ptr_eq(&snapshot, &second.snapshot().unwrap()));
+    assert_eq!(first.revision(), second.revision());
+    let result = first.query_schematic_parts(Target::Sheet(root), "true").unwrap();
+    assert!(result.is_current(&first));
+    assert!(!result.is_current(&second));
+}
+
 /// Reads and refusals preserve the exact snapshot, encoded documents, revision and redo.
 #[test]
 fn schematic_query_is_read_only_and_stale_after_redo() {
@@ -219,9 +370,6 @@ fn schematic_query_is_read_only_and_stale_after_redo() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
     assert!(result.is_current(&s));
-    let mut separate = Session::default();
-    separate.open_snapshot(before);
-    assert!(!result.is_current(&separate));
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
     assert!(!result.is_current(&s));

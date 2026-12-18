@@ -38,32 +38,84 @@ fn fixture() -> Session {
     session
 }
 
-/// Circular copper must never be omitted from a successful query's rows or net projection.
+/// Invalid circular copper geometry must fail closed across both net and non-net queries
+/// without returning partial matches or altering session state.
 #[test]
-fn board_query_refuses_arcs_without_returning_partial_matches() {
+fn board_query_refuses_invalid_arcs_without_returning_partial_matches() {
     let mut session = fixture();
     let target = view(&session).target;
     let layer = copper_layers(&session)[0];
     assert!(!session.query_board_objects(target, "true").unwrap().objects().is_empty());
-    edit(
-        &mut session,
-        super::super::arc::SET_ARCS,
-        json!({"board":target.board,"arcs":[{
-            "id":Uuid::from_u128(123),"layer":layer,"width_nm":200_000,
-            "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":1_000_000,"y_nm":0},
-            "end":{"x_nm":0,"y_nm":1_000_000},"direction":"clockwise"
-        }]}),
-    );
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    Arc::make_mut(&mut project.board).arcs.push(super::super::arc::ArcTrack {
+        id: Uuid::from_u128(0xc099),
+        layer,
+        width_nm: 200_000,
+        center: Point { x_nm: 0, y_nm: 0 },
+        start: Point { x_nm: 0, y_nm: 0 },
+        end: Point { x_nm: 0, y_nm: 0 },
+        direction: super::super::arc::Direction::Clockwise,
+    });
+    session.open_snapshot(Arc::new(project));
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();
-    for query in ["true", "kind = \"arc\"", "net = \"ACCEPTED\"", "inside(rect(0, 0, 2000000, 2000000))"] {
+    let layer_name = view(&session).layers().into_iter().find(|entry| entry.id == layer).unwrap().name;
+    let layer_query = format!("layer = {}", json!(layer_name));
+    for query in ["true", "kind = \"arc\"", layer_query.as_str(), "net = \"ACCEPTED\"", "inside(rect(0, 0, 2000000, 2000000))"] {
         let error = session.query_board_objects(target, query).unwrap_err();
         assert_eq!(error, Error::UnsupportedGeometry);
-        assert_eq!(error.to_string(), super::super::arc::UNSUPPORTED);
     }
     assert_eq!(session.query_board_objects(target, "net_class = \"X\"").unwrap_err(), Error::UnsupportedPredicate { offset: 0 });
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+}
+
+/// Invalid compound pad geometry must fail closed across both net and non-net queries,
+/// whether or not routed copper is present, without altering session state.
+#[test]
+fn board_query_refuses_invalid_compound_pads_without_returning_partial_matches() {
+    let mut session = fixture();
+    let target = view(&session).target;
+    let layer = copper_layers(&session)[0];
+    assert!(!session.query_board_objects(target, "true").unwrap().objects().is_empty());
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        use super::super::{
+            compound_pad::{Anchor, CompoundPad},
+            definition::PadShape,
+        };
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[0].shape = PadShape::Compound {
+            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let layer_name = view(&session).layers().into_iter().find(|entry| entry.id == layer).unwrap().name;
+    let layer_query = format!("layer = {}", json!(layer_name));
+    let queries =
+        ["true", "false", "kind = \"track\"", "kind = \"arc\"", "kind = \"via\"", layer_query.as_str(), "net = \"ACCEPTED\"", "net != \"ACCEPTED\""];
+    for query in queries {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
+    assert_eq!(session.query_board_objects(target, "net_class = \"X\"").unwrap_err(), Error::UnsupportedPredicate { offset: 0 });
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+
+    // Clearing all routed copper must still fail closed on the invalid compound pad.
+    let board = Arc::make_mut(&mut project.board);
+    board.tracks.clear();
+    board.arcs.clear();
+    board.vias.clear();
+    session.open_snapshot(Arc::new(project));
+    for query in ["true", "kind = \"track\"", "net = \"ACCEPTED\""] {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
 }
 
 /// Create an authored label and return the endpoint token used by shared wiring commands.
@@ -191,41 +243,353 @@ fn query_by_net_and_layer_matches_hand_filtered_board() {
     assert!(session.query_board_objects(board.target, "kind = \"arc\"").unwrap().objects().is_empty());
 }
 
-/// At this baseline no command creates native arcs. Probe the same bound filter with positive
-/// and negative synthetic arc rows, without writing a fake arc into a board document.
+/// Querying a synthetic board with tracks, native circular arcs and vias matches a
+/// hand-written filter over authored copper and net connectivity, including layer isolation,
+/// isolated arcs and shorted copper islands.
 #[test]
-fn synthetic_arc_projection_matches_hand_filter() {
-    let session = fixture();
-    let board = view(&session);
-    let layers = copper_layers(&session);
-    let name = board.layers().into_iter().find(|layer| layer.id == layers[0]).unwrap().name;
-    let text = format!("(kind = \"track\" or kind = \"arc\" or kind = \"via\") and layer = {} and not net != \"ACCEPTED\"", json!(name));
-    let parsed = query::parse(&text).unwrap();
-    let (nets, intent) = net_catalog(board);
-    let accepted = nets.resolve(TextField::Net, "ACCEPTED", 0).unwrap();
-    let other = nets.resolve(TextField::Net, "OTHER", 0).unwrap();
-    let mut context = Context { board, layers: Catalog::default(), nets: Some((nets, intent)), has_area: false };
-    context.layers.insert(name, layers[0]);
-    let filter = context.bind(&parsed.expression).unwrap();
-    let samples = [
-        (ObjectKind::Track, 1, &layers[..1], Some(accepted)),
-        (ObjectKind::Arc, 2, &layers[..1], Some(accepted)),
-        (ObjectKind::Arc, 3, &layers[1..], Some(accepted)),
-        (ObjectKind::Arc, 4, &layers[..1], Some(other)),
-        (ObjectKind::Via, 5, layers.as_slice(), Some(accepted)),
-        (ObjectKind::Via, 6, layers.as_slice(), None),
+fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
+    let mut session = fixture();
+    let target = view(&session).target;
+    let [front, back] = copper_layers(&session).try_into().unwrap();
+    let front_accepted_arc = Uuid::from_u128(0xa101);
+    let back_accepted_arc = Uuid::from_u128(0xa102);
+    let front_other_arc = Uuid::from_u128(0xa103);
+    let front_isolated_arc = Uuid::from_u128(0xa104);
+    let arc_json = |id: Uuid, layer: Uuid, cx: i64, cy: i64, sx: i64, sy: i64, ex: i64, ey: i64, direction: &str| {
+        json!({
+            "id": id,
+            "layer": layer,
+            "width_nm": 200_000,
+            "center": {"x_nm": cx, "y_nm": cy},
+            "start": {"x_nm": sx, "y_nm": sy},
+            "end": {"x_nm": ex, "y_nm": ey},
+            "direction": direction
+        })
+    };
+    let clean_arcs = vec![
+        arc_json(front_accepted_arc, front, -27_000_000, -29_000_000, -27_000_000, -30_000_000, -26_000_000, -29_000_000, "counterclockwise"),
+        arc_json(back_accepted_arc, back, -32_000_000, -29_000_000, -32_000_000, -30_000_000, -33_000_000, -29_000_000, "clockwise"),
+        arc_json(front_other_arc, front, -22_000_000, -29_000_000, -22_000_000, -30_000_000, -21_000_000, -29_000_000, "counterclockwise"),
+        arc_json(front_isolated_arc, front, -40_000_000, -30_000_000, -39_000_000, -30_000_000, -40_000_000, -29_000_000, "clockwise"),
     ];
-    let actual = matching(
-        &filter,
-        samples.into_iter().map(|(kind, id, layers, net)| Row { object: ObjectMatch { kind, id: Uuid::from_u128(id) }, layers, net, contour: None }),
+    edit(&mut session, super::super::arc::SET_ARCS, json!({"board": target.board, "arcs": clean_arcs}));
+
+    let board = view(&session);
+    let copper_nets = board.copper_nets().unwrap();
+    assert_eq!(copper_nets.get(&front_accepted_arc).map(String::as_str), Some("ACCEPTED"));
+    assert_eq!(copper_nets.get(&back_accepted_arc).map(String::as_str), Some("ACCEPTED"));
+    assert_eq!(copper_nets.get(&front_other_arc).map(String::as_str), Some("OTHER"));
+    assert!(!copper_nets.contains_key(&front_isolated_arc));
+
+    for (layer_id, expected_arc) in [(front, front_accepted_arc), (back, back_accepted_arc)] {
+        let name = board.layers().into_iter().find(|layer| layer.id == layer_id).unwrap().name;
+        let expected: BTreeSet<_> = board
+            .tracks()
+            .iter()
+            .filter(|track| track.layer == layer_id && copper_nets.get(&track.id).is_some_and(|n| n == "ACCEPTED"))
+            .map(|track| ObjectMatch { kind: ObjectKind::Track, id: track.id })
+            .chain(
+                board
+                    .arc_tracks()
+                    .iter()
+                    .filter(|arc| arc.layer == layer_id && copper_nets.get(&arc.id).is_some_and(|n| n == "ACCEPTED"))
+                    .map(|arc| ObjectMatch { kind: ObjectKind::Arc, id: arc.id }),
+            )
+            .chain(
+                board
+                    .vias()
+                    .iter()
+                    .filter(|via| copper_nets.get(&via.id).is_some_and(|n| n == "ACCEPTED"))
+                    .map(|via| ObjectMatch { kind: ObjectKind::Via, id: via.id }),
+            )
+            .collect();
+        assert!(expected.contains(&ObjectMatch { kind: ObjectKind::Arc, id: expected_arc }));
+        assert_eq!(expected.len(), 3, "one track, one circular arc and one through via on {name}");
+        for text in [
+            format!("net = \"ACCEPTED\" and layer = {}", json!(name)),
+            format!("(kind = \"track\" or kind = \"arc\" or kind = \"via\") and layer = {} and not net != \"ACCEPTED\"", json!(name)),
+        ] {
+            let read = session.query_board_objects(target, &text).unwrap();
+            assert_eq!(read.objects().len(), expected.len());
+            assert_eq!(read.objects().iter().copied().collect::<BTreeSet<_>>(), expected);
+        }
+    }
+
+    let all_arcs: BTreeSet<_> = session.query_board_objects(target, "kind = \"arc\"").unwrap().objects().iter().copied().collect();
+    assert_eq!(
+        all_arcs,
+        [front_accepted_arc, back_accepted_arc, front_other_arc, front_isolated_arc]
+            .into_iter()
+            .map(|id| ObjectMatch { kind: ObjectKind::Arc, id })
+            .collect()
     );
-    let expected: Vec<_> = samples
-        .into_iter()
-        .filter(|(_, _, on, net)| on.contains(&layers[0]) && *net == Some(accepted))
-        .map(|(kind, id, _, _)| ObjectMatch { kind, id: Uuid::from_u128(id) })
+    let isolated: BTreeSet<_> = session
+        .query_board_objects(target, "kind = \"arc\" and net != \"ACCEPTED\" and net != \"OTHER\"")
+        .unwrap()
+        .objects()
+        .iter()
+        .copied()
         .collect();
-    assert_eq!(actual, expected);
-    assert!(actual.contains(&ObjectMatch { kind: ObjectKind::Arc, id: Uuid::from_u128(2) }));
+    assert_eq!(isolated, BTreeSet::from([ObjectMatch { kind: ObjectKind::Arc, id: front_isolated_arc }]));
+    let ordered = session.query_board_objects(target, "true").unwrap();
+    let first = ordered.page(&session, 3, None).unwrap();
+    let rest = ordered.page(&session, crate::query::paging::MAX_PAGE_SIZE, first.next.as_ref()).unwrap();
+    assert_eq!([first.rows, rest.rows].concat(), ordered.objects());
+    assert!(ordered.objects().iter().any(|row| row.kind == ObjectKind::Arc));
+    assert!(ordered.objects().windows(2).all(|pair| pair[0] < pair[1]), "tracks, then arcs, then vias, each in UUID order");
+
+    // Bridge ACCEPTED and OTHER with a circular arc; the shorted island must lose positive net membership.
+    let short_arc = Uuid::from_u128(0xa105);
+    let mut shorted_arcs = clean_arcs;
+    shorted_arcs.push(arc_json(short_arc, front, -25_500_000, -30_000_000, -27_000_000, -30_000_000, -24_000_000, -30_000_000, "clockwise"));
+    edit(&mut session, super::super::arc::SET_ARCS, json!({"board": target.board, "arcs": shorted_arcs}));
+    let board = view(&session);
+    let shorted_nets = board.copper_nets().unwrap();
+    assert!(!shorted_nets.contains_key(&short_arc));
+    assert!(!shorted_nets.contains_key(&front_accepted_arc));
+    assert!(!shorted_nets.contains_key(&front_other_arc));
+    for net_name in ["ACCEPTED", "OTHER"] {
+        let read = session.query_board_objects(target, &format!("net = {}", json!(net_name))).unwrap();
+        let actual: BTreeSet<_> = read.objects().iter().copied().collect();
+        let expected: BTreeSet<_> = board
+            .tracks()
+            .iter()
+            .filter(|t| shorted_nets.get(&t.id).is_some_and(|n| n == net_name))
+            .map(|t| ObjectMatch { kind: ObjectKind::Track, id: t.id })
+            .chain(
+                board
+                    .arc_tracks()
+                    .iter()
+                    .filter(|a| shorted_nets.get(&a.id).is_some_and(|n| n == net_name))
+                    .map(|a| ObjectMatch { kind: ObjectKind::Arc, id: a.id }),
+            )
+            .chain(
+                board
+                    .vias()
+                    .iter()
+                    .filter(|v| shorted_nets.get(&v.id).is_some_and(|n| n == net_name))
+                    .map(|v| ObjectMatch { kind: ObjectKind::Via, id: v.id }),
+            )
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(!actual.contains(&ObjectMatch { kind: ObjectKind::Arc, id: short_arc }));
+    }
+}
+
+/// Unnamed baseline-free schematic groups must not synthesize `"Unconnected"` into the net
+/// catalog or collide with a real authored net literally named `"Unconnected"`.
+#[test]
+fn unnamed_baseline_free_groups_do_not_pollute_unconnected_selector() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    edit(&mut session, crate::DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":10_000_000,"y_nm":0},"bends":[]}));
+    edit(&mut session, crate::DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":10_000_000},"to":{"x_nm":10_000_000,"y_nm":10_000_000},"bends":[]}));
+    let graph = session.project().unwrap().borrowed_electrical_connectivity();
+    assert!(graph.nets.len() >= 2);
+    assert_eq!(graph.net_name(0), "Unconnected");
+    assert_eq!(graph.borrowed_net_name(0), None);
+
+    let target = view(&session).target;
+    assert_eq!(
+        session.query_board_objects(target, "net = \"Unconnected\"").unwrap_err(),
+        Error::UnknownValue { field: TextField::Net, value: "Unconnected".into(), offset: 0 }
+    );
+
+    label(&mut session, "Unconnected", -50_000_000);
+    let expected = assigned_copper(&mut session, "Unconnected", -30_000_000);
+    assert_net(&session, "Unconnected", &expected);
+}
+
+/// Unnamed legacy baseline nets (without stored display names) must not synthesize
+/// reference-and-terminal selectors such as `"R1.1"` or collide with authored nets of that name.
+#[test]
+fn unnamed_legacy_baseline_nets_do_not_synthesize_terminal_selectors() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (named, unnamed, named_pad, unnamed_pad) = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        let unnamed = baseline.nets.iter().position(|net| net.names.is_empty()).unwrap();
+        let pad_center = |net: usize| board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(net)).unwrap().center;
+        (named, unnamed, pad_center(named), pad_center(unnamed))
+    };
+    let stub = |center: Point| [center, Point { x_nm: center.x_nm, y_nm: center.y_nm + 1_000_000 }];
+    route(&mut session, layer, &stub(named_pad)).unwrap();
+    route(&mut session, layer, &stub(unnamed_pad)).unwrap();
+    let named_track = view(&session).tracks().iter().find(|track| track.start == named_pad).unwrap().id;
+    let unnamed_track = view(&session).tracks().iter().find(|track| track.start == unnamed_pad).unwrap().id;
+
+    let mut legacy = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut legacy.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.format = super::super::update::QUANTITY_FORMAT.into();
+        for net in &mut baseline.nets {
+            net.display_name = None;
+            net.origin = None;
+        }
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(legacy));
+
+    let fallback = {
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let fallback = baseline.net_name(unnamed).unwrap();
+        assert!(fallback.contains('.') && fallback != "Unresolved net", "expected terminal fallback, got {fallback}");
+        assert_eq!(baseline.resolved_net_name(unnamed), None);
+        assert_eq!(baseline.resolved_net_name(named).as_deref(), Some("ACCEPTED"));
+        fallback
+    };
+
+    let target = view(&session).target;
+    let census = session.snapshot_census(target).unwrap().census;
+    assert!(!census.by_net.contains_key(&fallback));
+    assert_eq!(census.unresolved.tracks, 1);
+    assert_eq!(census.by_net["ACCEPTED"].tracks, 1);
+    assert_eq!(
+        session.query_board_objects(target, &format!("net = {}", json!(fallback))).unwrap_err(),
+        Error::UnknownValue { field: TextField::Net, value: fallback.clone(), offset: 0 }
+    );
+    assert_net(&session, "ACCEPTED", &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+    let complement: BTreeSet<_> = session.query_board_objects(target, "net != \"ACCEPTED\"").unwrap().objects().iter().copied().collect();
+    assert_eq!(complement, BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: unnamed_track }]));
+
+    // An authored net literally carrying the terminal-fallback text still resolves unambiguously.
+    let mut authored = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut authored.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.nets[named].names = vec![fallback.clone()];
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(authored));
+    assert_net(&session, &fallback, &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+}
+
+/// Every declared board-local net name enters the accepted-board net catalog, even when no pad or
+/// copper references it, and any collision with an accepted name or alias refuses the query.
+#[test]
+fn board_local_nets_enter_accepted_catalog_and_refuse_name_collisions() {
+    use super::super::local_nets::{LocalNets, Row as LocalRow};
+
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let accepted_pad = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(named)).unwrap().center
+    };
+    route(&mut session, layer, &[accepted_pad, Point { x_nm: accepted_pad.x_nm, y_nm: accepted_pad.y_nm + 1_000_000 }]).unwrap();
+    let local_start = Point { x_nm: -40_000_000, y_nm: -40_000_000 };
+    route(&mut session, layer, &[local_start, Point { x_nm: -38_000_000, y_nm: -40_000_000 }]).unwrap();
+    let accepted_track = view(&session).tracks().iter().find(|track| track.start == accepted_pad || track.end == accepted_pad).unwrap().id;
+    let local_track = view(&session).tracks().iter().find(|track| track.start == local_start || track.end == local_start).unwrap().id;
+
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        baseline.nets[named].names.push("ACCEPTED_ALIAS".into());
+        baseline.nets[named].names.sort();
+        baseline.validate().unwrap();
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+
+    let target = view(&session).target;
+    let expected_accepted = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: accepted_track }]);
+    let expected_local = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: local_track }]);
+    assert_net(&session, "ACCEPTED", &expected_accepted);
+    assert_net(&session, "ACCEPTED_ALIAS", &expected_accepted);
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+    assert!(session.query_board_objects(target, "net = \"LOCAL_UNREFERENCED\"").unwrap().objects().is_empty());
+
+    // Even unreferenced board-local nets colliding with accepted names or aliases make them ambiguous.
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Net { id: 3, name: "ACCEPTED".into() },
+            LocalRow::Net { id: 4, name: "ACCEPTED_ALIAS".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project));
+
+    for (query, value) in [
+        ("net = \"ACCEPTED\"", "ACCEPTED"),
+        ("net != \"ACCEPTED\"", "ACCEPTED"),
+        ("net = \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+        ("net != \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+    ] {
+        assert_eq!(
+            session.query_board_objects(target, query).unwrap_err(),
+            Error::AmbiguousValue { field: TextField::Net, value: value.into(), offset: 0 }
+        );
+    }
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+}
+
+/// Baseline-free label-only nets resolve via the indexed overview lookup at 1,000-label scale.
+#[test]
+fn baseline_free_label_only_nets_resolve_at_scale() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let root = session.project().unwrap().sheet_target();
+    for idx in 0..3 {
+        edit(
+            &mut session,
+            crate::hierarchy::CREATE_CHILD,
+            json!({"sheet": root.id(), "name": format!("Child{idx}"), "x_nm": 50_800_000 * (idx + 1), "y_nm": 25_400_000}),
+        );
+    }
+    edit(&mut session, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"SIG_0999","style":"global","x_nm":-50_000_000,"y_nm":0}));
+    let expected = assigned_copper(&mut session, "SIG_0999", -30_000_000);
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    let sheets = Arc::make_mut(&mut project.sheets);
+    let mut next_id = 10_000u64;
+    for (sheet_idx, sheet) in sheets.iter_mut().enumerate() {
+        sheet.connectivity = Arc::default();
+        let labels = Arc::make_mut(&mut sheet.net_labels);
+        let count = if sheet_idx == 3 { 249 } else { 250 };
+        for local_idx in 0..count {
+            let n = sheet_idx * 250 + local_idx;
+            labels.push(crate::net_labels::Label {
+                id: next_id,
+                name: format!("SIG_{n:04}"),
+                style: crate::net_labels::Style::Global,
+                at: Point { x_nm: (local_idx as i64) * 2_540_000, y_nm: -25_400_000 },
+                rotation: 0,
+                text: None,
+                shape: None,
+            });
+            next_id += 1;
+        }
+    }
+    project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(next_id));
+    project.named_graph = Arc::default();
+    session.open_snapshot(Arc::new(project));
+    assert_eq!(session.project().unwrap().sheets.iter().map(|s| s.net_labels.len()).sum::<usize>(), 1_000);
+    assert_net(&session, "SIG_0999", &expected);
+    assert!(session.query_board_objects(view(&session).target, "net = \"SIG_0000\"").unwrap().objects().is_empty());
+    let board = view(&session);
+    let address = board.vias()[0].net_assignment.unwrap();
+    let class_target = crate::nets::ClassTarget::Persistent { project: address.project, scope: address.scope, net: address.net };
+    for object in expected {
+        assert_eq!(board.net_class_target_for_copper(&object.id.to_string()).unwrap().as_ref(), Some(&class_target));
+    }
 }
 
 /// An exact, unambiguous name may be repeated for the same identity, but collisions refuse.
@@ -567,6 +931,8 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     let unfilled = view(&session).ratsnest().unwrap().lines.len();
     assert!(view(&session).filled_zones().is_none());
     let before = rows(&session);
+    let census = session.snapshot_census(board).unwrap();
+    assert_eq!(census.census.by_net[&net].zones, 1);
     assert!(on_net(&session).contains(&via(joined)));
     assert!(!on_net(&session).contains(&via(retired)));
 
@@ -579,4 +945,6 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(session.revision(), revision);
     assert!(on_net(&session).contains(&via(joined)));
     assert_eq!(rows(&session), before);
+    assert!(census.is_current(&session));
+    assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }

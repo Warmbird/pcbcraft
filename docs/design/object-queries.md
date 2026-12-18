@@ -1,10 +1,10 @@
-# Object-query syntax
+# Object queries
 
 `pcbcraft_engine::query::parse` parses text into an owned syntax tree or a typed
 error. Parsing requires no project and does not read or modify documents,
 revision, selection or undo. `Session::query_board_objects` and
-`Session::query_schematic_parts` evaluate subsets against addressed authored data.
-Neither is a selection command.
+`Session::query_schematic_parts` evaluate supported subsets against addressed
+authored data. Neither is a selection command.
 
 ## Grammar
 
@@ -112,29 +112,37 @@ nesting level. The parser retains no cache, journal, project snapshot or undo co
 
 ## Board copper evaluation
 
-`Session::query_board_objects(BoardTarget, text)` filters straight tracks and
-through vias on the named project and physical board. It returns the board
-address, source revision and matched native object UUIDs without changing
-selection, saved bytes, revision or undo. A track occupies one copper layer;
-a through via matches each copper layer and appears at most once per result.
-`arc` is a recognized kind value, but after parsing and binding, a board with
-circular copper returns `UnsupportedGeometry`, and a board with stored via
-teardrops returns `UnsupportedTeardrops`, instead of partial matches.
-Supported rows are ordered by kind (track, then via), then UUID bytes.
-`Matches::is_current` rejects results from another session, an older revision or
-a replaced snapshot; a match is not authorization to edit.
+`Session::query_board_objects(BoardTarget, text)` filters straight tracks,
+circular copper arcs and through vias on the named project and physical board.
+It returns the board address, source revision and matched native object UUIDs
+without changing selection, saved bytes, revision or undo. A track or circular
+arc occupies one copper layer; a through via matches each copper layer and
+appears at most once per result. After parsing and binding, a board with via
+teardrops returns `Error::UnsupportedTeardrops`, while unsupported circular
+copper or compound pad geometry returns `Error::UnsupportedGeometry`, instead
+of partial matches. Supported rows are ordered by kind (track, arc, then via),
+then UUID bytes. `Matches::is_current` rejects results from another session,
+an older revision or a replaced snapshot; a match is not authorization to edit.
 
 Boolean expressions, `kind`, `layer` and `net` are supported. Values are
 case-sensitive. Layer names resolve to layer UUIDs. Net names and aliases resolve
 to memberships within the addressed snapshot, using accepted connectivity when
 present and snapshot electrical connectivity otherwise. Net islands are built
-from authored pads, tracks and vias only; completing a zone fill cannot change
-the answer. Active explicit via targets outside accepted memberships also
-contribute their live names and aliases. Unreferenced pending nets do not add
-selectors to an accepted board, and aliases for accepted memberships come from
-the baseline. An unassigned, conflicting or unresolved island has no positive
-`net =` match; `net !=` is the boolean complement. Equal display names do not
-establish identity or connectivity.
+from authored pads, tracks, circular arcs and vias only; completing a zone fill
+cannot change the answer. Active explicit via targets outside accepted
+memberships also contribute their live names and aliases. Unreferenced pending
+nets do not add selectors to an accepted board, and aliases for accepted
+memberships come from the baseline. Every declared board-local net name enters
+the net catalog on both accepted and baseline-free boards, even when no pad or
+copper currently references it; because each board-local net has its own
+membership identity, a board-local net name that matches an accepted net name
+or alias (or another net identity's name or alias in the catalog) makes that
+selector value ambiguous and refuses the query. Unnamed fallback groups do not
+synthesize `"Unconnected"`, `"Unresolved net"` or terminal-based fallback
+selectors, while authored nets with those names resolve normally. An unassigned,
+conflicting or unresolved island has no positive `net =` match; `net !=` is the
+boolean complement. Equal display names do not establish identity or
+connectivity.
 
 `inside(rect(x_min, y_min, x_max, y_max))` matches copper wholly inside the
 closed rectangle, including boundary tangency. `touching(rect(...))` matches
@@ -149,19 +157,27 @@ a clearance index or connectivity. Rectangle predicates are board-only;
 polygon predicates are not evaluated.
 
 Unknown or ambiguous values and unsupported predicates refuse the entire query,
-even in a branch that could not match. Semantic errors point to the expression's
-starting byte (the opening parenthesis if it is grouped). Evaluation uses the
-same parser bounds and visits only the addressed board's model-bounded objects.
-Only a net predicate requests copper membership. There is no new saved netlist
-or query cache. Net class, part and numeric property selectors remain syntax-only.
+even in a branch that could not match. Semantic errors report the failing
+predicate's starting byte, not the span of an enclosing boolean group or
+negation. Parentheses affect the offset only when they directly group that
+failing predicate: `(net = "missing")` reports byte 0, whereas
+`(true or net = "missing")` reports byte 9 rather than byte 0. Evaluation uses the same parser bounds. Result scanning and matched IDs remain
+limited to the addressed board's model-bounded objects, while resolving
+baseline-free connectivity, explicit via net intent or baseline-free pad
+projections may also read model-bounded schematic objects across the project's
+sheets before scanning the board. Only a net predicate requests copper
+membership. There is no new saved netlist or query cache. Net class, part and
+numeric property selectors remain syntax-only.
 
 ## Schematic part evaluation
 
 `Session::query_schematic_parts` searches an explicitly addressed project or
 sheet document. `value = "10k" and footprint = "resistor-0402"` matches authored
 part text and the assigned footprint definition ID, without looking up a live
-library, formatting quantities, or using board pose. `kind = "part"` and
-`part_reference` are also supported. `property("value")`,
+library, formatting quantities, or using board pose. A project-owned choice
+wins; without one, a legacy physical placement supplies the definition ID only
+if it has both a library and a pad mapping. `kind = "part"` and `part_reference`
+are also supported. `property("value")`,
 `property("part_reference")`, and `property("footprint")` take quoted operands;
 unknown property keys, numeric operands on these keys and unsupported selectors
 refuse the entire request. String equality is case-sensitive. A missing footprint
@@ -216,8 +232,21 @@ No native format, migration, command catalog or lock entry changes here.
 `query::tests::forty_valid_queries_have_the_listed_trees` compares 40 original
 queries with explicit tree forms. `twenty_invalid_queries_have_the_listed_diagnostics`
 compares 20 refusals with category, byte offset and reason, including multibyte
-text. Additional tests exercise each selector/comparison rule, decimal edges
-(including integers beyond 2^53), byte/token/depth boundaries, malformed Unicode
-escapes and original-source spans. A shared-command-created synthetic project
-checks that parsing leaves its snapshot, encoded documents and undo unchanged.
-These tests are syntax proof, not evaluator performance or UI acceptance.
+text. Additional syntax tests exercise each selector/comparison rule, decimal
+edges (including integers beyond 2^53), byte/token/depth boundaries, malformed
+Unicode escapes and original-source spans.
+
+Board copper evaluation is tested in `board::query::tests` (hand-filtered track,
+native circular arc and via queries, shorted islands, invalid-arc and
+invalid-compound-pad refusals, read-only snapshot/history checks, zone-fill
+invariance, baseline, baseline-free and board-local net catalogs including
+ambiguity refusals, unnamed-group isolation and 1,000-label scale),
+`board::clearance::tests::board_net_query_omits_pad_contact_short_with_or_without_assigned_via`
+and `board::teardrop::edit::tests::command_adds_eight_reports_two_and_round_trips_intent`.
+Schematic part evaluation is tested in `schematic::query::tests` (value,
+footprint, reference, kind and quoted property filters, legacy placement
+fallback and precedence, empty versus missing footprint comparisons, multi-unit
+grouping across sheets, typed refusals, missing UUID refusal with Undo/Redo
+preservation, and read-only, redo-stale and foreign-session checks).
+These tests cover engine syntax, board copper and schematic part evaluation,
+not UI acceptance.

@@ -108,13 +108,10 @@ project, within the limits listed under [Gaps and limits](#gaps-and-limits).
 Native records still use counters for internal references such as wire endpoints,
 net anchors and no-connect intent. For public commands, use the object's `uuid`
 from inspection, not its display `id` such as `symbol-3` or `wire-12`. This also
-applies inside endpoint objects and selection arrays. Command API 2 requires
-canonical lower-case, hyphenated UUIDs at these positions and refuses display
-IDs. Requests that state command API version 1, or no version, accept either
-form, with identical results for one object; see
+applies inside endpoint objects and selection arrays. The current API and unpinned requests accept both
+canonical lower-case, hyphenated UUIDs and deprecated display handles; see
 [stating a version](../automation/command-api.md#stating-a-version). A UUID in free text, such as a
-name or value, remains text. The live-window selection commands take either
-form, listed under [Gaps and limits](#gaps-and-limits).
+name or value, remains text. Window selection is separate.
 
 An object a command creates gets a random UUID (version 4) when the edit is
 committed. The project holds it, so undo, redo and saves keep it. Independent
@@ -130,20 +127,20 @@ leaf, not the whole table. Empty paths are pruned on deletion.
 
 Opening a project that saved no schematic UUIDs allocates a fresh UUID for
 each existing object without changing the source files. Opening that same
-unsaved source again allocates independently. The next Save persists the IDs
-even if no edit was made. Subsequent opens of that saved project retain them.
-The first Save upgrades the file: it writes the current project format and adds
-an optional `uuid` to every component and sheet object record. The UUIDs do not
-change the current project or sheet format numbers. A build
-without UUID support refuses a file that carries them, because the native
-documents deny unknown fields. See [native project storage](native-project-storage.md#object-uuid-records).
+unsaved source again allocates independently. The next Save (desktop Save,
+browser Download, or headless `file.save`) upgrades the file to
+`pcbcraft-project/79` and persists the IDs even if no edit was made. Subsequent
+opens of that saved project retain them. Every component and sheet schematic
+object record in `pcbcraft-project/79` carries a required `uuid` field; sheet
+format numbers do not change for them. Older builds refuse `pcbcraft-project/79`
+cleanly with a newer-format message instead of failing on an unknown field.
+See [native project storage](native-project-storage.md#object-uuid-records).
 
 ## Gaps and limits
 
-UUID parameter resolution follows the command schema before dispatch. On the
-first address it builds a temporary index of live schematic UUIDs, reusing it
-for the rest of the command. Resolution may copy the parameter object, but it
-does not index or copy it merely because free text looks like a UUID. MCP stdio limits a
+UUID parameter resolution follows the command schema before dispatch. Each
+address is looked up in the snapshot's reverse UUID index. Resolution may
+copy the parameter object, but it does not rewrite free text that looks like a UUID. MCP stdio limits a
 request line to 16 MiB; the live editor's first socket request is limited to 64 KiB.
 Both parse JSON with its container-nesting limit before dispatch. Direct Rust
 callers supply already-built `Value`s instead of framed JSON; the session adds no
@@ -151,17 +148,20 @@ general byte or depth limit before this scan, so those callers must bound their
 inputs. Temporary parameter copies are separate from the shared identity tables
 retained in Undo.
 
-The live-window selection commands take a UUID or a display `id` at every API
-version: `view.select` for its `symbols`, `wires`, `net_labels` and `no_connects`
-targets (`{"part":…,"terminal":…}` or `{"junction":…}`), and
-`view.select_inspection` for its terminal `symbol`. Their published schemas
-still give the counter patterns; a UUID there is resolved to the same object
-before selection. Pad `footprint` targets keep footprint IDs. `cross_probe`
-likewise accepts a symbol's UUID or display ID. Project commands such as
-`schematic.delete_items` and `schematic.set_no_connect` require UUIDs under
-command API 2.
+Live `view.select` uses display handles for `symbols`, `wires`, `net_labels`
+and no-connect owners (`part` or `junction`). `view.select_inspection` takes
+`symbol-N` for a terminal's `symbol` and `footprint-N` for a pad's `footprint`.
+These window commands use the same handles with or without the current API pin;
+UUID support for selection is deferred.
+`view.highlight_net` still takes `wire-N`. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
+UUID (or a canonical `symbol-N` display handle during the compatibility window)
+and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
 
-The kinds without a persistent UUID are footprint instance and library item, plus
+Mixed handle fields that also target objects without permanent IDs (such as
+`text-N` notes) keep their entire display-handle vocabulary. A UUID cannot
+replace every alternative in such a field.
+
+Other kinds without a persistent UUID are footprint instance and library item, plus
 pad, whose token rests on the footprint counter. Footprint counters will follow the
 schematic scheme in a later change.
 

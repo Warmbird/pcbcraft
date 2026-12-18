@@ -62,7 +62,7 @@ fn designator_lock_roundtrip_eligibility_and_one_step_undo() {
             [persistence::ENTRY_POINT]
         );
         let entry: Value = serde_json::from_slice(&locked[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         assert_eq!(entry["components"][0]["designator_locked"], true);
         assert!(entry["components"][1].get("designator_locked").is_none());
         let reopened = persistence::decode_documents(&locked).unwrap();
@@ -113,7 +113,7 @@ fn designator_lock_saves_in_identity_envelope_with_held_uuids() {
 
         let main = documents(&session);
         let entry: Value = serde_json::from_slice(&main[persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         assert!(entry["components"][0].get("uuid").is_none());
         let opened = persistence::adopt_object_ids(persistence::decode_documents(&main).unwrap()).unwrap();
         assert!(opened.saves_object_ids());
@@ -476,7 +476,7 @@ fn designator_locks_compose_with_project_parameters_and_numbered_nets() {
             if version == 1 {
                 historical.net_registry = Arc::default();
             } else {
-                for record in &mut Arc::make_mut(&mut historical.net_registry).records {
+                for record in Arc::make_mut(&mut Arc::make_mut(&mut historical.net_registry).records) {
                     if version < 4 {
                         record.generated_number = None;
                     }
@@ -487,7 +487,7 @@ fn designator_locks_compose_with_project_parameters_and_numbered_nets() {
             }
             let variants = persistence::encode_documents(Arc::new(historical)).unwrap();
             let entry: Value = serde_json::from_slice(&variants[persistence::ENTRY_POINT]).unwrap();
-            assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             let decoded = persistence::decode_documents(&variants).unwrap();
             if let Some(path) = decoded.instances_document_path() {
                 let mut instance: Value = serde_json::from_slice(&variants[&path]).unwrap();
@@ -571,11 +571,11 @@ fn designator_locks_preserve_group_representations_and_assembly_profiles() {
                 let before = documents(&session);
                 let snapshot = session.snapshot().unwrap();
                 let original: Value = serde_json::from_slice(&before[persistence::ENTRY_POINT]).unwrap();
-                assert_eq!(original["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                assert_eq!(original["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
                 lock(&mut session, true);
                 let locked = documents(&session);
                 let entry: Value = serde_json::from_slice(&locked[persistence::ENTRY_POINT]).unwrap();
-                assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
                 for field in ["part_groups", "assembly_profiles", "schematic_instances"] {
                     assert_eq!(entry.get(field), original.get(field), "{field}");
                 }
@@ -693,7 +693,10 @@ fn designator_lock_legacy_undo_retains_adopted_allocation_watermark() {
     assert!(before.layout.is_none() && before.numeric_id_high_water.is_none() && !before.has_sheet_occurrences());
     lock(&mut session, true);
     let locked = documents(&session);
-    assert_eq!(serde_json::from_slice::<Value>(&locked[persistence::ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&locked[persistence::ENTRY_POINT]).unwrap()["format"],
+        crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT
+    );
     let watermark = session.project().unwrap().numeric_id_high_water.unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&locked).unwrap()).unwrap(), locked);
     edit(&mut session, "edit.undo", Value::Null);
@@ -705,7 +708,7 @@ fn designator_lock_legacy_undo_retains_adopted_allocation_watermark() {
     let restored_documents = documents(&session);
     assert_eq!(
         serde_json::from_slice::<Value>(&restored_documents[persistence::ENTRY_POINT]).unwrap()["format"],
-        crate::persistence::CURRENT_PROJECT_FORMAT
+        crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT
     );
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&restored_documents).unwrap()).unwrap(), restored_documents);
     edit(&mut session, "edit.redo", Value::Null);
@@ -778,7 +781,7 @@ fn designator_lock_composes_with_net_appearance() {
             lock(&mut session, true);
             let saved = documents(&session);
             let entry: Value = serde_json::from_slice(&saved[persistence::ENTRY_POINT]).unwrap();
-            assert_eq!(entry["format"], persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(entry["format"], persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             assert_eq!(entry["components"][0]["designator_locked"], true);
             assert!(entry.get("assembly_profiles").is_some());
             if let Some(path) = session.project().unwrap().instances_document_path() {

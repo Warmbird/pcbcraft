@@ -293,8 +293,7 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
         json!({"library":"grid","definition":"bga-1024","definition_revision":1,
         "definition_digest":resolved["digest"],"x_nm":0,"y_nm":0}),
     );
-    let previous = session.snapshot().unwrap();
-    let mut project = Project::clone(&previous);
+    let mut project = Project::clone(session.project().unwrap());
     let mut component = project.components.values().next().unwrap().clone();
     let placement = project.symbols()[0].clone();
     let mut choice = project.package_assignments()[&component.ordinal].clone();
@@ -302,16 +301,12 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
     // Component and placement IDs both have constant widths throughout this fixture. The two
     // documents have the same record framing after the first assignment; measure that delta.
     let first = 1000;
-    let count = 800;
-    project.retain_components(|_| false);
+    let count = 1000;
+    let parts = Arc::make_mut(&mut project.components);
+    parts.clear();
     let mut units = Vec::new();
     for id in first..first + count {
-        project.insert_component(crate::PartInstance {
-            ordinal: id,
-            reference_number: id as usize,
-            reference: format!("U{id}"),
-            ..component.clone()
-        });
+        parts.insert(id, crate::PartInstance { ordinal: id, reference_number: id as usize, reference: format!("U{id}"), ..component.clone() });
         units.push(crate::SymbolPlacement { ordinal: id + count, component: id, ..placement.clone() });
     }
     Arc::make_mut(&mut project.sheets)[0].symbols = Arc::new(units);
@@ -319,7 +314,6 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
     // a command-built project holds them; the encoder refuses a project where only some have one.
     let mut project = Project::clone(&project.without_held_ids().holding_ids());
     project.numeric_id_high_water = Some(project.highest_id());
-    project.assign_object_ids(Some(&previous)).unwrap();
     let path = project.board_document_path().unwrap_or_else(|| ENTRY_POINT.into());
     let insert = |project: &mut Project, choice: &crate::board::assignment::Assignment, id| {
         let choices =
@@ -380,7 +374,8 @@ fn large_maps_preflight_unrouted_board_and_schematic_choice_documents() {
         assert!(saved[&path].len() <= MAX_DOCUMENT_BYTES && saved[&path].len() > MAX_DOCUMENT_BYTES - 24_000);
         drop(saved);
         params["component"] = json!(format!("component-{}", id + 1));
-        let reason = if board { "board document exceeds the 16 MiB limit" } else { "encoded document exceeds its size limit" };
+        let board_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024));
+        let reason = if board { board_limit.as_str() } else { "encoded document exceeds its size limit" };
         refuse_choice_overflow(&mut session, ASSIGN_FOOTPRINT, params, reason);
         if board {
             refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}), reason);

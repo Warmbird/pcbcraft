@@ -2,6 +2,7 @@
 
 use super::{
     setup::LayerPurpose,
+    track::{Land, lands},
     via_nets::Memberships,
     view::{BoardTarget, BoardView},
 };
@@ -58,7 +59,7 @@ impl Matches {
         self.objects.text()
     }
 
-    /// Supported rows in kind order (track, then via), then in ascending UUID-byte order.
+    /// Supported rows in kind order (track, arc, then via), then in ascending UUID-byte order.
     pub fn objects(&self) -> &[ObjectMatch] {
         self.objects.rows()
     }
@@ -104,7 +105,7 @@ impl fmt::Display for Error {
             Self::UnknownValue { field, value, offset } => write!(f, "byte {offset}: unknown {field:?} value {value:?}"),
             Self::AmbiguousValue { field, value, offset } => write!(f, "byte {offset}: ambiguous {field:?} value {value:?}"),
             Self::UnsupportedPredicate { offset } => write!(f, "byte {offset}: predicate is not supported for routed copper"),
-            Self::UnsupportedGeometry => f.write_str(super::arc::UNSUPPORTED),
+            Self::UnsupportedGeometry => f.write_str("board contains unsupported or invalid copper geometry"),
             Self::UnsupportedTeardrops => f.write_str(super::teardrop::UNSUPPORTED),
         }
     }
@@ -113,11 +114,12 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Session {
-    /// Filter the addressed board's routed copper without edits, selection changes or history.
-    /// Area predicates use closed rectangles and the same track and via contours as DRC.
-    /// Accepts bounded query text rather than a caller-constructed tree. Unknown or ambiguous
-    /// values and unsupported predicates refuse the whole request, even on an empty board.
-    /// A board with circular copper or teardrops refuses the request instead of returning partial rows.
+    /// Filter the addressed board's routed copper (straight tracks, circular arcs and through vias)
+    /// without edits, selection changes or history. Area predicates use closed rectangles and
+    /// the same copper contours as DRC. Accepts bounded query text rather than a
+    /// caller-constructed tree. Unknown or ambiguous values and unsupported predicates refuse the
+    /// whole request, even on an empty board. A board with teardrops or unsupported copper
+    /// geometry refuses the request instead of returning partial rows.
     pub fn query_board_objects(&self, target: BoardTarget, text: &str) -> Result<Matches, Error> {
         let syntax = query::parse(text).map_err(Error::Syntax)?;
         let snapshot = self.snapshot().ok_or(Error::UnknownBoard)?;
@@ -128,22 +130,41 @@ impl Session {
             context.layers.insert(layer.name.clone(), layer.id);
         }
         let predicate = context.bind(&syntax.expression)?;
-        board.require_no_arcs().map_err(|_| Error::UnsupportedGeometry)?;
         board.require_no_teardrops().map_err(|_| Error::UnsupportedTeardrops)?;
         let has_area = context.has_area;
         let copper: Vec<_> = layers.iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
-        let membership = context.nets.map_or_else(BTreeMap::new, |(_, intent)| {
-            if board.tracks().is_empty() && board.vias().is_empty() {
-                return BTreeMap::new();
+        let membership = match context.nets {
+            Some((_, intent)) if !board.tracks().is_empty() || !board.arc_tracks().is_empty() || !board.vias().is_empty() => {
+                board.copper_query_memberships(&intent).map_err(|_| Error::UnsupportedGeometry)?
             }
-            board.copper_query_memberships(&intent)
-        });
+            _ => {
+                lands(board).iter().try_for_each(Land::validate_material).map_err(|_| Error::UnsupportedGeometry)?;
+                for arc in board.arc_tracks() {
+                    super::arc::geometry::ArcGeometry::from_track(arc).map_err(|_| Error::UnsupportedGeometry)?;
+                }
+                BTreeMap::new()
+            }
+        };
         let tracks = board.tracks().iter().map(|track| Row {
             object: ObjectMatch { kind: ObjectKind::Track, id: track.id },
             layers: std::slice::from_ref(&track.layer),
             net: membership.get(&track.id).copied(),
             contour: has_area.then(|| super::geometry::Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.)),
         });
+        // Arc contours are built up front so an invalid sweep refuses the whole request.
+        let arcs = board
+            .arc_tracks()
+            .iter()
+            .map(|arc| {
+                let contour = has_area.then(|| super::geometry::Contour::circular(arc)).transpose().map_err(|_| Error::UnsupportedGeometry)?;
+                Ok(Row {
+                    object: ObjectMatch { kind: ObjectKind::Arc, id: arc.id },
+                    layers: std::slice::from_ref(&arc.layer),
+                    net: membership.get(&arc.id).copied(),
+                    contour,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         let vias = board.vias().iter().map(|via| Row {
             object: ObjectMatch { kind: ObjectKind::Via, id: via.id },
             layers: &copper,
@@ -153,7 +174,7 @@ impl Session {
         Ok(Matches {
             board: target,
             revision: self.revision(),
-            objects: query::paging::Pages::new(text, self.revision(), matching(&predicate, tracks.chain(vias)), object_key),
+            objects: query::paging::Pages::new(text, self.revision(), matching(&predicate, tracks.chain(arcs).chain(vias)), object_key),
             snapshot: Arc::downgrade(&snapshot),
             session: Arc::downgrade(&self.clearance_identity),
         })
@@ -251,14 +272,16 @@ impl Context<'_> {
 }
 
 /// Resolve accepted display names and aliases to snapshot memberships. Without an accepted
-/// baseline the same snapshot electrical graph as the copper resolver supplies names. Active
-/// explicit via intent can also name memberships for islands with no accepted pads.
+/// baseline the same snapshot electrical graph as the copper resolver supplies names. Every
+/// declared board-local net name also enters the catalog with its own membership identity, even
+/// when unreferenced, and active explicit via intent can name memberships for islands with no
+/// accepted pads.
 fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
     let project = board.project();
     let mut catalog = Catalog::default();
     if let Some(baseline) = &project.board.baseline {
         for (id, net) in baseline.nets.iter().enumerate() {
-            if let Some(name) = baseline.net_name(id) {
+            if let Some(name) = baseline.resolved_net_name(id) {
                 catalog.insert(name, id);
             }
             for name in &net.names {
@@ -266,13 +289,18 @@ fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
             }
         }
     } else {
-        let graph = project.electrical_connectivity();
+        let graph = project.borrowed_electrical_connectivity();
         for id in 0..graph.nets.len() {
-            catalog.insert(graph.net_name(id), id);
+            if let Some(name) = graph.borrowed_net_name(id) {
+                catalog.insert(name.to_owned(), id);
+            }
             for name in graph.net_names(id) {
                 catalog.insert(name.clone(), id);
             }
         }
+    }
+    for (id, name) in project.board.local_nets.names() {
+        catalog.insert(name, id);
     }
     let referenced: BTreeSet<_> = board
         .vias()
@@ -281,7 +309,9 @@ fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
         .collect();
     let intent = project.board_intent_memberships_with_aliases(|net, member, name, aliases| {
         if referenced.contains(&net) {
-            catalog.insert(name.to_owned(), member);
+            if let Some(name) = name {
+                catalog.insert(name.to_owned(), member);
+            }
             for alias in aliases {
                 catalog.insert(alias.clone(), member);
             }
