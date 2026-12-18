@@ -12,9 +12,18 @@ pub enum Mode {
     Full,
 }
 
+/// Winning authored scope and its resolved dimension, including the shared source if present.
+#[derive(Clone, Copy, Debug)]
+pub struct Resolved<'a> {
+    pub rule: &'a Rule,
+    pub rule_set: Option<&'a super::RuleSet>,
+    pub value_nm: i64,
+}
+
 impl Scope {
     fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
-        self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
+        self.class_pair.is_none()
+            && self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
             && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
             && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
     }
@@ -24,7 +33,7 @@ impl Project {
     /// Select the most specific enabled rule for one kind. Class membership comes from the
     /// current persistent net, never a caller-supplied class list. An object without a net
     /// matches only board and project scopes. Equal priorities at one level favor the lowest UUID.
-    pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Option<&Rule>, CommandError> {
+    pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Option<Resolved<'_>>, CommandError> {
         if !self.boards().any(|view| view.target.board == board) {
             return Err(CommandError::NotFound(format!("Unknown board {board}.")));
         }
@@ -47,7 +56,12 @@ impl Project {
                 };
                 enabled && rule.kind == kind && rule.scope.matches(board, net, &classes)
             })
-            .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id))))
+            .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id)))
+            .map(|rule| {
+                let rule_set = self.design_rules.source(rule).map(AsRef::as_ref);
+                let value_nm = rule.value_nm.unwrap_or_else(|| rule_set.expect("validated rule set").values[&kind]);
+                Resolved { rule, rule_set, value_nm }
+            }))
     }
 }
 

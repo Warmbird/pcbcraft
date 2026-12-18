@@ -246,7 +246,7 @@ where
 }
 
 /// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
-fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
+pub(crate) fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
     unique_map(deserializer, "distinct supported dimensional properties", "Duplicate class property.")
 }
 

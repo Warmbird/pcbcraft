@@ -1,4 +1,6 @@
 use super::*;
+
+mod named_sets;
 use crate::{
     board::track::tests::routed_fixture,
     persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
@@ -53,6 +55,7 @@ fn create(session: &mut Session, definition: Value) -> Uuid {
 /// Project metadata that must not travel with a clipboard selection or reusable block.
 pub(crate) fn add_scoped_rules(session: &mut Session) {
     let board = board_id(session);
+    edit(session, CREATE, json!({"definition":{"name":"Source only","values":{"clearance_nm":300000}}})).unwrap();
     let class = class(session, "Clipboard class");
     create(session, definition("Board clearance", "clearance_nm", json!({"boards":[board]}), 150_000));
     create(session, definition("Class clearance", "clearance_nm", json!({"net_classes":[class]}), 200_000));
