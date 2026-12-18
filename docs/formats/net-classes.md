@@ -178,7 +178,7 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | --- | --- |
 | `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
 | `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, even with `rebind`. |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, or by a [design rule](../pcb/design-rules.md) scope, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
