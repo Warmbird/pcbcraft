@@ -6,20 +6,25 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //!
 //! A host that must stay responsive runs the same registry as a [`Job`]: it captures the
 //! snapshot without evaluating anything, evaluates one rule per step, and its report is kept
 //! only while the session still holds that snapshot ([`Session::accept_erc`]).
-//!
-//! To keep findings current while someone edits, [`Live`] runs the same registry after each
-//! edit and gives the same report as a full run, recomputing only what the edit can reach and
-//! running in full whenever that reach is not proven.
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
+pub mod undriven_input;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -45,8 +50,21 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
+
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -58,12 +76,38 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
+/// Report hierarchical labels on sheets without a parent placement across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+}
+
+fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+}
+
+fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
 }
 
 impl RuleResult {
@@ -71,6 +115,22 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
         }
     }
 
@@ -78,6 +138,10 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
         }
     }
 
@@ -85,6 +149,39 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
+        }
+    }
+
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::MultiplyDrivenCheck(_) => None,
         }
     }
 }
@@ -126,9 +223,34 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 }
 
@@ -143,7 +265,7 @@ fn rule_run(rule: &Rule, project: &Project, revision: u64) -> RuleRun {
     rule_entry(rule, rule.evaluate(project, revision))
 }
 
-/// One rule's report entry from its result, however the result was evaluated.
+/// Package a full or incrementally computed result with its registry metadata.
 fn rule_entry(rule: &Rule, result: RuleResult) -> RuleRun {
     RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
 }
@@ -156,8 +278,8 @@ fn report(project: &Project, revision: u64, rules: Vec<RuleRun>) -> Report {
 
 impl Session {
     /// The latest report of this project and its status against the current revision, if any.
-    /// Opening, creating, importing or undoing into another project hides any other project's
-    /// report as not run; edits to the same project keep its last run as stale.
+    /// Opening, creating, importing, closing or stepping to another project discards the
+    /// previous report; edits to the same project keep it, as stale.
     pub fn erc_report(&self) -> Option<(Arc<Report>, Status)> {
         let report = self.erc.clone()?;
         let project = self.project()?;
@@ -191,9 +313,11 @@ impl Session {
 }
 
 mod job;
-pub use job::{Job, Source};
 mod live;
+pub use job::{Completed, Job, Source};
 pub use live::Live;
+pub(crate) mod transport;
+pub use transport::execute_worker;
 
 #[cfg(test)]
 mod tests;

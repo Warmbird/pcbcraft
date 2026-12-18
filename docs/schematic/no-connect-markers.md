@@ -37,7 +37,9 @@ owned intent through the ordinary retirement path.
 The shared set/remove command requires an expected revision. Adding intent
 requires a live, placed terminal, while removing retained intent does not
 require the terminal to remain compatible. Repeating an unchanged action is a
-no-op. Marking an already connected terminal records the user's stated intent
+no-op. Marking a terminal that already carries intent is also a no-op, even
+when its appearance is gone or its type has changed: the captured type stays
+and the check keeps reporting it until the mark is removed and authored again. Marking an already connected terminal records the user's stated intent
 and reports the conflict; it does not alter the graph. Undo/redo restores intent
 with the owning part. Whole-part clipboard captures retain unresolved intent too;
 partial-unit captures retain only intent for terminals in those units. Duplication
@@ -52,8 +54,9 @@ Wire-end intent belongs to the live junction at a physical degree-one endpoint,
 using its project-unique `junction-N` identity. It follows moves and fresh-ID
 clipboard copies, including root routes and descendant sheets in a hierarchical
 copy. Deleting the last owning wire removes the marker; Undo restores both.
-New wires cannot start, finish or join at a marked pin or wire end. Remove the X
-before wiring there, including with W, endpoint drops or MCP. The same rule
+New wires cannot start, finish or join at a marked pin or wire end, and a bus
+entry's wire end cannot be placed or moved there. Remove the X before wiring
+there, including with W, endpoint drops or MCP. The same rule
 checks exact model positions, so coordinate and wire/at targets cannot bypass
 intent. Existing wires may still move with their marked owner. Route healing
 cannot silently drop or retarget a marker to accept a new connection. A net
@@ -62,12 +65,17 @@ named contact at an unmarked endpoint already supplies an electrical termination
 
 `schematic.set_no_connect` takes `target: {part, terminal}` or
 `target: {junction: "junction-N"}`, plus `marked` and `expected_revision`.
+A `targets` list of the same objects replaces `target` for a bulk edit: it is
+all or nothing and one Undo step (see [board and schematic
+commands](../automation/board-commands.md#intentional-no-connect-targets)).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.run_erc` evaluates it unchanged, with the same finding keys, and
 `schematic.check_no_connects` evaluates only that rule with its original response.
+The second rule, `bus`, checks bus names and bus entries; see
+[bus wires and entries](net-labels.md#bus-wires-and-entries).
 
 The engine can also keep this check current across edits (`erc::Live`). A check is
 built from each sheet's share (its wired terminals and wire ends) and each part's
@@ -113,17 +121,18 @@ projects without markers omit the field and keep the current project format.
 The intent check returns source revision, stable rule/address keys and navigable
 terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
-missing targets and incompatible electrical types. **Live ERC** (enabled by default in
-**Preferences → Schematic** and the **Analyze → Electrical** menu) runs the shared rule registry
-incrementally in the background after edits (falling back to a full background run when cross-sheet
-reach is not proven), draws non-blocking diamond finding markers on the active sheet, and keeps an
-open **Analyze → ERC** dialog updated with the session's ERC report (the same one MCP reads).
-Stale revisions never paint as current, and turning Live ERC off hides canvas markers when the
-dialog is closed without changing manual **Analyze → ERC** or `schematic.run_erc` runs. Escape or
-**Close** cancels an in-flight check (suppressing automatic restarts on that revision until the
-next edit), and manual mode discards an overtaken run on edit and hides rows until rerun. It does
-not claim the complete type-conflict or power-driver checks tracked by #47, or shared cross-domain
-navigator integration under #52.
+missing targets and incompatible electrical types. The **Analyze → ERC** dialog runs
+the shared rule registry as a background snapshot job, shows the session's ERC
+report (the same one MCP reads), cancels on Escape or **Close**, discards an
+overtaken run on edit, and hides its rows once the schematic changes until it is
+rerun. In the browser the editor prepares the snapshot in batches and runs the rules
+in a dedicated worker. Closing the dialog terminates that worker even mid-rule.
+If the worker cannot start, the dialog reports the failure instead of checking on the UI thread.
+It does not claim the complete type-conflict or
+power-driver checks tracked by #47. By default **Live ERC** refreshes the dialog after edits
+and draws diamonds for current no-connect findings on the displayed sheet. Native jobs reuse
+incremental no-connect results where safe; browser workers run a full check. Turning it off in
+**Preferences → Schematic** or **Analyze → Electrical** preserves manual checks.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
 `no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.

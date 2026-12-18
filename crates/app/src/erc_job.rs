@@ -8,38 +8,6 @@
 use crate::board_drc::jobs;
 use pcbcraft_engine::{Session, board::drc::CheckProgress, erc};
 
-/// Output of one background ERC job: its immutable report plus the updated incremental cache
-/// when the run was backed by `erc::Live`.
-pub(crate) struct Output {
-    report: erc::Report,
-    live: Option<erc::Live>,
-}
-
-/// Thin wrapper so `ErcCheck` retrieves both the report and the updated `erc::Live` state
-/// while `jobs::Work for erc::Job` keeps its plain `erc::Report` contract.
-struct BackgroundJob(erc::Job);
-
-impl jobs::Work for BackgroundJob {
-    type Output = Output;
-    type Source = erc::Source;
-
-    fn source(&self) -> &Self::Source {
-        self.0.source()
-    }
-
-    fn progress(&self) -> CheckProgress {
-        self.0.progress()
-    }
-
-    fn step(&mut self, budget: usize) -> bool {
-        self.0.step(budget)
-    }
-
-    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
-        Ok(self.0.take_report().map(|report| Output { report, live: self.0.take_live() }))
-    }
-}
-
 /// Whether the active or queued check was requested manually or scheduled automatically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunKind {
@@ -61,7 +29,7 @@ pub(crate) struct PollOutcome {
 /// The app's one ERC queue: at most one running and one replacing request.
 #[derive(Debug, Default)]
 pub(crate) struct ErcCheck {
-    queue: jobs::Queue<BackgroundJob>,
+    queue: jobs::Queue<erc::Job>,
     live: Option<erc::Live>,
     generation: u64,
     /// The revision of the run being waited for.
@@ -72,6 +40,9 @@ pub(crate) struct ErcCheck {
     /// until the schematic changes, a manual check runs, or Live ERC is toggled off and back on.
     suppressed: Option<erc::Source>,
     notice: Option<String>,
+    /// Defer polling while the ERC modal runs its invisible first-frame sizing pass so a fast
+    /// incremental run cannot advance before the dialog is painted.
+    sizing_pass: bool,
 }
 
 impl ErcCheck {
@@ -85,7 +56,7 @@ impl ErcCheck {
         self.waiting_source = Some(source);
         self.suppressed = None;
         self.notice = None;
-        self.queue.submit(jobs::Request { id: self.generation, job: BackgroundJob(job) });
+        self.queue.submit(jobs::Request { id: self.generation, job });
         Ok(())
     }
 
@@ -102,7 +73,7 @@ impl ErcCheck {
         self.waiting_kind = Some(RunKind::Live);
         self.waiting_source = Some(source);
         self.notice = None;
-        self.queue.submit(jobs::Request { id: self.generation, job: BackgroundJob(job) });
+        self.queue.submit(jobs::Request { id: self.generation, job });
         true
     }
 
@@ -137,6 +108,12 @@ impl ErcCheck {
         self.notice = None;
     }
 
+    /// Record whether the ERC dialog is on its invisible first-frame sizing pass so `poll` waits
+    /// for the painted frame before advancing incremental work.
+    pub(crate) fn set_sizing_pass(&mut self, sizing: bool) {
+        self.sizing_pass = sizing;
+    }
+
     /// The revision being checked, while a run is in flight.
     pub(crate) fn pending(&self) -> Option<u64> {
         self.waiting
@@ -162,6 +139,9 @@ impl ErcCheck {
     /// holds; when `live_erc` and `schematic_visible` are true, schedules incremental background
     /// checks for unverified revisions without blocking input.
     pub(crate) fn poll(&mut self, session: &mut Session, live_erc: bool, schematic_visible: bool) -> PollOutcome {
+        if std::mem::take(&mut self.sizing_pass) {
+            return PollOutcome { repaint: self.queue.busy(), ..Default::default() };
+        }
         let mut changed = false;
         let mut capacity_backoff = false;
         if !live_erc {
@@ -205,11 +185,11 @@ impl ErcCheck {
                 let source = self.waiting_source.take();
                 self.waiting = None;
                 match completion.report {
-                    Ok(Some(output)) => {
-                        if live_erc && let Some(live) = output.live {
+                    Ok(Some(mut output)) => {
+                        if live_erc && let Some(live) = output.take_live() {
                             self.live = Some(live);
                         }
-                        let accepted = session.accept_erc(&completion.source, output.report);
+                        let accepted = session.accept_erc(output);
                         self.notice = (!accepted && kind == Some(RunKind::Manual) && !live_erc).then(|| "Schematic changed; check discarded".into());
                         changed = true;
                     }

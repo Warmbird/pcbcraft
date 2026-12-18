@@ -35,8 +35,28 @@ impl Source {
     }
 }
 
-/// One captured ERC run (full, or incremental when created with [`Session::erc_live_job`]).
-/// Dropping it abandons the run; unfinished work never yields a partial report or cache.
+/// A finished run, inseparable from the exact snapshot authority that produced it.
+#[derive(Debug)]
+pub struct Completed {
+    source: Source,
+    report: Report,
+    live: Option<Live>,
+}
+
+impl Completed {
+    /// Recover the incremental cache of a locally evaluated live check, if any.
+    pub fn take_live(&mut self) -> Option<Live> {
+        self.live.take()
+    }
+
+    /// Inspect findings without granting permission to replace them before publication.
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+/// One captured full or live ERC run. Dropping it abandons the run; unfinished work never yields a
+/// partial report.
 pub struct Job {
     source: Source,
     live: Option<Live>,
@@ -44,6 +64,7 @@ pub struct Job {
     rules: Vec<RuleRun>,
     report: Option<Report>,
     finished: bool,
+    capture: Option<super::transport::Capture>,
 }
 
 impl Session {
@@ -61,6 +82,7 @@ impl Session {
             rules: Vec::with_capacity(RULES.len()),
             report: None,
             finished: false,
+            capture: None,
         })
     }
 
@@ -71,7 +93,7 @@ impl Session {
     }
 
     /// Capture an incremental ERC run of the open project backed by `live`. Its report is
-    /// byte-for-byte identical to [`Self::erc_job`], and [`Job::take_live`] returns the updated
+    /// byte-for-byte identical to [`Self::erc_job`], and [`Completed::take_live`] returns the updated
     /// incremental state once the run completes.
     pub fn erc_live_job(&self, live: Live) -> Result<Job, CommandError> {
         self.capture_erc_job(Some(live))
@@ -80,7 +102,8 @@ impl Session {
     /// Keep a finished background run as the session's ERC report, exactly as `schematic.run_erc`
     /// would have. Returns `false` and keeps the previous report when the session no longer holds
     /// the snapshot the run read, so an old revision's findings never become current.
-    pub fn accept_erc(&mut self, source: &Source, report: Report) -> bool {
+    pub fn accept_erc(&mut self, completed: Completed) -> bool {
+        let Completed { source, report, .. } = completed;
         if !source.is_current(self) || report.revision != source.revision || report.project != source.snapshot.id() {
             return false;
         }
@@ -125,15 +148,42 @@ impl Job {
         true
     }
 
-    /// Take the finished report once; an unfinished job has none.
-    pub fn take_report(&mut self) -> Option<Report> {
-        self.report.take()
+    /// Prepare one batch of a disposable browser worker request. Never evaluates a rule.
+    pub fn worker_batch(&mut self) -> Result<Option<String>, String> {
+        if self.finished || self.next != 0 {
+            return Err("ERC job already evaluated".into());
+        }
+        let capture = self.capture.get_or_insert_with(|| super::transport::Capture::new(self.source.snapshot.clone()));
+        capture.step(self.source.revision)
     }
 
-    /// Take the updated incremental state once a live job finishes; an unfinished or full job
-    /// yields `None`.
-    pub fn take_live(&mut self) -> Option<Live> {
-        self.finished.then(|| self.live.take()).flatten()
+    /// Translate same-build worker progress without running a foreground evaluator.
+    pub fn worker_progress(&self, completed: usize) -> Progress {
+        let stage = RULES.get(completed).map_or("Finishing report", |rule| rule.title);
+        Progress { stage, completed: completed.min(RULES.len()), total: RULES.len() + 1 }
+    }
+
+    /// Consume this job's single-use, same-build worker response. Another job's response is
+    /// invalid even when its project and revision happen to match.
+    pub fn worker_completed(&mut self, response: &str) -> Result<Completed, String> {
+        let Some(super::transport::Capture::Sent(id)) = self.capture.take() else { return Err("No dispatched ERC worker".into()) };
+        if self.finished || self.next != 0 {
+            return Err("ERC job already evaluated".into());
+        }
+        let report = super::transport::decode(response, id, &self.source.snapshot, self.source.revision)?;
+        self.finished = true;
+        self.next = RULES.len();
+        Ok(Completed { source: self.source.clone(), report, live: None })
+    }
+
+    /// Take a publishable result once, preserving the original run's authority.
+    pub fn take_completed(&mut self) -> Option<Completed> {
+        self.report.take().map(|report| Completed { source: self.source.clone(), report, live: self.live.take() })
+    }
+
+    /// Take the finished report for inspection only, surrendering publication authority.
+    pub fn take_report(&mut self) -> Option<Report> {
+        self.report.take()
     }
 }
 

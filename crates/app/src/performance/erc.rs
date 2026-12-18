@@ -1,169 +1,124 @@
-//! Schematic ERC job service costs: what the input path pays to start, poll and cancel a full
-//! run, and what each rule costs off it. These do not observe physical presentation latency.
+//! Read-only ERC service-cost diagnostics; these measure CPU check time only and never assert
+//! machine-dependent CI timing thresholds.
+
 use super::*;
-use crate::board_drc::jobs::{Queue, Request};
-use pcbcraft_engine::erc;
-use std::sync::Arc;
 
-/// The largest generated schematic, kept under the engine's symbol limit.
-const MAX_PARTS: usize = 4000;
-
-/// Build the measured schematic through shared commands: `parts` resistors on a grid, each with
-/// one pin wired to an open end, so every rule has findings to order (two per part).
-pub fn fixture(parts: usize) -> Result<Session> {
-    if !(1..=MAX_PARTS).contains(&parts) {
-        return Err(format!("ERC fixture parts must be between 1 and {MAX_PARTS}"));
+/// Check the internal consistency of totals and truncation flags in one ERC report.
+fn verify_summary(report: &pcbcraft_engine::erc::Report) -> Result<()> {
+    let rule_findings: usize = report.rules.iter().map(|rule| rule.total_findings).sum();
+    if rule_findings != report.total_findings {
+        return Err("ERC report total_findings differed from the sum of per-rule totals".into());
     }
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).map_err(|e| e.to_string())?;
-    for i in 0..parts {
-        let (x, y) = (((i % 64) as i64 - 32) * 25_400_000, ((i / 64) as i64 - 32) * 25_400_000);
-        let revision = session.revision();
-        session
-            .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":y,"expected_revision":revision}))
-            .map_err(|e| e.to_string())?;
-        let project = session.project().ok_or("fixture project closed")?;
-        let (pin, at) = project
-            .symbols()
-            .get(i)
-            .and_then(|symbol| symbol.terminals().first().copied())
-            .and_then(|pin| Some((pin, project.terminal_position(pin)?)))
-            .ok_or("placed resistor has no pin")?;
-        let to = json!({"x_nm":at.x_nm - 5_080_000,"y_nm":at.y_nm});
-        let revision = session.revision();
-        session
-            .apply(pcbcraft_engine::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":revision}))
-            .map_err(|e| e.to_string())?;
+    let rule_errors: usize = report.rules.iter().map(|rule| rule.result.total_errors()).sum();
+    if rule_errors != report.total_errors() {
+        return Err("ERC report error_count differed from the sum of per-rule errors".into());
     }
-    Ok(session)
+    for rule in &report.rules {
+        if rule.total_findings != rule.result.total_findings() || rule.truncated != rule.result.truncated() {
+            return Err(format!("ERC rule {} summary disagreed with its rule result", rule.rule));
+        }
+        if let Some(nc) = rule.result.no_connect() {
+            let detailed_findings = nc.findings.len() + nc.wire_findings.len();
+            let detailed_markers = nc.markers.len() + nc.wire_markers.len();
+            if nc.total_findings < detailed_findings || nc.total_markers < detailed_markers || nc.total_errors > nc.total_findings {
+                return Err("no_connect totals were inconsistent with detailed lists".into());
+            }
+            let expected_truncated = nc.total_findings > detailed_findings || nc.total_markers > detailed_markers;
+            if nc.truncated != expected_truncated {
+                return Err("no_connect truncated flag disagreed with detailed counts".into());
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Measure job capture, each rule step, queue polls and cancellation acknowledgement on one
-/// generated schematic. Each iteration first checks, outside the timings, that the job's report
-/// is byte-identical to `schematic.run_erc` on the same revision and that nothing was edited.
-pub fn run(parts: usize, environment: Environment, iterations: usize) -> Result<serde_json::Value> {
+/// Measure shared whole-project ERC (`pcbcraft_engine::erc::run`) over a saved performance
+/// artifact twice after each decode. Cold denotes the first run, not a guarantee of empty
+/// connectivity caches. Check for byte-identical JSON and consistent totals outside the timers.
+pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> Result<serde_json::Value> {
     environment.validate()?;
     if !(1..=1000).contains(&iterations) {
-        return Err("ERC iterations must be between 1 and 1000".into());
+        return Err("erc iterations must be between 1 and 1000".into());
     }
-    let mut session = fixture(parts)?;
-    let revision = session.revision();
-    let snapshot = session.snapshot().ok_or("fixture project closed")?;
-    let bytes = pcbcraft_engine::persistence::encode_documents(snapshot.clone())?;
-    let fixture_sha256 = bytes.iter().fold(Sha256::new(), |hash, (path, data)| hash.chain_update(path.as_bytes()).chain_update(data)).finalize();
-    let expected = serde_json::to_vec(&session.execute(erc::RUN, &json!({})).map_err(|e| e.to_string())?["erc_report"]).map_err(|e| e.to_string())?;
-    let mut samples = BTreeMap::new();
-    let mut queue_stats = Vec::new();
-    for _ in 0..iterations {
-        let mut job = timed(&mut samples, "erc.capture", || session.erc_job()).map_err(|e| e.to_string())?;
-        let begin = clock_ms();
-        let mut steps = 0;
-        loop {
-            let stage = job.progress().stage;
-            let done = timed(&mut samples, &format!("erc.step.{stage}"), || job.step(1));
-            steps += 1;
-            if steps > erc::rules().len() + 1 {
-                return Err("ERC job took more than one step per rule".into());
-            }
-            if done {
-                break;
-            }
-        }
-        samples.entry("erc.engine_total".into()).or_default().push(clock_ms() - begin);
-        let actual = job.take_report().ok_or("ERC job completed without report")?;
-        if serde_json::to_vec(&serde_json::to_value(&actual).map_err(|e| e.to_string())?).map_err(|e| e.to_string())? != expected {
-            return Err("ERC job report differs from schematic.run_erc".into());
-        }
-        if session.revision() != revision || !session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &snapshot)) {
-            return Err("an ERC job changed the session".into());
-        }
+    let artifact = load_artifact(artifact_json)?;
+    let source = decode_packed(&artifact.project)?.project;
+    let electrical = source.borrowed_electrical_connectivity();
+    let max_net_pins = electrical.nets.iter().map(Vec::len).max().unwrap_or(0);
+    let geometry = json!({
+        "sheets": source.sheets().len(),
+        "symbols": source.all_symbols().count(),
+        "components": source.components().count(),
+        "nets": electrical.nets.len(),
+        "max_net_pins": max_net_pins,
+    });
 
-        let mut queue = Queue::<erc::Job>::default();
-        queue.submit(Request { id: 1, job: session.erc_job().map_err(|e| e.to_string())? });
-        let began = clock_ms();
-        queue.cancel();
-        loop {
-            let completion = timed(&mut samples, "erc.queue_poll", || queue.poll());
-            if let Some(completion) = completion {
-                if completion.report.map_err(|e| e.to_string())?.is_some() {
-                    // A native worker may finish before cancellation reaches it; the host still
-                    // rejects its revoked generation, so record the race in the evidence.
-                    queue_stats.push(json!({"completed_before_cancel_observed":true}));
-                }
-                break;
-            }
-            if clock_ms() - began > 30_000. {
-                return Err("ERC cancellation acknowledgement timed out".into());
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    // Verify determinism and summary invariants outside the timed boundaries.
+    let baseline = pcbcraft_engine::erc::run(&source, 0);
+    verify_summary(&baseline)?;
+    let baseline_bytes = serde_json::to_vec(&baseline).map_err(|e| e.to_string())?;
+    let repeat = pcbcraft_engine::erc::run(&source, 0);
+    let repeat_bytes = serde_json::to_vec(&repeat).map_err(|e| e.to_string())?;
+    if baseline_bytes != repeat_bytes {
+        return Err("ERC report was not byte-identical across repeated runs".into());
+    }
+
+    let mut samples = BTreeMap::new();
+    for _ in 0..iterations {
+        let project = timed(&mut samples, "erc.decode_cold", || decode_packed(&artifact.project))?.project;
+        let cold = timed(&mut samples, "erc.run_cold", || black_box(pcbcraft_engine::erc::run(&project, 0)));
+        let warm = timed(&mut samples, "erc.run_warm", || black_box(pcbcraft_engine::erc::run(&project, 0)));
+        if cold.total_findings != baseline.total_findings || cold.total_errors() != baseline.total_errors() {
+            return Err("cold ERC totals drifted between iterations".into());
         }
-        samples.entry("erc.cancel_acknowledgement".into()).or_default().push(clock_ms() - began);
-        queue_stats
-            .push(json!({"running":usize::from(queue.busy()),"replaced":queue.replaced,"canceled":queue.canceled,"completed":queue.completed}));
+        if warm.total_findings != baseline.total_findings || warm.total_errors() != baseline.total_errors() {
+            return Err("warm ERC totals drifted between iterations".into());
+        }
+        if serde_json::to_vec(&cold).map_err(|e| e.to_string())? != baseline_bytes
+            || serde_json::to_vec(&warm).map_err(|e| e.to_string())? != baseline_bytes
+        {
+            return Err("ERC report bytes drifted between iterations".into());
+        }
     }
-    if pcbcraft_engine::persistence::encode_documents(session.snapshot().ok_or("fixture project closed")?)? != bytes {
-        return Err("ERC measurement changed the saved documents".into());
+
+    let mut rules = Vec::with_capacity(baseline.rules.len());
+    for rule in &baseline.rules {
+        let mut entry = json!({
+            "rule": rule.rule,
+            "title": rule.title,
+            "total_findings": rule.total_findings,
+            "error_count": rule.result.total_errors(),
+            "truncated": rule.truncated,
+        });
+        if let Some(nc) = rule.result.no_connect() {
+            entry["detailed_findings"] = json!(nc.findings.len() + nc.wire_findings.len());
+            entry["total_markers"] = json!(nc.total_markers);
+            entry["detailed_markers"] = json!(nc.markers.len() + nc.wire_markers.len());
+        }
+        rules.push(entry);
     }
+
     Ok(json!({
         "schema": "pcbcraft-erc-performance/1",
         "environment": environment,
         "target": if cfg!(target_arch = "wasm32") { "browser-erc-cpu" } else { "native-erc-cpu" },
-        "fixture": {"recipe": "resistor-grid-open-pin", "parts": parts, "findings": parts * 2, "documents_sha256": format!("{fixture_sha256:x}")},
+        "debug_assertions": cfg!(debug_assertions),
+        "artifact_sha256": digest(artifact_json.as_bytes()),
+        "project_sha256": artifact.project_sha256,
+        "recipe": artifact.recipe,
         "iterations": iterations,
-        "step_units": "one rule",
-        "metrics": samples.into_iter().map(|(id, s)| Metric::new(&id, s)).collect::<Vec<_>>(),
-        "queues": queue_stats,
-        "correctness": "job report byte-equal to schematic.run_erc; no authored mutation",
-        "unmeasured": ["compositor presentation", "physical cancellation-to-visible latency", "incremental ERC"]
+        "geometry": geometry,
+        "erc_summary": {
+            "total_findings": baseline.total_findings,
+            "error_count": baseline.total_errors(),
+            "truncated": baseline.rules.iter().any(|rule| rule.truncated),
+            "rules": rules,
+        },
+        "metrics": samples.into_iter().map(|(id, values)| Metric::new(&id, values)).collect::<Vec<_>>(),
+        "correctness": "byte-identical JSON across first and repeat runs; internal consistency checks on overall totals, per-rule totals and retained no-connect details; read-only snapshot",
+        "unmeasured": [
+            "compositor presentation",
+            "interactive ERC navigator rendering",
+            "per-operation allocator counts (whole-process collection is separate)",
+        ],
     }))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    fn environment() -> Environment {
-        Environment {
-            revision: "test".into(),
-            hardware: "test runner".into(),
-            os: "test host".into(),
-            runtime: "correctness only".into(),
-            compiler: "test compiler".into(),
-            profile: "test".into(),
-            power: "unknown".into(),
-            notes: String::new(),
-        }
-    }
-
-    /// The ERC performance diagnostic validates bounds, verifies report equivalence and records
-    /// capture, per-rule step, total, poll and cancellation metrics.
-    #[test]
-    fn erc_jobs_diagnostic_checks_bounds_and_records_metrics() {
-        assert!(fixture(0).err().unwrap().contains("between 1 and"));
-        assert!(fixture(MAX_PARTS + 1).err().unwrap().contains("between 1 and"));
-        assert!(run(4, environment(), 0).err().unwrap().contains("iterations must be between 1 and 1000"));
-        assert!(run(4, environment(), 1001).err().unwrap().contains("iterations must be between 1 and 1000"));
-        let mut unlabeled = environment();
-        unlabeled.hardware.clear();
-        assert!(run(4, unlabeled, 1).err().unwrap().contains("environment fields must be nonempty"));
-
-        let report = run(16, environment(), 2).unwrap();
-        assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
-        assert_eq!(report["fixture"]["parts"], 16);
-        assert_eq!(report["fixture"]["findings"], 32);
-        assert_eq!(report["iterations"], 2);
-        let ids: BTreeSet<_> = report["metrics"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
-        for id in [
-            "erc.capture",
-            "erc.engine_total",
-            "erc.queue_poll",
-            "erc.cancel_acknowledgement",
-            "erc.step.Finishing report",
-            "erc.step.No-connect and unconnected pins",
-        ] {
-            assert!(ids.contains(id), "missing metric {id} in {ids:?}");
-        }
-    }
 }
