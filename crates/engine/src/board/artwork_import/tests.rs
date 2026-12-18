@@ -1,4 +1,5 @@
 use super::*;
+mod process;
 use crate::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
 
 /// A configured two-layer board.
