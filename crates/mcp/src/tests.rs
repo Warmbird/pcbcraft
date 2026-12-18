@@ -5963,7 +5963,6 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         opposite_copper: None,
         pad_stack: None,
         process: None,
-        castellated: false,
     };
 
     // Pad 1: Rectangle (1x2 mm) inheriting footprint_process (+50 um mask, -10% paste ratio).
