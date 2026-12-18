@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, REMOVE_STITCH_GROUP, SessionScope,
     board::{
-        arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED as ARC_UNSUPPORTED},
+        arc::{ArcTrack, Direction, SET_ARCS},
         drc::Kind,
         fill::worker,
         setup::LayerPurpose,
@@ -302,7 +302,10 @@ fn single_side_dry_run_occupied_and_admission_guards() {
 /// fence cleanly with circular-copper DRC, persist byte-identically, and support group removal.
 #[test]
 fn circular_arc_route_fence_drc_clean_persistence_and_group_removal() {
-    let mut fx = fence_fixture(2);
+    check_arc_fence_and_removal(fence_fixture(2));
+}
+
+fn check_arc_fence_and_removal(mut fx: FenceFixture) {
     // Place an anchor via for SIG_P and a straight feeder (-5, 0) -> (0, 0) -> (4, 0).
     let anchor = add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
     let _feeder = add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
@@ -550,10 +553,9 @@ fn teardrop_boards_refuse_fence_route() {
     assert!(matches!(err, CommandError::Unavailable(msg) if msg == TEARDROP_UNSUPPORTED));
 }
 
-/// Arc boards that also carry footprint relations refuse `pcb.fence_route` and
-/// `pcb.remove_stitch_group` with `arc_board` rather than running linear-only relation islands.
+/// Arc-aware relation islands support both placing a fence and removing its group.
 #[test]
-fn arc_board_with_relations_refuses_fence_and_group_removal() {
+fn arc_board_with_relations_supports_fence_and_group_removal() {
     let mut fx = fence_fixture(2);
     let fps: Vec<_> = view(&fx.session).footprints().map(|fp| fp.id.clone()).collect();
     let pick_origin = |s: &mut Session, fp: &str| {
@@ -573,31 +575,8 @@ fn arc_board_with_relations_refuses_fence_and_group_removal() {
             }),
         )
         .unwrap();
-    let arc_id = Uuid::from_u128(0x000a_0c02);
-    let arc = ArcTrack {
-        id: arc_id,
-        layer: fx.copper[0],
-        width_nm: 150_000,
-        center: pt(0, 0),
-        start: pt(4_000_000, 0),
-        end: pt(0, 4_000_000),
-        direction: Direction::Clockwise,
-    };
-    fx.session.apply(SET_ARCS, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"arcs":[arc]})).unwrap();
-
-    let err = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [arc_id]})).unwrap_err();
-    assert_eq!(err.details()["reason"], "arc_board");
-    assert_eq!(err.to_string(), ARC_UNSUPPORTED);
-
-    let err = fx
-        .session
-        .apply(
-            REMOVE_STITCH_GROUP,
-            &json!({"board": view(&fx.session).target.board, "expected_revision": fx.session.revision(), "group": Uuid::from_u128(99)}),
-        )
-        .unwrap_err();
-    assert_eq!(err.details()["reason"], "arc_board");
-    assert_eq!(err.to_string(), ARC_UNSUPPORTED);
+    assert!(fx.session.snapshot().unwrap().board.relations.is_some());
+    check_arc_fence_and_removal(fx);
 }
 
 /// `pcb.fence_route` publishes non-nil UUID schemas and the exact `oneOf` exclusivity between

@@ -302,8 +302,8 @@ fences place rows strictly on the outward sides of the pair and verify every seg
 resolved net identity. Incremental design checking (with zone fill on zoned boards) drops any
 site that would add a finding and reports it in `fence.skipped`, while keeping zone fill
 consistent and never joining different nets. The result's `fence` object reports `sites`,
-`occupied`, `placed`, `vias` (`id`, `at`), and `skipped` (`at`, `rule`). Boards with teardrops,
-unfilled zones, or arcs combined with footprint relations return `unavailable`.
+`occupied`, `placed`, `vias` (`id`, `at`), and `skipped` (`at`, `rule`). Boards with teardrops
+or unfilled zones return `unavailable`.
 
 `pcb.stitch_zones` takes `board`, `expected_revision`, `zones` (two or more zone
 UUIDs of one active net on at least two copper layers), `pitch_nm` (larger than the

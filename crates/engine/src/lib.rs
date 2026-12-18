@@ -10049,12 +10049,6 @@ impl Session {
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
             );
-        if matches!(id, FENCE_ROUTE | REMOVE_STITCH_GROUP)
-            && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty() && p.board.relations.is_some())
-        {
-            project.resolve_board(params.get("board").and_then(Value::as_str))?;
-            return Err(board::relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
-        }
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
