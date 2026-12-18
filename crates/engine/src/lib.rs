@@ -592,6 +592,8 @@ enum ParamKind {
     AuthoredIntent,
     /// Optional pairwise insulation requirement object, or null to clear.
     InsulationRequirement,
+    /// Caller-supplied required creepage distances for declared class pairs.
+    CreepageLimits,
     /// Requested current in exact amperes for the track-capacity analysis.
     CurrentAmpere,
     /// Load pads with currents for the voltage-drop analysis.
@@ -1021,6 +1023,7 @@ impl ParamKind {
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
             Self::InsulationRequirement => creepage::requirement_schema(),
+            Self::CreepageLimits => board::surface_path::limits_schema(),
             Self::CurrentAmpere => board::power::current_schema(),
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
@@ -1753,6 +1756,7 @@ impl ParamKind {
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
             Self::InsulationRequirement => creepage::validate_requirement_param(value),
+            Self::CreepageLimits => board::surface_path::validate_limits(value),
             Self::CurrentAmpere => board::power::validate_current(value),
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
@@ -7279,6 +7283,28 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: creepage::MEASURE_SURFACE_PATHS,
+        title: "Measure Surface Paths",
+        summary: "Measure creepage surface paths on one board face. Reports the shortest path between the copper of each declared class pair on each outer face, around concave board edges, and a below-limit finding against a supplied creepage distance; a distance finding, not a compliance verdict.",
+        params: &[
+            BOARD,
+            Param { name: "class_a", kind: ParamKind::ClassId, required: false, summary: "First net-class UUID of a declared pair (with class_b)" },
+            Param { name: "class_b", kind: ParamKind::ClassId, required: false, summary: "Second net-class UUID of a declared pair (with class_a)" },
+            Param {
+                name: "layer",
+                kind: ParamKind::DrawingId,
+                required: false,
+                summary: "One outer copper layer UUID; omitted measures front and back",
+            },
+            Param {
+                name: "limits",
+                kind: ParamKind::CreepageLimits,
+                required: false,
+                summary: "Required creepage distances in nm per declared pair, such as the derived creepage distance",
+            },
+        ],
+    },
+    Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
         summary: "Replace a net's complete class set, promoting an eligible derived target in the same undo step. An empty set removes assignments.",
@@ -8609,6 +8635,7 @@ impl Session {
             | nets::intent::INSPECT
             | creepage::SET_REQUIREMENT
             | creepage::INSPECT_REQUIREMENTS
+            | creepage::MEASURE_SURFACE_PATHS
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
@@ -9039,6 +9066,10 @@ impl Session {
         if id == creepage::INSPECT_REQUIREMENTS {
             self.validate_project_command(id, params)?;
             return self.inspect_insulation_requirements(params);
+        }
+        if id == creepage::MEASURE_SURFACE_PATHS {
+            self.validate_project_command(id, params)?;
+            return self.measure_surface_paths(params);
         }
         if id == creepage::SET_REQUIREMENT && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
@@ -10240,6 +10271,7 @@ impl Session {
                 | nets::intent::INSPECT
                 | creepage::SET_REQUIREMENT
                 | creepage::INSPECT_REQUIREMENTS
+                | creepage::MEASURE_SURFACE_PATHS
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
@@ -10434,6 +10466,9 @@ impl Session {
             creepage::SET_REQUIREMENT => self.set_insulation_requirement(params)?,
             creepage::INSPECT_REQUIREMENTS => {
                 self.inspect_insulation_requirements(params)?;
+            }
+            creepage::MEASURE_SURFACE_PATHS => {
+                self.measure_surface_paths(params)?;
             }
             nets::SET_CLASSES => self.set_net_classes(params)?,
             nets::FIND_CLASS_CANDIDATES => {

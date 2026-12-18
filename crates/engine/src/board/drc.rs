@@ -1555,6 +1555,20 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 }
 
 impl Outline {
+    /// The edges of each closed contour in drawing order, for consumers that walk the boundary.
+    pub(super) fn closed_contours(&self) -> impl Iterator<Item = &[ContourEdge]> + '_ {
+        self.polygons.iter().map(|polygon| polygon.edges.as_slice())
+    }
+
+    /// Why the closed drawings do not define one board profile: meeting contours whose nesting
+    /// is ambiguous, or footprint cut-outs that could not be resolved.
+    pub(super) fn profile_problem(&self) -> Option<String> {
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Some(error.clone());
+        }
+        (!self.ambiguous.is_empty()).then(|| "Closed Board Outline drawings meet; their nesting is ambiguous.".to_owned())
+    }
+
     /// Boundary intersections make an individual drawing unsuitable as a circular routing guide.
     pub(super) fn ambiguous_drawing(&self, drawing: Uuid) -> bool {
         self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))

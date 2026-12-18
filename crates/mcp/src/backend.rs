@@ -805,6 +805,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::creepage::INSPECT_REQUIREMENTS
+                | pcbcraft_engine::creepage::MEASURE_SURFACE_PATHS
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
                 | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE

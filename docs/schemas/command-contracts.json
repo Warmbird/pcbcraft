@@ -117,6 +117,59 @@
         "type": "object"
       }
     },
+    "creepage.measure_surface_paths": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "class_a": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "class_b": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "limits": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "class_a": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "class_b": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "required_creepage_nm": {
+                  "maximum": 1000000000,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "class_a",
+                "class_b",
+                "required_creepage_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 2048,
+            "type": "array"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "creepage.set_requirement": {
       "params": {
         "additionalProperties": false,

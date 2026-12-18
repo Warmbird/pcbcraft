@@ -144,6 +144,7 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::INSPECT
             | net_classes::RESOLVE
             | creepage::INSPECT_REQUIREMENTS
+            | creepage::MEASURE_SURFACE_PATHS
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT

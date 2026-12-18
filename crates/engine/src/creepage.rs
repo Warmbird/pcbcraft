@@ -24,6 +24,9 @@ pub const SET_REQUIREMENT: &str = "creepage.set_requirement";
 /// Inspect authored pairwise net-class insulation requirements with explicit provenance.
 pub const INSPECT_REQUIREMENTS: &str = "creepage.inspect_requirements";
 
+/// Measure the shortest single-face surface path between the copper of declared class pairs.
+pub const MEASURE_SURFACE_PATHS: &str = "creepage.measure_surface_paths";
+
 /// Authored insulation type between two net classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

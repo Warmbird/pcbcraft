@@ -92,6 +92,7 @@ pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
 pub mod stitch;
+pub mod surface_path;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;

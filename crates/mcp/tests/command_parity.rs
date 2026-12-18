@@ -866,6 +866,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("creepage.measure_surface_paths", Payload("surface_paths"), json!({"board":board})),
             ("pcb.census", Payload("census"), json!({"board":board})),
             ("pcb.copy", Payload("clipboard"), json!({"items":items,"expected_revision":null})),
             ("pcb.cut", Cut, json!({"items":items,"expected_revision":null})),
