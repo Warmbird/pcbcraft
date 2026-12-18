@@ -1371,3 +1371,27 @@ fn disjoint_type_one_of_widening_is_compatible_only_when_old_arm_is_preserved_an
     let default_changes = differences(wrap(with_default.clone()), wrap(json!({"oneOf": [with_default, array_arm]})));
     assert!(default_changes.iter().any(|change| change.starts_with("breaking:")), "default moved: {default_changes:?}");
 }
+
+/// An address union is additive only if the original arm survives and no sibling tightens it.
+#[test]
+fn legacy_address_union_preserves_closed_alternatives() {
+    let handle = json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$"});
+    let wrap = |address: Value| {
+        json!({"oneOf":[
+            {"type":"object","properties":{"symbol":address},"additionalProperties":false,"required":["symbol"]},
+            {"type":"object","properties":{"junction":{"type":"string"}},"additionalProperties":false,"required":["junction"]}
+        ]})
+    };
+    let union = json!({"anyOf":[handle,crate::identity::schematic_uuid_schema()]});
+    let changes = differences(wrap(handle.clone()), wrap(union.clone()));
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].starts_with("compatible:"), "{changes:?}");
+    for (index, mut broken) in [union.clone(), union].into_iter().enumerate() {
+        if index == 0 {
+            broken["anyOf"][0]["pattern"] = json!("^symbol-1$");
+        } else {
+            broken["minLength"] = json!(36);
+        }
+        assert!(differences(wrap(handle.clone()), wrap(broken)).iter().any(|change| change.starts_with("breaking:")));
+    }
+}

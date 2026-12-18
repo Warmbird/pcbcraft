@@ -2700,7 +2700,7 @@ fn the_wiring_command_describes_exact_terminal_references() {
     let schema = &body(&result)["params"];
     assert_eq!(schema["properties"]["from"]["type"], "object");
     assert_eq!(schema["properties"]["from"]["required"], json!(["symbol", "terminal"]));
-    assert_eq!(schema["properties"]["from"]["properties"]["symbol"]["format"], "uuid");
+    assert_eq!(schema["properties"]["from"]["properties"]["symbol"]["anyOf"][1]["format"], "uuid");
     assert_eq!(schema["properties"]["to"]["properties"]["terminal"]["pattern"], json!("^[A-Za-z0-9+_-]{1,8}$"));
 }
 

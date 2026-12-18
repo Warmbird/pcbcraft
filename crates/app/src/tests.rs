@@ -2899,7 +2899,7 @@ mod live_mcp {
                 "wire": wire["id"], "expected_revision": before["revision"]
             }}),
         );
-        assert_eq!(rejected["isError"], true, "command API 2 must not accept editor-local addresses");
+        assert_eq!(rejected["isError"], true, "an unsupported version must not dispatch");
         assert_eq!(harness.state().session().revision(), before["revision"].as_u64().unwrap());
         let request = json!({"command": pcbcraft_engine::DELETE_WIRE, "params": {"wire": wire["uuid"], "expected_revision": before["revision"]}});
         let deleted = payload(tool(&mut harness, connection, "execute", request));

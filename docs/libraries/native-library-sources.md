@@ -242,8 +242,7 @@ apply a revision.
 
 `library.preview_footprint_revision` takes the explicit `board` UUID and one
 `part_instance` UUID, as reported by `library.available_revisions` or project
-inspection. Under command API 2, a counter handle such as `component-1` or the
-UUID of another kind of object is refused as invalid (command API 1 and
+inspection. A UUID of another kind of object is refused as invalid (current and
 unversioned requests still accept `component-N` display handles); an unknown
 UUID is not found. It works through the same
 engine command in live and headless MCP and returns the report with `inspect: false`.
@@ -360,8 +359,8 @@ for the chosen `instances` (a nonempty list of distinct part instance UUIDs from
 `library.available_revisions`). Use the `expected_revision` from project
 inspection. The result lists the exact old and new pins, candidate digest and
 changed text per instance without making an edit. In both preview and apply
-results, `changes[].part_instance` is a display handle (`component-N`), not an
-API 2 input address. Pass the returned `preview` fingerprint with the same parameters to
+results, `changes[].part_instance` is a display handle (`component-N`), not a
+permanent UUID. Pass the returned `preview` fingerprint with the same parameters to
 `library.apply_adoption`. It refuses a different change set and otherwise makes
 one revision-checked edit with one Undo step. Both return the change record to
 live and headless MCP even with `inspect: false`.
@@ -890,8 +889,8 @@ refusal for agents.
 from `library.resolve_part`, coordinates and `expected_revision`. Optional
 `package`, typed `requirements`, `manufacturer` reference and
 `manufacturer_digest` select the initial combination. `part.set_selection` accepts the instance's `uuid` from inspection as
-`component` (command API 2 refuses counter handles such as `component-1`; API 1
-and unversioned requests still accept them), optional changed selection fields and
+`component` (counter handles such as `component-1` remain accepted
+but are deprecated), optional changed selection fields and
 `expected_revision`. Omitting a field preserves it; null clears a package or
 manufacturer. A placed footprint must be removed before its package is cleared.
 Manufacturer search uses `kind: "manufacturer_part"`; item inspection includes

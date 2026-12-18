@@ -108,13 +108,10 @@ project, within the limits listed under [Gaps and limits](#gaps-and-limits).
 Native records still use counters for internal references such as wire endpoints,
 net anchors and no-connect intent. For public commands, use the object's `uuid`
 from inspection, not its display `id` such as `symbol-3` or `wire-12`. This also
-applies inside endpoint objects and selection arrays. Command API 2 requires
-canonical lower-case, hyphenated UUIDs at these positions and refuses display
-IDs. Requests that state command API version 1, or no version, accept either
-form, with identical results for one object; see
+applies inside endpoint objects and selection arrays. The current API and unpinned requests accept both
+canonical lower-case, hyphenated UUIDs and deprecated display handles; see
 [stating a version](../automation/command-api.md#stating-a-version). A UUID in free text, such as a
-name or value, remains text. The same version rule applies to live-window
-schematic selection, as described under [Gaps and limits](#gaps-and-limits).
+name or value, remains text. Window selection is separate.
 
 An object a command creates gets a random UUID (version 4) when the edit is
 committed. The project holds it, so undo, redo and saves keep it. Independent
@@ -151,12 +148,12 @@ general byte or depth limit before this scan, so those callers must bound their
 inputs. Temporary parameter copies are separate from the shared identity tables
 retained in Undo.
 
-Command API 2 and its published schemas require UUIDs in live `view.select`
-for `symbols`, `wires`, `net_labels` and no-connect owners (`part` or
-`junction`), and in `view.select_inspection` for the terminal owner `symbol`.
-Version 1 and unversioned requests also accept display IDs at those positions.
-Pad targets still use `footprint-N` and the pad token, and `view.highlight_net`
-wire targets still use `wire-N`: these owners have not moved to UUIDs. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
+Live `view.select` uses display handles for `symbols`, `wires`, `net_labels`
+and no-connect owners (`part` or `junction`). `view.select_inspection` takes
+`symbol-N` for a terminal's `symbol` and `footprint-N` for a pad's `footprint`.
+These window commands use the same handles with or without the current API pin;
+UUID support for selection is deferred.
+`view.highlight_net` still takes `wire-N`. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
 UUID (or a canonical `symbol-N` display handle during the compatibility window)
 and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
 

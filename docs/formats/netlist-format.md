@@ -63,9 +63,9 @@ them to an integer.
 ### Components
 
 A component is one logical part, however many units it has. `id` is the
-component's display handle (`component-3`); under command API 2, commands
+component's display handle (`component-3`); project commands
 address the part instance by its permanent `uuid` from project inspection
-(command API 1 and unversioned requests also accept `component-N`). `reference`
+(current and unversioned requests also accept `component-N`). `reference`
 and `value` are its current annotation. `kind` is `power` for a power port,
 whose terminal names the net it sits on, and `part` for an ordinary part. In an `accepted` netlist, `kind` is
 `unknown` when no live definition matches the accepted library, symbol ID,

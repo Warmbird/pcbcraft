@@ -41,7 +41,7 @@ checks path shape and requires `library.json` for nonempty document maps. Use
 `schematic.place_symbol` accepts an optional `unit` for a new part, while
 `schematic.place_unit` adds an unplaced unit to an existing part using its
 project-pinned definition. Supply `component` (the part's permanent UUID from
-project inspection; command API 1 and unversioned requests also accept its
+project inspection; current and unversioned requests also accept its
 `component-N` display handle), `unit`, `x_nm`, `y_nm`, `expected_revision` and
 `sheet` when the project contains multiple sheets.
 Schematic inspection reports `available_units` and `display_reference`; the
@@ -143,7 +143,7 @@ value and field text follow `schematic.set_symbol_fields`. References must be
 unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component` (the
-`component-N` display handle, not an API 2 address), its `reference` before
+`component-N` display handle, not its permanent UUID), its `reference` before
 the edit, `field` (`reference`, `value`, a field ID or `footprint`) and `old`
 and `new`, null when absent. `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or

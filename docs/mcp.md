@@ -515,6 +515,12 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
 | `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
 
+Live `view.select` uses display handles for `symbols`, `wires`, `net_labels`
+and no-connect owners (`part` or `junction`). `view.select_inspection` takes
+`symbol-N` for a terminal's `symbol` and `footprint-N` for a pad's `footprint`.
+These window commands use the same handles with or without the current API pin;
+UUID support for selection is deferred.
+
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or

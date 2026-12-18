@@ -327,7 +327,7 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
 fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     let (mut headless, mut editor, snapshot, query, _) = footprint_revision_backends();
     let report = headless.call("engine.execute", query.clone()).unwrap();
-    let mut request = json!({"command":APPLY_FOOTPRINT_REVISION,"version":2,"params":query["params"],"inspect":false});
+    let mut request = json!({"command":APPLY_FOOTPRINT_REVISION,"version":pcbcraft_engine::command_api::COMMAND_API_VERSION,"params":query["params"],"inspect":false});
     request["params"]["acceptance"] = report["acceptance"].clone();
     request["params"]["expected_revision"] = report["revision"].clone();
     let bad_headless = headless.call("engine.execute", request.clone()).unwrap_err();
@@ -336,13 +336,6 @@ fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     assert_eq!(bad_live.code(), ErrorCode::InvalidParams.as_str());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     request["params"]["mapping"] = json!({"1":"1","2":"2"});
-    let mut handle_request = request.clone();
-    handle_request["params"]["part_instance"] = json!(snapshot.components().next().unwrap().id());
-    let bad_headless = headless.call("engine.execute", handle_request.clone()).unwrap_err();
-    let bad_live = call_editor(&mut editor, &json!({"method":"engine.execute","params":handle_request})).unwrap_err();
-    assert_eq!(bad_headless, bad_live);
-    assert_eq!(bad_live.code(), ErrorCode::InvalidParams.as_str());
-    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = true;
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("dialog"));
     editor.blocked = false;

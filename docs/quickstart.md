@@ -430,7 +430,7 @@ Include `symbol`, current `expected_revision` and the fields to change:
 `reference`, `value` and boolean `designator_locked` are each optional, and an
 omitted one keeps its current state, but at least one edit must be named. Include `sheet`
 when several sheets exist. `symbol` takes the placed unit's permanent UUID, not
-its owner's part UUID (command API 1 and unversioned requests also accept its
+its owner's part UUID (current and unversioned requests also accept its
 `symbol-N` display handle). `dry_run: true` validates the
 ordinary transaction first, then encodes the original and candidate, and returns `{revision, provisional: true, changes}` without changing project state
 or undo. Each change contains `path` and the complete proposed native UTF-8

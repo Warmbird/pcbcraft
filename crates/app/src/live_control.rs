@@ -1792,9 +1792,7 @@ impl PcbApp {
     }
 }
 
-/// Resolve a deferred request's schematic addresses as the stated command API version does:
-/// version 1 or none accepts display handles beside UUIDs, version 2 takes UUIDs only. The
-/// session returns to its own addressing afterwards, before the job runs or publishes.
+/// Keep both address forms available during deferred request preparation.
 fn with_request_address_mode<T>(session: &mut Session, body: &Value, prepare: impl FnOnce(&mut Session) -> T) -> T {
     let previous = session.set_address_mode(pcbcraft_engine::command_api::address_mode(&body["params"]["version"]));
     let result = prepare(session);
@@ -3137,9 +3135,7 @@ mod copper_tests {
         assert!(!app.remote_copper.queue.busy());
     }
 
-    /// A deferred copper edit resolves its schematic addresses under the version it states.
-    /// Version 2 refuses a net anchor owned by a display counter before queuing; version 1
-    /// accepts it, and places the same via net as the anchor's permanent UUID under version 2.
+    /// The current pin accepts both numeric and permanent net owners on the deferred path.
     #[test]
     fn deferred_copper_follows_the_stated_address_version() {
         use pcbcraft_engine as engine;
@@ -3171,21 +3167,9 @@ mod copper_tests {
                 "board":board,"at":{"x_nm":5_000_000,"y_nm":20_000_000},"target":{"kind":"derived","anchor":anchor},"expected_revision":revision}}})
         };
 
-        let revision = app.session.revision();
-        let snapshot = app.session.snapshot().unwrap();
-        let refused = via(2, &counter_anchor, revision);
-        assert!(app.defer_copper(&refused));
-        let (r, reply, _) = request(&app, refused);
-        app.start_remote_copper(&ctx, r, false);
-        let refusal = reply.try_recv().unwrap();
-        assert_eq!(refusal["code"], "invalid_params", "{refusal}");
-        assert!(refusal["error"].as_str().unwrap().contains("permanent UUID"), "{refusal}");
-        assert!(!app.remote_copper.queue.busy());
-        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
-        assert_eq!(app.session.address_mode(), engine::identity::AddressMode::HandleOrUuid);
-
         let mut placed = Vec::new();
-        for (version, anchor) in [(1, &counter_anchor), (2, &uuid_anchor)] {
+        let version = engine::command_api::COMMAND_API_VERSION;
+        for anchor in [&counter_anchor, &uuid_anchor] {
             let revision = app.session.revision();
             let (r, reply, _) = request(&app, via(version, anchor, revision));
             app.start_remote_copper(&ctx, r, false);

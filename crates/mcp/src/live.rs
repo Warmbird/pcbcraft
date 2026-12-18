@@ -621,8 +621,6 @@ pub trait Editor {
     fn inspect(&self) -> Value;
     /// Run one window command through the handlers the editor's own controls use. A failure
     /// leaves the windows as they were. Editable local preferences may enter runtime history.
-    /// Window selections (`view.select`, `view.select_inspection`) resolve schematic addresses
-    /// under `self.session().address_mode()` after checking project, view and revision state.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure>;
 }
 
@@ -709,18 +707,6 @@ pub fn call_editor_with_package_commit_timed(
     call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
 }
 
-/// Whether this request will run on the editor session and needs the command version's address
-/// mode. Keeps UI, headless-only and editor-refused requests from touching the session.
-fn should_set_address_mode(editor: &dyn Editor, request: &Value) -> bool {
-    if request["method"] != "engine.execute" {
-        return false;
-    }
-    let Ok(id) = command_id(&request["params"]) else {
-        return false;
-    };
-    !id.starts_with("ui.") && !pcbcraft_engine::headless_only(id) && editor.refusal_failure(id).is_none()
-}
-
 /// Answer one live request by its method: the command catalog, project and editor inspection, or
 /// one command. `engine.execute` refuses headless-only commands and those the editor has
 /// disabled, then runs the rest through the editor session, the window or the UI queue.
@@ -731,22 +717,6 @@ fn should_set_address_mode(editor: &dyn Editor, request: &Value) -> bool {
 /// exports and the netlist comparison fail with their own message when their file is too large for
 /// a live reply. An unknown method is an invalid request.
 fn call_editor_with_commit_limit(
-    editor: &mut dyn Editor,
-    request: &Value,
-    reply_limit: usize,
-    authorize: impl FnOnce() -> Result<(), Failure>,
-) -> Result<Value, Failure> {
-    if should_set_address_mode(editor, request) {
-        let previous = editor.session().set_address_mode(command_api::address_mode(&request["params"]["version"]));
-        let result = dispatch_editor(editor, request, reply_limit, authorize);
-        editor.session().set_address_mode(previous);
-        result
-    } else {
-        dispatch_editor(editor, request, reply_limit, authorize)
-    }
-}
-
-fn dispatch_editor(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -883,24 +853,6 @@ fn dispatch_editor(
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
 fn call_editor_with_commit_limit_timed(
-    editor: &mut dyn Editor,
-    request: &Value,
-    reply_limit: usize,
-    timing: &mut EditorTiming,
-    authorize: impl FnOnce() -> Result<(), Failure>,
-) -> Result<Value, Failure> {
-    if should_set_address_mode(editor, request) {
-        let previous = editor.session().set_address_mode(command_api::address_mode(&request["params"]["version"]));
-        let result = dispatch_editor_timed(editor, request, reply_limit, timing, authorize);
-        editor.session().set_address_mode(previous);
-        result
-    } else {
-        dispatch_editor_timed(editor, request, reply_limit, timing, authorize)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn dispatch_editor_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,

@@ -103,7 +103,7 @@ fn automatic_numbering_and_idempotent_promotion_are_read_only_on_inspection() {
     let typed = &project.net_registry.record(id).unwrap().primary;
     let uuid_anchor = typed.command_value(&project).unwrap();
     let raw = json!({"anchor":typed,"expected_revision":revision});
-    // Command API version 2 addressing refuses an anchor owned by a display counter.
+    // Strict addressing refuses an anchor owned by a display counter.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     assert!(matches!(session.apply(PROMOTE, &raw), Err(crate::CommandError::InvalidParams(_))));
     let class_input = json!({"target":{"kind":"derived","anchor":typed},"classes":[],"expected_revision":revision});

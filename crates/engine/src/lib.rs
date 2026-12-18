@@ -2304,19 +2304,19 @@ fn xy_schema(axis: ParamKind) -> Value {
     json!({"type": "object", "properties": {"x_nm": axis.schema(), "y_nm": axis.schema()}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
 }
 
-/// Publish the UUID-only schema for positions that address schematic objects.
-fn require_object_uuids(schema: &mut Value) -> bool {
+/// Publish both legacy and permanent addresses for positions that address schematic objects.
+fn offer_object_uuids(schema: &mut Value) -> bool {
     match schema {
         Value::Object(object) => {
             let handle = object.get("type").and_then(Value::as_str) == Some("string")
                 && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
-            if handle {
-                *schema = identity::schematic_uuid_schema();
+            if handle && object.get("deprecated").is_none() {
+                *schema = identity::address_schema(schema.take());
                 return true;
             }
-            object.values_mut().fold(false, |found, value| require_object_uuids(value) | found)
+            object.values_mut().fold(false, |found, value| offer_object_uuids(value) | found)
         }
-        Value::Array(items) => items.iter_mut().fold(false, |found, item| require_object_uuids(item) | found),
+        Value::Array(items) => items.iter_mut().fold(false, |found, item| offer_object_uuids(item) | found),
         _ => false,
     }
 }
@@ -2379,8 +2379,11 @@ impl Command {
         let mut params: Map<String, Value> = included()
             .map(|p| {
                 let mut schema = p.kind.schema();
-                let description = if require_object_uuids(&mut schema) {
-                    format!("{}. Identify schematic objects by their permanent UUIDs from inspection.", p.summary.trim_end_matches('.'))
+                let description = if matches!(p.kind, ParamKind::PartId) {
+                    schema = identity::address_schema(json!({"type":"string"}));
+                    p.summary.to_owned()
+                } else if offer_object_uuids(&mut schema) {
+                    format!("{}. Prefer permanent UUIDs from inspection; display handles are deprecated.", p.summary.trim_end_matches('.'))
                 } else {
                     p.summary.to_owned()
                 };
@@ -8166,8 +8169,7 @@ pub struct Session {
     relocated_net_anchors: BTreeMap<nets::Anchor, nets::Anchor>,
     /// Told about each new history root and committed edit; never part of the project.
     observer: Option<Arc<dyn edits::EditObserver>>,
-    /// Which schematic addresses commands accept; the version 1 window unless a serving backend
-    /// sets UUID-only addressing for a version 2 request.
+    /// Schematic address policy for this session.
     address_mode: identity::AddressMode,
     /// Wire lineage of the latest committed `schematic.draw_wire`, taken by its reply within
     /// the same command; never part of a document or history snapshot.
@@ -8230,8 +8232,7 @@ impl Session {
         self.project.clone()
     }
 
-    /// The schematic addresses commands accept: handles or UUIDs (the version 1 window) unless the
-    /// serving backend chose UUIDs only for a version 2 request.
+    /// Return the session’s schematic address policy.
     pub const fn address_mode(&self) -> identity::AddressMode {
         self.address_mode
     }
@@ -8903,7 +8904,7 @@ impl Session {
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
-    /// Schematic object addresses require permanent UUIDs in the version 2 addressing mode.
+    /// Schematic object addresses require permanent UUIDs in strict addressing mode.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.execute_with_inspector(id, params, Self::inspect)
     }

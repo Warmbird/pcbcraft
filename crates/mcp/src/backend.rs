@@ -952,8 +952,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
     }
 }
 
-/// Run one command under the schematic addressing of its stated API version: version 1 and
-/// unversioned requests also accept display handles. The session's own mode is restored after.
+/// Accept both forms for public requests and restore the session’s previous policy.
 fn with_address_mode<T>(session: &mut Session, version: &Value, run: impl FnOnce(&mut Session) -> T) -> T {
     let previous = session.set_address_mode(command_api::address_mode(version));
     let result = run(session);

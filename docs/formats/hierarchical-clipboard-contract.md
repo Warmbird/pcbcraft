@@ -10,7 +10,7 @@ project formats.
 `schematic.copy` and `schematic.cut` retain their required `items` object with
 symbol/wire arrays and accept optional `objects`, a bounded unique array of
 permanent UUIDs for root sheet symbols and hierarchical labels on the explicit
-source `sheet` (command API 1 and unversioned requests also accept
+source `sheet` (current and unversioned requests also accept
 `sheet-symbol-N` and `label-N` display handles). Both arrays in
 `items` may be empty for a hierarchy-only selection. Copy includes each selected
 body's entire child subtree, internal wiring, interfaces and pinned package

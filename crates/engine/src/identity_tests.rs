@@ -1098,7 +1098,7 @@ fn schematic_commands_require_permanent_uuids() {
         let params = json!({"sheet":root,"symbol":text,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
         session.apply(MOVE_SYMBOL, &params).unwrap_err()
     };
-    // Command API version 2 addressing: a display handle is refused like any other non-UUID.
+    // Strict addressing: a display handle is refused like any other non-UUID.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     for text in [format!("symbol-{symbol}"), id.to_string().to_uppercase(), id.braced().to_string(), wire.to_string()] {
         assert!(matches!(refused(&mut session, text.clone()), CommandError::InvalidParams(_)), "{text}");
@@ -1141,7 +1141,7 @@ fn wire_and_selection_addresses_are_uuid_only() {
     let symbols = &before["project"]["schematic"]["symbols"];
     let mut connect = json!({"from":{"symbol":symbols[0]["uuid"],"terminal":"2"},
         "to":{"symbol":symbols[1]["id"],"terminal":"1"},"expected_revision":session.revision()});
-    // Command API version 2 addressing refuses the display handle; accepted calls use the default.
+    // Strict addressing refuses the display handle; accepted calls use the default.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     assert!(matches!(session.execute(CONNECT_PINS, &connect), Err(CommandError::InvalidParams(_))));
     session.set_address_mode(crate::identity::AddressMode::HandleOrUuid);
@@ -1161,29 +1161,30 @@ fn wire_and_selection_addresses_are_uuid_only() {
     assert!(session.project().unwrap().wires().is_empty());
 }
 
-/// Both direct and nested address schemas require UUIDs, not handles or dual branches.
+/// Direct and nested schemas advertise both forms and mark the legacy arm deprecated.
 #[test]
-fn published_schematic_address_schemas_require_uuids() {
+fn published_schematic_address_schemas_offer_uuids() {
     let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
     let symbol = &schema["params"]["properties"]["symbol"];
     let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
     let mut without_prose = symbol.as_object().unwrap().clone();
     assert!(without_prose.remove("description").unwrap().as_str().unwrap().contains("UUID"));
-    assert_eq!(Value::Object(without_prose), corpus["schema"]);
+    assert_eq!(symbol["anyOf"][0], json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$","deprecated":true}));
+    assert_eq!(symbol["anyOf"][1], corpus["schema"]);
     let items = crate::command(DELETE_ITEMS).unwrap().to_json();
-    assert_eq!(items["params"]["properties"]["items"]["properties"]["wires"]["items"], corpus["schema"]);
+    assert_eq!(items["params"]["properties"]["items"]["properties"]["wires"]["items"]["anyOf"][1], corpus["schema"]);
     let rename = crate::command("project.rename").unwrap().to_json();
     assert_eq!(rename["params"]["properties"]["name"], json!({"type":"string","description":"The project's name"}));
 }
 
-/// The published UUID-only schema and commands agree
+/// The published UUID arm and commands agree
 /// with every row of that corpus for the same live symbol. A format validator can independently
 /// check the shared JSON corpus without adding a schema dependency to the engine.
 #[test]
 fn published_uuid_spelling_corpus_matches_runtime() {
     let corpus: Value = serde_json::from_str(include_str!("identity/uuid-spellings.json")).unwrap();
     let schema = crate::command(MOVE_SYMBOL).unwrap().to_json();
-    assert_eq!(schema["params"]["properties"]["symbol"]["pattern"], corpus["schema"]["pattern"]);
+    assert_eq!(schema["params"]["properties"]["symbol"]["anyOf"][1]["pattern"], corpus["schema"]["pattern"]);
     let mut session = fixture();
     let project = session.snapshot().unwrap();
     let symbol = project.symbols()[0].ordinal;
@@ -1215,6 +1216,7 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "type",
         "description",
         "title",
+        "deprecated",
         "pattern",
         "format",
         "enum",

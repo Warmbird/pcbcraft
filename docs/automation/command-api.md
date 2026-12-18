@@ -246,17 +246,11 @@ plain `engine.execute` (omitted or `null` means unpinned), but a legacy editor
 ignores it and may execute the command. A malformed pin on a known command
 that reaches the version check returns `invalid_params` on the live endpoint.
 
-This build accepts version pins 1 through 4. For migrated schematic
-address slots (project commands, plus live `view.select` and
-`view.select_inspection`), version 2 and later take the permanent `uuid` of a schematic
-object from inspection and refuses its display ID (`symbol-3`, `wire-12`) with
-`invalid_params`. A request that states version 1, or states no version, takes
-either form at those slots, and both forms of one object give the same result.
-Live `view.highlight_net` wire targets have not moved to UUIDs and still take
-`wire-N` under all versions; see
-[object identity](../formats/object-identity.md#gaps-and-limits). Clients should
-move to UUIDs and pin the advertised version; version 1 stays for clients written against
-display IDs.
+This build serves API 4 only. With that pin or without a pin, project commands
+accept permanent schematic `uuid` values alongside display handles and numeric
+net-anchor owners. The legacy forms are deprecated, not removed. Prefer the
+canonical lowercase UUID from inspection. Window selection still uses display
+handles; see [object identity](../formats/object-identity.md#gaps-and-limits).
 
 A known, routable project, window or `ui.` command with a version this build does
 not serve returns `version_mismatch` without running. Refresh the catalog and adapt the
@@ -282,8 +276,7 @@ command accepted `layers` before.
 
 The contract for `pcb.check_reference_copper` now requires exactly one of
 `profile` and `references`. Use a saved profile or supply the references directly.
-The version applies to the entire command API. Older pins select the addressing
-mode above; they do not restore older copper-selector schemas.
+The version applies to the entire command API. Older pins are rejected.
 Refresh `list_commands`, check the schemas for the commands you use and update
 the pin to the version the editor reports.
 

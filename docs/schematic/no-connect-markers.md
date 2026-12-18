@@ -65,7 +65,7 @@ named contact at an unmarked endpoint already supplies an electrical termination
 
 `schematic.set_no_connect` takes `target: {part, terminal}` (with the part's
 permanent UUID) or `target: {junction: "<junction UUID>"}`, plus `marked` and
-`expected_revision` (command API 1 and unversioned requests also accept
+`expected_revision` (current and unversioned requests also accept
 `component-N` and `junction-N` display handles).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned

@@ -49,7 +49,7 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     let execute = |fixture: &mut Server, version| {
         call(fixture, "execute", json!({"command": "project.new", "params": {"create_board": true}, "version": version}))
     };
-    for stated in [3, u64::MAX] {
+    for stated in [1, 3, u64::MAX] {
         let refused = execute(&mut fixture, stated);
         let error = &refused["structuredContent"]["error"];
         assert_eq!(refused["isError"], true);
@@ -140,51 +140,23 @@ fn a_version_pin_preserves_unknown_window_and_revision_refusals() {
     assert_eq!(invalid.code(), "invalid_params");
 }
 
-/// The JSON-RPC tool accepts an inspected wire UUID, never its current display handle.
+/// Pins for contracts we do not serve must not silently execute against today's API.
 #[test]
-fn command_api_v2_rejects_live_display_handles_without_mutation() {
-    let mut s = server();
-    let listed = call(&mut s, "list_commands", json!({"filter":"schematic.delete_wire"}));
-    assert_eq!(listed["structuredContent"]["command_api_version"], COMMAND_API_VERSION);
-    let opened = body(&call(&mut s, "execute", json!({"command":"project.new"})));
-    let before = body(&call(
-        &mut s,
-        "execute",
-        json!({"command":pcbcraft_engine::DRAW_WIRE,"params":{
-            "from":{"x_nm":0,"y_nm":0},"to":{"x_nm":25_400_000,"y_nm":0},"bends":[],"expected_revision":opened["revision"]
-        }}),
-    ));
-    let inspected = body(&call(&mut s, "inspect_project", json!({})));
-    assert_eq!(inspected["project"], before["project"]);
-    let wire = &before["project"]["schematic"]["wires"][0];
-    assert!(wire["id"].as_str().unwrap().starts_with("wire-"));
-    assert_eq!(wire["uuid"].as_str().unwrap().len(), 36);
-    let request = |address: &Value, revision: &Value, inspect| {
-        json!({"command":pcbcraft_engine::DELETE_WIRE,"version":2,"inspect":inspect,
-            "params":{"wire":address,"expected_revision":revision}})
-    };
-    for inspect in [true, false] {
-        for (revision, code) in [(&opened["revision"], "stale_revision"), (&before["revision"], "invalid_params")] {
-            let refused = call(&mut s, "execute", request(&wire["id"], revision, inspect));
-            assert_eq!(refused["isError"], true, "{refused}");
-            assert_eq!(refused["structuredContent"]["error"]["code"], code, "{refused}");
-            assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), inspected);
-        }
+fn old_api_pins_are_rejected() {
+    let mut session = Session::default();
+    for version in 1..COMMAND_API_VERSION {
+        let params = json!({"command":"project.new","version":version});
+        let error = crate::backend::call_session(&mut session, "engine.execute", &params).unwrap_err();
+        assert_eq!(error.code(), "version_mismatch");
+        assert!(session.project().is_none());
     }
-    let accepted = call(&mut s, "execute", request(&wire["uuid"], &before["revision"], false));
-    assert_ne!(accepted["isError"], true, "{accepted}");
-    assert_eq!(body(&accepted)["revision"].as_u64(), Some(before["revision"].as_u64().unwrap() + 1));
-    let deleted = body(&call(&mut s, "inspect_project", json!({})));
-    assert_eq!(deleted["project"]["schematic"]["wires"], json!([]));
-    let undone = body(&call(&mut s, "execute", json!({"command":"edit.undo"})));
-    assert_eq!(undone["project"], before["project"]);
 }
 
-/// Version 1 and unversioned requests take a display handle or the UUID of the same object,
+/// Current and unversioned requests take a display handle or the UUID of the same object,
 /// with identical results; a UUID of the wrong kind is still refused.
 #[test]
-fn command_api_v1_accepts_display_handles_and_uuids_alike() {
-    for version in [json!(1), Value::Null] {
+fn command_api_accepts_display_handles_and_uuids_alike() {
+    for version in [json!(COMMAND_API_VERSION), Value::Null] {
         let mut s = server();
         let opened = body(&call(&mut s, "execute", json!({"command":"project.new"})));
         let before = body(&call(
@@ -212,7 +184,7 @@ fn command_api_v1_accepts_display_handles_and_uuids_alike() {
         }
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0]["schematic"]["wires"], json!([]));
-        let junction = json!({"command":pcbcraft_engine::MOVE_JUNCTION,"version":1,"params":{
+        let junction = json!({"command":pcbcraft_engine::MOVE_JUNCTION,"version":COMMAND_API_VERSION,"params":{
             "junction":wire["uuid"],"to":{"x_nm":0,"y_nm":0},"expected_revision":revision
         }});
         let refused = call(&mut s, "execute", junction);

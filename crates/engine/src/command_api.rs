@@ -28,16 +28,11 @@ pub const COMMAND_API_VERSION: u32 = 4;
 /// one. Features are only ever appended.
 pub const CAPABILITIES: &[&str] = &["command_api", "error_codes", "version_check", "deprecation_warnings"];
 
-/// The oldest command API version this build still serves. Version 1 differs from version 2
-/// only in also accepting display handles where version 2 takes permanent schematic UUIDs.
-pub const MIN_COMMAND_API_VERSION: u32 = 1;
-
 /// Validate an optional API version for a known command before dispatch. A missing or null
-/// version is accepted; any version from [`MIN_COMMAND_API_VERSION`] to `current` is served.
+/// version selects the current API on the raw live endpoint.
 ///
 /// # Errors
-/// Returns `InvalidParams` for a malformed version and `VersionMismatch` for a version outside
-/// the served range.
+/// Returns `InvalidParams` for a malformed version and `VersionMismatch` for a different version.
 pub fn check_version(command: &str, stated: &Value, current: u32) -> Result<(), crate::CommandError> {
     if stated.is_null() {
         return Ok(());
@@ -45,17 +40,12 @@ pub fn check_version(command: &str, stated: &Value, current: u32) -> Result<(), 
     let Some(stated) = stated.as_u64().filter(|version| *version > 0) else {
         return Err(crate::CommandError::InvalidParams("`version` must be a positive integer".into()));
     };
-    if (u64::from(MIN_COMMAND_API_VERSION.min(current))..=u64::from(current)).contains(&stated) {
-        Ok(())
-    } else {
-        Err(crate::CommandError::VersionMismatch { command: command.to_owned(), stated, current })
-    }
+    if stated == u64::from(current) { Ok(()) } else { Err(crate::CommandError::VersionMismatch { command: command.to_owned(), stated, current }) }
 }
 
-/// The schematic addresses a request accepts: a request stating version 1, or no version,
-/// may also use display handles; version 2 and later take permanent UUIDs only.
-pub fn address_mode(stated: &Value) -> crate::identity::AddressMode {
-    if stated.is_null() || stated.as_u64() == Some(1) { crate::identity::AddressMode::HandleOrUuid } else { crate::identity::AddressMode::UuidOnly }
+/// Pinned and unpinned requests both keep legacy inputs during the compatibility window.
+pub const fn address_mode(_stated: &Value) -> crate::identity::AddressMode {
+    crate::identity::AddressMode::HandleOrUuid
 }
 
 /// A still-supported command or top-level parameter announced for removal in a later release.
@@ -373,7 +363,11 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
         walk.push(!loosened, path, format!("changed from {old} to {new}"));
         return;
     };
-    if is_disjoint_type_one_of_widening(old, old_object, new_object) {
+    // A pure union retaining the entire old schema cannot exclude an old input.
+    let retained_arm = new_object.len() == 1
+        && !has_default(old)
+        && new_object.get("anyOf").and_then(Value::as_array).is_some_and(|arms| arms.contains(old) && !has_default(new));
+    if retained_arm || is_disjoint_type_one_of_widening(old, old_object, new_object) {
         walk.push(false, path, format!("changed from {old} to {new}"));
         return;
     }
@@ -752,7 +746,8 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
         alternatives(walk, &format!("{path}(without null)"), key, Some(&old_tagged), Some(&new_tagged));
         return;
     }
-    let disjoint_one_of = key == "oneOf" && ((is_nullable(old) && is_nullable(new)) || is_tagged_one_of(old, new) || excludes_old_forms(old, new));
+    let disjoint_one_of = key == "oneOf"
+        && ((is_nullable(old) && is_nullable(new)) || is_tagged_one_of(old, new) || excludes_old_forms(old, new) || distinct_object_shapes(new));
     let mut inner = Vec::new();
     let mut nested = Walk { id: walk.id, out: &mut inner };
     for (index, (a, b)) in old.iter().zip(new).enumerate() {
@@ -770,6 +765,16 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
         }
         walk.out.push(change);
     }
+}
+
+/// Closed object arms remain exclusive if one requires a field the other forbids.
+fn distinct_object_shapes(arms: &[Value]) -> bool {
+    fn excludes(a: &Value, b: &Value) -> bool {
+        b["additionalProperties"] == false
+            && b.get("patternProperties").is_none()
+            && a["required"].as_array().is_some_and(|names| names.iter().filter_map(Value::as_str).any(|name| b["properties"].get(name).is_none()))
+    }
+    arms.iter().all(|arm| arm["type"] == "object") && arms.iter().enumerate().all(|(i, a)| arms[..i].iter().all(|b| excludes(a, b) || excludes(b, a)))
 }
 
 /// An appended form guarded by `not: {anyOf: [all original required forms]}` cannot

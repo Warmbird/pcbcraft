@@ -161,7 +161,7 @@ omitted or null root selects flat scope like version 1. The same size,
 identity, ownership and revision checks apply.
 
 Copy/Cut additionally accept optional `objects`, a unique array of permanent UUIDs
-for root sheet symbols and hierarchical labels (command API 1 and unversioned
+for root sheet symbols and hierarchical labels (current and unversioned
 requests also accept `sheet-symbol-N` and `label-N` display handles). `items`
 still supplies symbol/wire arrays, which may both be empty for a hierarchy-only
 selection. Paste accepts optional

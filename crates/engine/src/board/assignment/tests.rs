@@ -289,7 +289,7 @@ fn group_placement_preview_commit_history_and_offline_geometry_agree() {
     let mut counter_request = params.clone();
     counter_request["components"] =
         Value::Array(inspected["project"]["components"].as_array().unwrap().iter().skip(1).map(|part| part["id"].clone()).collect());
-    // Command API version 2 addressing refuses display handles.
+    // Strict addressing refuses display handles.
     session.set_address_mode(crate::identity::AddressMode::UuidOnly);
     assert!(matches!(session.preview_footprint_placement(&counter_request), Err(CommandError::InvalidParams(_))));
     assert!(matches!(session.apply(PLACE_ASSIGNED_FOOTPRINTS, &counter_request), Err(CommandError::InvalidParams(_))));

@@ -1885,11 +1885,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     // the check command's exclusive-selection oneOf raised it again to 4.
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
     for (name, prior) in base["commands"].as_object().unwrap() {
-        let mut expected = prior.clone();
-        upgrade_frozen_addresses(&mut expected["params"]);
-        let prior = &expected;
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
+        without_uuid_alternatives(&mut now);
         if name.as_str() == crate::ADD_TRACKS {
             let params = now["params"].as_object_mut().unwrap();
             assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
@@ -2062,7 +2060,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
             crate::annotation::PREVIEW => {
-                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":crate::identity::schematic_uuid_schema()});
+                let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
                 let options = props["options"]["properties"].as_object_mut().unwrap();
                 assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
@@ -2123,8 +2121,8 @@ fn a_eco_compat_exact_base_command_contracts() {
 }
 
 /// Previewing a schematic-addressed relation intent accepts permanent UUIDs in both addressing
-/// modes, produces the same intent digest as a display handle under API 1, and refuses a display
-/// handle under API 2 (`AddressMode::UuidOnly`).
+/// modes, produces the same intent digest as a display handle in compatibility mode, and refuses a display
+/// handle in strict mode (`AddressMode::UuidOnly`).
 #[test]
 fn preview_relation_resolves_schematic_object_uuids() {
     let mut s = fixture(true);
@@ -2154,27 +2152,22 @@ fn preview_relation_resolves_schematic_object_uuids() {
     assert_eq!(v2["relation_preview"]["intent_digest"], by_uuid["relation_preview"]["intent_digest"]);
 }
 
-/// Translate only the frozen schematic address leaves (#499). Keep the original fixture and
-/// compare the entire resulting contract, including footprint handles and non-anchor counters.
-fn upgrade_frozen_addresses(value: &mut Value) {
+/// Strip only a pure additive UUID arm from today's contract. The legacy arm must still
+/// match the frozen fixture exactly, including its original type, bounds and pattern.
+fn without_uuid_alternatives(value: &mut Value) {
     match value {
         Value::Object(map) => {
-            let prefix = map.get("pattern").and_then(Value::as_str).and_then(|pattern| pattern.strip_suffix("-[1-9][0-9]*$"));
-            if matches!(prefix, Some("^symbol" | "^wire" | "^junction" | "^net-label" | "^component" | "^label" | "^(sheet-symbol|label)")) {
-                *value = crate::identity::schematic_uuid_schema();
+            if map.len() == 1
+                && let Some(arms) = map.get("anyOf").and_then(Value::as_array)
+                && arms.len() == 2
+                && arms[1] == crate::identity::schematic_uuid_schema()
+            {
+                *value = arms[0].clone();
                 return;
             }
-            for (name, field) in map {
-                if matches!(name.as_str(), "component" | "part_instance") && *field == json!({"type":"string"}) {
-                    *field = crate::identity::schematic_uuid_schema();
-                } else if name == "object" && *field == json!({"type":"integer","minimum":1,"maximum":i64::MAX}) {
-                    *field = json!({"type":"string","format":"uuid","pattern":crate::identity::UUID_PATTERN});
-                } else {
-                    upgrade_frozen_addresses(field);
-                }
-            }
+            map.values_mut().for_each(without_uuid_alternatives);
         }
-        Value::Array(values) => values.iter_mut().for_each(upgrade_frozen_addresses),
+        Value::Array(values) => values.iter_mut().for_each(without_uuid_alternatives),
         _ => {}
     }
 }
