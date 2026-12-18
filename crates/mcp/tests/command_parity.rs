@@ -917,7 +917,6 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
             ),
-            ("pcb.set_removal_limit", Edit, json!({"board":board,"limit":3,"expected_revision":null})),
             ("pcb.set_rules", Edit, json!({"board":board,"rules":null,"expected_revision":null})),
             (
                 "pcb.set_silkscreen",
@@ -1255,6 +1254,8 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.preview_board_setup",
             "pcb.preview_plane_zone",
             "pcb.preview_update",
+            // The limit is visible in the review, not project.inspect; see removal_confirmation_matches_the_native_review.
+            "pcb.set_removal_limit",
         ],
     ),
     (

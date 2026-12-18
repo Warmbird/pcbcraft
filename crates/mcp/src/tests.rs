@@ -1005,8 +1005,10 @@ fn removal_confirmation_matches_the_native_review() {
     setup.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
     let symbol = setup.project().unwrap().symbols()[0].id();
     setup.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":setup.revision()})).unwrap();
-    setup.apply(pcbcraft_engine::SET_REMOVAL_LIMIT, &json!({"limit":0,"expected_revision":setup.revision()})).unwrap();
     let mut headless = Headless::with_project(setup.snapshot().unwrap());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    headless.call("engine.execute", json!({"command":"pcb.set_removal_limit","params":{"limit":0,"expected_revision":revision}})).unwrap();
+    setup.apply(pcbcraft_engine::SET_REMOVAL_LIMIT, &json!({"limit":0,"expected_revision":setup.revision()})).unwrap();
     setup.apply(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":setup.revision()})).unwrap();
     let native = setup.cached_board_update().unwrap();
     let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
