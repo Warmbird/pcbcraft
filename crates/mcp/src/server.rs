@@ -212,11 +212,8 @@ impl<'de> DeserializeSeed<'de> for RepeatedKeys {
     }
 }
 
-/// Refuse an electrical intent edit whose command parameters repeat a member at any depth.
-fn raw_intent_duplicate(msg: &Value, mut text: &str) -> Option<&'static str> {
-    for key in ["params", "arguments", "params"] {
-        text = raw_member(text, key).ok()?;
-    }
+/// Check the entire raw edit: selecting a wrapper by key first could discard a competing payload.
+fn raw_intent_duplicate(msg: &Value, text: &str) -> Option<&'static str> {
     let repeated = serde_json::Deserializer::from_str(text).deserialize_any(RepeatedKeys).ok()?;
     repeated.then_some(if msg["params"]["arguments"]["command"] == pcbcraft_engine::creepage::SET_REQUIREMENT {
         "Duplicate member in the insulation requirement request."
