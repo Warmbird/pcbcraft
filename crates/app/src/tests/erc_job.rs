@@ -287,7 +287,17 @@ fn live_editor() -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    // Kittest stops at a delayed repaint. Advance its deterministic one-rule-per-frame
+    // backend until completion, without changing the native worker's polling interval.
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            app.frame(ui);
+            if app.erc.pending().is_some() {
+                ui.ctx().request_repaint();
+            }
+        },
+        app,
+    );
     h.run();
     h
 }
