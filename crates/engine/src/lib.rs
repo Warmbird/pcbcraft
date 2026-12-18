@@ -9918,8 +9918,9 @@ impl Session {
     }
 
     /// Label a new undo entry and tell the edit observer which command produced the current project.
-    /// Undo and Redo retain the preexisting label. An import's source text is reported only as its
-    /// SHA-256 and length: the resulting project already carries everything the journal needs.
+    /// Undo and Redo retain the preexisting label. Large payloads (KiCad, artwork and `.pcblock`
+    /// imports) are reported as their SHA-256 and length: the resulting project already carries
+    /// everything a journal needs, and the file itself stays out of recovery records.
     pub(crate) fn report_committed(&mut self, id: &str, params: &Value) {
         if let Some(label) = self.current_edit_label() {
             label.title = command(id).map_or("Edit", |command| command.title);
