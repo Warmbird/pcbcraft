@@ -1015,16 +1015,20 @@ impl PcbApp {
             }
             None => {}
         }
-        workspace::ribbon_field(ui, "Drill map", false, |ui| ui.add_enabled_ui(self.output_setup_tool().enabled, |ui| self.drill_map_menu(ui)).inner);
+        // Only dispatch the editor in the visible pass: fitting collects the ribbon first.
+        workspace::ribbon_control(ui, "Drill map", ui.spacing().interact_size.y * 6.0, |ui| {
+            ui.add_enabled_ui(self.output_setup_tool().enabled, |ui| self.drill_map_menu(ui));
+        });
     }
 
     /// Edit board-local symbols separately from the read-only ZIP request.
-    fn drill_map_menu(&mut self, ui: &mut Ui) -> egui::Response {
+    fn drill_map_menu(&mut self, ui: &mut Ui) {
         use crate::board_outputs::DrillMapControls;
 
         let mut draft = self.fabrication_exports.drill_map.take();
         let target = self.views.active.board.target;
-        let shown = ui.menu_button("Drill map…", |ui| {
+        let button = ui.button("Drill map…");
+        let shown = egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let Some(board) = target.and_then(|target| self.session.project()?.board_view(target)) else { return };
             if draft.as_ref().is_none_or(|draft| draft.board != board.target) {
                 let symbols = match serde_json::to_string_pretty(board.drill_map_symbols()) {
@@ -1069,8 +1073,7 @@ impl PcbApp {
                 ui.close();
             }
         });
-        self.fabrication_exports.drill_map = shown.inner.and(draft);
-        shown.response
+        self.fabrication_exports.drill_map = shown.and(draft);
     }
 
     /// Capture the focused project without cloning the board; on desktop, generate and save
