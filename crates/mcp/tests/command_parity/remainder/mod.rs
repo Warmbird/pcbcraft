@@ -117,6 +117,7 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
 fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
     let (headless, live) = pair.call("project.inspect", json!({}));
+    let normalize = |before: &Value, after: &Value| fresh_objects(before, &normalize(before, after));
     let report = match command {
         "pcb.create_board" => Some("next"),
         "schematic.draw_wire" => Some("wire_changes"),
@@ -147,7 +148,34 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [V
     a
 }
 
-/// Compare without relaxing any field of the reply.
+/// Bind only objects newly allocated by the edit. The sheet list owns each object once;
+/// replacing its UUID throughout the reply also checks aliases in the active schematic.
+fn fresh_objects(before: &Value, after: &Value) -> Value {
+    fn objects(state: &Value) -> impl Iterator<Item = &Value> {
+        let project = &state["project"];
+        let components = project["components"].as_array().into_iter().flatten();
+        let sheets = project["sheets"].as_array().into_iter().flatten();
+        components.chain(sheets.flat_map(|sheet| {
+            ["symbols", "wires", "junctions", "net_labels", "sheet_symbols", "hierarchical_labels"]
+                .into_iter()
+                .flat_map(|kind| sheet["schematic"][kind].as_array().into_iter().flatten())
+        }))
+    }
+    let existing: BTreeSet<_> = objects(before).map(|object| object["id"].as_str().unwrap()).collect();
+    let mut ids = FreshIds::new(before);
+    for object in objects(after) {
+        if !existing.contains(object["id"].as_str().unwrap()) {
+            ids.bind(&object["uuid"]);
+        }
+    }
+    let mut text = after.to_string();
+    for (index, id) in ids.bindings.iter().enumerate() {
+        text = text.replace(id, &format!("<object-{index}>"));
+    }
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Compare without relaxing any additional field of the reply.
 fn exact(_: &Value, after: &Value) -> Value {
     after.clone()
 }
