@@ -12,7 +12,7 @@ use crate::{
     Project,
     erc::ConflictSeverity,
     no_connect::{Appearance, Target},
-    schematic::{ElectricalType, WireEndpoint},
+    schematic::ElectricalType,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,17 +116,7 @@ impl Project {
                         continue;
                     };
                     if electrical.net_names(net_index).is_empty() {
-                        let wired = wired_nets.get_or_insert_with(|| {
-                            self.sheets
-                                .iter()
-                                .flat_map(|sheet| sheet.wires.iter())
-                                .flat_map(|wire| wire.endpoints())
-                                .filter_map(|endpoint| match endpoint {
-                                    WireEndpoint::Terminal(pin) => electrical.net_index_for(pin),
-                                    _ => None,
-                                })
-                                .collect()
-                        });
+                        let wired = wired_nets.get_or_insert_with(|| self.wired_nets(electrical));
                         if !wired.contains(&net_index) {
                             continue;
                         }

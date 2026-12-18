@@ -10,7 +10,7 @@ use crate::{
     no_connect::SET as SET_NO_CONNECT,
     persistence::encode_documents,
     pin_functions::SET as SET_PIN_FUNCTION,
-    schematic::{Point, Terminal},
+    schematic::{Point, Terminal, WireEndpoint},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -465,6 +465,19 @@ fn effective_pin_alternate_function_controls_warning() {
     assert_eq!(switched.total_findings, 1);
     assert_eq!(switched.findings[0].target.terminal, "2");
     assert_eq!(switched.findings[0].name.as_deref(), Some("RAW"));
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    let restored = reopened.check_unspecified_pins(session.revision());
+    assert_eq!(restored.total_findings, 1);
+    assert_eq!(restored.findings[0].key, switched.findings[0].key);
+    session.execute(RUN, &json!({})).unwrap();
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.erc_report().unwrap().1, erc::Status::Stale);
+    assert_eq!(session.project().unwrap().check_unspecified_pins(session.revision()).total_findings, 0);
+    session.execute("edit.redo", &json!({})).unwrap();
+    let redone = session.project().unwrap().check_unspecified_pins(session.revision());
+    assert_eq!(redone.findings[0].key, switched.findings[0].key);
 }
 
 /// A shared logical `unspecified` pin drawn across multiple units of one part yields zero
@@ -551,8 +564,16 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(report.warning_count, count);
     assert_eq!(report.findings.len(), MAX_FINDINGS);
     assert!(report.truncated);
-    assert_eq!(erc_report.rules[4].rule, RULE_ID);
-    assert_eq!(erc_report.rules[4].total_findings, count);
-    assert!(erc_report.rules[4].truncated);
+    let rule = erc_report.rules.iter().find(|run| run.rule == RULE_ID).unwrap();
+    assert_eq!(rule.total_findings, count);
+    assert!(rule.truncated);
     assert_eq!(erc_report.total_errors(), 0);
+
+    // A tighter transport budget drops trailing detail, not the warning count.
+    let mut fitted = erc_report;
+    let limit = serde_json::to_vec(&json!({"result": erc::budget::current(&fitted)})).unwrap().len() - 1;
+    erc::budget::fit(&mut fitted, limit);
+    let reduced = fitted.unspecified_pin().unwrap();
+    assert_eq!(reduced.findings.len(), MAX_FINDINGS - 1);
+    assert_eq!(reduced.warning_count, count);
 }

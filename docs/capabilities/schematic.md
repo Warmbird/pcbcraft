@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
+  fields on one sheet or all of them. The window first shows the changes and names nets the new
+  text joins or splits; the command does so with `dry_run: true`, and edits at once without it. See [find and replace text](../schematic/find-and-replace.md).
 - **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
@@ -75,6 +78,11 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- Standalone [reusable schematic blocks](../schematic/reusable-blocks.md) (`.pcblock`,
+  `pcbcraft-block/1`) in the engine and headless MCP: `schematic.capture_block` captures a sheet
+  subtree or selection with pinned native definitions for offline use, and `schematic.insert_block`
+  previews (`dry_run: true`) or inserts independent copies with fresh references, isolated local
+  nets, preserved ports/global/power anchors and one-step undo.
 - Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
   labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
@@ -83,6 +91,8 @@
 
 ### Remaining scope
 
+- Desktop UI actions, live-editor execution and linked/repeated reusable block instances remain
+  deferred.
 - Repeated child instances remain deferred.
 - Drawing that inter-sheet flow on the root sheet:
   [#287](https://github.com/tangency-labs/pcbcraft/issues/287).
@@ -217,23 +227,22 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry with
-the no-connect check (`no_connect`), the
-[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) (`bus`), an
-[unmatched hierarchical label check](../schematic/hierarchical-sheets.md) (`hierarchy_pairing`)
-for labels on sheets without a parent placement, the per-net
-[pin-type and interface conflict check](../schematic/erc-pin-conflict-table.md)
-(`pin_conflict`, evaluated from type counts against the project's table), and the per-pin
-connected `unspecified` pin check (`unspecified_pin`, reporting one "electrical type not set"
-warning per connected `unspecified` pin).
-Analyze → Run electrical rules check displays bus findings, pin conflicts, connected unspecified
-pins, no-connect findings and unmatched hierarchical label findings from the same report
-returned by the commands.
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
+without a parent placement. It also warns once per wired or named net with input pins but no
+[driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
+against the project's [pin-type conflict table](../schematic/erc-pin-conflict-table.md), reporting
+one warning or error per conflicting net. Use **Show** to navigate to a receiver
+or a conflicting driver. The `pin_conflict` rule reports each conflicting type
+pair in the project's table, including sheet-local interface conflicts, with navigable endpoints.
+The `unspecified_pin` rule warns once per connected component pin whose effective electrical
+type is `unspecified`. Choose **Show** to locate the pin.
 `schematic.set_erc_pin_conflict` edits or resets that table in one undoable revision;
 customized cells travel with the project.
-Independent parent sheet-pin mismatch checks, boundary direction checks, duplicate child
-sheet-name checks, GUI grid editing, net-level driver/power rules and incremental scheduling
-remain follow-up work (#47/#245/#243).
+Independent parent sheet-pin mismatch checks, missing power drivers,
+boundary direction checks, duplicate child sheet-name checks, GUI grid editing
+and incremental scheduling remain follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

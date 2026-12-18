@@ -11,7 +11,8 @@ pairs).
 > model, its documented rationale, the per-net `pin_conflict` ERC rule in
 > `crates/engine/src/erc/pin_conflict.rs`, and the per-pin `unspecified_pin`
 > ERC rule in `crates/engine/src/erc/unspecified_pin.rs` (both evaluated by
-> `schematic.run_erc`). Each project stores its own table and edits it with one
+> `schematic.run_erc`). The `multiply_driven` summary and `pin_conflict`
+> use the same project table, editable with one
 > command ([below](#project-table)). The GUI grid editor remains follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).
 
@@ -161,7 +162,12 @@ of `schematic.run_erc` using the project's table:
 - **Bounded findings with exact totals:** each non-`ok` cell in the corresponding
   group produces one finding naming the table cell, severity, exact per-kind
   counts and a deterministic bounded sample of participating pins/interfaces
-  with navigable appearances.
+  with navigable appearances. If the complete ERC reply would exceed the live
+  16 MiB frame limit, the shared report keeps the first appearance of each
+  sampled conflict pin and, if still necessary, omits trailing detail rows
+  starting with the last rule. Affected rules and their results set `truncated`
+  to `true`. Counts stay exact, and `schematic.erc_report` returns the same
+  details as `schematic.run_erc` while the revision is current.
 
 ## Connected unspecified pins (`unspecified_pin`)
 
@@ -188,8 +194,9 @@ set") for each connected component pin whose effective electrical type is
 ## Project table
 
 Each project carries its own table, which starts as the default matrix above.
-ERC evaluates the project's table, so the table travels with the project file
-and not with the installation.
+`pin_conflict` and `multiply_driven` use the table stored in the project file,
+not an installation setting. Setting `output:output` to `ok`, for example,
+removes that pair from both checks without silencing other conflicts on the net.
 
 `schematic.set_erc_pin_conflict` edits it. With `expected_revision` set to the
 current revision, pass `{"cell":"output:output","severity":"warning"}` to change
