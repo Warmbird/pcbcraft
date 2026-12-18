@@ -122,6 +122,34 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
     }
 }
 
+/// Zone connection rows author sparse class thermal settings through the same update command
+/// MCP uses: an unchecked row has no class opinion, and an out-of-range length cannot be saved.
+#[test]
+fn class_thermal_rows_author_sparse_zone_connection_settings() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "Power");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Thermal spoke width value").value().as_deref(), Some("Not specified"));
+    click(&mut h, "Pad connection");
+    click(&mut h, "Thermal spoke width");
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions.first().unwrap().clone();
+    assert_eq!(class.thermal, Thermal { connection: Some(zones::Connection::Thermal), thermal_gap_nm: None, spoke_width_nm: Some(250_000) });
+    assert_eq!(h.state().session.project().unwrap().net_classes().format, net_classes::THERMAL_FORMAT);
+    replace(&mut h, "Thermal spoke width value", "0.001 mm");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save class").accesskit_node().is_disabled());
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Thermal spoke width");
+    click(&mut h, "Pad connection");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().get(class.id).unwrap();
+    assert!(class.thermal.is_empty());
+    assert_eq!(class.revision, 2);
+}
+
 /// A selected wire enters the same page as the global chooser. Assignment is one undoable
 /// transaction, and Apply retains a manually chosen target after the source selection clears.
 #[test]
@@ -626,7 +654,7 @@ fn working_voltage_page_distinguishes_resolved_owner_from_removal() {
         symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
         ..Default::default()
     };
-    app.run(DELETE_ITEMS, &json!({"items":items,"expected_revision":app.session.revision()}));
+    app.run(DELETE_ITEMS, &json!({"items":items,"keep_wires":false,"expected_revision":app.session.revision()}));
     app.run(nets::PROMOTE, &json!({"anchor":pins[2],"expected_revision":app.session.revision()}));
     let project = app.session.project().unwrap();
     let symbol = project.symbols().iter().find(|part| part.id() == pins[2]["symbol"].as_str().unwrap()).unwrap();
@@ -704,4 +732,91 @@ fn working_voltage_references_offer_only_named_nets() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
+}
+
+/// The Insulation requirements tab authors, inspects, clears and undoes pairwise class
+/// declarations through `creepage.set_requirement`, keeps omitted fields missing, and displays
+/// explicit target-only unverified status.
+#[test]
+fn insulation_requirements_page_authors_inspects_and_round_trips() {
+    use pcbcraft_engine::creepage;
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_classes::CREATE, &json!({"name": "MAINS_L1", "rules": {}, "expected_revision": app.session.revision()}));
+    app.run(net_classes::CREATE, &json!({"name": "MAINS_L2", "rules": {}, "expected_revision": app.session.revision()}));
+    assert!(app.message.is_none());
+    let defs = &app.session.project().unwrap().net_classes().definitions;
+    let l1 = defs.iter().find(|c| c.name == "MAINS_L1").unwrap().id;
+    let l2 = defs.iter().find(|c| c.name == "MAINS_L2").unwrap().id;
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+    h.run();
+    click(&mut h, "MAINS_L1");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "MAINS_L2");
+
+    assert!(h.query_by_label("Not declared").is_some());
+    assert!(h.query_by_label("Target only (declaration)").is_some());
+    assert!(h.query_by_label("Unverified: no clearance, creepage or standard table check runs yet").is_some());
+
+    // Declare basic insulation with omitted pollution_degree, material_group, and OVC.
+    click(&mut h, "Declare insulation requirement");
+    let rev = h.state().session.revision();
+    click(&mut h, "Save insulation requirement");
+    assert_eq!(h.state().session.revision(), rev + 1);
+
+    let report = h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap();
+    assert_eq!(report["requirement"]["insulation"], "basic");
+    assert_eq!(report["requirement"]["pollution_degree"], Value::Null);
+    assert_eq!(report["provenance"]["insulation"], "declared");
+    assert_eq!(report["provenance"]["pollution_degree"], "missing");
+    assert_eq!(report["provenance"]["material_group"], "missing");
+    assert_eq!(report["provenance"]["overvoltage_category"], "missing");
+    assert!(h.query_by_label("Entered on this class pair").is_some());
+
+    // Set PD2, material group IIIb, and OVC III through the UI.
+    h.get_by_role_and_label(egui::Role::ComboBox, "Pollution degree").click();
+    h.run();
+    click(&mut h, "PD2");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Material group").click();
+    h.run();
+    click(&mut h, "IIIb");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Overvoltage category").click();
+    h.run();
+    click(&mut h, "III");
+    click(&mut h, "Save insulation requirement");
+
+    let full = h.state().session.project().unwrap().inspect_insulation_requirement(l2, l1).unwrap();
+    assert_eq!(full["requirement"]["insulation"], "basic");
+    assert_eq!(full["requirement"]["pollution_degree"], 2);
+    assert_eq!(full["requirement"]["material_group"], "IIIb");
+    assert_eq!(full["requirement"]["overvoltage_category"], "III");
+    assert_eq!(full["provenance"]["pollution_degree"], "declared");
+    assert_eq!(full["provenance"]["material_group"], "declared");
+    assert_eq!(full["provenance"]["overvoltage_category"], "declared");
+
+    // Native save/reopen and MCP inspect match identically.
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.inspect_insulation_requirement(l1, l2).unwrap(), full);
+    let mut canonical = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    use pcbcraft_mcp::Backend;
+    let mcp_report = canonical
+        .call("engine.execute", json!({"command": creepage::INSPECT_REQUIREMENTS, "inspect": false, "params": {"class_a": l1, "class_b": l2}}))
+        .unwrap();
+    assert_eq!(mcp_report["requirement"], full["requirement"]);
+    assert_eq!(mcp_report["provenance"], full["provenance"]);
+
+    // Clear via checkbox and undo restores.
+    click(&mut h, "Declare insulation requirement");
+    click(&mut h, "Save insulation requirement");
+    assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap()["requirement"], Value::Null);
+    click(&mut h, "Cancel");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap(), full);
 }
