@@ -522,6 +522,7 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
 #[test]
 fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     let mut s = fixture();
+    let before = s.snapshot().unwrap();
     let plain = save(&s);
     assert_ne!(board_format(&plain), "pcbcraft-board/95");
     let layers = copper_layers(&s);
@@ -545,6 +546,8 @@ fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     let id = imported["external_impedance_result"]["id"].clone();
     let with_import = save(&s);
     assert_eq!(board_format(&with_import), "pcbcraft-board/95");
+    let diff = crate::board::diff::compare_all(&before, s.project().unwrap(), before.board_target().unwrap()).unwrap();
+    assert_eq!(diff.also_changed, [crate::board::diff::BoardData::ExternalImpedanceResults]);
 
     // Round-trip preserves bytes and status verbatim.
     let reopened = decode_documents(&with_import).unwrap();

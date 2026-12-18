@@ -113,6 +113,8 @@ pub enum BoardData {
     PlacementDimensions,
     /// Plane defaults and reference profiles.
     ReferenceIntent,
+    /// Imported impedance values, their provenance and their recorded stack revisions.
+    ExternalImpedanceResults,
     AssemblyProfiles,
     /// Nets that exist only on the board.
     BoardNets,
@@ -244,6 +246,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         relations,
         dimension_follow,
         reference_intent,
+        external_impedance_results,
         local_nets,
         pour_keepouts,
         // The caller compares the name each board shows, which an older file leaves out.
@@ -293,6 +296,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (placement_origin != &after.placement_origin, BoardData::PlacementOrigin),
         (relations != &after.relations || dimension_follow != &after.dimension_follow, BoardData::PlacementDimensions),
         (reference_intent != &after.reference_intent, BoardData::ReferenceIntent),
+        (external_impedance_results != &after.external_impedance_results, BoardData::ExternalImpedanceResults),
         (assembly_profiles != &after.assembly_profiles, BoardData::AssemblyProfiles),
         (local_nets != &after.local_nets, BoardData::BoardNets),
         (baseline != &after.baseline, BoardData::AcceptedConnections),
