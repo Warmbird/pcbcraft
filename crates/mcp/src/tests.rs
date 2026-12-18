@@ -3166,9 +3166,21 @@ fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
 
     assert_eq!(preview["revision_exact"], drawn["revision"].to_string());
     request["expected_revision"] = preview["revision_exact"].clone();
+    let local_wires = local.inspect()["project"]["schematic"]["wires"].clone();
     let detached = body(&call(&mut server, "execute", json!({"command":detach,"params":request})));
     local.apply(detach, &request).unwrap();
-    assert_eq!(detached["project"]["schematic"]["wires"], local.inspect()["project"]["schematic"]["wires"]);
+    // These independent drawings have different UUIDs, but detaching must preserve each wire's identity.
+    let compare_wires = |mut wires: Value, before: &Value| {
+        for (index, wire) in wires.as_array().unwrap().iter().enumerate() {
+            assert_eq!(wire["uuid"], before[index]["uuid"]);
+        }
+        clear_object_uuids(&mut wires);
+        wires
+    };
+    assert_eq!(
+        compare_wires(detached["project"]["schematic"]["wires"].clone(), &drawn["project"]["schematic"]["wires"]),
+        compare_wires(local.inspect()["project"]["schematic"]["wires"].clone(), &local_wires)
+    );
     let moved = detached["project"]["schematic"]["wires"].as_array().unwrap().iter().find(|wire| wire["id"] == branch["id"]).unwrap().clone();
     assert!(moved["from"]["junction"] == preview["detach_preview"]["new_end"] || moved["to"]["junction"] == preview["detach_preview"]["new_end"]);
     let free = json!({"junction":preview["detach_preview"]["new_end"],"wire":branch["id"],"expected_revision":detached["revision"]});
