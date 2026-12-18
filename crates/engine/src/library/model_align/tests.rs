@@ -665,7 +665,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
         offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }),
         rotation_mdeg: Some(RotationMdeg { x: 0, y: 0, z: 90_000 }),
     };
-    let mut candidate = (**session.project().unwrap()).clone();
+    let mut candidate = session.project().unwrap().clone();
     let fp_key = candidate.board.footprints()[0].key().unwrap();
     let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
     default_step::replace(&mut fp_def.assets, &mut fp_def.imported_body_models, Some((&model_record, Some(alignment)))).unwrap();
@@ -689,7 +689,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
     // Corrupt the linked asset digest: inspection must report record_missing with no fabricated pose.
-    let mut bad_candidate = (**session.project().unwrap()).clone();
+    let mut bad_candidate = session.project().unwrap().clone();
     let mut bad_fp = (**bad_candidate.board.definitions.get(&fp_key).unwrap()).clone();
     let bad_sha = "0".repeat(64);
     for asset in &mut bad_fp.assets {
@@ -735,7 +735,7 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
     let path_a = format!("models/assets/{sha_a}.step");
     let path_b = format!("models/assets/{sha_b}.step");
 
-    let mut candidate = (**session.project().unwrap()).clone();
+    let mut candidate = session.project().unwrap().clone();
     Arc::make_mut(&mut candidate.asset_payloads).insert(path_a.clone(), Arc::clone(&payload_a));
     Arc::make_mut(&mut candidate.linked_steps).insert(sha_b.clone(), Arc::clone(&payload_b));
     let fp_key = candidate.board.footprints()[0].key().unwrap();
@@ -1022,7 +1022,7 @@ fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
         revision: 1,
     };
     let model_record = session.libraries.item(&key).unwrap().model().unwrap();
-    let mut candidate = (**session.project().unwrap()).clone();
+    let mut candidate = session.project().unwrap().clone();
     for def in Arc::make_mut(&mut candidate.board).definitions.values_mut() {
         let fp = Arc::make_mut(def);
         default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&model_record, None))).unwrap();
@@ -1080,7 +1080,7 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
 
     // Replace the placed footprint's pads with a single 4×1 mm rectangular pad rotated 60°.
-    let mut candidate = (**session.project().unwrap()).clone();
+    let mut candidate = session.project().unwrap().clone();
     let fp_key = candidate.board.footprints()[0].key().unwrap();
     let mut fp_def: FootprintDefinition = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
     let mut pad: RectPad = fp_def.pads[0].clone();

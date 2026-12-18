@@ -1013,8 +1013,8 @@ fn infer_source_frame(
         return Some(sf);
     }
     if let Some(reference) = model_ref {
-        if let Some(record) = project.and_then(|p| p.pinned_models().get(reference)) {
-            return record.source_frame;
+        if let Some(sf) = project.and_then(|p| p.pinned_models().get(reference).and_then(|record| record.source_frame)) {
+            return Some(sf);
         }
         let key = crate::library::sources::Key {
             library: reference.library.clone(),
@@ -1076,8 +1076,17 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     for pad in &def.pads {
         let land = pad
             .mounting_land()
-            .and_then(|offset_land| offset_land.place(pad.center, &|point| point))
-            .unwrap_or_else(|| pad.land().place(pad.center, &|point| point));
+            .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
+            .and_then(|offset_land| offset_land.place(pad.center, &|point| point));
+        let Some(land) = land else {
+            for corner in pad.local_corners() {
+                min_x = min_x.min(corner.x_nm);
+                max_x = max_x.max(corner.x_nm);
+                min_y = min_y.min(corner.y_nm.saturating_neg());
+                max_y = max_y.max(corner.y_nm.saturating_neg());
+            }
+            continue;
+        };
         if pad.number == "1" && pad1.is_none() {
             pad1 = Some(Point2dNm { x_nm: land.center.x_nm, y_nm: land.center.y_nm.saturating_neg() });
         }
