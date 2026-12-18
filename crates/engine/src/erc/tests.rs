@@ -797,8 +797,17 @@ fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
     let sync_edge = run(&edge_snapshot, s.revision());
     assert_eq!(serde_json::to_value(&batched_edge.report).unwrap(), serde_json::to_value(&sync_edge).unwrap());
 
-    // 2. Large cold multi-sheet schematic with 1,024 symbols, 1,024 wires and 1,024 net labels.
-    let large = scaled_labeled_project(4, 1, true, false);
+    // A bus entry on a later sheet forces bus analysis to consult connectivity too. It must
+    // reuse the run's topology, not initialize the editor's cache through a sheet view.
+    let mut large = scaled_labeled_project(4, 1, true, false);
+    let sheet = large.project().unwrap().sheets().last().unwrap().target;
+    large
+        .apply(
+            crate::buses::PLACE_ENTRY,
+            &json!({"sheet":sheet.id(),"x_nm":0,"y_nm":0,"direction":"down_right","expected_revision":large.revision()}),
+        )
+        .unwrap();
+    let large = cold_session(&large);
     let snapshot = large.snapshot().unwrap();
     assert_eq!(snapshot.components().count(), 1024);
     assert!(snapshot.named_graph.get().is_none(), "scaled snapshot must start cold");
@@ -826,9 +835,15 @@ fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
         }
     };
     assert!(polls > 10, "expected many resumable batches on cold 1,024-label graph, got {polls}");
+    let bus = prepared.report.bus().unwrap();
+    assert_eq!(bus.findings[0].rule, "bus_entry_off_bus");
+    assert_eq!(bus.findings[0].sheet, sheet);
     assert!(snapshot.named_graph.get().is_none(), "independent cold ERC must not populate cache");
     let sync = run(&snapshot, large.revision());
     assert_eq!(serde_json::to_value(&prepared.report).unwrap(), serde_json::to_value(&sync).unwrap());
+    assert!(snapshot.named_graph.get().is_some());
+    let warm = finish(large.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(serde_json::to_value(&warm.report).unwrap(), serde_json::to_value(&sync).unwrap());
 }
 
 /// Measure cold and warm batched ERC timings across 1,024 labeled symbols (one shared name and

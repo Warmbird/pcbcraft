@@ -407,6 +407,10 @@ impl Project {
     /// Work out every bus group and entry assignment on the addressed sheet. Read-only; uses
     /// the snapshot's cached electrical graph and creates no net identities.
     pub fn bus_analysis(&self) -> Analysis {
+        self.bus_analysis_with_graph(None)
+    }
+
+    fn bus_analysis_with_graph(&self, graph: Option<&crate::schematic::Connectivity>) -> Analysis {
         if self.buses.is_empty() && self.bus_entries.is_empty() {
             return Analysis::default();
         }
@@ -443,7 +447,7 @@ impl Project {
             return Analysis { groups, entries: Vec::new() };
         }
 
-        let graph = self.borrowed_electrical_connectivity();
+        let graph = graph.unwrap_or_else(|| self.borrowed_electrical_connectivity());
         let net_of = |end: WireEndpoint| match end {
             WireEndpoint::Terminal(_) | WireEndpoint::Junction(_) => graph.net_index_for_endpoint(end),
             _ => graph.overview_net_index(end),
@@ -587,6 +591,11 @@ impl Project {
     /// Evaluate the bus rule on every sheet in project order, then by bus group and entry
     /// identity. Read-only.
     pub(crate) fn check_buses(&self) -> Report {
+        crate::erc::finish(self.check_buses_batched(None, &mut crate::erc::Batch::default()))
+    }
+
+    /// Sheet views share the editor cache, so pass the worker's whole-project topology through.
+    pub(crate) async fn check_buses_batched(&self, graph: Option<&crate::schematic::Connectivity>, batch: &mut crate::erc::Batch) -> Report {
         let mut report = Report::default();
         let mut add = |finding: Finding| {
             report.total_findings += 1;
@@ -602,8 +611,10 @@ impl Project {
             if view.buses.is_empty() && view.bus_entries.is_empty() {
                 continue;
             }
-            let analysis = view.bus_analysis();
+            batch.pause().await;
+            let analysis = view.bus_analysis_with_graph(graph);
             for (group, indices) in analysis.groups.iter().zip(view.bus_groups()) {
+                batch.item().await;
                 let (rule, severity, names) = match group.status {
                     BusStatus::Named => continue,
                     BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new()),
@@ -616,6 +627,7 @@ impl Project {
                 add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names });
             }
             for entry in analysis.entries {
+                batch.item().await;
                 let Some((rule, severity)) = entry.status.finding() else { continue };
                 let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
                 add(Finding { key: format!("{rule}/{}", entry.id), rule, severity, sheet: sheet.target, object: entry.id, at, names: entry.names });

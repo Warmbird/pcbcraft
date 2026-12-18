@@ -194,22 +194,18 @@ impl Project {
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
-        crate::erc::finish(self.check_no_connects_batched(revision, &mut crate::erc::Batch::default()))
+        crate::erc::finish(self.check_no_connects_batched(revision, None, &mut crate::erc::Batch::default()))
     }
 
-    /// Prepare the same focused report in batches. An editor job never initializes a cache
-    /// that the editor may be waiting to borrow; a cold graph builds in resumable batches too.
-    pub(crate) async fn check_no_connects_batched(&self, revision: u64, batch: &mut crate::erc::Batch) -> Report {
+    /// Editor jobs supply their run's topology instead of initializing the shared cache.
+    pub(crate) async fn check_no_connects_batched(
+        &self,
+        revision: u64,
+        graph: Option<&crate::schematic::Connectivity>,
+        batch: &mut crate::erc::Batch,
+    ) -> Report {
         let mut locations = BTreeMap::new();
-        let cold_graph;
-        let graph = if !batch.independent_graph() {
-            self.borrowed_electrical_connectivity()
-        } else if let Some(cached) = self.named_graph.get() {
-            cached
-        } else {
-            cold_graph = self.build_topology_batched(None, batch).await;
-            &cold_graph
-        };
+        let graph = graph.unwrap_or_else(|| self.borrowed_electrical_connectivity());
         // A shared symbol contact is a net even when it has no external connection.
         let mut wired_nets = BTreeSet::new();
         for wire in self.sheets.iter().flat_map(|sheet| sheet.wires.iter()) {

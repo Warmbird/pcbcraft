@@ -10,7 +10,7 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
-use crate::{CommandError, Project, Session, buses, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect, schematic::Connectivity};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -42,14 +42,17 @@ pub struct Rule {
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, &mut Batch::default()))
+        finish(self.evaluate_batched(project, revision, None, &mut Batch::default()))
     }
 
     /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
-    async fn evaluate_batched(&self, project: &Project, revision: u64, batch: &mut Batch) -> RuleResult {
+    async fn evaluate_batched(&self, project: &Project, revision: u64, graph: Option<&Connectivity>, batch: &mut Batch) -> RuleResult {
         match self.kind {
-            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, batch).await),
-            Kind::Bus => RuleResult::BusCheck(project.check_buses()),
+            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, graph, batch).await),
+            Kind::Bus => RuleResult::BusCheck(match graph {
+                Some(graph) => project.check_buses_batched(Some(graph), batch).await,
+                None => project.check_buses(),
+            }),
             Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
         }
@@ -67,15 +70,9 @@ enum Kind {
 #[derive(Default)]
 pub(crate) struct Batch {
     items: usize,
-    independent_graph: bool,
 }
 
 impl Batch {
-    /// A worker must not hold the live editor's lazy connectivity initializer.
-    pub(crate) fn independent_graph(&self) -> bool {
-        self.independent_graph
-    }
-
     /// Count one unit of work and yield after 64 items so cancellation and browser frames run.
     pub(crate) async fn item(&mut self) {
         self.items += 1;
@@ -276,15 +273,15 @@ impl Report {
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    finish(run_batched(project, revision, Batch::default()))
+    finish(run_batched(project, revision, None, Batch::default()))
 }
 
 /// Evaluate every registered rule in registry order with cooperative batch yields.
-async fn run_batched(project: &Project, revision: u64, mut batch: Batch) -> Report {
+async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, mut batch: Batch) -> Report {
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         batch.pause().await;
-        let result = rule.evaluate_batched(project, revision, &mut batch).await;
+        let result = rule.evaluate_batched(project, revision, graph, &mut batch).await;
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
@@ -301,8 +298,17 @@ pub struct Input {
 impl Input {
     /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
     pub async fn compute(self) -> Prepared {
-        let batch = Batch { independent_graph: true, ..Batch::default() };
-        let report = Arc::new(run_batched(&self.project, self.revision, batch).await);
+        // Never wait on or hold the editor's lazy initializer. Both connectivity rules use
+        // the same topology and authored names; neither needs generated display names.
+        let mut batch = Batch::default();
+        let cold;
+        let graph = if let Some(cached) = self.project.named_graph.get() {
+            cached
+        } else {
+            cold = self.project.build_topology_batched(None, &mut batch).await;
+            &cold
+        };
+        let report = Arc::new(run_batched(&self.project, self.revision, Some(graph), batch).await);
         Prepared { input: self, report }
     }
 }
