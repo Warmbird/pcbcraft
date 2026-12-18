@@ -94,7 +94,8 @@ pub struct Row {
     pub tool_key: String,
     pub symbol: String,
     pub finished_diameter: String,
-    /// The current through-hole writer does not collect author-specified tolerances or methods.
+    #[serde(skip)]
+    finished: Option<crate::board::finished_hole::FinishedHole>,
     pub tolerance: Option<String>,
     pub plating: DrillPlating,
     pub method: Option<String>,
@@ -144,8 +145,16 @@ impl MapChart {
                 DrillPlating::NonPlated => "non_plated",
             };
             let count = tool.count;
-            let _ = writeln!(csv, "{symbol},{finished_diameter},,{plating_text},,1-{span_end},{count}");
-            rows.push(Row { tool_key, symbol, finished_diameter, tolerance: None, plating, method: None, span: [1, span_end], count });
+            let finished = tool.finished_hole;
+            let tolerance = finished.and_then(|hole| hole.tolerance).map(|t| format!("+{}/-{} nm", t.plus_nm, t.minus_nm));
+            let method = finished.filter(|hole| hole.press_fit).map(|_| "press-fit".to_owned());
+            let _ = writeln!(
+                csv,
+                "{symbol},{finished_diameter},{},{plating_text},{},1-{span_end},{count}",
+                tolerance.as_deref().unwrap_or_default(),
+                method.as_deref().unwrap_or_default()
+            );
+            rows.push(Row { tool_key, symbol, finished_diameter, finished, tolerance, plating, method, span: [1, span_end], count });
         }
         Ok(Self { rows, csv })
     }
@@ -169,12 +178,12 @@ impl MapChart {
     /// and XNC 6-decimal millimetres). Each glyph fits inside a circle of diameter at most half
     /// its hit's nearest-neighbor distance, including stroke ink.
     pub(super) fn mark_holes(&self, gerber: &mut Gerber, plated: &super::DrillHits, non_plated: &super::DrillHits) -> Result<(), String> {
-        let symbols: BTreeMap<_, _> = self.rows.iter().map(|row| (row.tool_key.as_str(), row.symbol.as_str())).collect();
+        let symbols: BTreeMap<_, _> = self.rows.iter().map(|row| ((row.tool_key.as_str(), row.finished), row.symbol.as_str())).collect();
         let mut hits = Vec::new();
         for (plating, holes) in [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)] {
             for (diameter, points) in holes {
-                let tool = key(plating, *diameter);
-                let symbol = symbols.get(tool.as_str()).ok_or("Missing drill map chart tool")?;
+                let tool = key(plating, diameter.diameter_nm);
+                let symbol = symbols.get(&(tool.as_str(), diameter.finished)).ok_or("Missing drill map chart tool")?;
                 for &[a, b] in points {
                     let center = if a == b { a } else { Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 } };
                     let output = gerber.frame.to_output(center);

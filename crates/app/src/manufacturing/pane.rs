@@ -179,7 +179,15 @@ fn drill_tool_labels(layer: &Layer) -> Vec<String> {
     if layer.tools.is_empty() {
         return vec!["No drill hits".into()];
     }
-    layer.tools.iter().map(|tool| format!("T{} · {:.3} mm · {} hits", tool.number, tool.diameter_nm as f64 / 1_000_000.0, tool.hits)).collect()
+    layer
+        .tools
+        .iter()
+        .map(|tool| {
+            let finished = tool.finished_hole.map(|hole| format!(" {}", hole.describe())).unwrap_or_default();
+            let size = tool.diameter_nm as f64 / 1_000_000.0;
+            format!("T{} · {size:.3} mm{finished} · {} hits", tool.number, tool.hits)
+        })
+        .collect()
 }
 
 /// List the connectivity report: a status line, then one row per open, short and missing pad.
@@ -425,7 +433,7 @@ mod tests {
             layer.role = drill;
             layer.marks.clear();
             assert_eq!(drill_tool_labels(&layer), ["No drill hits"]);
-            layer.tools.push(Tool { number: 1, diameter_nm: 300_000, hits: 1 });
+            layer.tools.push(Tool { number: 1, diameter_nm: 300_000, finished_hole: None, hits: 1 });
             assert_eq!(drill_tool_labels(&layer), ["T1 · 0.300 mm · 1 hits"]);
         }
     }
