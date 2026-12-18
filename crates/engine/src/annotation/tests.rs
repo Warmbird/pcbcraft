@@ -157,7 +157,7 @@ fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
         let report = session.execute(PREVIEW, &params).unwrap();
         let rows = report["annotation_preview"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["symbol"], uuid(&session, &symbol));
+        assert_eq!(rows[0]["symbol"], uuid(&session, symbol));
         assert_eq!(rows[0]["sheet"], json!(representative));
         // The shared designator changes on every sheet holding a unit, whatever the scope.
         assert_eq!(rows[0]["sheets"], json!([root, sheet]));
@@ -253,7 +253,7 @@ fn annotation_preview_and_apply_change_only_the_selected_part_instances() {
     let reviewed = session.execute(PREVIEW, &json!({"part_instances":[selected_part]})).unwrap();
     let rows = reviewed["annotation_preview"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["part_instance"], selected_part);
+    assert_eq!(rows[0]["part_instance"], uuid(&session, &selected_part));
     assert_eq!(rows[0]["sheet"], json!(second));
     // R1 is kept outside the scope, so the first free name is R2.
     assert_eq!(rows[0]["proposed"], "R2");

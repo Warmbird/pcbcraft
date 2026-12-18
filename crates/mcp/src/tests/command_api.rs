@@ -145,7 +145,7 @@ fn a_version_pin_preserves_unknown_window_and_revision_refusals() {
 fn command_api_v2_rejects_live_display_handles_without_mutation() {
     let mut s = server();
     let listed = call(&mut s, "list_commands", json!({"filter":"schematic.delete_wire"}));
-    assert_eq!(listed["structuredContent"]["command_api_version"], 2);
+    assert_eq!(listed["structuredContent"]["command_api_version"], COMMAND_API_VERSION);
     let opened = body(&call(&mut s, "execute", json!({"command":"project.new"})));
     let before = body(&call(
         &mut s,

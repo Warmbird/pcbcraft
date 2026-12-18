@@ -10,7 +10,9 @@ fn sheet(session: &mut Session, name: &str) -> Uuid {
 /// Return a native placement ID created through the shared command.
 fn place(session: &mut Session, sheet: Uuid, x: i64, y: i64) -> String {
     session.apply(PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x,"y_nm":y,"expected_revision":session.revision()})).unwrap();
-    session.project().unwrap().all_symbols().max_by_key(|unit| unit.ordinal).unwrap().id()
+    let project = session.project().unwrap();
+    let ordinal = project.all_symbols().map(|unit| unit.ordinal).max().unwrap();
+    project.object_uuid(Kind::Symbol, ordinal).unwrap().to_string()
 }
 
 /// Omitted and empty options both group nearby positions into a row, and the token for an
