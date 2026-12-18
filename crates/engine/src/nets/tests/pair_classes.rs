@@ -138,7 +138,7 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
     sparse_docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&sparse_entry).unwrap());
     assert_eq!(decode_documents(&sparse_docs).unwrap().net_classes().pair_classes[0].layers[&l0], PairDimensions::default());
 
-    // Negative controls: positional layer dimension rows and positional class records must fail.
+    // Negative controls: positional layer dimensions and ambiguous or unknown fields must fail.
     let mut row_template_entry = entry.clone();
     row_template_entry["net_classes"]["pair_classes"][0]["layers"][l1.to_string()] = json!("ROW_TOKEN");
     let row_template = row_template_entry.to_string();
@@ -154,9 +154,6 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
     let mut class_template_entry = entry.clone();
     class_template_entry["net_classes"]["pair_classes"] = json!(["CLASS_TOKEN"]);
     let class_template = class_template_entry.to_string();
-    let positional_class = format!(r#"["{class}",1,"Lane",2,null,220000,null,null,null,null,{{}},null,null,["{pair}"]]"#);
-    let positional_class_with_layers =
-        format!(r#"["{class}",1,"Lane",2,null,220000,null,null,null,null,{{"{l0}":{{"gap_nm":180000}}}},null,null,["{pair}"]]"#);
     let duplicate_class_gap =
         format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"gap_nm":250000,"pairs":["{pair}"]}}"#);
     let duplicate_class_pairs =
@@ -165,19 +162,66 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
         r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"layers":{{"{l0}":{{"gap_nm":180000}},"{l0}":{{"gap_nm":250000}}}},"pairs":["{pair}"]}}"#
     );
     let unknown_class_field = format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"extra":1,"pairs":["{pair}"]}}"#);
-    for bad_class in [
-        positional_class.as_str(),
-        positional_class_with_layers.as_str(),
-        duplicate_class_gap.as_str(),
-        duplicate_class_pairs.as_str(),
-        duplicate_class_layers.as_str(),
-        unknown_class_field.as_str(),
-    ] {
+    for bad_class in [duplicate_class_gap, duplicate_class_pairs, duplicate_class_layers, unknown_class_field] {
         let mut bad_docs = docs.clone();
-        bad_docs.insert(ENTRY_POINT.into(), class_template.replace(r#""CLASS_TOKEN""#, bad_class).into_bytes());
+        bad_docs.insert(ENTRY_POINT.into(), class_template.replace(r#""CLASS_TOKEN""#, &bad_class).into_bytes());
         assert!(decode_documents(&bad_docs).is_err(), "accepted class record {bad_class}");
     }
-    assert!(serde_json::from_str::<net_classes::PairClass>(&positional_class).is_err());
+}
+
+#[test]
+fn stored_pair_class_rejects_equivalent_positional_record() {
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let net_class = session.project().unwrap().net_classes().definitions[0].id;
+    let layers: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    for layer in layers {
+        apply(
+            &mut session,
+            SET_PAIR_CLASS,
+            json!({
+                "class": Uuid::from_u128(1), "name": "Lane", "priority": 2, "net_class": net_class,
+                "gap_nm": 250_000, "width_nm": 180_000, "neck_gap_nm": 150_000,
+                "neck_width_nm": 120_000, "neck_max_length_nm": 500_000,
+                "layers": {(layer.to_string()): {"gap_nm": 220_000}},
+                "max_uncoupled_nm": 800_000, "max_skew_nm": 100_000, "pairs": [pair]
+            }),
+        );
+        let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/79");
+        let keyed = &mut entry["net_classes"]["pair_classes"][0];
+        let direct: net_classes::PairClass = serde_json::from_value(keyed.clone()).unwrap();
+        let reopened = decode_documents(&docs).unwrap();
+        assert_eq!(direct, reopened.net_classes().pair_classes[0]);
+        assert_eq!(encode_documents(reopened).unwrap(), docs);
+
+        // The old derived sequence visitor read all fields in declaration order, including
+        // present optionals and a nonempty layer map. Only the outer record shape changes.
+        let fields = [
+            "id",
+            "revision",
+            "name",
+            "priority",
+            "net_class",
+            "gap_nm",
+            "width_nm",
+            "neck_gap_nm",
+            "neck_width_nm",
+            "neck_max_length_nm",
+            "layers",
+            "max_uncoupled_nm",
+            "max_skew_nm",
+            "pairs",
+        ];
+        assert_eq!(keyed.as_object().unwrap().len(), fields.len());
+        let positional = fields.map(|field| keyed[field].clone());
+        assert!(positional.iter().all(|value| !value.is_null()));
+        *keyed = Value::Array(positional.into());
+        assert!(serde_json::from_value::<net_classes::PairClass>(keyed.clone()).is_err());
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&docs).is_err());
+    }
 }
 
 /// A catalog-only change preserves a proven multi-sheet project's electrical inputs and never
