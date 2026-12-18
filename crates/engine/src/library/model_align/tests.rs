@@ -471,10 +471,7 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
     let comp = session.project().unwrap().components.values().next().unwrap().id();
     let rev = session.revision();
     session
-        .apply(
-            crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": rev}),
-        )
+        .apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": rev}))
         .unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
     let rev = session.revision();
