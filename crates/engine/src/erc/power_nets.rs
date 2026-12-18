@@ -309,6 +309,18 @@ struct PinSourceResolution {
 }
 
 impl Project {
+    /// Keep deleted connector identities reserved while a declaration still references them.
+    pub(crate) fn highest_external_source_component(&self) -> u64 {
+        self.external_power_sources()
+            .keys()
+            .filter_map(|target| match target {
+                ExternalSourceTarget::Pin { part, .. } => parse_id(part, "component-"),
+                ExternalSourceTarget::Net { .. } => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Evaluate the power and ground net checks on every connected electrical net. Read-only:
     /// changes no project data, history or revision.
     pub fn check_power_nets(&self, revision: u64) -> Report {

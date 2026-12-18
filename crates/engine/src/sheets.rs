@@ -265,6 +265,7 @@ impl Project {
             .max()
             .unwrap_or_default()
             .max(self.components.last_key_value().map_or(0, |(&id, _)| id))
+            .max(self.highest_external_source_component())
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))

@@ -491,6 +491,15 @@ fn external_source_on_connector_pin_clears_warning_and_tracks_unresolved_lifecyc
     assert!(deleted_report.external_sources[0].reference.is_none());
     assert!(deleted_report.external_sources[0].appearances.is_empty());
 
+    // The same terminal on the next allocatable header must not inherit the deleted supply.
+    let mut entry: Value = serde_json::from_slice(&deleted_docs["project.json"]).unwrap();
+    let next = entry["numeric_id_high_water"].as_u64().unwrap() + 1;
+    entry["external_power_sources"][0]["target"]["part"] = json!(format!("component-{next}"));
+    let mut future_docs = deleted_docs;
+    future_docs.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+    let error = decode_documents(&future_docs).unwrap_err();
+    assert!(error.contains("below a retained object ID"), "{error}");
+
     // Removing the stale declaration succeeds in one step; removing again is a no-op.
     let rev_before_remove = session.revision();
     apply(&mut session, SET_EXTERNAL_SOURCE, json!({"target": pin_target, "reason": null}));
