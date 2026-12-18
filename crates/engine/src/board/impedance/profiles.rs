@@ -319,6 +319,7 @@ impl Session {
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -390,7 +391,10 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
                 next.refresh_board_folder();
             }
         }
-        crate::persistence::count_board_document(&next, true, false).await.map_err(CommandError::InvalidParams)?;
+        let mut check = crate::persistence::BoardSizeCheck::new(false);
+        while !check.step(&next, 1).map_err(CommandError::InvalidParams)? {
+            yield_unit().await;
+        }
         if !preview {
             candidate = Some(next);
         }
@@ -431,6 +435,8 @@ async fn copy_board(board: &Board, impedance_profiles: Vec<Profile>) -> Board {
                 closed: item.closed,
                 filled: item.filled,
                 stroke_nm: item.stroke_nm,
+                arcs: copy_records(&item.arcs).await,
+                code: item.code.clone(),
                 text: item.text.clone(),
             });
         }
@@ -439,6 +445,12 @@ async fn copy_board(board: &Board, impedance_profiles: Vec<Profile>) -> Board {
         None
     };
     Board {
+        relations: board.relations.clone(),
+        dimension_follow: board.dimension_follow,
+        reference_intent: board.reference_intent.clone(),
+        local_nets: board.local_nets.clone(),
+        via_protection: board.via_protection,
+        matching_groups: board.matching_groups.clone(),
         zones: copy_records(&board.zones).await,
         pour_keepouts: copy_records(&board.pour_keepouts).await,
         ownership: board.ownership.clone(),
