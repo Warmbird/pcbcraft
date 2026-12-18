@@ -2072,6 +2072,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
+            // Optional chart selection (#305); the original inputs and required list stay intact.
+            board::power::TRACK_CAPACITY => {
+                assert_eq!(props.remove("method"), Some(board::power::chart::schema()), "{name}");
+            }
             // Optional zone connection settings of a net class (#304).
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
                 assert!(props.remove("clearance_to").is_some());
