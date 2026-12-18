@@ -45,8 +45,12 @@ Pass `expected_revision` from `inspect_project.revision`, the project UUID from
 ```
 
 A pad source instead uses `kind: "pad"`, `project`, `board`, `footprint` and
-`pad`. Use the symbol's `uuid` from inspection, not its local `symbol-N` label.
-Pad addresses are unchanged. Unknown fields and malformed addresses are refused. The response has `format: "pcbcraft-counterparts/1"`,
+`pad`. Prefer the symbol's `uuid` from inspection; during the compatibility
+window, MCP `resolve_counterparts` also accepts a canonical `symbol-N` display
+handle (`^symbol-[1-9][0-9]*$`, without a separate `version` parameter), echoes
+`source` as supplied, and returns canonical symbol UUIDs in `terminals`.
+Pad addresses are unchanged. Unknown fields and malformed addresses (including
+non-canonical handles such as `symbol-02` or `symbol-+2`) are refused. The response has `format: "pcbcraft-counterparts/1"`,
 `source`, `status`, `component` (null if unavailable), `terminals` and `pads`, plus
 the current `revision` and runtime `opening`. Each endpoint in the arrays is
 itself a qualified source address. Resolved results include the complete
@@ -58,7 +62,9 @@ pending package does not supply pad targets.
 
 The existing `cross_probe` tool and `Project::pad_for_terminal` /
 `terminal_for_pad` retain their representative, singular compatibility behavior.
-MCP `cross_probe` accepts and returns a symbol UUID in its `terminal` object.
+MCP `cross_probe` accepts a symbol UUID (or a canonical `symbol-N` display
+handle during the compatibility window) and returns a symbol UUID in its
+`terminal` object.
 No existing singular response becomes an array, and no native format changes.
 
 ## Unavailable results
@@ -81,3 +87,15 @@ pad or an unassigned terminal. It never invents a counterpart or substitutes an
 owner selection. These results grant no edit authority. Full repeated-instance
 and multiboard workflows remain outside this slice; existing explicit ownership
 is validated without introducing another connectivity graph.
+
+## Whole-net correspondence
+
+Whole-net cross-probing uses `BoardView::net_counterparts` to compare the current
+schematic groups with the board’s accepted terminal membership. It matches by
+component and terminal identity, so equal display names stay distinct and a
+name-only change can still resolve. A schematic split or merge reports a pending
+board update until the changed membership is accepted. An isolated pad-only
+group has no schematic counterpart.
+
+The returned group indices belong to the captured snapshot. [Whole-net highlighting](../editor-guide.md)
+and the live MCP command `view.highlight_net` share this resolver.

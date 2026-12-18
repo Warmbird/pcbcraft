@@ -2,7 +2,7 @@
 use super::{Pad, view::BoardTarget};
 use crate::{
     Project, Session, SheetTarget,
-    identity::{Kind, UUID_PATTERN, parse_uuid},
+    identity::{Kind, address_schema, parse_uuid},
     schematic::{PinNumber, Terminal},
 };
 use serde::{Deserialize, Serialize};
@@ -38,10 +38,37 @@ enum Address {
     Pad { project: Uuid, board: Uuid, footprint: String, pad: String },
 }
 
-/// Permanent public pin owner, kept distinct from the editor's snapshot-local Terminal.
+/// Permanent symbol UUID or canonical display handle (`symbol-N`) accepted during the
+/// MCP correspondence compatibility window.
+#[derive(Clone, Copy)]
+enum SymbolAddress {
+    Uuid(Uuid),
+    Handle(u64),
+}
+
+impl SymbolAddress {
+    fn parse(text: &str) -> Option<Self> {
+        if let Some(uuid) = parse_uuid(text) {
+            return Some(Self::Uuid(uuid));
+        }
+        Kind::Symbol.parse_handle(text).map(Self::Handle)
+    }
+
+    fn resolve(self, project: &Project) -> Option<u64> {
+        match self {
+            Self::Uuid(uuid) => match project.resolve_object_uuid(uuid)? {
+                (Kind::Symbol, symbol) => Some(symbol),
+                _ => None,
+            },
+            Self::Handle(symbol) => project.object_uuid(Kind::Symbol, symbol).map(|_| symbol),
+        }
+    }
+}
+
+/// Public pin owner, kept distinct from the editor's snapshot-local Terminal.
 #[derive(Clone, Copy)]
 pub struct CommandTerminal {
-    symbol: Uuid,
+    symbol: SymbolAddress,
     number: PinNumber,
 }
 
@@ -49,26 +76,24 @@ impl CommandTerminal {
     /// Strict public input shape used by the singular cross-probe tool.
     pub fn schema() -> Value {
         json!({"type":"object","additionalProperties":false,"required":["symbol","terminal"],"properties":{
-            "symbol":{"type":"string","format":"uuid","pattern":UUID_PATTERN},
+            "symbol":address_schema(json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$"})),
             "terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}})
     }
 
-    /// Reject display handles and malformed inputs before resolving against any project.
+    /// Parse a permanent symbol UUID or canonical compatibility display handle (`symbol-N`),
+    /// rejecting malformed inputs before resolving against any project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object().filter(|object| object.len() == 2)?;
         Self::from_fields(object.get("symbol")?.as_str()?, object.get("terminal")?.as_str()?)
     }
 
     fn from_fields(symbol: &str, terminal: &str) -> Option<Self> {
-        Some(Self { symbol: parse_uuid(symbol)?, number: PinNumber::new(terminal)? })
+        Some(Self { symbol: SymbolAddress::parse(symbol)?, number: PinNumber::new(terminal)? })
     }
 
-    /// Resolve only a UUID owned by a placed symbol in this snapshot.
+    /// Resolve a placed symbol UUID or canonical display handle in this snapshot.
     pub fn resolve(self, project: &Project) -> Option<Terminal> {
-        match project.resolve_object_uuid(self.symbol)? {
-            (Kind::Symbol, symbol) => Some(Terminal::from_token(symbol, self.number)),
-            _ => None,
-        }
+        Some(Terminal::from_token(self.symbol.resolve(project)?, self.number))
     }
 
     /// Emit the permanent address from an engine-resolved terminal.
@@ -91,7 +116,7 @@ impl Source {
         ]})
     }
 
-    /// Public MCP counterpart inputs share the envelope but use permanent terminal owners.
+    /// MCP counterpart inputs also accept permanent terminal owners.
     pub fn command_schema() -> Value {
         let mut schema = Self::schema();
         schema["oneOf"][0]["properties"]["symbol"] = CommandTerminal::schema()["properties"]["symbol"].clone();
@@ -250,7 +275,7 @@ impl Project {
                 if !numbers.contains(&target.pad.number) {
                     return result;
                 }
-                result.component = Some(format!("component-{}", footprint.component));
+                result.component = footprint.schematic_owner().map(|owner| format!("component-{owner}"));
                 result.pads.push(PadTarget { board, pad: target.pad.on_board(board.board) });
                 if footprint.unconnected_pads.iter().any(|number| number == target.pad.number.as_str()) {
                     result.status = Status::UnconnectedPad;
