@@ -252,7 +252,8 @@ impl Session {
         let before = Arc::clone(self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?);
         let sheet = params.get("sheet").and_then(Value::as_str);
         if is_dry_run(id, params) {
-            let after = self.planned_sheet_edit(id, params)?;
+            let resolved = self.resolve_object_uuids(id, params)?;
+            let after = self.planned_sheet_edit(id, resolved.as_ref())?;
             return Ok(report(&before, after.as_deref().unwrap_or(&before), sheet));
         }
         self.apply(id, params)?;

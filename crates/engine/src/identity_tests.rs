@@ -1237,8 +1237,8 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
     ];
     // Keywords whose contents cannot place a value: `not` only excludes values,
     // `dependentRequired` lists parameter names, `propertyNames` constrains map keys,
-    // and `if`/`then` express cross-field predicates on declared properties.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then"];
+    // and `if`/`then`/`else` express cross-field predicates on declared properties.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then", "else"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };

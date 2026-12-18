@@ -8930,7 +8930,7 @@ impl Session {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
         if schematic::net_changes::reports_net_changes(id) {
-            let net_changes = self.move_reporting_net_changes(id, params)?;
+            let net_changes = self.move_reporting_net_changes(id, request_params)?;
             let mut result =
                 if schematic::net_changes::is_dry_run(id, params) { json!({"revision":self.revision,"dry_run":true}) } else { inspect(self) };
             if let Some(fields) = result.as_object_mut() {
@@ -8951,10 +8951,10 @@ impl Session {
             return Ok(result);
         }
         if id == DRAW_WIRE {
-            return self.draw_wire_with_changes(params, true);
+            return self.draw_wire_with_changes(request_params, true);
         }
         if returns_created_ids(id) {
-            let created = self.create_with_ids(id, params)?;
+            let created = self.create_with_ids(id, request_params)?;
             let mut result = inspect(self);
             if let Some(fields) = result.as_object_mut() {
                 fields.extend(created);
@@ -9327,20 +9327,23 @@ impl Session {
     fn create_with_ids(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
+        let request_params = params;
+        let resolved = self.resolve_object_uuids(id, params)?;
+        let params = resolved.as_ref();
         self.validate_project_command(id, params)?;
         let (field, created) = match id {
             _ if board::zones::reshape::handles(id) => {
                 let changes = self.reshape_zones(id, params)?;
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
                 return Ok([("zones".to_owned(), changes.report())].into_iter().collect());
             }
             board::zones::ADD_ZONE => ("zone_id", self.edit_zone(id, params)?),
             ADD_DRAWING => ("drawing_id", self.edit_board_drawing(id, params)?),
-            _ => return Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default()),
+            _ => return Ok(self.edit_tracks(id, request_params)?.map(|created| created.report()).unwrap_or_default()),
         };
         let mut fields = serde_json::Map::new();
         if let Some(created) = created {
-            self.report_committed(id, params);
+            self.report_committed(id, request_params);
             fields.insert(field.into(), json!(created));
         }
         Ok(fields)

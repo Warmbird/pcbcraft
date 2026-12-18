@@ -24607,9 +24607,9 @@
                         "type": "string"
                       },
                       "object": {
-                        "maximum": 9223372036854775807,
-                        "minimum": 1,
-                        "type": "integer"
+                        "format": "uuid",
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "type": "string"
                       },
                       "occurrence": {
                         "format": "uuid",
@@ -28963,9 +28963,9 @@
                         "type": "string"
                       },
                       "object": {
-                        "maximum": 9223372036854775807,
-                        "minimum": 1,
-                        "type": "integer"
+                        "format": "uuid",
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "type": "string"
                       },
                       "occurrence": {
                         "format": "uuid",
@@ -32724,7 +32724,10 @@
             "type": "integer"
           },
           "id": {
-            "pattern": "^(sheet-symbol|label)-[1-9][0-9]*$",
+            "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             "type": "string"
           },
           "pin": {

@@ -125,7 +125,8 @@ fn annotation_review_survives_rejected_cross_sheet_duplicate() {
     let rows = preview["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["sheet"], json!(second));
-    assert_eq!(rows[0]["symbol"], json!(symbol));
+    let ordinal = crate::identity::Kind::Symbol.parse_handle(&symbol).unwrap();
+    assert_eq!(rows[0]["symbol"], json!(session.project().unwrap().object_uuid(crate::identity::Kind::Symbol, ordinal).unwrap()));
     assert_eq!(rows[0]["current"], "R?");
     assert_eq!(rows[0]["proposed"], "R2");
 
