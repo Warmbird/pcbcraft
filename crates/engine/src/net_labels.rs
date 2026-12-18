@@ -301,15 +301,30 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        self.net_topology_with_boundaries(source_page, true)
+        self.net_topology_filtered(source_page, true, |_, _| true)
     }
 
     /// Keep both endpoints but omit interface edges; boundary ERC analyzes those edges separately.
     pub(crate) fn boundary_cut_connectivity(&self) -> Connectivity {
-        self.net_topology_with_boundaries(None, false)
+        self.net_topology_filtered(None, false, |_, _| true)
     }
 
-    fn net_topology_with_boundaries(&self, source_page: Option<(usize, usize)>, link_boundaries: bool) -> Connectivity {
+    /// Build the same topology with a filter on geometric marker contacts only. A placement
+    /// trial can omit contacts across the paste boundary without changing named or explicit links.
+    pub(crate) fn topology_with_contacts(
+        &self,
+        source_page: Option<(usize, usize)>,
+        include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+    ) -> Connectivity {
+        self.net_topology_filtered(source_page, true, include)
+    }
+
+    fn net_topology_filtered(
+        &self,
+        source_page: Option<(usize, usize)>,
+        link_boundaries: bool,
+        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+    ) -> Connectivity {
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
             let symbols: Vec<_> = self.all_symbols().cloned().collect();
             let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
@@ -354,10 +369,10 @@ impl Project {
                 if !matches!(end, WireEndpoint::Label(_))
                     && let Some(ends) = contacts.get(&(at.x_nm, at.y_nm))
                 {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
                 }
                 for (target, path) in &routes {
-                    if wire::path_contains_point(path, at) {
+                    if wire::path_contains_point(path, at) && include(end, *target) {
                         links.push([end, *target]);
                     }
                 }
