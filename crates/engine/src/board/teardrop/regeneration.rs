@@ -364,6 +364,7 @@ impl Regeneration {
                         (probe.shape.bounds(), &[layer]),
                         (obstacle.shape.bounds(), obstacle.layer),
                     )
+                    .with_floor(item.local_clearance_nm)
                     .clearance_nm
                 };
                 let block = |rule| RuleBlock {

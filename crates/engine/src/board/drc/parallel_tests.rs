@@ -139,6 +139,43 @@ fn board_rule_area_changes_clearance_and_explains_the_winner() {
     assert!(s.apply(SET_RULES, &bad).is_err());
 }
 
+/// A 0.1 mm field relaxes only the covered 0.2 mm gap. The contact query explains why.
+#[test]
+fn board_rule_area_reduces_spacing_and_names_the_source_at_pickup() {
+    let mut s = side_by_side();
+    let board = view(&s).target.board;
+    let layers = copper_layers(&s);
+    let rules = Values { clearance_nm: 300_000, ..Values::default() };
+    let id = Uuid::from_u128(47);
+    let area = json!({"id":id,"name":"BGA","layers":[layers[0]],"containment":"center",
+        "outline":{"min":{"x_nm":22*MM,"y_nm":9*MM},"max":{"x_nm":24*MM,"y_nm":11*MM}},"clearance_nm":100_000});
+    let count = |s: &Session| {
+        let report = s.check_design(&json!({})).unwrap();
+        report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").count()
+    };
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules}));
+    let outside = count(&s);
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[area]}));
+    assert_eq!(count(&s) + 1, outside);
+    findings(&s);
+    let mut query = |x, layer| {
+        let args = json!({"board":board,"at":{"x_nm":x,"y_nm":9_800_000},"layer":layer});
+        s.execute(crate::board::class_rules::ROUTE_RULES, &args).unwrap()["route_rules"].clone()
+    };
+    let inside = query(23 * MM, layers[0]);
+    let resolution = &inside["applied"]["resolution"];
+    assert_eq!(resolution["values"]["clearance_nm"], 100_000);
+    assert_eq!(resolution["contributions"]["clearance_nm"][1], json!({"source":{"kind":"rule_area","id":id,"name":"BGA"},"value_nm":100_000}));
+    for result in [query(25 * MM, layers[0]), query(23 * MM, layers[1])] {
+        assert!(result["applied"].is_null());
+        assert_eq!(result["baseline"]["values"]["clearance_nm"], 300_000);
+    }
+    let mut moved = area;
+    moved["layers"] = json!([layers[1]]);
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[moved]}));
+    assert_eq!(count(&s), outside);
+}
+
 /// One limit of `gap_um` and `length_mm`.
 fn limit(classes: [Option<Uuid>; 2], layers: &str, gap_um: i64, length_mm: i64) -> Value {
     json!({"classes":classes,"layers":layers,"gap_nm":gap_um * 1_000,"length_nm":length_mm * MM})

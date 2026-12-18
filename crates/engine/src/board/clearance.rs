@@ -513,8 +513,8 @@ impl ClearanceQuery {
         if left == right || a.mechanical || b.mechanical || !share_layers(&a.layers, &b.layers) {
             return None;
         }
-        let base = self.pair_clearance(left, right).max(a.local_clearance_nm);
-        Some(self.geometry.resolve_area(&a.contour, &a.layers, b, base))
+        let base = self.pair_clearance(left, right);
+        Some(self.geometry.resolve_area(&a.contour, &a.layers, b, base).with_floor(a.local_clearance_nm))
     }
 
     /// Use independent object requirements for the narrow phase, retaining baseline behavior
@@ -539,6 +539,11 @@ impl ClearanceQuery {
     pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
         let spacing = self.geometry.tie_clearance.bridge_members(obstacle).unwrap_or(&obstacle.intended_nets);
         self.membership_clearance(probe, spacing).max(obstacle.local_clearance_nm)
+    }
+
+    /// Scope an original or displaced leg against a fixed obstacle, preserving its pad minimum.
+    pub(super) fn spacing_to_object(&self, base: i64, shape: &Contour, layers: &[Uuid], obstacle: &Object) -> i64 {
+        self.geometry.resolve_area(shape, layers, obstacle, base).clearance_nm
     }
 
     /// Apply board areas to a pair of proposed shapes without changing their inherited nets.
@@ -980,7 +985,7 @@ impl BoardGeometry {
             return super::rule_area::Explanation { clearance_nm: base, area: None };
         }
         let bounds = self.anchor_bounds.get(&item.name).copied().unwrap_or_else(|| item.contour.bounds());
-        super::rule_area::resolve(&self.areas, base, (contour.bounds(), layers), (bounds, &item.layers))
+        super::rule_area::resolve(&self.areas, base, (contour.bounds(), layers), (bounds, &item.layers)).with_floor(item.local_clearance_nm)
     }
 
     /// Publish a lazily built immutable index without making another query wait for a builder.
@@ -1469,7 +1474,7 @@ impl BoardGeometry {
             let rule = if a.mechanical || b.mechanical {
                 super::rule_area::Explanation { clearance_nm, area: None }
             } else {
-                self.resolve_area(&a.contour, &a.layers, b, clearance_nm.max(a.local_clearance_nm))
+                self.resolve_area(&a.contour, &a.layers, b, clearance_nm).with_floor(a.local_clearance_nm)
             };
             let clearance_nm = rule.clearance_nm;
             let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);

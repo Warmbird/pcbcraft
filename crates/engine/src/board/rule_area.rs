@@ -18,20 +18,26 @@ pub struct RuleArea {
     pub clearance_nm: i64,
 }
 
-/// An area is credited only if it raised the otherwise applicable minimum.
+/// The winning area replaces inherited spacing, subject to object-local floors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Explanation<'a> {
     pub clearance_nm: i64,
     pub area: Option<&'a RuleArea>,
 }
 
-/// Resolve the strongest applicable minimum. Equal area values use the lowest stable ID.
+impl Explanation<'_> {
+    /// A pad's explicit requirement remains a hard minimum on either side of a pair.
+    pub(super) fn with_floor(self, floor: i64) -> Self {
+        if floor > self.clearance_nm { Self { clearance_nm: floor, area: None } } else { self }
+    }
+}
+
+/// Resolve the strongest applicable area. Equal area values use the lowest stable ID.
 pub(super) fn resolve<'a>(areas: &'a [RuleArea], base: i64, a: ([f64; 4], &[Uuid]), b: ([f64; 4], &[Uuid])) -> Explanation<'a> {
     let area = areas
         .iter()
         .filter(|area| {
-            area.clearance_nm > base
-                && area.outline.contains(a.0, area.containment)
+            area.outline.contains(a.0, area.containment)
                 && area.outline.contains(b.0, area.containment)
                 && area.layers.iter().any(|layer| a.1.contains(layer) && b.1.contains(layer))
         })
@@ -120,7 +126,9 @@ mod tests {
         let mut areas = [area(3), area(2)];
         let object = ([0., 0., 10., 10.], &[layer][..]);
         assert_eq!(resolve(&areas, 0, object, object).area, Some(&areas[1]));
-        assert!(resolve(&areas, 300_000, object, object).area.is_none());
+        assert_eq!(resolve(&areas, 300_000, object, object).area, Some(&areas[1]));
+        let reduced = resolve(&areas, 500_000, object, object).with_floor(400_000);
+        assert_eq!(reduced, Explanation { clearance_nm: 400_000, area: None });
         areas[1].outline = outline.translated(max).unwrap();
         assert_eq!(resolve(&areas, 0, object, object).area, Some(&areas[0]));
         assert!(validate(&[area(2), area(2)]).is_err());

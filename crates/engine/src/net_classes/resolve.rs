@@ -13,6 +13,7 @@ pub enum Source {
     Board { rule: Uuid },
     Request,
     Class { rule: Uuid, revision: u32 },
+    RuleArea { id: Uuid, name: String },
 }
 
 /// Both addressed objects retain their own requirements; pair spacing uses the stricter one.
@@ -242,8 +243,11 @@ impl Resolution {
         let candidates = self.contributions.get(&property).map(Vec::as_slice).unwrap_or_default();
         let value = self.values.get(&property).copied().flatten();
         let class_preference = property.is_preference() && candidates.iter().any(|candidate| matches!(candidate.source, Source::Class { .. }));
+        let scoped = candidates.iter().any(|candidate| matches!(candidate.source, Source::RuleArea { .. }));
         candidates.iter().map(move |candidate| {
-            let status = if class_preference && !matches!(candidate.source, Source::Class { .. }) {
+            let status = if (class_preference && !matches!(candidate.source, Source::Class { .. }))
+                || (scoped && !matches!(candidate.source, Source::RuleArea { .. }))
+            {
                 ContributionStatus::Overridden
             } else if value.is_none() {
                 ContributionStatus::Conflicting
@@ -408,6 +412,7 @@ impl Project {
             Source::Board { rule } => (1, rule),
             Source::Request => (2, Uuid::nil()),
             Source::Class { rule, .. } => (3, rule),
+            Source::RuleArea { id, .. } => (4, id),
         });
         let mut spacing = objects.iter().map(|object| object.values.get(&Property::ClearanceNm).copied().flatten());
         let (Some(Some(left)), Some(Some(right))) = (spacing.next(), spacing.next()) else {

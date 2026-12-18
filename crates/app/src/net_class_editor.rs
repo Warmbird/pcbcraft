@@ -613,6 +613,7 @@ fn source_name(project: &Project, source: &Source) -> String {
         Source::Builtin => "Built-in defaults".into(),
         Source::Request => "Request".into(),
         Source::Board { .. } => "Board defaults".into(),
+        Source::RuleArea { name, .. } => format!("Rule area {name}"),
         Source::Class { rule, .. } => project.net_classes().get(*rule).map_or_else(|| "Class".into(), |class| class_label(project, class)),
     }
 }
@@ -645,7 +646,7 @@ fn effective_sources(project: &Project, result: &Resolution, property: Property)
             Source::Builtin => Some("built-in"),
             Source::Board { .. } => Some("board"),
             Source::Request => Some("requested"),
-            Source::Class { .. } => None,
+            Source::Class { .. } | Source::RuleArea { .. } => None,
         });
         match baseline {
             Some(baseline) => format!("Matches {baseline} {bound}"),
@@ -719,7 +720,7 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
                 for (contribution, status) in result.contribution_statuses(property) {
                     let identity = match contribution.source {
                         Source::Class { rule, revision } => format!(" · {rule} · r{revision}"),
-                        Source::Board { rule } => format!(" · {rule}"),
+                        Source::Board { rule } | Source::RuleArea { id: rule, .. } => format!(" · {rule}"),
                         _ => String::new(),
                     };
                     let text = format!(

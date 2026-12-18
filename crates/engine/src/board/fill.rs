@@ -434,7 +434,7 @@ fn zone_fill(
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
         // Equal-priority outlines reserve space symmetrically, before either fill is available.
         let pair_clearance = match outline.bounds_nm().zip(polygon.bounds_nm()) {
-            Some((a, b)) if scoped => scoped_margin(areas, layer, a, b, pair_clearance),
+            Some((a, b)) if scoped => scoped_margin(areas, layer, a, b, pair_clearance).max(pair_clearance),
             _ => pair_clearance,
         };
         cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));

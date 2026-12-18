@@ -176,7 +176,7 @@ fn obstructs(query: &ClearanceQuery, source: &Object, obstacle: &Object, sweep: 
     let original = source.contour.gap(&obstacle.contour);
     let opening = !obstacle.mechanical
         && original > f64::MIN_POSITIVE
-        && original < query.scoped_spacing(base, (&source.contour, &source.layers), (&obstacle.contour, &obstacle.layers)) as f64;
+        && original < query.spacing_to_object(base, &source.contour, &source.layers, obstacle) as f64;
     let blocked = |span: &Contour, required: f64| {
         let floor = if opening { required.min(original) } else { required };
         let gap = span.clearance_gap(&obstacle.contour, span.gap(&obstacle.contour), floor);
@@ -191,21 +191,41 @@ fn obstructs(query: &ClearanceQuery, source: &Object, obstacle: &Object, sweep: 
         }
         true
     };
-    if blocked(sweep, base as f64) {
-        return true;
+    if obstacle.mechanical || query.geometry().areas.is_empty() {
+        return blocked(sweep, base as f64);
     }
-    !obstacle.mechanical
-        && query.geometry().areas.iter().any(|area| {
-            area.clearance_nm > base
-                && area.layers.iter().any(|layer| source.layers.contains(layer) && obstacle.layers.contains(layer))
-                && area.outline.contains(obstacle.contour.bounds(), area.containment)
-                && scoped_hull(area, from, to, source.contour.radius, sweep.radius).is_some_and(|span| blocked(&span, area.clearance_nm as f64))
-        })
+    // Each covered interval must meet its area's minimum (hence the largest on overlaps).
+    // Only the complement of their union must meet the inherited minimum.
+    let mut covered = Vec::new();
+    let span = |start, end| scoped_hull(from, to, sweep.radius, start, end);
+    for area in &query.geometry().areas {
+        if area.layers.iter().any(|layer| source.layers.contains(layer) && obstacle.layers.contains(layer))
+            && area.outline.contains(obstacle.contour.bounds(), area.containment)
+            && let Some((start, end)) = scoped_interval(area, from, to, source.contour.radius)
+        {
+            if blocked(&span(start, end), area.clearance_nm.max(obstacle.local_clearance_nm) as f64) {
+                return true;
+            }
+            covered.push((start, end));
+        }
+    }
+    if covered.is_empty() {
+        return blocked(sweep, base as f64);
+    }
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cursor = 0_f64;
+    for (start, end) in covered {
+        if cursor < start && blocked(&span(cursor, start), base as f64) {
+            return true;
+        }
+        cursor = cursor.max(end);
+    }
+    cursor < 1. && blocked(&span(cursor, 1.), base as f64)
 }
 
 /// Clip time, not the swept polygon. A capsule's bounds center travels linearly;
 /// entire containment requires both endpoints inside the radius-inset rectangle.
-fn scoped_hull(area: &crate::board::rule_area::RuleArea, from: [Point; 2], to: [Point; 2], radius: f64, guard_radius: f64) -> Option<Contour> {
+fn scoped_interval(area: &crate::board::rule_area::RuleArea, from: [Point; 2], to: [Point; 2], radius: f64) -> Option<(f64, f64)> {
     use crate::board::area_outline::Containment;
     let (mut enter, mut leave) = (0_f64, 1_f64);
     let mut clip = |a: f64, b: f64, lo: f64, hi: f64| {
@@ -229,7 +249,11 @@ fn scoped_hull(area: &crate::board::rule_area::RuleArea, from: [Point; 2], to: [
             return None;
         }
     }
-    // Enclose the fractional endpoints despite rounding them to the board grid.
+    Some((enter, leave))
+}
+
+/// Enclose the fractional endpoints despite rounding them to the board grid.
+fn scoped_hull(from: [Point; 2], to: [Point; 2], guard_radius: f64, enter: f64, leave: f64) -> Contour {
     let mut error = 0_f64;
     let mut lerp = |a: i64, b: i64, t: f64| {
         let x = a as f64 + (b - a) as f64 * t;
@@ -239,5 +263,5 @@ fn scoped_hull(area: &crate::board::rule_area::RuleArea, from: [Point; 2], to: [
     let mut at = |t| [0, 1].map(|i: usize| Point { x_nm: lerp(from[i].x_nm, to[i].x_nm, t), y_nm: lerp(from[i].y_nm, to[i].y_nm, t) });
     let [a, b] = at(enter);
     let [c, d] = at(leave);
-    Some(hull([a, b, c, d], guard_radius + error * std::f64::consts::SQRT_2))
+    hull([a, b, c, d], guard_radius + error * std::f64::consts::SQRT_2)
 }

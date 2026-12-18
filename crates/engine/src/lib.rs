@@ -5977,7 +5977,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::class_rules::ROUTE_RULES,
         title: "Inspect Routing Rules",
-        summary: "Inspect scoped net-class routing defaults, hard limits, origins and conflicts at a current copper contact.",
+        summary: "Inspect routing defaults, hard limits, conflicts and the net classes or board rule area supplying them at a point.",
         params: &[
             BOARD,
             Param { name: "at", required: true, summary: "Current copper contact point in integer nanometres", kind: ParamKind::Point },

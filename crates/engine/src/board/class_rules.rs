@@ -253,7 +253,7 @@ impl BoardView<'_> {
         }
     }
     /// Resolve classes of copper actually touching a point on an addressed copper layer. No
-    /// assignments means no geometry preparation. Unknown free space has board defaults only;
+    /// assignments means no geometry preparation. Free space can still inherit an area;
     /// through-via queries omit the layer and combine contacts across all copper layers.
     /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
     /// intents refuse rather than omitting copper.
@@ -274,25 +274,52 @@ impl BoardView<'_> {
         {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
-        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(vec![None; points.len()]) };
-        let geometry = if self.arc_tracks().is_empty() {
-            BoardGeometry::new(self)
+        let rules = NetRules::new(self, self.effective_rules())?;
+        let areas = self.authored_rules().map_or(&[][..], |settings| settings.rule_areas.as_slice());
+        if rules.is_none() && areas.is_empty() {
+            return Ok(vec![None; points.len()]);
+        }
+        let geometry = if rules.is_none() {
+            None
+        } else if self.arc_tracks().is_empty() {
+            Some(BoardGeometry::new(self))
         } else {
-            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+            Some(BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?)
+        };
+        let layers: Vec<_> = match layer {
+            Some(id) => vec![id],
+            None => self.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect(),
         };
         points
             .iter()
             .map(|&at| {
                 let contact = super::geometry::Contour::capsule(at, at, 0.);
                 let members: Vec<_> = geometry
-                    .items
                     .iter()
+                    .flat_map(|geometry| &geometry.items)
                     .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
                     .flat_map(|item| item.intended_nets.iter().copied())
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                rules.resolve(self.project(), &members)
+                let applied = rules.as_ref().map(|rules| rules.resolve(self.project(), &members)).transpose()?.flatten();
+                let point = (contact.bounds(), layers.as_slice());
+                let Some(area) = super::rule_area::resolve(areas, 0, point, point).area else { return Ok(applied) };
+                let mut policy = match applied {
+                    Some(policy) => policy,
+                    None => Applied {
+                        nets: Vec::new(),
+                        bindings: Vec::new(),
+                        resolution: self.project().resolve_net_classes_with_rules(&[], Some(self.target), None)?,
+                    },
+                };
+                let property = Property::ClearanceNm;
+                policy.resolution.values.insert(property, Some(area.clearance_nm));
+                policy.resolution.contributions.entry(property).or_default().push(net_classes::Contribution {
+                    source: net_classes::Source::RuleArea { id: area.id, name: area.name.clone() },
+                    value_nm: area.clearance_nm,
+                });
+                Ok(Some(policy))
             })
             .collect()
     }
