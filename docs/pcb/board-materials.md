@@ -47,8 +47,13 @@ The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shar
 the [report envelope](impedance.md#report), not every estimate field, and can
 resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline).
 Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
-The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
-are available. Attaching, adopting and pinning profiles on a board remain planned. See
+Portable manufacturer/process profiles are a separate resource: the
+[fabrication profile document and codec](../formats/fabrication-profiles.md) exist,
+`pcb.set_fabrication_profile` pins immutable profile revisions in the project catalog
+(`pcbcraft-project/79`), and `pcb.pin_fabrication_profile` pins one exact
+`(profile, revision, digest)` on a board (`pcbcraft-board/95`); offered-stackup adoption,
+rule-floor resolution, re-pin rule diff previews and profile-backed DRC checks remain
+planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 

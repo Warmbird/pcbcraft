@@ -70,6 +70,7 @@ pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFI
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
+pub use board::fabrication_profile::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -662,6 +663,12 @@ enum ParamKind {
     PinTableDelimiter,
     /// Optional column-index mapping for pin-table preview.
     PinTableMapping,
+    /// Non-nil fabrication profile UUID.
+    FabricationProfileId,
+    /// Complete portable fabrication profile object, or null to retire an identity.
+    FabricationProfileContent,
+    /// Board fabrication profile pin (`{profile, revision, digest?}`), or null to clear.
+    FabricationProfilePin,
     /// IPC-7351 package dimensions and process tolerances for land pattern comparison.
     LandPatternInput,
     /// Non-negative nanometer tolerance limit for land pattern deviation checks.
@@ -1010,6 +1017,9 @@ impl ParamKind {
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
+            Self::FabricationProfileId => non_nil_uuid_schema(),
+            Self::FabricationProfileContent => board::fabrication_profile::content_schema(),
+            Self::FabricationProfilePin => board::fabrication_profile::pin_schema(),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassClearances => net_classes::clearances_schema(),
@@ -1940,6 +1950,12 @@ impl ParamKind {
                 Ok(())
             }
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
+            Self::FabricationProfileId if board::fabrication_profile::command_uuid(value).is_some() => Ok(()),
+            Self::FabricationProfileId => Err("must identify a fabrication profile by non-nil UUID"),
+            Self::FabricationProfileContent if board::fabrication_profile::parse_command_content(value).is_ok() => Ok(()),
+            Self::FabricationProfileContent => Err("must be a valid fabrication profile document or null to retire the profile"),
+            Self::FabricationProfilePin if board::fabrication_profile::parse_pin(value).is_ok() => Ok(()),
+            Self::FabricationProfilePin => Err("must be a pin object with profile and positive revision, or null to unpin"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -6062,6 +6078,41 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: SET_FABRICATION_PROFILE,
+        title: "Set Fabrication Profile",
+        summary: "Store or retire a project fabrication profile revision. Pins an immutable revision in the project catalog, or retires a profile identity without invalidating an existing board pin.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "profile",
+                required: true,
+                summary: "Stable fabrication profile UUID matching content.id, or the profile identity to retire",
+                kind: ParamKind::FabricationProfileId,
+            },
+            Param {
+                name: "content",
+                required: true,
+                summary: "Complete portable fabrication profile document, or null to retire the profile identity",
+                kind: ParamKind::FabricationProfileContent,
+            },
+        ],
+    },
+    Command {
+        id: PIN_FABRICATION_PROFILE,
+        title: "Pin Fabrication Profile",
+        summary: "Pin or clear a fabrication profile revision on a board. Pins one exact revision in one undo step, or passes null to clear the board's pin.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "pin",
+                required: true,
+                summary: "Exact {profile, revision} pin (with optional SHA-256 digest check), or null to unpin",
+                kind: ParamKind::FabricationProfilePin,
+            },
+        ],
+    },
+    Command {
         id: board::replication::MATCH_BLOCK_TARGETS,
         title: "Match Block Targets",
         summary: "Find other copies of a source block of placed footprints by accepted parts and connectivity, without editing. Each target grows from one anchored group and lists its decided part pairs, any remaining source parts (unconnected or tied only by shared nets) as undecided, and pairs the connectivity could exchange.",
@@ -7744,6 +7795,8 @@ pub struct Project {
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
+    /// Immutable fabrication capability profiles shared across snapshots and history.
+    fabrication_profiles: Arc<board::fabrication_profile::Catalog>,
     /// Offline lifecycle assessments are authored independently of immutable definitions.
     local_library: Arc<library::sources::inventory::LocalLibrary>,
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
@@ -8646,6 +8699,8 @@ impl Session {
             | board::round_corners::ROUND_CORNERS
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
+            | SET_FABRICATION_PROFILE
+            | PIN_FABRICATION_PROFILE
             | SET_OUTPUT_RECIPE
             | CREATE_VARIANT
             | RENAME_VARIANT
@@ -8860,9 +8915,10 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "fabrication_profiles":p.fabrication_profiles(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
-                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles(), "fabrication_profile":board.fabrication_profile()});
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
@@ -9776,6 +9832,10 @@ impl Session {
             self.block_candidate(params, false)?;
             return Ok(self.revision);
         }
+        if matches!(id, SET_FABRICATION_PROFILE | PIN_FABRICATION_PROFILE) {
+            let edit = self.prepare_profile_edit(id, params.clone())?.finish()?;
+            return self.commit_profile_edit(edit);
+        }
         if id == schematic::place_fields::PLACE_FIELDS {
             self.place_fields(params)?;
             return Ok(self.revision);
@@ -9976,6 +10036,11 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        self.validate_project_state(id, params)
+    }
+
+    /// Shared geometry and availability policy, independent of potentially large wire payloads.
+    fn validate_project_state(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
             && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some())
             || id == CANCEL_BOARD_SETUP_PREVIEW;
@@ -9985,6 +10050,7 @@ impl Session {
                 id,
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
+                    | SET_FABRICATION_PROFILE
                     | CHECK_ASSEMBLY
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
@@ -10061,6 +10127,7 @@ impl Session {
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
+                | PIN_FABRICATION_PROFILE
                 | SET_SILKSCREEN
                 | board::zones::ADD_ZONE
                 | board::zones::SET_ZONE
@@ -10158,6 +10225,7 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                SET_FABRICATION_PROFILE if self.project.is_some() => "the project has no registered board".to_owned(),
                 board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -10278,6 +10346,8 @@ impl Session {
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
+                | SET_FABRICATION_PROFILE
+                | PIN_FABRICATION_PROFILE
                 | SET_SILKSCREEN
                 | DRAW_WIRE
                 | DELETE_WIRE
@@ -10354,6 +10424,7 @@ impl Session {
                     design_rules: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
+                    fabrication_profiles: Arc::default(),
                     local_library: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
@@ -11404,6 +11475,7 @@ impl Session {
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
+                || project.board.fabrication_profile.is_some()
                 || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
     }
@@ -11479,6 +11551,31 @@ impl Session {
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
         Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, project, false, reconcile)
+    }
+
+    /// The profile worker supplies its own metered native encoder before returning a publishable candidate.
+    pub(crate) fn prepare_profile_from_snapshot(
+        previous: Option<&Arc<Project>>,
+        revision: u64,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        project: Project,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        use board::relations::{RelationInput, RelationStage};
+        let (mut project, highest) = Self::prepare_core_from_snapshot(previous, defer_net_reconciliation, project, reconcile)?;
+        let outer = relation_stage == RelationStage::Outer;
+        let source = previous.map(Arc::as_ref);
+        if outer {
+            let prior = source.filter(|p| p.same_document(&project));
+            Self::finalize_relations_with_contacts(prior, &mut project, (revision + 1).max(highest), &RelationInput::default(), None, false)?
+                .require_no_decisions()?;
+        }
+        if !Self::needs_board_size_check_for(source, &project, outer) {
+            board::zones::validate(&project).map_err(CommandError::InvalidParams)?;
+            board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
+        }
+        Ok((project, highest))
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
@@ -11918,7 +12015,8 @@ impl Session {
                     && previous.same_document(project)
                 {
                     let project = Project::with_allocation_watermark(project.clone(), previous.numeric_id_high_water);
-                    self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
+                    let project = Project::with_assembly_profile_watermarks(project, previous);
+                    self.project = Some(Project::with_fabrication_profile_watermarks(project, previous));
                 }
                 to.push(HistoryEntry::Project(prior));
                 self.revision += 1;
@@ -11986,6 +12084,7 @@ fn assert_same_content(expected: &Arc<Project>, actual: &Arc<Project>) {
     assert!(actual.numeric_id_high_water.unwrap_or(0) >= expected.numeric_id_high_water.unwrap_or(0));
     let expected = Project::with_allocation_watermark(expected.clone(), actual.numeric_id_high_water);
     let expected = Project::with_assembly_profile_watermarks(expected, actual);
+    let expected = Project::with_fabrication_profile_watermarks(expected, actual);
     assert_eq!(persistence::encode_documents(expected).unwrap(), persistence::encode_documents(actual.clone()).unwrap());
 }
 
@@ -12025,6 +12124,10 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
                 .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::FabricationProfileContent) {
+            board::fabrication_profile::parse_command_content(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::FabricationProfilePin) {
+            board::fabrication_profile::parse_pin(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::LandPatternInput) {
             board::land_pattern::deviation::validate_input_value(value).map(|_| ())
         } else if matches!(param.kind, ParamKind::LandPatternFootprint) {

@@ -995,6 +995,46 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+    let profile_id = "22222222-2222-4222-8222-222222222222";
+    let profile_content = json!({
+        "format": "pcbcraft-fabrication-profile/1",
+        "id": profile_id,
+        "revision": 1,
+        "name": "Parity Fab Profile",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Synthetic Fab Spec"},
+        "units": {"length": "nm", "ratio": "1"},
+        "constraints": {"copper": {"min_trace_width_nm": 100_000}}
+    });
+    // Storing a fabrication profile preserves its monotonic revision watermark across Undo so
+    // an undone revision number cannot be reissued; compare both dispatchers directly.
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let revision = before["revision"].as_u64().unwrap();
+    let reply = pair.same_reply(
+        "engine.execute",
+        json!({
+            "command": "pcb.set_fabrication_profile",
+            "params": {"profile":profile_id,"content":profile_content,"expected_revision":revision},
+            "inspect": true
+        }),
+    );
+    let after = pair.inspect();
+    assert_eq!(reply, after, "pcb.set_fabrication_profile did not return project inspection");
+    assert!(after["revision"].as_u64().unwrap() > revision, "pcb.set_fabrication_profile did not advance the revision");
+    assert_eq!(after["can_undo"], true, "pcb.set_fabrication_profile did not enter history");
+    assert_ne!(before["project"], after["project"], "pcb.set_fabrication_profile did not change the project");
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["can_undo"], false, "pcb.set_fabrication_profile added extra history");
+    let mut expected_undone = before["project"].clone();
+    expected_undone["fabrication_profiles"]["revision_watermarks"] = json!([{"profile":profile_id,"revision":1}]);
+    assert_eq!(undone["project"], expected_undone, "pcb.set_fabrication_profile undo did not preserve only the revision watermark");
+    assert!(coverage.0.insert("pcb.set_fabrication_profile"), "duplicate parity case: pcb.set_fabrication_profile");
+
+    seed(&mut s, "pcb.set_fabrication_profile", json!({"profile":profile_id,"content":profile_content}));
+    coverage
+        .run(&s, &[("pcb.pin_fabrication_profile", Edit, json!({"board":board,"pin":{"profile":profile_id,"revision":1},"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.

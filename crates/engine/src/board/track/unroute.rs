@@ -208,6 +208,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         rules: source.rules.clone(),
         placement_origin: source.placement_origin.clone(),
         assembly_profiles: copy_items(&source.assembly_profiles).await,
+        fabrication_profile: source.fabrication_profile.clone(),
         tracks: kept_tracks,
         vias: kept_vias,
         via_protection: source.via_protection,

@@ -114,6 +114,8 @@ pub enum BoardData {
     /// Plane defaults and reference profiles.
     ReferenceIntent,
     AssemblyProfiles,
+    /// Exact fabrication profile revision and digest pinned to the board.
+    FabricationProfile,
     /// Nets that exist only on the board.
     BoardNets,
     /// The schematic connections the board last accepted.
@@ -256,6 +258,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         rules,
         placement_origin,
         assembly_profiles,
+        fabrication_profile,
         via_protection,
         matching_groups,
         definitions,
@@ -294,6 +297,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (relations != &after.relations || dimension_follow != &after.dimension_follow, BoardData::PlacementDimensions),
         (reference_intent != &after.reference_intent, BoardData::ReferenceIntent),
         (assembly_profiles != &after.assembly_profiles, BoardData::AssemblyProfiles),
+        (fabrication_profile != &after.fabrication_profile, BoardData::FabricationProfile),
         (local_nets != &after.local_nets, BoardData::BoardNets),
         (baseline != &after.baseline, BoardData::AcceptedConnections),
         (choices_differ, BoardData::PackageChoices),
