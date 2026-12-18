@@ -1438,6 +1438,8 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
 #[test]
 fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     let mut app = PcbApp::default();
+    // This fixture measures one explicit report and its stale state before a manual rerun.
+    app.preferences.live_erc = false;
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));

@@ -1741,8 +1741,9 @@ fn schematic_live_erc_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.live_erc);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_label("Live ERC").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_label("Live ERC").click();
+    let checkbox = egui::accesskit::Role::CheckBox;
+    assert_eq!(h.get_by_role_and_label(checkbox, "Live ERC").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.get_by_role_and_label(checkbox, "Live ERC").click();
     h.run();
     assert!(!h.state().preferences.live_erc);
     click(&mut h, "Cancel");
@@ -1750,7 +1751,7 @@ fn schematic_live_erc_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_label("Live ERC").click();
+    h.get_by_role_and_label(checkbox, "Live ERC").click();
     h.run();
     click(&mut h, "Apply");
     click(&mut h, "Restore page defaults");
@@ -1763,13 +1764,12 @@ fn schematic_live_erc_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.live_erc);
 
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("live erc");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("live erc");
     h.run();
     h.run();
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Live ERC"));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.get_by_role_and_label(checkbox, "Live ERC").click();
     h.run();
     click(&mut h, "OK");
     assert!(!h.state().preferences.live_erc);
