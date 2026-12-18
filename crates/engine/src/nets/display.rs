@@ -39,7 +39,7 @@ fn path(project: &Project, mut sheet: uuid::Uuid) -> String {
 /// Stored net numbers own generated names. Legacy graphs project the same numbers that their
 /// next topology transaction will adopt, without mutating the document during inspection.
 /// Only aliases on electrically bridged nets are superseded by their parent bus names.
-pub(crate) fn assign(project: &Project, graph: &mut Connectivity, superseded: &BTreeMap<usize, BTreeSet<String>>) {
+pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
     let mut endpoints = BTreeMap::new();
     let connected_symbols: BTreeSet<_> = graph.nets.iter().flatten().map(|terminal| terminal.symbol).collect();
     let mut named = BTreeMap::new();
@@ -49,10 +49,18 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity, superseded: &B
         let Some(occurrence) = project.sheet_occurrence(sheet.target) else { continue };
         let sheet_path = path(project, sheet.target.id());
         named.extend(
-            own.net_labels().iter().filter(|label| label.style.contact()).map(|label| (WireEndpoint::NetLabel(label.id), label.name.clone())),
+            own.net_labels()
+                .iter()
+                .filter(|label| label.style.contact())
+                .map(|label| (WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned())),
         );
-        named.extend(own.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| (WireEndpoint::Label(label.id), label.name.clone())));
-        named.extend(own.power_terminals().map(|(end, name, _)| (end, name.to_owned())));
+        named.extend(
+            own.hierarchical_labels()
+                .iter()
+                .filter(|label| !label.bus)
+                .map(|label| (WireEndpoint::Label(label.id), own.resolved_net_name(&label.name).into_owned())),
+        );
+        named.extend(own.power_terminals().map(|(end, name, _)| (end, own.resolved_net_name(name).into_owned())));
         for symbol in own.symbols().iter().filter(|symbol| connected_symbols.contains(&symbol.ordinal)) {
             if !project.components.contains_key(&symbol.component) {
                 continue;
@@ -128,7 +136,7 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity, superseded: &B
         let name = graph
             .net_names(index)
             .iter()
-            .filter(|candidate| !superseded.get(&index).is_some_and(|skip| skip.contains(*candidate)))
+            .filter(|candidate| !graph.bus_aliases.get(&index).is_some_and(|skip| skip.contains(*candidate)))
             .min()
             .or_else(|| graph.net_names(index).iter().min())
             .cloned()

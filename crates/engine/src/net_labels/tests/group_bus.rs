@@ -99,6 +99,11 @@ fn group_bus_through_sheet_entry_and_mismatch_undo() {
     assert_eq!(child_mismatches[0]["member"], "DM");
     assert_eq!(child_mismatches[0]["reason"], "missing_in_child");
 
+    let report = s.execute(crate::erc::RUN, &json!({})).unwrap();
+    let pairing = &report["erc_report"]["rules"][2];
+    assert_eq!(pairing["total_findings"], 1);
+    assert_eq!(pairing["result"]["hierarchy_pairing"]["findings"][0]["rule"], "bus_member_mismatch");
+
     // One undo restores the member, clears every mismatch and rejoins USB.DM.
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(sorted_net_names(&s), ["USB.DM", "USB.DP"]);
@@ -106,6 +111,10 @@ fn group_bus_through_sheet_entry_and_mismatch_undo() {
     assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
     let pin = s.execute(bus::INSPECT_ENTRY, &json!({"sheet":parent.id(),"id":child_bus_id})).unwrap();
     assert!(pin.get("mismatches").is_none());
+    assert_eq!(crate::erc::hierarchy_pairing::check(s.project().unwrap(), s.revision()).total_findings, 0);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(sorted_net_names(&s), ["DM", "USB.DM", "USB.DP"]);
+    assert_eq!(crate::erc::hierarchy_pairing::check(s.project().unwrap(), s.revision()).total_findings, 1);
 }
 
 /// Parent pin inspection uses the colocated parent's qualified name and ignores the unrelated

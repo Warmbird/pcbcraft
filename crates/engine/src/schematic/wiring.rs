@@ -38,7 +38,7 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
@@ -82,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),
@@ -138,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -172,12 +175,20 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
         let mut out = json!({"id": self.id(), "from": from.inspect(), "to": to.inspect()});
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
+        }
+        if self.locked {
+            out["locked"] = json!(true);
         }
         out
     }
@@ -196,6 +207,8 @@ pub(crate) struct OverviewIndexBuilder {
 pub struct Connectivity {
     pub nets: Vec<Vec<Terminal>>,
     pub(crate) names: Vec<Vec<String>>,
+    /// Child aliases superseded by a qualified parent name on this particular net.
+    pub(crate) bus_aliases: BTreeMap<usize, BTreeSet<String>>,
     pub(crate) display_names: Vec<Option<String>>,
     pub unconnected: Vec<Terminal>,
     junctions: Vec<Vec<u64>>,
@@ -325,7 +338,17 @@ impl Connectivity {
             interfaces.push(ports.into_iter().collect());
         }
         let names = vec![Vec::new(); nets.len()];
-        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
+        Self {
+            nets,
+            names,
+            bus_aliases: BTreeMap::new(),
+            display_names: Vec::new(),
+            junctions,
+            interfaces,
+            unconnected,
+            by_terminal,
+            overview_interfaces: OnceLock::new(),
+        }
     }
 }
 

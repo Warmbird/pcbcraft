@@ -260,6 +260,27 @@ fn pair_mismatches(parent_bus: &ParsedBus, child_bus: &ParsedBus, candidates: &B
     mismatches
 }
 
+/// Report a boundary once even when several members differ. Multiple parent labels may
+/// supply disjoint parts of the same group, so compare their combined mapping.
+pub(crate) fn mismatched_ports(project: &Project) -> BTreeSet<u64> {
+    let mut mismatched = BTreeSet::new();
+    for sheet in project.sheets() {
+        let Some(parent) = project.for_sheet(sheet.target) else { continue };
+        let index = std::cell::OnceCell::new();
+        for block in parent.sheet_symbols() {
+            for pin in parent.sheet_pins(block).filter(|pin| pin.label.bus) {
+                let Ok(child) = parse(&pin.label.name) else { continue };
+                let paired = index.get_or_init(|| ParentBuses::new(&parent)).paired(pin.at, &child);
+                let candidates = parent_members(&paired, &child);
+                if paired.iter().any(|(_, bus)| !pair_mismatches(bus, &child, &candidates).is_empty()) {
+                    mismatched.insert(pin.label.id);
+                }
+            }
+        }
+    }
+    mismatched
+}
+
 /// Collect every active cross-sheet member link across all bus hierarchical labels in the project.
 pub(crate) fn interface_bridges(project: &Project) -> Vec<BusBridge> {
     let mut bridges = Vec::new();
@@ -344,7 +365,7 @@ impl Session {
             if !port.bus {
                 return Err(CommandError::InvalidParams("the requested port is not a bus".into()));
             }
-            sheet.inspect_hierarchical_label(port)
+            sheet.inspect_bus_port(port)
         } else {
             let pin = sheet
                 .sheet_symbols()
@@ -396,7 +417,7 @@ impl Project {
 
     /// Inspect one bus hierarchical label on its child sheet: `bus: true`, its members in written
     /// order and any mismatches against a paired parent bus label.
-    fn inspect_hierarchical_label(&self, label: &hierarchy::Label) -> Value {
+    fn inspect_bus_port(&self, label: &hierarchy::Label) -> Value {
         let graph = self.borrowed_electrical_connectivity();
         let contacts = self.member_contacts();
         let parsed = parse(&label.name).ok();
@@ -524,14 +545,12 @@ impl Project {
 
     /// The first same-sheet anchor that gives a member name its net. Every anchor of one name
     /// on a sheet is already joined, so any of them identifies the same net.
-    fn member_contacts(&self) -> BTreeMap<&str, WireEndpoint> {
-        self.net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| (label.name.as_str(), WireEndpoint::NetLabel(label.id)))
-            .chain(self.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| (label.name.as_str(), WireEndpoint::Label(label.id))))
-            .chain(self.power_terminals().map(|(end, name, _)| (name, end)))
-            .collect()
+    pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+        self.wire_markers().find(|(_, value, _, _)| self.resolved_net_name(value) == name).map(|(end, _, _, _)| end)
+    }
+
+    fn member_contacts(&self) -> BTreeMap<String, WireEndpoint> {
+        self.wire_markers().map(|(end, name, _, _)| (self.resolved_net_name(name).into_owned(), end)).collect()
     }
 }
 
@@ -563,6 +582,7 @@ mod tests {
                     id: u64::try_from(id + 1).unwrap(),
                     name: "A{X Y}".into(),
                     style: Style::Bus,
+                    shape: None,
                     at: Point { x_nm: i64::try_from(id).unwrap(), y_nm: 0 },
                     rotation: 0,
                     text: None,

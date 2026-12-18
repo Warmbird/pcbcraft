@@ -340,7 +340,12 @@ fn validate_hierarchy_indexes_wired_endpoints_once_at_native_limits() {
                 .map(|_| {
                     let ordinal = next_wire;
                     next_wire += 1;
-                    Wire { ordinal, endpoints: [WireEndpoint::Junction(ordinal * 2 - 1), WireEndpoint::Junction(ordinal * 2)], bends: None }
+                    Wire {
+                        ordinal,
+                        endpoints: [WireEndpoint::Junction(ordinal * 2 - 1), WireEndpoint::Junction(ordinal * 2)],
+                        bends: None,
+                        locked: false,
+                    }
                 })
                 .collect(),
         );
@@ -389,3 +394,5 @@ fn validate_hierarchy_indexes_wired_endpoints_once_at_native_limits() {
         );
     }
 }
+
+mod sheet_pins;
