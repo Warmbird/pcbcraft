@@ -565,6 +565,8 @@ struct ProjectDocument {
     #[serde(default, deserialize_with = "present")]
     net_classes: Option<crate::net_classes::Catalog>,
     #[serde(default, deserialize_with = "present")]
+    design_rules: Option<crate::design_rules::Record>,
+    #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
     footprint_choices: Option<Vec<crate::board::assignment::Assignment>>,
@@ -1253,6 +1255,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    // Check the original envelope, before variant and model headers are normalized below.
+    // Every feature envelope selected by project_write_format_for inherits the base rule record.
+    let supports_rules = project.format == PRE_OBJECT_ID_PROJECT_FORMAT || object_id_format || variant_format || model_format;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.
@@ -1285,6 +1290,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = object_id_format || project.format == PRE_OBJECT_ID_PROJECT_FORMAT;
+    if !supports_rules && project.design_rules.is_some() {
+        return Err(format!("{ENTRY_POINT}: design_rules requires {PRE_OBJECT_ID_PROJECT_FORMAT} or a supported extension of it"));
+    }
+    let design_rules = project.design_rules.take().map(crate::design_rules::decode).transpose()?.unwrap_or_default();
     let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
         Some(bytes) if current_format => crate::library::sources::inventory::LocalLibrary::decode(bytes)?,
         Some(_) => return Err(format!("{LOCAL_LIBRARY_PATH} requires {PRE_OBJECT_ID_PROJECT_FORMAT} or later.")),
@@ -1965,6 +1974,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_registry: Arc::default(),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         object_ids: Arc::default(),
         component_id_edits: Default::default(),
@@ -3264,6 +3274,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    project_data.design_rules = Arc::new(design_rules);
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -4009,6 +4021,8 @@ impl DocumentsEncoder {
                         return Err("Numbered net registries require a number on every record.".into());
                     }
                     let has_profiles = !p.assembly_profiles.is_empty();
+                    crate::design_rules::validate(p, &p.design_rules)?;
+                    let has_rules = !p.design_rules.is_empty();
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -4081,6 +4095,10 @@ impl DocumentsEncoder {
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
+                    }
+                    if has_rules {
+                        // One rule per line in identity order, like the class catalog.
+                        writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
