@@ -92,6 +92,7 @@ fn a_picture_paints_what_the_editor_paints() {
             None,
             &crate::keymap::Keymap::default(),
             None,
+            None,
         );
     }));
 
