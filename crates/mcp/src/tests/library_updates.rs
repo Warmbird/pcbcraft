@@ -131,7 +131,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
         address: Reference { library: symbol.library.clone(), id: "drawing-review".into(), revision: 1 },
         target: Key { library: symbol.library.clone(), kind: NativeKind::Symbol, id: symbol.id.clone(), revision: symbol.revision() },
         scheme: Policy::standard().scheme,
-        state: "released".into(),
+        state: "deprecated".into(),
         reason: "Drawing approved".into(),
         provenance: Provenance { publisher: "Lifecycle demo".into() },
     };
@@ -168,9 +168,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     let mut params = exact;
     params["digest"] = lookup["digest"].clone();
     params["expected_revision"] = json!(opening);
-    let mut policy = Policy::standard();
-    policy.states.iter_mut().find(|state| state.id == "released").unwrap().on_place = lifecycle::OnPlace::Warn;
-    params["policy"] = json!(policy);
+    params["policy"] = json!(Policy::standard());
     let adopt = command(lifecycle::ADOPT, params.clone());
     params["dry_run"] = json!(true);
     let preview = command(lifecycle::ADOPT, params);
@@ -191,7 +189,7 @@ fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
     assert_eq!(report["changed"], true);
     assert_eq!(report["dry_run"], true);
     assert_eq!(report["revision"], opening);
-    assert_eq!(report["disposition_after"], "released");
+    assert_eq!(report["disposition_after"], "deprecated");
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     let commit = execute_both(&mut headless, &mut editor, adopt.clone());
     assert_eq!(commit["revision"], opening + 1);

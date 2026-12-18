@@ -20,11 +20,7 @@ use std::{
 };
 
 /// A board check or output preflight can advise but cannot prohibit an edit or export.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    Warning,
-}
+pub use crate::library::sources::lifecycle::Severity;
 
 /// How the instance reaches this exact target. Current intent and physically retained use are
 /// separate: a pending board change must not hide the previous revision.
@@ -52,6 +48,7 @@ pub struct Assessment {
 /// One advisory for an addressed instance and exact target under the captured policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
+    #[serde(skip_serializing)]
     pub severity: Severity,
     pub paths: Vec<DependencyPath>,
     #[serde(flatten)]
@@ -68,6 +65,7 @@ enum Details {
         assessment: Assessment,
     },
     AssessmentDiagnostic {
+        severity: Severity,
         rule_id: &'static str,
         instance: String,
         reference: String,
@@ -261,13 +259,24 @@ impl<'a> Scanner<'a> {
         }
         let assessment = assessment.clone();
         let reference = reference.into();
+        let severity = match assessment.as_ref().and_then(|pin| pin.disposition) {
+            Some(Disposition::Draft) => Severity::Info,
+            _ => Severity::Warning,
+        };
         let details = match assessment {
             Some(assessment) if assessment.disposition.is_some() => {
-                let finding =
-                    PlacedRevisionState::from_revision_state(instance, reference, target, assessment.state.clone(), assessment.assertion.clone());
+                let finding = PlacedRevisionState::from_revision_state(
+                    severity,
+                    instance,
+                    reference,
+                    target,
+                    assessment.state.clone(),
+                    assessment.assertion.clone(),
+                );
                 Details::PlacedRevisionState { finding, assessment }
             }
             assessment => Details::AssessmentDiagnostic {
+                severity,
                 rule_id: if assessment.is_some() { "library.lifecycle.unavailable" } else { "library.lifecycle.unknown" },
                 instance,
                 reference,
@@ -275,7 +284,7 @@ impl<'a> Scanner<'a> {
                 assessment,
             },
         };
-        self.warnings.push(Finding { severity: Severity::Warning, paths, details });
+        self.warnings.push(Finding { severity, paths, details });
     }
 }
 
