@@ -1907,7 +1907,7 @@ enum ReportMode {
 }
 
 enum ReportOutput {
-    Direct { fabrication: Fabrication, manifest: Manifest },
+    Direct { fabrication: Box<Fabrication>, manifest: Manifest },
     Recipe(Box<GeneratedRun>),
 }
 
@@ -1941,7 +1941,7 @@ impl ReportJob {
                         source.snapshot.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into())).and_then(
                             |board| {
                                 capture_fabrication(board, content.as_ref(), *selected_outputs, *pour_missing, variant)
-                                    .map(|captured| ReportOutput::Direct { fabrication: captured.fabrication, manifest: captured.manifest })
+                                    .map(|captured| ReportOutput::Direct { fabrication: Box::new(captured.fabrication), manifest: captured.manifest })
                             },
                         )
                     }
