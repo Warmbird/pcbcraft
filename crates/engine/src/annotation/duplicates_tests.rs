@@ -146,6 +146,33 @@ fn duplicate_merge_opens_repairs_only_duplicate_undoes_and_round_trips() {
     assert_eq!(session.project().unwrap().duplicate_references().len(), 1);
 }
 
+/// A locked keeper reserves the first number of the saved prefix range during repair.
+#[test]
+fn ranged_duplicate_repair_reserves_the_locked_slot_and_reopens() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    base.apply(ranges::SET, &json!({"sheet":sheet,"ranges":[{"prefix":"R","start":100,"end":101}],"expected_revision":base.revision()})).unwrap();
+    let first = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":0,"y_nm":0}));
+    let second = place(&mut base, PLACE_RESISTOR, json!({"sheet":sheet,"x_nm":6_000_000,"y_nm":0}));
+    set_ref(&mut base, &first, "R100", true, sheet);
+    let ordinal = base.project().unwrap().all_symbols().find(|unit| unit.id() == second).unwrap().component;
+    let mut session = open_docs(&merge_duplicate_references(&base, &[(ordinal, "R100")]));
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let preview = session.execute(PREVIEW, &json!({"sheet":sheet,"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["proposed"], "R100");
+    assert_eq!(rows[1]["proposed"], "R101");
+    session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
+    let reopened = open_docs(&encode_documents(session.snapshot().unwrap()).unwrap());
+    assert_eq!(reopened.project().unwrap().components().map(|part| part.reference()).collect::<Vec<_>>(), ["R100", "R101"]);
+    assert_eq!(reopened.project().unwrap().annotation_ranges()[0].start, 100);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Locked-vs-unlocked duplicate: the locked part keeps the reference even when it appears
 /// later in the chosen annotation order, and the unlocked claimant gets the next free reference.
 #[test]
