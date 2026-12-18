@@ -1836,7 +1836,7 @@ fn reference_preview_warns_without_trimming_the_ink() {
 
 /// Build a 10-hole module footprint through shared authoring commands: ten 0.8 mm circular
 /// plated through-hole pads on a 1.27 mm pitch along `x = 0`.
-fn castellated_module_item(castellated: bool) -> crate::authoring::Item {
+pub(crate) fn castellated_module_item(castellated: bool) -> crate::authoring::Item {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
@@ -1873,7 +1873,7 @@ fn design_check_job_report(s: &Session, params: &Value) -> crate::board::drc::Re
 
 /// Place a footprint built through shared commands onto a configured board with a closed
 /// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
-fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
+pub(crate) fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
     let y_nm = 0;
     let definition = item.footprint().unwrap();
     let mut s = session();
@@ -1922,7 +1922,7 @@ fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session 
 
 /// Intent alone cannot waive ordinary DRC or authorize fabrication marking.
 #[test]
-fn castellated_role_keeps_ordinary_outline_checks_and_drill_hits() {
+fn castellated_role_requires_binding_without_suppressing_ordinary_checks() {
     let item = castellated_module_item(true);
     assert_eq!(item.format(), "pcbcraft-library-item/19");
     assert_eq!(item.export_native().unwrap()["format"], CASTELLATED_FORMAT);
@@ -1930,17 +1930,12 @@ fn castellated_role_keeps_ordinary_outline_checks_and_drill_hits() {
         let flagged = place_castellated_board(&item, x);
         let ordinary = place_castellated_board(&castellated_module_item(false), x);
         let report = flagged.check_design(&json!({})).unwrap();
-        assert_eq!(report["counts"], ordinary.check_design(&json!({})).unwrap()["counts"]);
+        let control = ordinary.check_design(&json!({})).unwrap();
+        assert_eq!(report["counts"]["edge_clearance"], control["counts"]["edge_clearance"].as_u64().unwrap_or_default() + 10);
+        assert_eq!(report["counts"]["outside_board"], control["counts"]["outside_board"]);
         assert_eq!(json!(design_check_job_report(&flagged, &json!({}))), report);
-        if x == 0 {
-            assert_eq!(report["counts"]["edge_clearance"], 10);
-            let outputs = flagged.export_fabrication(&json!({})).unwrap();
-            let pth = outputs.iter().find(|file| file.name.ends_with("-PTH.drl")).unwrap();
-            assert!(!pth.contents.contains("CASTELLATED"));
-            let hits: Vec<_> = pth.contents.lines().filter(|line| line.starts_with('X')).collect();
-            let expected: Vec<_> = (1..=10).map(|i| format!("X0.000000Y-{:.6}", f64::from(i) * 1.27)).collect();
-            assert_eq!(hits, expected);
-        }
+        assert!(flagged.export_fabrication(&json!({})).unwrap_err().to_string().contains("Unresolved castellated pad"));
+        assert!(!ordinary.export_fabrication(&json!({})).unwrap().iter().any(|file| file.contents.contains("Castellated")));
     }
 }
 

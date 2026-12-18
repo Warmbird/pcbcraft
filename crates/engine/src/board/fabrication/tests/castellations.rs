@@ -1,0 +1,114 @@
+use super::*;
+use crate::{
+    BIND_CASTELLATIONS,
+    board::{
+        definition::tests::{castellated_module_item, place_castellated_board},
+        drc::Kind,
+        track,
+    },
+    persistence::{decode_documents, encode_documents},
+};
+
+fn bound() -> Session {
+    let mut s = place_castellated_board(&castellated_module_item(true), 0);
+    let params = json!({"board":view(&s).target.board,"expected_revision":s.revision()});
+    s.apply(BIND_CASTELLATIONS, &params).unwrap();
+    assert!(matches!(s.apply(BIND_CASTELLATIONS, &params), Err(CommandError::StaleRevision { .. })));
+    s
+}
+
+fn move_edge(s: &mut Session, x: i64, top: i64) {
+    let drawing = view(s).authored_outline().remove(0);
+    let points = [(x, top), (20_000_000, top), (20_000_000, 20_000_000), (x, 20_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    s.apply(crate::SET_DRAWING, &json!({"drawing":drawing.id,"closed":true,"points":points,"expected_revision":s.revision()})).unwrap();
+}
+
+#[test]
+fn castellated_package_reads_back_in_one_frame_and_refuses_a_lost_edge() {
+    let mut s = bound();
+    let export = |s: &Session| view(s).fabrication_with_options(FabricationOptions { drill_maps: true, ..Default::default() });
+    let output = export(&s).unwrap();
+    let files = &output.files;
+    let profile = read_gerber(files, ("-Outline.gbr", "Profile,NP", "Positive"));
+    assert!(profile.strokes.iter().any(|(a, b, _)| a.x_nm == 0 && b.x_nm == 0 && a.y_nm.abs_diff(b.y_nm) == 20_000_000));
+    let expected: Vec<_> = (1..=10).map(|i| Point { x_nm: 0, y_nm: -i * 1_270_000 }).collect();
+    for (layer, function) in [
+        (TOP[0], "CastellatedPad"),
+        (BOTTOM[0], "CastellatedPad"),
+        (TOP[1], "Material"),
+        (BOTTOM[1], "Material"),
+        (("-PTH.gbr", "Plated,1,2,PTH", "Positive"), "CastellatedDrill"),
+    ] {
+        let read = read_gerber(files, layer);
+        assert_eq!(read.flashes.len(), expected.len(), "{}", layer.0);
+        for center in &expected {
+            assert!(read.flashes.iter().any(|(point, ap)| point == center && ap.function == Some(function)), "{} {center:?}", layer.0);
+        }
+    }
+    let plated = file(files, "-PTH.drl");
+    assert!(plated.contains("TA.AperFunction,CastellatedDrill\nT1C0.800\n; #@! TD"));
+    assert!(plated.contains("Plate before profiling"));
+    let hits = read_xnc(plated).unwrap().hit_records;
+    assert_eq!(hits.len(), expected.len());
+    for (i, (_, x, y)) in hits.iter().enumerate() {
+        assert_eq!(x, "0.000000");
+        assert_eq!(y, &format!("-{:.6}", (i + 1) as f64 * 1.27));
+    }
+    assert!(output.drill_chart.rows[0].castellated);
+    assert_eq!(output.drill_map_chart.unwrap().rows[0].method.as_deref(), Some("castellated"));
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert!(export(&s).is_err());
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(export(&s).unwrap().files, *files);
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(export(&reopened).unwrap().files, *files);
+    for x in [-200_000, 200_000] {
+        move_edge(&mut reopened, x, 0);
+        assert!(export(&reopened).is_ok());
+    }
+    for x in [400_000, -400_000, -2_000_000] {
+        move_edge(&mut reopened, x, 0);
+        let err = reopened.export_fabrication_archive(&json!({})).unwrap_err().to_string();
+        assert!(err.contains("Unresolved castellated pad footprint-") && err.contains(":1"), "{err}");
+    }
+}
+
+#[test]
+fn castellated_clearance_is_local_and_electrical_contact_ends_at_the_profile() {
+    let mut s = bound();
+    let report = |s: &Session| view(s).check_design(Default::default());
+    let initial = report(&s);
+    assert!(!initial.counts.contains_key(&Kind::EdgeClearance), "{initial:?}");
+    let lands = track::lands(view(&s));
+    let land = &lands[0];
+    let probe = |x_nm| track::Track {
+        id: Uuid::from_u128(1),
+        locked: false,
+        layer: land.layers[0],
+        width_nm: 150_000,
+        start: Point { x_nm, y_nm: land.center.y_nm },
+        end: Point { x_nm, y_nm: land.center.y_nm + 100_000 },
+    };
+    for (x, connected) in [(-500_000, false), (500_000, true)] {
+        let trace = probe(x);
+        let (islands, _) = track::islands(&lands, std::slice::from_ref(&trace), &[]);
+        assert_eq!(islands.pads[&land.key] == islands.tracks[&trace.id], connected);
+    }
+    let id = view(&s).footprints().next().unwrap().id;
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":id,"x_nm":0,"y_nm":15_000_000,"rotation":180,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert!(view(&s).fabrication_outputs().is_ok());
+    s.apply("edit.undo", &json!({})).unwrap();
+    move_edge(&mut s, 0, 400_000);
+    assert!(report(&s).violations.iter().any(|v| v.kind == Kind::EdgeClearance && v.message.contains("another board edge")));
+    move_edge(&mut s, 0, 1_270_000);
+    assert!(view(&s).fabrication_outputs().is_err());
+    let params = json!({"board":view(&s).target.board,"expected_revision":s.revision()});
+    assert!(s.apply(BIND_CASTELLATIONS, &params).is_err());
+}

@@ -6,6 +6,7 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod castellations;
 mod circular;
 mod hole_tolerance;
 

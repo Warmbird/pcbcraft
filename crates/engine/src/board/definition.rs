@@ -1776,4 +1776,4 @@ pub(crate) fn basic_components(id: &str) -> Option<Arc<FootprintDefinition>> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
