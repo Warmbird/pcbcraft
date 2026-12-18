@@ -83,6 +83,11 @@ fields stay **Missing (not declared)** and are never defaulted. **Status** shows
 per-field provenance and confirms that no clearance, creepage, or standard table
 check runs yet. Each save uses `creepage.set_requirement` in one Undo step and
 reads the same report as `creepage.inspect_requirements`.
+For a saved pair, **Measure surface paths** shows, per outer copper face, the
+shortest distance along the board surface between the two classes' copper and
+whether it runs direct or around the board edge. It reads the same project
+measurement as `creepage.measure_surface_paths` and edits nothing; board
+cut-outs, slots and holes are not obstacles yet.
 
 Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted

@@ -28,6 +28,9 @@ requirements from either the schematic or PCB workspace; see
 [net classes in the editors](../pcb/net-class-editor.md). It uses the same
 shared commands as MCP, with revision checks, Undo/Redo, and explicit
 unverified status.
+**Measure surface paths** on that page shows the same
+`creepage.measure_surface_paths` distance for the selected saved pair on each
+outer face.
 
 ## Commands
 
@@ -42,6 +45,29 @@ unverified status.
   sessions) with no filter (all declared pairs), `class` (all pairs referencing
   one class), or both `class_a` and `class_b` (one pair, returning
   `requirement: null` with all-`missing` provenance when undeclared).
+- `creepage.measure_surface_paths`: read-only measurement (available in
+  read-only sessions) of the shortest path along the board surface between the
+  copper of two declared classes, on one outer copper face at a time. Takes an
+  optional `board`, an optional declared pair `class_a` and `class_b` (both or
+  neither; neither measures every declared pair), an optional outer copper
+  `layer` (omitted measures front and back), and optional `limits`: a list of
+  `{class_a, class_b, required_creepage_nm}` for declared pairs, such as the
+  derived creepage distance of the pair. Copper is the class's pads, tracks,
+  arcs, vias and current pour islands on that face; the path runs straight
+  when it stays on the board and otherwise bends around concave corners of the
+  closed Board Outline. Each pair reports per face a `state` (`measured`,
+  `no_copper`, or `no_surface_path` when the copper sits on separate board
+  pieces), `distance_nm` and `route` (`direct` or `around_board_edge`). A face
+  whose distance is below the pair's supplied limit adds one `findings` entry,
+  for example "MAINS ↔ SELV on F.Cu: surface path 3 mm of 4 mm required
+  creepage". This is a distance finding, not a compliance verdict
+  (`verification: distance_finding_not_compliance_verdict`). Board cut-outs,
+  slots and non-plated holes are not obstacles yet (`cut_outs_ignored` counts
+  the inner outline contours left out), the path is not drawn, and pours are
+  not kept back from the other class. A board without a closed outline,
+  unfilled pours of a measured class, an undeclared pair, a non-outer layer, or
+  a measurement over its fixed step bound are refused without a partial
+  result.
 
 ## Net-class lifecycle and native storage
 
