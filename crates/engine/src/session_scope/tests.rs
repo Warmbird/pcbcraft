@@ -510,6 +510,19 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            crate::creepage::MEASURE_SURFACE_PATHS => {
+                // A read: this fixture declares no insulation pair, so both hosts give the same
+                // empty measurement or the same refusal, never a scope refusal. Measured pairs
+                // are in surface_path's tests.
+                let params = json!({"board":board});
+                let expected = control.execute(id, &params).map_err(|error| (error.code(), error.to_string()));
+                let actual = reader.execute(id, &params).map_err(|error| (error.code(), error.to_string()));
+                assert_eq!(actual, expected, "{id}");
+                if let Err(error) = reader.apply(id, &params) {
+                    assert_ne!(error.code(), ErrorCode::OutOfScope, "{id}: {error}");
+                }
+                continue;
+            }
             board::reference_check::CHECK => {
                 // A read: an absent track gives the same lookup failure on both hosts, never
                 // a scope refusal. The successful zone-only check is in reference_check's tests.
