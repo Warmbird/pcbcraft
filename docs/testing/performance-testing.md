@@ -177,8 +177,8 @@ Geometry follows fixed integer patterns with recipe seed `237240`. Production
 commands allocate UUIDs, so regenerating a recipe does **not** recreate identical
 native bytes. Retain and reuse the exact artifact across revisions and runtimes;
 reports hash the entire envelope, including the trace. The separately regenerated
-`bga.*` diagnostics do not use that envelope and are excluded from exact-input
-comparisons. Changing recipes, seeds,
+`bga.*` and `erc_jobs` diagnostics do not use that envelope and are excluded
+from exact-input comparisons. Changing recipes, seeds,
 trace semantics or measurements requires a version change and a new baseline.
 Fixtures are synthetic workloads, not manufacturable reference designs. The
 extended recipes below add branching/channel, current hierarchy-limit and
@@ -717,12 +717,15 @@ service cost only; route-tool preview and commit latency need the tool integrati
 
 The schematic ERC run adds `board_perf erc_jobs PARTS ENVIRONMENT ITERATIONS REPORT`.
 It builds its fixture through shared commands (PARTS resistors, 1 to 4000, each
-with one pin wired to an open end, two findings per part) and records the saved
-documents' SHA-256 so runs on different revisions compare the same schematic.
-The `pcbcraft-erc-performance/1` report times job capture, each rule step,
-the whole engine run, queue polls and cancellation acknowledgement. Before any
-timing it requires the job's report to equal `schematic.run_erc` byte for byte
-and the session's revision, snapshot and saved documents to stay unchanged.
+with one pin wired to an open end, two findings per part). Each invocation
+allocates fresh UUIDs, even for the same PARTS. The saved documents' SHA-256
+identifies this run's input, not a reusable fixture for cross-revision comparisons.
+The `pcbcraft-erc-performance/1` diagnostic prepares a `schematic.run_erc`
+reference before timing. Each iteration times job capture, individual steps
+and the full step loop, then checks the report byte for byte against the
+reference and verifies that the revision and snapshot identity are unchanged.
+It then times queue polls and cancellation acknowledgement. After all iterations,
+it compares the saved documents with the original bytes before returning results.
 A step evaluates one whole rule; a rule is not divided further, so a rule's
 step time is the longest the worker holds a stop request. Capture and queue
 polls are what the input path pays. The editor runs the job through the
