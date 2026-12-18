@@ -45,11 +45,19 @@ all three terms selects objects on a listed board whose persistent net is
 listed and belongs to a listed class. A retired net's saved UUID stays in
 the scope; the rule does not silently transfer to its successors.
 
+A unary scope can also specify **one** of `layer` (a board setup layer UUID)
+or `layer_group` (`outer`, `inner`, `plane`, `signal`, or a lowercase hyphenated
+user-group UUID). For example, `{"layer_group":"inner"}` selects inner copper.
+Use `pcb.inspect_layer_groups` to see [current memberships](board-materials.md#layer-groups).
+Mixed-role copper matches both plane and signal. Membership follows stack edits;
+remove or retarget a referencing rule before deleting its layer or user group.
+Class-pair cells do not accept layer selectors.
+
 ## Finding the winner
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
- "net":"<persistent net UUID>","kind":"clearance_nm","mode":"live"}}}
+ "net":"<persistent net UUID>","layer":"<layer UUID>","kind":"clearance_nm","mode":"live"}}}
 ```
 
 Use `live` or `full` to choose the enable flag. The board must exist. If you
@@ -58,8 +66,10 @@ Omit `net` for an object without a persistent net: only project and board
 rules can match. Of the enabled matches of the requested kind, the highest
 level wins: net beats class, class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
-additional terms. Within a level, the highest priority wins, then the lowest
-rule UUID. The result contains `revision`, the complete `winner` rule and its
+additional terms. Supply `layer` to resolve on a layer of this board; omit it
+to consider only rules without layer selectors. Within each level, an exact
+layer beats a matching group, which beats an unrestricted rule. Ties (including
+overlapping groups) go to the highest priority, then the lowest rule UUID. The result contains `revision`, the complete `winner` rule and its
 `level`. With no match, `winner` and `level` are both null.
 
 ## Named sets and class-pair cells
@@ -151,5 +161,6 @@ not know it refuse it as an unknown field:
 
 Each rule is on its own line, in ascending UUID order. Named sets and class-pair
 cells select `pcbcraft-design-rules/2`, which also stores a `sets` array.
+A layer or layer-group selector selects `pcbcraft-design-rules/3` with the same two arrays.
 A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).

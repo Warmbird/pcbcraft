@@ -34,9 +34,20 @@ impl Project {
     /// current persistent net, never a caller-supplied class list. An object without a net
     /// matches only board and project scopes. Equal priorities at one level favor the lowest UUID.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Option<Resolved<'_>>, CommandError> {
-        if !self.boards().any(|view| view.target.board == board) {
-            return Err(CommandError::NotFound(format!("Unknown board {board}.")));
-        }
+        self.resolve_design_rule_on_layer(board, net, None, kind, mode)
+    }
+
+    /// Match an optional layer against the addressed board. Without a layer, skip all layer selectors.
+    pub fn resolve_design_rule_on_layer(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        layer: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+    ) -> Result<Option<Resolved<'_>>, CommandError> {
+        let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
+        let context = super::layers::LayerContext::new(view.setup(), layer)?;
         let mut classes = BTreeSet::new();
         if let Some(id) = net {
             let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
@@ -53,9 +64,9 @@ impl Project {
                     Mode::Live => rule.enabled.live,
                     Mode::Full => rule.enabled.full,
                 };
-                enabled && rule.kind == kind && rule.scope.matches(board, net, &classes)
+                enabled && rule.kind == kind && rule.scope.matches(board, net, &classes) && context.matches(&rule.scope)
             })
-            .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id)))
+            .max_by_key(|rule| (rule.scope.level(), rule.scope.layer_rank(), rule.priority, Reverse(rule.id)))
             .map(|rule| {
                 let (value_nm, source) = self.design_rules.dimension(rule)?;
                 Ok(Resolved { rule, rule_set: source.map(AsRef::as_ref), value_nm })
@@ -67,6 +78,7 @@ impl Project {
 pub(crate) struct Query {
     pub(super) board: Uuid,
     pub(super) net: Option<Uuid>,
+    pub(super) layer: Option<Uuid>,
     pub(super) kind: Property,
     pub(super) mode: Mode,
 }
@@ -78,23 +90,26 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         board: Uuid,
         #[serde(default, deserialize_with = "crate::persistence::present")]
         net: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        layer: Option<Uuid>,
         #[serde(deserialize_with = "super::rule_kind")]
         kind: Property,
         mode: String,
     }
-    let Raw { board, net, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let Raw { board, net, layer, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
     let mode = match mode.as_str() {
         "live" => Mode::Live,
         "full" => Mode::Full,
         _ => return Err("Expected live or full.".into()),
     };
-    Ok(Query { board, net, kind, mode })
+    Ok(Query { board, net, layer, kind, mode })
 }
 
 pub(crate) fn query_schema() -> Value {
     let kinds: Vec<_> = Property::ALL.iter().map(|kind| kind.as_str()).collect();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "layer":crate::non_nil_uuid_schema(),
         "kind":{"type":"string","enum":kinds},"mode":{"type":"string","enum":["live","full"]}
     }})
 }

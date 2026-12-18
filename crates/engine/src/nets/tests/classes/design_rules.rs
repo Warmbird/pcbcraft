@@ -44,6 +44,39 @@ fn specificity_beats_priority_for_each_pair_and_uses_current_bindings() {
 }
 
 #[test]
+fn layer_specificity_precedes_priority_inside_each_level_but_never_beats_the_next_level() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let ids: Vec<_> = project.board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let query = |id: Uuid| json!({"resolve":{"board":board,"net":net,"layer":id,"kind":"clearance_nm","mode":"live"}});
+    for (level, mut scope) in
+        [("project", json!({})), ("board", json!({"boards":[board]})), ("class", json!({"net_classes":[power]})), ("net", json!({"nets":[net]}))]
+    {
+        add(&mut s, &scope, u32::MAX, true, true);
+        assert_eq!(s.execute(INSPECT, &query(ids[0])).unwrap()["level"], level);
+        scope["layer_group"] = json!("outer");
+        add(&mut s, &scope, 1, true, true);
+        scope.as_object_mut().unwrap().remove("layer_group");
+        scope["layer"] = json!(ids[0]);
+        add(&mut s, &scope, 0, true, true);
+        for (layer, priority) in [(ids[0], 0), (ids[3], 1), (ids[1], u32::MAX)] {
+            let result = s.execute(INSPECT, &query(layer)).unwrap();
+            assert_eq!(result["level"], level);
+            assert_eq!(result["winner"]["priority"], priority);
+        }
+    }
+    let mut no_layer = query(ids[0]);
+    no_layer["resolve"].as_object_mut().unwrap().remove("layer");
+    assert_eq!(s.execute(INSPECT, &no_layer).unwrap()["winner"]["priority"], u32::MAX);
+    round_trip(&s);
+}
+
+#[test]
 fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
     let (mut s, pins) = circuit(3, true);
     connect(&mut s, &pins[0], &pins[1]);

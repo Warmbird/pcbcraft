@@ -71,8 +71,7 @@ impl<'de> Deserialize<'de> for Enabled {
 pub const MAX_SCOPE_IDS: usize = 256;
 
 /// The objects a rule applies to: the AND of its present terms; each term is an OR of its ids. An
-/// empty scope is the whole project. Later terms (layers, part groups, regions) are added
-/// as further optional fields.
+/// empty scope is the whole project. Layer and layer group are mutually exclusive.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Scope {
     /// Objects on any of these boards, as ascending board UUIDs.
@@ -84,6 +83,12 @@ pub struct Scope {
     /// Objects on any of these persistent project nets, as ascending UUIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nets: Option<Vec<Uuid>>,
+    /// Stable layer identity in the board setup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Uuid>,
+    /// Derived stack membership or user group identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layer_group: Option<LayerGroup>,
     /// Symmetric clearance cell, optionally restricted to boards, never a unary match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_pair: Option<[Uuid; 2]>,
@@ -102,9 +107,13 @@ impl<'de> Deserialize<'de> for Scope {
             nets: Option<Vec<Uuid>>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             class_pair: Option<[Uuid; 2]>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            layer: Option<Uuid>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            layer_group: Option<LayerGroup>,
         }
-        let Raw { boards, net_classes, nets, class_pair } = object(deserializer)?;
-        Ok(Self { boards, net_classes, nets, class_pair })
+        let Raw { boards, net_classes, nets, class_pair, layer, layer_group } = object(deserializer)?;
+        Ok(Self { boards, net_classes, nets, class_pair, layer, layer_group })
     }
 }
 
@@ -153,8 +162,16 @@ impl Scope {
 
     /// A present term is nonempty, bounded and ascending without repeats.
     fn validate_shape(&self) -> Result<(), String> {
+        if self.layer.is_some() && self.layer_group.is_some() {
+            return Err("Choose either a layer or a layer group.".into());
+        }
         if let Some(pair) = self.class_pair
-            && (self.net_classes.is_some() || self.nets.is_some() || pair[0].is_nil() || pair[0] >= pair[1])
+            && (self.layer.is_some()
+                || self.layer_group.is_some()
+                || self.net_classes.is_some()
+                || self.nets.is_some()
+                || pair[0].is_nil()
+                || pair[0] >= pair[1])
         {
             return Err("A class pair needs two distinct ascending class IDs and only permits a board selector.".into());
         }
@@ -173,6 +190,7 @@ impl Scope {
     /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
     fn validate(&self, project: &Project) -> Result<(), String> {
         self.validate_shape()?;
+        self.validate_layer(project)?;
         if let Some(nets) = &self.nets
             && let Some(missing) = nets.iter().find(|net| project.net_registry.canonical_record(**net).is_none())
         {
@@ -459,8 +477,11 @@ pub(crate) fn draft_schema() -> Value {
             "kind":{"type":"string","enum":kinds},
             "scope":{"type":"object","properties":{
                 "boards":scope_set_schema(),"net_classes":scope_set_schema(),"nets":scope_set_schema(),
+                "layer":crate::non_nil_uuid_schema(),
+                "layer_group":{"oneOf":[{"enum":["outer","inner","plane","signal"]},crate::canonical_non_nil_uuid_schema()]},
                 "class_pair":{"type":"array","items":crate::non_nil_uuid_schema(),"uniqueItems":true,"minItems":2,"maxItems":2}
-            },"additionalProperties":false,"if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]}]}}},
+            },"additionalProperties":false,"not":{"required":["layer","layer_group"]},
+            "if":{"required":["class_pair"]},"then":{"not":{"anyOf":[{"required":["nets"]},{"required":["net_classes"]},{"required":["layer"]},{"required":["layer_group"]}]}}},
             "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
@@ -495,6 +516,8 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Definition, String> {
     Ok(Definition::Rule(draft))
 }
 
+mod layers;
+pub use layers::LayerGroup;
 mod resolve;
 pub use resolve::{Mode, Resolved};
 pub(crate) use resolve::{parse_query, query_schema};
@@ -565,7 +588,7 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let winner = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
+            let winner = project.resolve_design_rule_on_layer(query.board, query.net, query.layer, query.kind, query.mode)?;
             let mut result = json!({"revision":self.revision(),"winner":winner.map(|w| w.rule),"level":winner.map(|w| w.rule.scope.level())});
             if let Some(Resolved { rule_set: Some(set), value_nm, .. }) = winner {
                 result["winner"]["value_nm"] = json!(value_nm);

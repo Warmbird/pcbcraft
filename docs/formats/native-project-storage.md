@@ -1505,7 +1505,11 @@ recipes; project/47 and /57 refuse pin functions.
 `pcbcraft-design-rules/1` for inline unary rules. Named sets or `class_pair`
 scopes select `pcbcraft-design-rules/2`; this adds a `sets` array of
 `id`, `revision`, `name` and dimensional `values` records in ascending UUID
-order. The two lists share a limit of 1,024 entries and cannot both be empty.
+order. Layer selectors select `pcbcraft-design-rules/3`, retaining both arrays.
+A unary scope can store a `layer` UUID or a `layer_group` (derived group key
+or user group UUID), not both. Layer and user-group IDs must exist in board
+setup; derived memberships are never stored in the rule.
+The two lists share a limit of 1,024 entries and cannot both be empty.
 No new project header is needed. Each rule stores its UUID, revision, name,
 kind, scope, integer-nanometre value or `rule_set` UUID, priority and live/full
 enabling, one rule per line in ascending UUID order. References must resolve

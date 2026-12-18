@@ -956,6 +956,10 @@ impl Session {
             if let Some(intent) = revised_intent {
                 board.reference_intent = Arc::new(intent);
             }
+            // Refuse to orphan a layer or user-group selector, even on a group-only edit.
+            for rule in project.design_rules() {
+                rule.scope.validate_layer(&project).map_err(CommandError::InvalidParams)?;
+            }
             // A reference-only edit changed no pour input; a completed pour stays served by
             // re-pointing the shared fill slot at the new board allocation. The caller rekeys
             // only when the change is authorized and published, never for a preview.

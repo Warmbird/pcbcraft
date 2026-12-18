@@ -67,7 +67,13 @@ impl Catalog {
     }
 
     pub(super) fn format(&self) -> &'static str {
-        if self.sets.is_empty() && self.rules.iter().all(|rule| rule.scope.class_pair.is_none()) { FORMAT } else { "pcbcraft-design-rules/2" }
+        if self.rules.iter().any(|rule| rule.scope.layer.is_some() || rule.scope.layer_group.is_some()) {
+            "pcbcraft-design-rules/3"
+        } else if self.sets.is_empty() && self.rules.iter().all(|rule| rule.scope.class_pair.is_none()) {
+            FORMAT
+        } else {
+            "pcbcraft-design-rules/2"
+        }
     }
 
     pub(super) fn source(&self, rule: &Rule) -> Option<&Arc<RuleSet>> {

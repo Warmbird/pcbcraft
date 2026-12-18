@@ -31244,6 +31244,12 @@
                     "class_pair"
                   ]
                 },
+                "not": {
+                  "required": [
+                    "layer",
+                    "layer_group"
+                  ]
+                },
                 "properties": {
                   "boards": {
                     "items": {
@@ -31267,6 +31273,33 @@
                     "minItems": 2,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "layer_group": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "outer",
+                          "inner",
+                          "plane",
+                          "signal"
+                        ]
+                      },
+                      {
+                        "format": "uuid",
+                        "not": {
+                          "const": "00000000-0000-0000-0000-000000000000"
+                        },
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_classes": {
                     "items": {
@@ -31300,6 +31333,16 @@
                       {
                         "required": [
                           "net_classes"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "layer"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "layer_group"
                         ]
                       }
                     ]
@@ -31420,6 +31463,13 @@
                   "preferred_via_diameter_nm",
                   "preferred_via_drill_nm"
                 ],
+                "type": "string"
+              },
+              "layer": {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
                 "type": "string"
               },
               "mode": {
@@ -31808,6 +31858,12 @@
                     "class_pair"
                   ]
                 },
+                "not": {
+                  "required": [
+                    "layer",
+                    "layer_group"
+                  ]
+                },
                 "properties": {
                   "boards": {
                     "items": {
@@ -31831,6 +31887,33 @@
                     "minItems": 2,
                     "type": "array",
                     "uniqueItems": true
+                  },
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "layer_group": {
+                    "oneOf": [
+                      {
+                        "enum": [
+                          "outer",
+                          "inner",
+                          "plane",
+                          "signal"
+                        ]
+                      },
+                      {
+                        "format": "uuid",
+                        "not": {
+                          "const": "00000000-0000-0000-0000-000000000000"
+                        },
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+                        "type": "string"
+                      }
+                    ]
                   },
                   "net_classes": {
                     "items": {
@@ -31864,6 +31947,16 @@
                       {
                         "required": [
                           "net_classes"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "layer"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "layer_group"
                         ]
                       }
                     ]
