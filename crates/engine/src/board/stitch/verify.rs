@@ -86,14 +86,11 @@ impl BaselineSummary {
     }
 
     /// Return the first DRC kind that regressed relative to the pre-edit board, if any.
-    pub(super) fn first_regression(&self, candidate: &Report, placed: &BTreeMap<Uuid, Via>, allow_unconnected_vias: bool) -> Option<Kind> {
+    pub(super) fn first_regression(&self, candidate: &Report) -> Option<Kind> {
         let mut candidate_unconnected: BTreeMap<Option<usize>, usize> = BTreeMap::new();
         let mut candidate_other: BTreeMap<(Kind, Vec<String>), usize> = BTreeMap::new();
         for violation in &candidate.violations {
             if violation.kind == Kind::Unconnected {
-                if allow_unconnected_vias && is_unconnected_placed_via(violation, placed) {
-                    continue;
-                }
                 let net = violation.nets.first().map(|entry| entry.net);
                 *candidate_unconnected.entry(net).or_insert(0) += 1;
             } else {
@@ -222,23 +219,10 @@ async fn evaluate_candidate(
     Ok((next, report))
 }
 
-/// Whether `violation` is solely an isolated-via `Kind::Unconnected` notice for newly placed
-/// shielding vias (e.g. fencing a route before pouring the reference copper plane). Pad-to-pad
-/// ratsnest regressions (`fp:pad` items), zone disconnects, shorts, and clearances never match.
-fn is_unconnected_placed_via(violation: &crate::board::drc::Violation, placed: &BTreeMap<Uuid, Via>) -> bool {
-    violation.kind == Kind::Unconnected
-        && !violation.items.is_empty()
-        && violation.items.iter().any(|item| Uuid::parse_str(item).ok().is_some_and(|id| placed.contains_key(&id)))
-        && violation.items.iter().all(|item| Uuid::parse_str(item).is_ok())
-}
-
 /// Collect every placed via UUID named in any violation of `report`.
-fn flagged_vias(report: &Report, placed: &BTreeMap<Uuid, Via>, allow_unconnected_vias: bool) -> BTreeMap<Uuid, Kind> {
+fn flagged_vias(report: &Report, placed: &BTreeMap<Uuid, Via>) -> BTreeMap<Uuid, Kind> {
     let mut flagged = BTreeMap::new();
     for violation in &report.violations {
-        if allow_unconnected_vias && is_unconnected_placed_via(violation, placed) {
-            continue;
-        }
         for item in &violation.items {
             if let Some(id) = Uuid::parse_str(item).ok().filter(|id| placed.contains_key(id)) {
                 flagged.entry(id).or_insert(violation.kind);
@@ -260,7 +244,6 @@ pub(super) async fn verify_vias(
     baseline_fill: Option<Arc<Fill>>,
     baseline_problems: Vec<Problem>,
     candidates: Vec<Via>,
-    allow_unconnected_vias: bool,
     canceled: &AtomicBool,
     browser: Option<&BrowserChannel>,
 ) -> Result<(Project, Vec<Via>, Vec<(Point, Kind)>), CommandError> {
@@ -293,7 +276,7 @@ pub(super) async fn verify_vias(
         }
         let trial_vias: Vec<_> = placed.values().cloned().collect();
         let (candidate_project, report) = evaluate_candidate(baseline, target, effective, &trial_vias, canceled, browser).await?;
-        let flagged = flagged_vias(&report, &placed, allow_unconnected_vias);
+        let flagged = flagged_vias(&report, &placed);
         if !flagged.is_empty() {
             for (id, kind) in flagged {
                 if let Some(via) = placed.remove(&id) {
@@ -305,7 +288,7 @@ pub(super) async fn verify_vias(
         if report.violations.len() < report.total {
             return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
         }
-        let Some(regression) = baseline_summary.first_regression(&report, &placed, allow_unconnected_vias) else {
+        let Some(regression) = baseline_summary.first_regression(&report) else {
             break candidate_project;
         };
         // A non-via-attributed finding regressed (e.g. ZoneDisconnected or Unconnected).
@@ -337,8 +320,7 @@ pub(super) async fn verify_vias(
             combined.extend(chunk.iter().cloned());
             let (trial_project, trial_report) = evaluate_candidate(baseline, target, effective, &combined, canceled, browser).await?;
             let chunk_map: BTreeMap<Uuid, Via> = chunk.iter().cloned().map(|v| (v.id, v)).collect();
-            let combined_map: BTreeMap<Uuid, Via> = combined.iter().cloned().map(|v| (v.id, v)).collect();
-            let chunk_flagged = flagged_vias(&trial_report, &chunk_map, allow_unconnected_vias);
+            let chunk_flagged = flagged_vias(&trial_report, &chunk_map);
             if !chunk_flagged.is_empty() {
                 chunk.retain(|via| {
                     if let Some(&kind) = chunk_flagged.get(&via.id) {
@@ -356,7 +338,7 @@ pub(super) async fn verify_vias(
             if trial_report.violations.len() < trial_report.total {
                 return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
             }
-            if let Some(kind) = baseline_summary.first_regression(&trial_report, &combined_map, allow_unconnected_vias) {
+            if let Some(kind) = baseline_summary.first_regression(&trial_report) {
                 if chunk.len() == 1 {
                     skipped.push((order[&chunk[0].id], chunk[0].at, kind));
                 } else {

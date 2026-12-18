@@ -116,8 +116,41 @@ fn fence(s: &mut Session, extra: Value) -> Result<Value, CommandError> {
     s.execute(FENCE_ROUTE, &params)
 }
 
-fn non_unconnected_findings(s: &Session) -> Vec<crate::board::drc::Violation> {
-    view(s).check_design(view(s).effective_rules().values).violations.into_iter().filter(|v| v.kind != Kind::Unconnected).collect()
+fn findings(s: &Session) -> crate::board::drc::Report {
+    view(s).check_design(view(s).effective_rules().values)
+}
+
+/// Connect the entire fence corridor to the two top-side GND pads at y = 20 mm.
+fn reference_plane(fx: &mut FenceFixture) {
+    fx.session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": fx.copper[0],
+                "target": fx.gnd_target,
+                "points": rect_mm(-8, -6, 18, 23),
+                "options": ZoneOptions::default(),
+                "expected_revision": fx.session.revision(),
+            }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn floating_fence_sites_are_skipped_without_editing() {
+    let mut fx = fence_fixture(2);
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    let baseline = findings(&fx.session);
+    let before = fx.session.snapshot().unwrap();
+    let result = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg]})).unwrap();
+    assert_eq!(result["fence"]["placed"], 0);
+    let skipped = result["fence"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 8);
+    assert!(skipped.iter().all(|site| site["rule"] == json!(Kind::Unconnected)));
+    assert!(Arc::ptr_eq(&before, &fx.session.snapshot().unwrap()));
+    assert_eq!(findings(&fx.session), baseline);
 }
 
 /// Core done test: 0.5 mm offset, 1.0 mm pitch along an L-shaped routed track places exact rows
@@ -134,7 +167,8 @@ fn l_track_half_mm_offset_one_mm_pitch_places_exact_rows_and_single_undo() {
     // Also place an unrelated hand-placed GND via far from the fence.
     let manual_via = add_net_via(&mut fx.session, pt(15_000_000, 0), &fx.gnd_target);
 
-    assert!(non_unconnected_findings(&fx.session).is_empty());
+    reference_plane(&mut fx);
+    let baseline = findings(&fx.session);
     let before_rev = fx.session.revision();
     let group = Uuid::from_u128(0x00fe_0ce1);
 
@@ -176,11 +210,11 @@ fn l_track_half_mm_offset_one_mm_pitch_places_exact_rows_and_single_undo() {
         assert!(got.x_nm.abs_diff(want.x_nm) <= 1 && got.y_nm.abs_diff(want.y_nm) <= 1, "site {got:?} differed from {want:?} by more than 1 nm");
     }
 
-    // Every placed via is an ordinary grouped via on GND; DRC stays completely clean.
+    // Every placed via is an ordinary grouped via on GND; DRC stays unchanged.
     let grouped: Vec<_> = view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(group)).collect();
     assert_eq!(grouped.len(), 13);
     assert!(grouped.iter().all(|v| v.net_assignment.is_some_and(|a| a.net == fx.gnd_net) && !v.locked));
-    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+    assert_eq!(findings(&fx.session), baseline);
 
     // Single atomic undo removes all 13 fence vias and keeps manual/anchor vias intact.
     fx.session.apply("edit.undo", &json!({})).unwrap();
@@ -210,6 +244,7 @@ fn single_side_dry_run_occupied_and_admission_guards() {
     // Pre-place a hand-placed GND via at (1 mm, 0.5 mm) so that station is already occupied.
     let occupied_via = add_net_via(&mut fx.session, pt(1_000_000, 500_000), &fx.gnd_target);
 
+    reference_plane(&mut fx);
     // Same net as fenced signal track is refused.
     assert!(matches!(fence(&mut fx.session, json!({"target": fx.sig_p_target, "tracks": [leg]})), Err(CommandError::InvalidParams(_))));
 
@@ -282,13 +317,15 @@ fn circular_arc_route_fence_drc_clean_persistence_and_group_removal() {
     };
     fx.session.apply(SET_ARCS, &json!({"board":view(&fx.session).target.board,"expected_revision":fx.session.revision(),"arcs":[arc]})).unwrap();
 
+    reference_plane(&mut fx);
+    let baseline = findings(&fx.session);
     let group = Uuid::from_u128(0x00fe_0ca1);
     let res = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [straight, arc_id], "group": group})).unwrap();
     let placed = res["fence"]["placed"].as_u64().unwrap();
     assert!(placed >= 15, "{res:#}");
     assert_eq!(res["fence"]["skipped"].as_array().unwrap().len(), 0, "{res:#}");
-    // Circular-copper DRC stays completely clean after fencing along the arc.
-    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+    // Circular-copper DRC stays unchanged after fencing along the arc.
+    assert_eq!(findings(&fx.session), baseline);
 
     // Persistence round-trip keeps both the circular arc and every grouped fence via.
     let saved = encode_documents(fx.session.snapshot().unwrap()).unwrap();
@@ -358,6 +395,8 @@ fn differential_pair_outward_fencing_and_net_verification() {
         Err(CommandError::NotFound(_))
     ));
 
+    reference_plane(&mut fx);
+    let baseline = findings(&fx.session);
     // Valid pair fence: positive outward is y = -500_000, negative outward is y = 400_000 + 500_000 = 900_000.
     // Zero vias are ever placed in the 400 um gap between the two coupled legs!
     let group = Uuid::from_u128(0x00fe_0d01);
@@ -381,7 +420,7 @@ fn differential_pair_outward_fencing_and_net_verification() {
     assert_eq!(grouped.iter().filter(|v| v.at.y_nm == -500_000).count(), 5);
     assert_eq!(grouped.iter().filter(|v| v.at.y_nm == 900_000).count(), 5);
     assert!(grouped.iter().all(|v| v.at.y_nm <= -500_000 || v.at.y_nm >= 900_000));
-    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+    assert_eq!(findings(&fx.session), baseline);
 
     // Single-side pair fence (`sides: "left"`) places only the y = -500_000 outward row.
     fx.session.apply("edit.undo", &json!({})).unwrap();
@@ -416,25 +455,14 @@ fn obstacles_skipped_zones_stay_consistent_and_browser_worker_matches_native() {
     add_net_via(&mut fx.session, pt(2_000_000, 5_000_000), &fx.other_target);
     add_track(&mut fx.session, fx.copper[0], pt(2_000_000, 5_000_000), pt(2_000_000, 500_000));
 
-    // Add a GND reference plane on the bottom layer covering the routing corridor.
-    fx.session
-        .apply(
-            ADD_ZONE,
-            &json!({
-                "layer": fx.copper[1],
-                "target": fx.gnd_target,
-                "points": rect_mm(-8, -6, 12, 10),
-                "options": ZoneOptions::default(),
-                "expected_revision": fx.session.revision(),
-            }),
-        )
-        .unwrap();
+    reference_plane(&mut fx);
 
     // Unfilled zones refuse fencing until copper is poured.
     fx.session.apply(crate::UNFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();
     assert!(matches!(fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [sig_track]})), Err(CommandError::Unavailable(_))));
     fx.session.apply(crate::REFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();
 
+    let baseline = findings(&fx.session);
     // Run isolated browser-worker planner on a snapshot with empty fill cache so worker is invoked.
     let mut uncached = (*fx.session.snapshot().unwrap()).clone();
     uncached.board_fill = Arc::default();
@@ -488,7 +516,7 @@ fn obstacles_skipped_zones_stay_consistent_and_browser_worker_matches_native() {
     assert_eq!(native_pts, browser_pts);
     assert!(report["placed"].as_u64().unwrap() >= 10);
     // No shorts, clearance violations, or zone disconnects after fencing!
-    assert!(non_unconnected_findings(&fx.session).is_empty(), "{:?}", non_unconnected_findings(&fx.session));
+    assert_eq!(findings(&fx.session), baseline);
 
     // Unfilling zones after commit and undoing retains session-wide unfill state (shared cache preserved).
     fx.session.apply(crate::UNFILL_ZONES, &json!({"board": view(&fx.session).target.board})).unwrap();

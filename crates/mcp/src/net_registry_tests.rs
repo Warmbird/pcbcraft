@@ -1040,6 +1040,15 @@ fn fence_route_shares_live_and_headless_reports_without_inspection() {
     apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":0,"y_nm":0}]}));
     apply(&mut setup, ADD_TRACKS, json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}]}));
     let leg = setup.project().unwrap().board_view(board).unwrap().tracks().iter().find(|t| t.start.x_nm == 0 && t.end.x_nm == 3_000_000).unwrap().id;
+    // The shielding vias must reach a GND pad through the top pour.
+    apply(
+        &mut setup,
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        json!({"layer":copper[0],"target":gnd_target,"points":[
+            {"x_nm":-8_000_000,"y_nm":-6_000_000},{"x_nm":12_000_000,"y_nm":-6_000_000},
+            {"x_nm":12_000_000,"y_nm":23_000_000},{"x_nm":-8_000_000,"y_nm":23_000_000}
+        ]}),
+    );
     let snapshot = setup.snapshot().unwrap();
     let mut headless = Headless::with_project(snapshot.clone());
     let mut session = Session::default();

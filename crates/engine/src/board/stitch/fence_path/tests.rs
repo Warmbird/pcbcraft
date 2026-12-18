@@ -147,3 +147,12 @@ fn resolve_chain_auto_orients_mixed_track_directions_and_rejects_gaps() -> Resul
     assert!(matches!(resolve_chain(&tracks, &[], &[Uuid::from_u128(99)]), Err(CommandError::NotFound(_))));
     Ok(())
 }
+
+#[test]
+fn pair_rejects_double_crossover_despite_matching_endpoints() {
+    let positive = [line((0, 0), (12_000_000, 0))];
+    let points = [(0, 2), (2, 2), (4, -2), (8, -2), (10, 2), (12, 2)].map(|(x, y)| (x * 1_000_000, y * 1_000_000));
+    let negative: Vec<_> = points.windows(2).map(|w| line(w[0], w[1])).collect();
+    assert!(align_pair_legs(&positive, &negative).is_err());
+    assert!(align_pair_legs(&positive, &reverse_chain(&negative)).is_err());
+}

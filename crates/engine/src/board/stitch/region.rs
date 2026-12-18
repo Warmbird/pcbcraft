@@ -318,7 +318,7 @@ pub(super) async fn prepare(
     }
 
     let (mut next, placed, skipped) =
-        verify_vias(&project, target, &effective, Some(baseline_fill), baseline_problems, candidates, false, &canceled, browser.as_ref()).await?;
+        verify_vias(&project, target, &effective, Some(baseline_fill), baseline_problems, candidates, &canceled, browser.as_ref()).await?;
 
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
     // Keep the live session's shared fill cache and memo when committing (only trials are isolated).

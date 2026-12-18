@@ -245,6 +245,18 @@ pub(super) fn reverse_chain(legs: &[Leg]) -> Vec<Leg> {
     legs.iter().rev().map(|leg| leg.reversed()).collect()
 }
 
+/// Closed centerline contact in board projection, independent of copper layer or traversal.
+fn touches(a: Leg, b: Leg) -> bool {
+    let distance = match (a, b) {
+        (Leg::Line { start, end }, Leg::Line { start: c, end: d }) => crate::board::geometry::segment_distance(start, end, c, d),
+        (Leg::Arc { geometry, .. }, Leg::Line { start, end }) | (Leg::Line { start, end }, Leg::Arc { geometry, .. }) => {
+            geometry.distance_to_segment(start, end)
+        }
+        (Leg::Arc { geometry, .. }, Leg::Arc { geometry: other, .. }) => geometry.distance_to_arc(&other),
+    };
+    distance <= JOIN_EPSILON_NM
+}
+
 /// Determine the outward side of each parallel pair member. Both paths must be oriented
 /// the same way, with their neighboring endpoints on consistent sides. The selected
 /// member geometry itself is still checked against board rules at all proposed sites.
@@ -270,6 +282,19 @@ pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandErr
     let sign = side(false)?;
     if sign != side(true)? {
         return Err(invalid("pair paths cross or switch sides"));
+    }
+    // The two chains and the links between corresponding ends must bound a strip.
+    // Reject crossings and tangencies anywhere, not just at fence pitch stations.
+    let mut boundary = a.to_vec();
+    boundary.push(Leg::Line { start: a[a.len() - 1].ends().1, end: b[b.len() - 1].ends().1 });
+    boundary.extend(reverse_chain(b));
+    boundary.push(Leg::Line { start: b[0].ends().0, end: a[0].ends().0 });
+    for (i, &leg) in boundary.iter().enumerate() {
+        for (j, &other) in boundary.iter().enumerate().skip(i + 2) {
+            if !(i == 0 && j == boundary.len() - 1) && touches(leg, other) {
+                return Err(invalid("pair paths cross or have ambiguous correspondence"));
+            }
+        }
     }
     Ok((-sign, sign))
 }
