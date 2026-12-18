@@ -214,17 +214,13 @@ pub(crate) fn select_footprint_model<'a>(
             let Some(fp_def) = project.board.definition_for(footprint) else {
                 return SelectedFootprintModel::Unbound;
             };
-            let link = default_step::read(&fp_def.assets, &fp_def.imported_body_models);
-            if link.is_none() {
+            let Some(link) = default_step::read(&fp_def.assets, &fp_def.imported_body_models) else {
                 if include_imported {
                     let bodies = select_imported_bodies(project, fp_def);
                     if !bodies.is_empty() {
                         return SelectedFootprintModel::Imported(bodies);
                     }
                 }
-                return SelectedFootprintModel::Unbound;
-            }
-            let Some(link) = link else {
                 return SelectedFootprintModel::Unbound;
             };
             let Some(catalog) = catalog else {

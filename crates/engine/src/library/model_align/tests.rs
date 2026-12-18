@@ -789,11 +789,21 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
     assert_eq!(bodies[1]["kicad_rotation"], true);
     assert_eq!(bodies[0]["world_pose"]["translation_nm"], json!([11_000_000, -18_000_000, 500_000]));
     assert_eq!(bodies[1]["world_pose"]["translation_nm"], json!([9_500_000, -20_000_000, 250_000]));
-    // KiCad transpose of (20°, 30°, 40°) maps +X to (0.663413948, -0.556670399, 0.5).
-    let ax = bodies[0]["world_pose"]["axes"][0].as_array().unwrap();
+    // KiCad transpose of (20°, 30°, 40°) maps +X to (0.663413948, -0.556670399, 0.5) and
+    // scale_ppm (1.0, 1.5, 2.0) scales the three basis vectors accordingly.
+    let axes = bodies[0]["world_pose"]["axes"].as_array().unwrap();
+    let ax = axes[0].as_array().unwrap();
     assert!((ax[0].as_f64().unwrap() - 0.663_413_948).abs() < 1e-8);
     assert!((ax[1].as_f64().unwrap() + 0.556_670_399).abs() < 1e-8);
     assert!((ax[2].as_f64().unwrap() - 0.5).abs() < 1e-8);
+    let axis_norm = |axis: &Value| {
+        let a = axis.as_array().unwrap();
+        let (x, y, z) = (a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap());
+        (x * x + y * y + z * z).sqrt()
+    };
+    assert!((axis_norm(&axes[0]) - 1.0).abs() < 1e-8);
+    assert!((axis_norm(&axes[1]) - 1.5).abs() < 1e-8);
+    assert!((axis_norm(&axes[2]) - 2.0).abs() < 1e-8);
 
     // Move to bottom side at rotation 270° (-90°): without thickness, world_pose is omitted.
     let rev = session.revision();
@@ -907,6 +917,18 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
     assert_eq!(parse_alignment(&face_preview).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
     assert_eq!(face_preview["seated_z_nm"], 0);
     assert_eq!(face_preview["composed_with_source_frame"]["translation_nm"], json!([0, 0, 0]));
+
+    let rev = session.revision();
+    let face_apply = session
+        .execute(
+            ALIGN_FACE,
+            &json!({"footprint": fp_id, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [0.0, 0.0, -1.0], "expected_revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(face_apply["applied"], true);
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
+    session.execute("edit.undo", &Value::Null).unwrap();
+    assert!(session.inspect()["project"]["board"]["footprints"][0]["model"].get("alignment").is_none());
 
     // 2. align_face with pick + explicit point_nm also applies the pinned source_frame.
     let pick_preview = session

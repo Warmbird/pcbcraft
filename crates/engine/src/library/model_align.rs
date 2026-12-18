@@ -859,7 +859,6 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     if source_frame.is_none() {
         source_frame = if model_ref.is_some() {
             infer_source_frame(None, model_ref.as_ref(), project, libraries)
-                .or_else(|| infer_source_frame(footprint_id.as_deref(), None, project, libraries))
         } else {
             infer_source_frame(footprint_id.as_deref(), None, project, libraries)
         };
@@ -1079,6 +1078,9 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
             .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
             .and_then(|offset_land| offset_land.place(pad.center, &|point| point));
         let Some(land) = land else {
+            if pad.number == "1" && pad1.is_none() {
+                pad1 = Some(Point2dNm { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm.saturating_neg() });
+            }
             for corner in pad.local_corners() {
                 min_x = min_x.min(corner.x_nm);
                 max_x = max_x.max(corner.x_nm);
