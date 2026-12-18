@@ -559,7 +559,9 @@ impl PcbApp {
                     + conflicts.map_or(0, |report| report.findings.len());
                 if let Some(power) = ran.power_nets().filter(|report| report.total_external_sources > 0) {
                     let shown_sources = power.external_sources.len();
-                    ui.label(format!("Showing {shown_markers} marker records, {shown_findings} findings and {shown_sources} external power sources."));
+                    ui.label(format!(
+                        "Showing {shown_markers} marker records, {shown_findings} findings and {shown_sources} external power sources."
+                    ));
                 } else {
                     ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 }
