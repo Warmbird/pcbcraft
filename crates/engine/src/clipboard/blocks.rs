@@ -224,6 +224,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     check_block_assets(fragment)?;
     let project = Arc::make_mut(&mut fragment.project);
     project.net_classes = Arc::default();
+    project.insulation_requirements = Arc::default();
     project.parameters = Arc::default();
     project.assembly_profiles = Arc::default();
     project.lifecycle = Arc::default();
@@ -333,6 +334,7 @@ impl BlockDocument {
             || !root.assembly_profiles.is_empty()
             || !root.assembly_variants.is_empty()
             || !root.net_classes.definitions.is_empty()
+            || !root.insulation_requirements.is_empty()
             || !root.parameters.is_empty()
             || !root.lifecycle.is_empty()
             || !root.net_registry.records.is_empty()

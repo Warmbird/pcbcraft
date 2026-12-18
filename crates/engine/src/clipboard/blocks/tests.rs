@@ -1848,6 +1848,14 @@ fn lifecycle_fixture() -> (crate::library::sources::Documents, crate::library::s
     (documents, assertion)
 }
 
+fn add_insulation_pair(source: &mut Session) {
+    apply(source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
+    apply(source, crate::net_classes::CREATE, json!({"name":"Signal","rules":{}}));
+    let classes = &source.project().unwrap().net_classes().definitions;
+    let params = json!({"class_a":classes[0].id,"class_b":classes[1].id,"requirement":{"insulation":"basic"}});
+    apply(source, crate::creepage::SET_REQUIREMENT, params);
+}
+
 /// Capturing a block from a full board project with output recipes, non-default layout root,
 /// assembly profiles, net classes, project parameters and lifecycle assertions succeeds for both
 /// whole-sheet and selection capture, embeds none of that state or source identity, and inserts cleanly.
@@ -1897,7 +1905,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         crate::SET_ASSEMBLY_PROFILE,
         json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
     );
-    apply(&mut source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
+    add_insulation_pair(&mut source);
     apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));
     // A project assembly variant with a choice for every source part, captured or not.
     apply(&mut source, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Secret Lite"}));
@@ -1928,6 +1936,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     assert!(source_entry["output_recipes"].is_array());
     assert!(source_entry["assembly_profiles"].is_object());
     assert!(source_entry["net_classes"].is_object());
+    assert_eq!(source_entry["insulation_requirements"].as_array().unwrap().len(), 1);
     assert!(source_entry["parameters"].is_object());
     assert_eq!(source_entry["assembly_variants"], json!([Uuid::from_u128(0x789)]));
     assert!(source_saved.keys().any(|path| path.starts_with("variants/")));
@@ -1965,6 +1974,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         assert!(entry.get("output_recipes").is_none(), "{label} leaked output_recipes");
         assert!(entry.get("assembly_profiles").is_none(), "{label} leaked assembly_profiles");
         assert!(entry.get("net_classes").is_none(), "{label} leaked net_classes");
+        assert!(entry.get("insulation_requirements").is_none(), "{label} leaked insulation_requirements");
         assert!(entry.get("parameters").is_none(), "{label} leaked parameters");
         assert!(entry.get("assembly_variants").is_none(), "{label} leaked assembly_variants");
         assert!(!documents.keys().any(|path| path.starts_with("variants/")), "{label} leaked variant documents");
@@ -1977,6 +1987,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         apply(&mut target, INSERT, json!({"text":text,"x_nm":0,"y_nm":0}));
         assert_eq!(target.project().unwrap().all_symbols().count(), 1, "{label} insert failed");
         assert!(target.project().unwrap().assembly_variants().is_empty(), "{label} inserted source variants");
+        assert!(target.project().unwrap().insulation_requirements().is_empty());
         assert!(crate::persistence::encode_documents(target.snapshot().unwrap()).is_ok(), "{label} save failed");
     }
 }
@@ -2032,6 +2043,7 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     };
 
     let cases: Vec<(&str, String)> = vec![
+        ("insulation_requirements", tamper(&add_insulation_pair)),
         (
             "layout_root",
             tamper(&|s| {
@@ -2465,7 +2477,7 @@ fn plain_copy_paste_keeps_packaged_assets_and_project_records() {
     source.apply("project.new", &json!({"name":"Clipboard source","create_board":true})).unwrap();
     let root = source.project().unwrap().sheet_target();
     apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
-    apply(&mut source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
+    add_insulation_pair(&mut source);
     apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));
     apply(&mut source, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Lite"}));
 
@@ -2500,11 +2512,14 @@ fn plain_copy_paste_keeps_packaged_assets_and_project_records() {
     assert_eq!(fragment.project.assembly_variants().len(), 1, "Copy dropped the project variant");
     assert!(!fragment.project.parameters.is_empty(), "Copy dropped project parameters");
     assert!(!fragment.project.net_classes.definitions.is_empty(), "Copy dropped net classes");
+    assert_eq!(fragment.project.insulation_requirements().len(), 1);
+    assert_eq!(fragment.project.insulation_requirements(), source.project().unwrap().insulation_requirements());
 
     let before = source.project().unwrap().all_symbols().count();
     apply(&mut source, crate::clipboard::PASTE, json!({"sheet":root.id(),"text":text,"x_nm":24*GRID_NM,"y_nm":0}));
     let pasted = source.snapshot().unwrap();
     assert_eq!(pasted.all_symbols().count(), before + 1);
+    assert_eq!(pasted.insulation_requirements(), fragment.project.insulation_requirements());
     assert!(pasted.all_symbols().all(|symbol| pasted.package_assignments()[&symbol.component].key() == packaged.key()));
     assert!(crate::persistence::encode_documents(pasted).is_ok());
 
