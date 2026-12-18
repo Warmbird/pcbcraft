@@ -259,6 +259,7 @@ impl PcbApp {
             );
             (self.net_inspector.rect, false)
         } else {
+            let catalog = self.session.libraries();
             self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
                 ui,
                 host.with("properties"),
@@ -414,7 +415,7 @@ impl PcbApp {
                                 if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
                                 &footprint.pads.len().to_string(),
                             );
-                            if let Some(resolved_model) = target.footprint_model(&footprint.id) {
+                            if let Some(resolved_model) = target.footprint_model(&footprint.id, Some(catalog)) {
                                 let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
                                 properties::footprint_model_rows(ui, &resolved_model, resolved_model.world_pose.as_ref(), unit, &handle);
                             }

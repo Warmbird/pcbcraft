@@ -8,11 +8,12 @@
 //! STEP reader happen in [`Job::step`], one model per step, so a host runs them off the editor
 //! thread. The STEP verdict depends only on the exact bytes, so it is cached by SHA-256 for the
 //! session; library bytes are looked up again on every check, since installed libraries change.
+use super::model_pose::{SelectedFootprintModel, select_footprint_model};
 use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference, SourceFrame},
+        parts::{Alignment, ModelRecord, Redistribution, Reference, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -221,37 +222,6 @@ pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64)
 }
 
 impl Project {
-    /// Group visible footprint bodies by digest while retaining each independent transform.
-    /// A native binding or explicitly selected library default takes precedence.
-    fn place_imported(
-        &self,
-        fp: &super::definition::FootprintDefinition,
-        placement: ModelPlacement,
-        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
-    ) -> Option<ModelMode> {
-        let mut placed = None;
-        for body in &fp.imported_body_models {
-            use super::footprint_assets::{MediaType, Storage};
-            if body.visible == Some(false) || body.opacity_ppm == Some(0) {
-                continue;
-            }
-            let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
-            let embedded = asset.storage == Storage::Packaged;
-            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
-            let record = imported_record(asset, bytes.len() as u64);
-            placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
-                record: Arc::new(record),
-                bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
-                placements: Vec::new(),
-            });
-            let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
-            let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
-            group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
-        }
-        placed
-    }
-
     /// External geometry verified for this session is never part of the saved archive.
     pub fn linked_step_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
         self.linked_steps.get(&record.geometry.sha256).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes).cloned()
@@ -291,7 +261,6 @@ impl Project {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
             // while it waits for a reviewed update; with no live component it is unbound.
-            let component = owner.and_then(|owner| self.components.get(&owner));
             let mut row = Row {
                 footprint: format!("footprint-{}", footprint.id),
                 component: owner.map(|owner| format!("component-{owner}")),
@@ -301,8 +270,6 @@ impl Project {
                 mode: None,
                 reason: None,
             };
-            let part = component.and_then(|component| component.part.as_ref());
-            let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
                 position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
@@ -312,52 +279,49 @@ impl Project {
                 scale_ppm: None,
                 kicad_rotation: false,
             };
-            let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
-                Some(ModelBinding::NoBody {}) => {
+            let (record, alignment, embedded) = match select_footprint_model(self, footprint, catalog, include_packaged) {
+                SelectedFootprintModel::NoBody => {
                     row.state = State::NoBody;
                     rows.push(row);
                     continue;
                 }
-                Some(ModelBinding::Library { definition: model, alignment }) => {
-                    row.model = Some(model.clone());
-                    let Some(record) = part.and_then(|p| p.resolved.models.get(model)) else {
-                        row.state = State::RecordMissing;
-                        row.reason = Some("the project does not pin this model record".into());
-                        rows.push(row);
-                        continue;
-                    };
-                    let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
-                    (record.clone(), *alignment, embedded)
+                SelectedFootprintModel::Unbound => {
+                    rows.push(row);
+                    continue;
                 }
-                None => {
-                    let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
-                        rows.push(row);
-                        continue;
-                    };
-                    let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
-                    if include_packaged
-                        && link.is_none()
-                        && let Some(mode) = self.place_imported(fp, placement, &mut reads)
-                    {
-                        row.mode = Some(mode);
+                SelectedFootprintModel::RecordMissing { definition, mode, reason, .. } => {
+                    if catalog.is_none() && mode == Some(ModelMode::Link) {
                         rows.push(row);
                         continue;
                     }
-                    let (Some(link), Some(catalog)) = (link, catalog) else {
-                        rows.push(row);
-                        continue;
-                    };
-                    row.model = Some(link.model.clone());
-                    row.mode = Some(ModelMode::Link);
-                    match link.resolve(catalog) {
-                        Ok(record) => (record, link.alignment, false),
-                        Err(reason) => {
-                            row.state = State::RecordMissing;
-                            row.reason = Some(reason);
-                            rows.push(row);
-                            continue;
-                        }
+                    row.model = Some(definition);
+                    row.mode = mode;
+                    row.state = State::RecordMissing;
+                    row.reason = Some(reason);
+                    rows.push(row);
+                    continue;
+                }
+                SelectedFootprintModel::Imported(bodies) => {
+                    for item in bodies {
+                        row.mode = Some(if item.embedded { ModelMode::Embed } else { ModelMode::Link });
+                        let group = reads.entry(ModelGroupKey::new(&item.record, item.embedded)).or_insert_with(|| PlacedModel {
+                            record: item.record.clone(),
+                            bytes: if item.embedded { Bytes::Embedded(item.bytes.clone()) } else { Bytes::Linked(item.bytes.clone()) },
+                            placements: Vec::new(),
+                        });
+                        group.placements.push(ModelPlacement {
+                            alignment: item.alignment,
+                            kicad_rotation: true,
+                            scale_ppm: item.body.scale_ppm,
+                            ..placement
+                        });
                     }
+                    rows.push(row);
+                    continue;
+                }
+                SelectedFootprintModel::Native { definition, record, alignment, embedded } => {
+                    row.model = Some(definition);
+                    (record, alignment, embedded)
                 }
             };
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });

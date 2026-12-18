@@ -21,7 +21,9 @@ project and work offline. The renderer never opens the source locator.
 Selecting a placed footprint shows its 3D model state, provenance, binding
 alignment, `source_frame`, and composed world pose (in millimetres and
 nanometres) read-only in **Properties** and in MCP footprint inspection
-(`model` field). Both use the same shared pose composition as the 3D view
+(`model` field), covering native package bindings, catalog-resolved linked
+footprint defaults, and visible imported STEP bodies (`bodies`, with per-body
+pose and scale). Both use the same shared pose composition as the 3D view
 without reading STEP geometry bytes during ordinary inspection.
 
 Authoring sessions also expose three alignment helper commands that compute

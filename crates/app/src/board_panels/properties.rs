@@ -650,6 +650,33 @@ pub(crate) fn format_alignment(alignment: &pcbcraft_engine::library::parts::Alig
     parts.join(", ")
 }
 
+/// Format an imported STEP body's per-axis `scale_ppm` as unitless factors.
+pub(crate) fn format_scale_ppm(scale: pcbcraft_engine::board::footprint_assets::Axes) -> String {
+    let factor = |v: u32| format!("{:.3}", f64::from(v) * 1e-6);
+    format!("({}, {}, {})", factor(scale.x), factor(scale.y), factor(scale.z))
+}
+
+fn storage_label(storage: pcbcraft_engine::part_instances::model_storage::ModelMode) -> &'static str {
+    match storage {
+        pcbcraft_engine::part_instances::model_storage::ModelMode::Embed => "Embedded",
+        pcbcraft_engine::part_instances::model_storage::ModelMode::Link => "Linked",
+    }
+}
+
+fn body_display_name(body: &pcbcraft_engine::board::model_pose::ResolvedModelBody, include_storage: bool) -> String {
+    let base = if let Some(path) = body.source_path.as_deref() {
+        let leaf = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+        if !leaf.is_empty() {
+            leaf.to_owned()
+        } else {
+            format!("{} ({}/{} r{})", body.record.name, body.definition.library, body.definition.id, body.definition.revision)
+        }
+    } else {
+        format!("{} ({}/{} r{})", body.record.name, body.definition.library, body.definition.id, body.definition.revision)
+    };
+    if include_storage { format!("{base} ({})", storage_label(body.storage)) } else { base }
+}
+
 /// Display resolved 3D model metadata, source frame, alignment and composed world pose inside
 /// a 2-column Properties grid, publishing automation handles for inspection.
 pub(crate) fn footprint_model_rows(
@@ -659,7 +686,48 @@ pub(crate) fn footprint_model_rows(
     unit: units::Unit,
     handle: &str,
 ) {
-    if let Some(definition) = &model.definition {
+    if model.bodies.len() > 1 {
+        property(ui, "3D models", &format!("{} bodies", model.bodies.len()));
+
+        ui.label("Model state");
+        let state_label = ui.label(model.status.label());
+        automation::publish(ui, &state_label, format!("{handle}:model_state"));
+        ui.end_row();
+
+        if let Some(storage) = model.storage {
+            property(ui, "Model storage", storage_label(storage));
+        }
+
+        if let Some(note) = &model.pose_unavailable_reason {
+            ui.label("3D world pose");
+            let pose_label = ui.label(note.as_str());
+            automation::publish(ui, &pose_label, format!("{handle}:model_world_pose"));
+            ui.end_row();
+        }
+
+        let show_per_body_storage = model.storage.is_none();
+        for (index, body) in model.bodies.iter().enumerate() {
+            let n = index + 1;
+            property(ui, &format!("Body {n}"), &body_display_name(body, show_per_body_storage));
+            if let Some(alignment) = &body.alignment {
+                property(ui, &format!("Body {n} alignment"), &format_alignment(alignment, unit));
+            }
+            if let Some(scale) = body.scale_ppm {
+                property(ui, &format!("Body {n} scale"), &format_scale_ppm(scale));
+            }
+            if let Some(pose) = &body.world_pose {
+                ui.label(format!("Body {n} world pose"));
+                let pose_label = ui.label(format_model_transform(pose, unit));
+                automation::publish(ui, &pose_label, format!("{handle}:model_world_pose:{index}"));
+                ui.end_row();
+            }
+        }
+        return;
+    }
+
+    if let Some(body) = model.bodies.first().filter(|b| b.kicad_rotation) {
+        property(ui, "3D model", &body_display_name(body, false));
+    } else if let Some(definition) = &model.definition {
         let label = match &model.record {
             Some(record) => format!("{} ({}/{} r{})", record.name, definition.library, definition.id, definition.revision),
             None => format!("{}/{} r{}", definition.library, definition.id, definition.revision),
@@ -675,17 +743,16 @@ pub(crate) fn footprint_model_rows(
     ui.end_row();
 
     if let Some(storage) = model.storage {
-        let storage_text = match storage {
-            pcbcraft_engine::part_instances::model_storage::ModelMode::Embed => "Embedded",
-            pcbcraft_engine::part_instances::model_storage::ModelMode::Link => "Linked",
-        };
-        property(ui, "Model storage", storage_text);
+        property(ui, "Model storage", storage_label(storage));
     }
     if let Some(sf) = &model.source_frame {
         property(ui, "Source frame", &format_source_frame(sf, unit));
     }
     if let Some(alignment) = &model.alignment {
         property(ui, "Model alignment", &format_alignment(alignment, unit));
+    }
+    if let Some(scale) = model.bodies.first().and_then(|b| b.scale_ppm) {
+        property(ui, "Model scale", &format_scale_ppm(scale));
     }
 
     if let Some(world_pose) = world_pose {

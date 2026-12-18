@@ -567,3 +567,557 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
         assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
     }
 }
+
+/// F1 regression test: linked footprint `default_step` resolves the catalog record's
+/// `source_frame` without reading STEP bytes, and reports `record_missing` (no fabricated pose)
+/// when the linked digest does not match the catalog revision.
+#[test]
+fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest_mismatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    let rev = session.revision();
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    let model_doc = json!({
+        "format": "pcbcraft-model/1",
+        "library": "parts-demo",
+        "id": "resistor-yup",
+        "revision": 1,
+        "name": "Resistor Y-up",
+        "license": "CC0-1.0",
+        "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+        "redistribution": "allowed",
+        "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()},
+        "source_frame": {"up_axis": "y", "origin_offset": {"x_nm": 100_000, "y_nm": -200_000, "z_nm": -350_000}}
+    });
+    docs.insert("models/resistor-yup.json".into(), model_doc.to_string());
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| {
+        reads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(BOX.to_vec())
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let resolved = session.libraries.resolve_part(&reference).unwrap();
+    let digest = crate::library::sources::part_digest(resolved);
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session
+        .apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": rev}))
+        .unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let rev = session.revision();
+    session
+        .apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint": fp_id, "x_nm": 10_000_000, "y_nm": 10_000_000, "rotation": 180, "side": "back", "expected_revision": rev}),
+        )
+        .unwrap();
+
+    // Attach a linked default_step with alignment (1, 2, 0.5) mm + 90° Z to the pinned footprint definition.
+    let key = crate::library::sources::Key {
+        library: "parts-demo".into(),
+        kind: crate::library::sources::Kind::Model,
+        id: "resistor-yup".into(),
+        revision: 1,
+    };
+    let model_record = session.libraries.item(&key).unwrap().model().unwrap();
+    let alignment = Alignment {
+        offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }),
+        rotation_mdeg: Some(RotationMdeg { x: 0, y: 0, z: 90_000 }),
+    };
+    let mut candidate = (**session.project().unwrap()).clone();
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    default_step::replace(&mut fp_def.assets, &mut fp_def.imported_body_models, Some((&model_record, Some(alignment)))).unwrap();
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    // Inspect via MCP and BoardView: zero STEP reads, source_frame composed into world_pose.
+    let inspect = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "linked default inspection must never read STEP bytes");
+    let model = &inspect["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(model["state"], "bound");
+    assert_eq!(model["storage"], "link");
+    assert_eq!(model["source_frame"]["up_axis"], "y");
+    assert_eq!(model["world_pose"]["translation_nm"], json!([11_200_000, -12_100_000, -1_750_000]));
+    assert_eq!(model["world_pose"]["axes"], json!([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]]));
+
+    let board_target = session.project().unwrap().resolve_board(None).unwrap();
+    let view_model = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
+    assert_eq!(view_model.status, crate::board::model_pose::ModelBindingStatus::Bound);
+    assert_eq!(view_model.world_pose.unwrap().translation_nm, [11_200_000, -12_100_000, -1_750_000]);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+    // Corrupt the linked asset digest: inspection must report record_missing with no fabricated pose.
+    let mut bad_candidate = (**session.project().unwrap()).clone();
+    let mut bad_fp = (**bad_candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    let bad_sha = "0".repeat(64);
+    for asset in &mut bad_fp.assets {
+        if asset.id == "pcbcraft-default-step" {
+            asset.sha256 = bad_sha.clone();
+            asset.path = format!("models/assets/{bad_sha}.step");
+        }
+    }
+    Arc::make_mut(&mut bad_candidate.board).definitions.insert(fp_key, Arc::new(bad_fp));
+    session.change(bad_candidate).unwrap();
+
+    let bad_inspect = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let bad_model = &bad_inspect["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(bad_model["state"], "record_missing");
+    assert!(bad_model.get("world_pose").is_none(), "digest mismatch must never fabricate world_pose");
+    assert!(bad_model["reason"].as_str().is_some_and(|r| r.contains("digest")));
+}
+
+/// F2 regression test: a footprint with two visible imported STEP bodies (different offsets,
+/// KiCad rotations, scale_ppm and storage) plus one hidden body exposes both visible bodies
+/// in MCP inspection and `BoardView::footprint_model` matching the renderer's poses without
+/// reading STEP geometry.
+#[test]
+fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_bytes() {
+    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let rev = session.revision();
+    session
+        .apply(crate::PLACE_FOOTPRINT, &json!({"package": "resistor-0603", "x_nm": 10_000_000, "y_nm": 20_000_000, "expected_revision": rev}))
+        .unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    let payload_a: Arc<[u8]> = Arc::from(b"stub-step-a".as_slice());
+    let payload_b: Arc<[u8]> = Arc::from(b"stub-step-b".as_slice());
+    let sha_a = format!("{:x}", Sha256::digest(&payload_a));
+    let sha_b = format!("{:x}", Sha256::digest(&payload_b));
+    let path_a = format!("models/assets/{sha_a}.step");
+    let path_b = format!("models/assets/{sha_b}.step");
+
+    let mut candidate = (**session.project().unwrap()).clone();
+    Arc::make_mut(&mut candidate.asset_payloads).insert(path_a.clone(), Arc::clone(&payload_a));
+    Arc::make_mut(&mut candidate.linked_steps).insert(sha_b.clone(), Arc::clone(&payload_b));
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_def.assets = vec![
+        Asset { id: "body-a".into(), sha256: sha_a.clone(), media_type: MediaType::Step, storage: Storage::Packaged, path: path_a },
+        Asset { id: "body-b".into(), sha256: sha_b.clone(), media_type: MediaType::Step, storage: Storage::LibraryRelative, path: path_b },
+    ];
+    fp_def.imported_body_models = vec![
+        BodyModel {
+            asset: Some("body-a".into()),
+            source_path: Some("parts/housing.step".into()),
+            offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }),
+            rotation_mdeg: Some(Axes { x: 20_000, y: 30_000, z: 40_000 }),
+            scale_ppm: Some(Axes { x: 1_000_000, y: 1_500_000, z: 2_000_000 }),
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+        BodyModel {
+            asset: Some("body-b".into()),
+            source_path: Some("parts/shield.step".into()),
+            offset: Some(PointNm { x_nm: -500_000, y_nm: 0, z_nm: 250_000 }),
+            rotation_mdeg: Some(Axes { x: 0, y: 0, z: 90_000 }),
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: None,
+        },
+        BodyModel {
+            asset: Some("body-a".into()),
+            source_path: Some("parts/hidden.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(false),
+        },
+    ];
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    // Top side: both visible bodies reported, hidden body omitted.
+    let top_inspect = session.inspect();
+    let top_model = &top_inspect["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(top_model["state"], "bound");
+    let bodies = top_model["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 2, "hidden imported body must be omitted");
+    assert_eq!(bodies[0]["storage"], "embed");
+    assert_eq!(bodies[0]["kicad_rotation"], true);
+    assert_eq!(bodies[0]["scale_ppm"], json!({"x": 1_000_000, "y": 1_500_000, "z": 2_000_000}));
+    assert_eq!(bodies[1]["storage"], "link");
+    assert_eq!(bodies[1]["kicad_rotation"], true);
+    assert_eq!(bodies[0]["world_pose"]["translation_nm"], json!([11_000_000, -18_000_000, 500_000]));
+    assert_eq!(bodies[1]["world_pose"]["translation_nm"], json!([9_500_000, -20_000_000, 250_000]));
+    // KiCad transpose of (20°, 30°, 40°) maps +X to (0.663413948, -0.556670399, 0.5).
+    let ax = bodies[0]["world_pose"]["axes"][0].as_array().unwrap();
+    assert!((ax[0].as_f64().unwrap() - 0.663_413_948).abs() < 1e-8);
+    assert!((ax[1].as_f64().unwrap() + 0.556_670_399).abs() < 1e-8);
+    assert!((ax[2].as_f64().unwrap() - 0.5).abs() < 1e-8);
+
+    // Move to bottom side at rotation 270° (-90°): without thickness, world_pose is omitted.
+    let rev = session.revision();
+    session
+        .apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint": fp_id, "x_nm": 10_000_000, "y_nm": 20_000_000, "rotation": 270, "side": "back", "expected_revision": rev}),
+        )
+        .unwrap();
+    let no_t = session.inspect();
+    assert!(no_t["project"]["board"]["footprints"][0]["model"]["pose_unavailable_reason"].as_str().is_some());
+    assert!(no_t["project"]["board"]["footprints"][0]["model"]["bodies"][0].get("world_pose").is_none());
+
+    // Declare 1.6 mm finished thickness: bottom-side KiCad 180° Z reconciliation applies.
+    let mut setup = no_t["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    let rev = session.revision();
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": rev})).unwrap();
+
+    let board_target = session.project().unwrap().resolve_board(None).unwrap();
+    let view_model = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
+    assert_eq!(view_model.bodies.len(), 2);
+    // Body 2 has offset (-0.5, 0, 0.25) mm on bottom at (10, 20) rotated 270° -> eff_rot = 90°.
+    // Rz(90°) · Ry(180°) · (-0.5, 0, 0.25) = (0, 0.5, -0.25), plus (10, -20, -1.6) = (10, -19.5, -1.85) mm.
+    assert_eq!(view_model.bodies[1].world_pose.unwrap().translation_nm, [10_000_000, -19_500_000, -1_850_000]);
+}
+
+/// F3 regression test: `model.align_face` (explicit point+normal, pick+point, and model_bounds)
+/// and `model.align_auto` (explicit model_bounds) infer and apply the footprint's pinned
+/// `source_frame` for both `dry_run: true` and apply without reading STEP bytes.
+#[test]
+fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-offset", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    let model_doc = json!({
+        "format": "pcbcraft-model/1",
+        "library": "parts-demo",
+        "id": "resistor-offset",
+        "revision": 1,
+        "name": "Resistor +1mm Z Origin",
+        "license": "CC0-1.0",
+        "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+        "redistribution": "allowed",
+        "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()},
+        "source_frame": {"origin_offset": {"x_nm": 0, "y_nm": 0, "z_nm": 1_000_000}}
+    });
+    docs.insert("models/resistor-offset.json".into(), model_doc.to_string());
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| {
+        reads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(BOX.to_vec())
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let resolved = session.libraries.resolve_part(&reference).unwrap();
+    let digest = crate::library::sources::part_digest(resolved);
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    // 1. align_face with explicit point_nm (z = 0) + normal (-Z): pinned +1 mm Z source_frame requires offset.z = -1 mm.
+    let face_preview = session
+        .execute(ALIGN_FACE, &json!({"footprint": fp_id, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [0.0, 0.0, -1.0], "dry_run": true}))
+        .unwrap();
+    assert_eq!(parse_alignment(&face_preview).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+    assert_eq!(face_preview["seated_z_nm"], 0);
+    assert_eq!(face_preview["composed_with_source_frame"]["translation_nm"], json!([0, 0, 0]));
+
+    // 2. align_face with pick + explicit point_nm also applies the pinned source_frame.
+    let pick_preview = session
+        .execute(
+            ALIGN_FACE,
+            &json!({"footprint": fp_id, "face": {"pick": [0.0, 0.0, -1.0]}, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "dry_run": true}),
+        )
+        .unwrap();
+    assert_eq!(parse_alignment(&pick_preview).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+
+    // 3. align_face with explicit model_bounds (min.z = 0) also applies the pinned source_frame.
+    let bounds = json!({"min_nm": {"x_nm": -800_000, "y_nm": -400_000, "z_nm": 0}, "max_nm": {"x_nm": 800_000, "y_nm": 400_000, "z_nm": 500_000}});
+    let bounds_face =
+        session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": "model_min_z", "model_bounds": bounds, "dry_run": true})).unwrap();
+    assert_eq!(parse_alignment(&bounds_face).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+
+    // 4. align_auto with explicit model_bounds applies the pinned source_frame in preview and apply.
+    let auto_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": bounds, "dry_run": true})).unwrap();
+    assert_eq!(parse_alignment(&auto_preview).unwrap().offset.unwrap().z_nm, -1_000_000);
+    assert_eq!(auto_preview["seated_z_nm"], 0);
+
+    let rev = session.revision();
+    let auto_apply = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": bounds, "expected_revision": rev})).unwrap();
+    assert_eq!(auto_apply["applied"], true);
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "explicit geometry inputs must never read STEP bytes");
+}
+
+/// F4 regression test: a footprint whose package binding is `NoBody` must refuse alignment
+/// before touching any shared footprint-level `default_step`, leaving session revision and
+/// sibling placement poses unchanged.
+#[test]
+fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut no_body_part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    no_body_part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    no_body_part["id"] = json!("resistor-nobody");
+    no_body_part["packages"]["0603"]["model"] = json!({"kind": "no_body"});
+    docs.insert("parts/resistor-nobody.json".into(), no_body_part.to_string());
+
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    let model_doc = json!({
+        "format": "pcbcraft-model/1",
+        "library": "parts-demo",
+        "id": "resistor-shared",
+        "revision": 1,
+        "name": "Shared Default Body",
+        "license": "CC0-1.0",
+        "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+        "redistribution": "allowed",
+        "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+    });
+    docs.insert("models/resistor-shared.json".into(), model_doc.to_string());
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    // Place sibling (inherits footprint default) and no-body component (explicit NoBody).
+    for (part_id, x_nm) in [("resistor", 0_i64), ("resistor-nobody", 10_000_000_i64)] {
+        let reference = Reference { library: "parts-demo".into(), id: part_id.into(), revision: 1 };
+        let resolved = session.libraries.resolve_part(&reference).unwrap();
+        let digest = crate::library::sources::part_digest(resolved);
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::PLACE_PART,
+                &json!({
+                    "library": "parts-demo",
+                    "definition": part_id,
+                    "definition_revision": 1,
+                    "package": "0603",
+                    "definition_digest": digest,
+                    "x_nm": x_nm,
+                    "y_nm": 0,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+    let comp_ids: Vec<String> = session.project().unwrap().components.values().map(|c| c.id()).collect();
+    for (idx, comp) in comp_ids.iter().enumerate() {
+        let rev = session.revision();
+        session
+            .apply(
+                crate::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component": comp, "x_nm": (idx as i64) * 10_000_000, "y_nm": 0, "expected_revision": rev}),
+            )
+            .unwrap();
+    }
+
+    // Attach shared default_step to the shared FootprintDefinition.
+    let key = crate::library::sources::Key {
+        library: "parts-demo".into(),
+        kind: crate::library::sources::Kind::Model,
+        id: "resistor-shared".into(),
+        revision: 1,
+    };
+    let model_record = session.libraries.item(&key).unwrap().model().unwrap();
+    let mut candidate = (**session.project().unwrap()).clone();
+    for def in Arc::make_mut(&mut candidate.board).definitions.values_mut() {
+        let fp = Arc::make_mut(def);
+        default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&model_record, None))).unwrap();
+    }
+    session.change(candidate).unwrap();
+
+    let before = session.inspect();
+    let fps = before["project"]["board"]["footprints"].as_array().unwrap();
+    let nobody_fp = fps.iter().find(|f| f["model"]["state"] == "no_body").unwrap()["id"].as_str().unwrap().to_owned();
+    let sibling_before = fps.iter().find(|f| f["model"]["state"] == "bound").unwrap()["model"].clone();
+    let rev_before = session.revision();
+
+    let bounds = json!({"min_nm": {"x_nm": -500_000, "y_nm": -500_000, "z_nm": 0}, "max_nm": {"x_nm": 500_000, "y_nm": 500_000, "z_nm": 500_000}});
+    for (cmd, params) in [
+        (
+            ALIGN_FACE,
+            json!({"footprint": nobody_fp, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 500_000}, "normal": [0.0, 0.0, -1.0], "expected_revision": rev_before}),
+        ),
+        (
+            ALIGN_TWO_POINTS,
+            json!({
+                "footprint": nobody_fp,
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 0, "y_nm": 1_000_000, "z_nm": 0}],
+                "expected_revision": rev_before
+            }),
+        ),
+        (ALIGN_AUTO, json!({"footprint": nobody_fp, "model_bounds": bounds, "expected_revision": rev_before})),
+    ] {
+        let err = session.execute(cmd, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams, "{cmd} must refuse NoBody");
+    }
+
+    assert_eq!(session.revision(), rev_before, "refused NoBody alignment must not bump revision");
+    let after = session.inspect();
+    let sibling_after =
+        after["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["model"]["state"] == "bound").unwrap()["model"].clone();
+    assert_eq!(sibling_after, sibling_before, "sibling default_step pose must remain untouched");
+}
+
+/// F5 regression test: a 4×1 mm rectangular pad rotated 60° spans ~2.866×3.964 mm (long axis
+/// along Y); `footprint_definition_model_bounds` and `model.align_auto` must use the rotated
+/// pad bounds and select the 90° orientation rather than treating the pad as unrotated.
+#[test]
+fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
+    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
+    use crate::schematic::Point as BoardPoint;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    let rev = session.revision();
+    session.apply(crate::PLACE_FOOTPRINT, &json!({"package": "resistor-0603", "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    // Replace the placed footprint's pads with a single 4×1 mm rectangular pad rotated 60°.
+    let mut candidate = (**session.project().unwrap()).clone();
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def: FootprintDefinition = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    let mut pad: RectPad = fp_def.pads[0].clone();
+    pad.number = "1".into();
+    pad.center = BoardPoint { x_nm: 0, y_nm: 0 };
+    pad.width_nm = 4_000_000;
+    pad.height_nm = 1_000_000;
+    pad.rotation = 60;
+    pad.shape = PadShape::Rectangle;
+    pad.corner_radius_nm = 0;
+    pad.pad_stack = None;
+    fp_def.pads = vec![pad];
+
+    let (bounds, _) = footprint_definition_model_bounds(&fp_def).unwrap();
+    let width_nm = bounds.max_x_nm - bounds.min_x_nm;
+    let height_nm = bounds.max_y_nm - bounds.min_y_nm;
+    // 4*cos(60°) + 1*sin(60°) = 2.866025 mm; 4*sin(60°) + 1*cos(60°) = 3.964102 mm.
+    assert!((width_nm - 2_866_025).abs() <= 10, "expected ~2.866 mm width, got {width_nm}");
+    assert!((height_nm - 3_964_102).abs() <= 10, "expected ~3.964 mm height, got {height_nm}");
+    assert!(height_nm > width_nm, "60° rotated 4×1 mm pad must be taller than wide");
+
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    // A 4×2 mm model (long along X) must rotate 90° to match the ~2.866×3.964 mm pad bounds.
+    let reply = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": {
+                    "min_nm": {"x_nm": -2_000_000, "y_nm": -1_000_000, "z_nm": 0},
+                    "max_nm": {"x_nm": 2_000_000, "y_nm": 1_000_000, "z_nm": 1_000_000}
+                },
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["rotation_deg"], 90, "expected 90° rotation for 60° oblique pad: {reply}");
+}

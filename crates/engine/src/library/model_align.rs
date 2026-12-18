@@ -467,7 +467,7 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
     let libraries = &session.libraries;
     let (alignment, mut reply) = match id {
         ALIGN_FACE => align_face(params, project, libraries)?,
-        ALIGN_TWO_POINTS => align_two_points(params, project)?,
+        ALIGN_TWO_POINTS => align_two_points(params, project, libraries)?,
         ALIGN_AUTO => align_auto(params, project, libraries)?,
         _ => return Err(CommandError::Unknown(id.to_owned())),
     };
@@ -514,37 +514,41 @@ fn apply_alignment_to_footprint(
     let placed =
         project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
 
-    // Case 1: Component part package `ModelBinding::Library`.
-    if let Some(owner) = placed.schematic_owner()
-        && let Some(component) = project.components.get(&owner)
-        && let Some(selection) = component.part.as_ref()
-        && let Some(pkg_id) = selection.package.as_deref()
-        && let Some(package) = selection.resolved.definition.packages.get(pkg_id)
-        && matches!(package.model, Some(ModelBinding::Library { .. }))
-    {
-        let part_ref = selection.resolved.definition.reference();
-        let pkg_key = pkg_id.to_owned();
-        let mut next = project.clone();
-        let mut updated_resolved = None;
-        for comp in Arc::make_mut(&mut next.components).values_mut() {
-            let Some(sel) = comp.part.as_mut() else { continue };
-            if sel.resolved.definition.reference() != part_ref {
-                continue;
-            }
-            let resolved = updated_resolved.get_or_insert_with(|| {
-                let mut r = (*sel.resolved).clone();
-                let mut def = (*r.definition).clone();
-                if let Some(pkg) = def.packages.get_mut(&pkg_key)
-                    && let Some(ModelBinding::Library { alignment: slot, .. }) = &mut pkg.model
-                {
-                    *slot = alignment;
-                }
-                r.definition = Arc::new(def);
-                Arc::new(r)
-            });
-            sel.resolved = Arc::clone(resolved);
+    // Follow the exact binding precedence of model inspection: an explicit `NoBody` package must
+    // refuse alignment before touching any shared footprint-level default STEP.
+    let part = placed.schematic_owner().and_then(|owner| project.components.get(&owner)).and_then(|c| c.part.as_ref());
+    let package = part.and_then(|sel| Some((sel, sel.package.as_deref()?, sel.resolved.definition.packages.get(sel.package.as_deref()?)?)));
+
+    match package.and_then(|(sel, pkg_id, pkg)| Some((sel, pkg_id, pkg.model.as_ref()?))) {
+        Some((_, _, ModelBinding::NoBody {})) => {
+            return Err(CommandError::InvalidParams(format!("footprint {fp_id} is marked no_body and has no 3D model to align")));
         }
-        return Ok(next);
+        Some((selection, pkg_id, ModelBinding::Library { .. })) => {
+            let part_ref = selection.resolved.definition.reference();
+            let pkg_key = pkg_id.to_owned();
+            let mut next = project.clone();
+            let mut updated_resolved = None;
+            for comp in Arc::make_mut(&mut next.components).values_mut() {
+                let Some(sel) = comp.part.as_mut() else { continue };
+                if sel.resolved.definition.reference() != part_ref {
+                    continue;
+                }
+                let resolved = updated_resolved.get_or_insert_with(|| {
+                    let mut r = (*sel.resolved).clone();
+                    let mut def = (*r.definition).clone();
+                    if let Some(pkg) = def.packages.get_mut(&pkg_key)
+                        && let Some(ModelBinding::Library { alignment: slot, .. }) = &mut pkg.model
+                    {
+                        *slot = alignment;
+                    }
+                    r.definition = Arc::new(def);
+                    Arc::new(r)
+                });
+                sel.resolved = Arc::clone(resolved);
+            }
+            return Ok(next);
+        }
+        None => {}
     }
 
     // Case 2: Footprint-level linked default STEP (the exact fields the Footprint Editor edits).
@@ -595,6 +599,10 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let in_plane_mdeg: u32 = parse_optional(params, "in_plane_rotation_mdeg")?.unwrap_or(0);
     let footprint_id: Option<String> = parse_optional(params, "footprint")?;
     let board_id: Option<String> = parse_optional(params, "board")?;
+
+    if source_frame.is_none() {
+        source_frame = infer_source_frame(footprint_id.as_deref(), None, project, libraries);
+    }
 
     let bad_normal = || CommandError::InvalidParams("`normal` must be a finite non-zero 3D vector.".into());
     let (p_model, n_src) = match face {
@@ -699,19 +707,14 @@ fn resolve_bounds_for_face(
     Ok((min, max, record.source_frame))
 }
 
-fn align_two_points(params: &Value, project: Option<&Project>) -> Result<(Option<Alignment>, Value), CommandError> {
+fn align_two_points(params: &Value, project: Option<&Project>, libraries: &Catalog) -> Result<(Option<Alignment>, Value), CommandError> {
     let model_pts: [PointNm; 2] = parse_field(params, "model_points")?;
     let explicit_targets: Option<[PointNm; 2]> = parse_optional(params, "target_points")?;
     let pads: Option<[String; 2]> = parse_optional(params, "pads")?;
     let tolerance_nm: i64 = parse_optional(params, "tolerance_nm")?.unwrap_or(DEFAULT_TWO_POINT_TOLERANCE_NM);
     let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
-    if source_frame.is_none()
-        && let Some(project) = project
-        && let Some(fp_id) = params.get("footprint").and_then(Value::as_str)
-        && let Some(numeric) = fp_id.strip_prefix("footprint-").and_then(|s| s.parse::<u64>().ok())
-        && let Some(placed) = project.board.footprints().iter().find(|f| f.id == numeric)
-    {
-        source_frame = crate::board::model_pose::resolve_footprint_model(project, placed).source_frame;
+    if source_frame.is_none() {
+        source_frame = infer_source_frame(params.get("footprint").and_then(Value::as_str), None, project, libraries);
     }
     let anchor: String = parse_optional(params, "anchor")?.unwrap_or_else(|| "midpoint".to_owned());
     if anchor != "midpoint" && anchor != "first" {
@@ -853,6 +856,15 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let board_id: Option<String> = parse_optional(params, "board")?;
     let model_ref: Option<Reference> = parse_optional(params, "model")?;
 
+    if source_frame.is_none() {
+        source_frame = if model_ref.is_some() {
+            infer_source_frame(None, model_ref.as_ref(), project, libraries)
+                .or_else(|| infer_source_frame(footprint_id.as_deref(), None, project, libraries))
+        } else {
+            infer_source_frame(footprint_id.as_deref(), None, project, libraries)
+        };
+    }
+
     let mut resolved_fp_bounds = explicit_fp_bounds;
     let mut resolved_model_bounds =
         explicit_model_bounds.map(|b| ([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm]));
@@ -984,6 +996,39 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     ))
 }
 
+/// Infer the bound model record's `source_frame` from `footprint` or `model_ref` using metadata
+/// only (never reading STEP bytes).
+fn infer_source_frame(
+    footprint_id: Option<&str>,
+    model_ref: Option<&Reference>,
+    project: Option<&Project>,
+    libraries: &Catalog,
+) -> Option<SourceFrame> {
+    if let Some(project) = project
+        && let Some(fp_id) = footprint_id
+        && let Some(numeric) = fp_id.strip_prefix("footprint-").and_then(|s| s.parse::<u64>().ok())
+        && let Some(placed) = project.board.footprints().iter().find(|f| f.id == numeric)
+        && let Some(sf) = crate::board::model_pose::resolve_footprint_model(project, placed, Some(libraries)).source_frame
+    {
+        return Some(sf);
+    }
+    if let Some(reference) = model_ref {
+        if let Some(record) = project.and_then(|p| p.pinned_models().get(reference)) {
+            return record.source_frame;
+        }
+        let key = crate::library::sources::Key {
+            library: reference.library.clone(),
+            kind: crate::library::sources::Kind::Model,
+            id: reference.id.clone(),
+            revision: reference.revision,
+        };
+        if let Some(record) = libraries.item(&key).ok().and_then(|item| item.model()) {
+            return record.source_frame;
+        }
+    }
+    None
+}
+
 fn resolve_footprint_step_bytes(
     project: &Project,
     board_id: Option<&str>,
@@ -997,7 +1042,24 @@ fn resolve_footprint_step_bytes(
         .ok_or_else(|| CommandError::InvalidParams("invalid footprint ID".into()))?;
     let placed =
         project.board.footprints().iter().find(|f| f.id == numeric).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {fp_id}")))?;
-    let resolved = crate::board::model_pose::resolve_footprint_model(project, placed);
+    let resolved = crate::board::model_pose::resolve_footprint_model(project, placed, Some(libraries));
+    match resolved.status {
+        crate::board::model_pose::ModelBindingStatus::NoBody => {
+            return Err(CommandError::InvalidParams(format!("footprint {fp_id} is marked no_body and has no 3D model")));
+        }
+        crate::board::model_pose::ModelBindingStatus::RecordMissing => {
+            return Err(CommandError::Unavailable(
+                resolved.reason.unwrap_or_else(|| format!("footprint {fp_id} model record metadata is unavailable")),
+            ));
+        }
+        crate::board::model_pose::ModelBindingStatus::Unbound => {
+            return Err(CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")));
+        }
+        crate::board::model_pose::ModelBindingStatus::Bound => {}
+    }
+    if resolved.bodies.iter().any(|b| b.kicad_rotation) {
+        return Err(CommandError::Unavailable(format!("footprint {fp_id} uses imported STEP bodies rather than a native library model binding")));
+    }
     let reference = resolved.definition.as_ref().ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
     resolve_model_bytes(reference, Some(project), libraries)
 }
@@ -1012,18 +1074,28 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     let mut max_y = i64::MIN;
     let mut pad1 = None;
     for pad in &def.pads {
-        let cx = pad.center.x_nm;
-        let cy = pad.center.y_nm.saturating_neg();
+        let land = pad
+            .mounting_land()
+            .and_then(|offset_land| offset_land.place(pad.center, &|point| point))
+            .unwrap_or_else(|| pad.land().place(pad.center, &|point| point));
         if pad.number == "1" && pad1.is_none() {
-            pad1 = Some(Point2dNm { x_nm: cx, y_nm: cy });
+            pad1 = Some(Point2dNm { x_nm: land.center.x_nm, y_nm: land.center.y_nm.saturating_neg() });
         }
-        let half_w = pad.width_nm / 2;
-        let half_h = pad.height_nm / 2;
-        let (dx, dy) = if pad.rotation % 180 == 90 { (half_h, half_w) } else { (half_w, half_h) };
-        min_x = min_x.min(cx.saturating_sub(dx));
-        max_x = max_x.max(cx.saturating_add(dx));
-        min_y = min_y.min(cy.saturating_sub(dy));
-        max_y = max_y.max(cy.saturating_add(dy));
+        let [left, top, right, bottom] = land.contour().bounds();
+        if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() && left <= right && top <= bottom {
+            // Convert footprint coordinates (+Y down) into the footprint's 3D model frame (+Y up).
+            min_x = min_x.min(left.round() as i64);
+            max_x = max_x.max(right.round() as i64);
+            min_y = min_y.min((bottom.round() as i64).saturating_neg());
+            max_y = max_y.max((top.round() as i64).saturating_neg());
+        } else {
+            for corner in pad.local_corners() {
+                min_x = min_x.min(corner.x_nm);
+                max_x = max_x.max(corner.x_nm);
+                min_y = min_y.min(corner.y_nm.saturating_neg());
+                max_y = max_y.max(corner.y_nm.saturating_neg());
+            }
+        }
     }
     Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, pad1))
 }
