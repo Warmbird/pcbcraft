@@ -86,6 +86,7 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+    PreviewProfile(u32),
     /// An outstanding check was canceled; callers cancel any DRC-owned deferred camera frame so
     /// newly uncovered canvas space does not frame the cleared finding.
     Cancel {
@@ -145,7 +146,7 @@ impl Drc {
     /// Capture read-only checker work for the first page without preparing geometry on the
     /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
-        self.request(session, target, Vec::new())
+        self.request(session, target, Vec::new(), None)
     }
 
     /// List another page of the displayed result by running the same check job after the last
@@ -160,14 +161,24 @@ impl Drc {
         if !current {
             return Err(OUT_OF_DATE.into());
         }
-        self.request(session, target, trail)
+        let preview = self.result.as_ref().and_then(|ran| ran.report.profile_preview.as_ref()).map(|p| p.candidate_revision);
+        self.request(session, target, trail, preview)
     }
 
     /// Queue a check of `target` listing the page after the last cursor of `trail`, replacing
     /// any outstanding request for this view. The displayed result stays until the new one
     /// completes.
-    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
+    pub(super) fn request(
+        &mut self,
+        session: &pcbcraft_engine::Session,
+        target: BoardTarget,
+        trail: Vec<Cursor>,
+        preview: Option<u32>,
+    ) -> Result<(), String> {
         let mut params = serde_json::json!({"board":target.board});
+        if let Some(revision) = preview {
+            params["preview_profile_revision"] = revision.into();
+        }
         if let Some(after) = trail.last() {
             params["after"] = serde_json::to_value(after).map_err(|e| e.to_string())?;
         }
@@ -356,6 +367,9 @@ impl Drc {
         match &self.result {
             Some(ran) if Some(ran.source.target()) == board => {
                 let stale = if ran.source.revision() == revision && !ran.outdated { "" } else { " (out of date)" };
+                if let Some(preview) = &ran.report.profile_preview {
+                    return format!("DRC preview r{}: {} findings{stale}", preview.candidate_revision, ran.report.total);
+                }
                 match ran.report.total {
                     0 => format!("DRC clean{stale}"),
                     1 => format!("DRC 1 issue{stale}"),
@@ -399,7 +413,7 @@ impl Drc {
     /// span more than one page, a wrapping row shows the listed range and total with Previous
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
     /// disabled at the ends, while a check is running and when the result is out of date.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &pcbcraft_engine::Session, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
             let cancel_deferred_frame = self.deferred_frame_hint;
             self.rect = Rect::NOTHING;
@@ -438,14 +452,36 @@ impl Drc {
                 }
                 return;
             };
-            let current = ran.source.revision() == revision && !ran.outdated;
+            let current = ran.source.revision() == session.revision() && !ran.outdated;
             if !current {
                 ui.label(shell::dim("The board changed since this check. Run again to refresh."));
             }
             ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
             let report = &ran.report;
+            if let Some(preview) = &report.profile_preview {
+                ui.label(format!("Preview only: profile r{} → r{}", preview.pinned_revision, preview.candidate_revision));
+                ui.label(shell::dim("Run again checks the saved pin."));
+                if preview.changes.is_empty() {
+                    ui.label("No constraint changes.");
+                }
+                egui::ScrollArea::vertical().id_salt("profile_changes").max_height(120.).show(ui, |ui| {
+                    for change in &preview.changes {
+                        ui.label(change);
+                    }
+                });
+            } else if current
+                && !self.waiting
+                && let Some(next) = session.project().and_then(|p| p.board_view(ran.source.target())).and_then(BoardView::newer_profile_revision)
+                && pcbcraft_chrome::controls::button(ui, format!("Preview profile r{next}")).clicked()
+            {
+                action = Action::PreviewProfile(next);
+            }
             if report.total == 0 {
-                ui.label("No problems found with the current rules.");
+                ui.label(if report.profile_preview.is_some() {
+                    "No geometry findings under the candidate rules."
+                } else {
+                    "No problems found with the current rules."
+                });
             } else {
                 let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
                 ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));

@@ -49,6 +49,8 @@ pub(crate) fn legacy_board_id(project: Uuid) -> Uuid {
 pub struct BoardView<'a> {
     project: &'a Project,
     pub target: BoardTarget,
+    /// DRC-only override. The authored adoption and snapshot stay unchanged.
+    pub(super) preview_revision: Option<u32>,
 }
 
 /// Physical copper membership resolved by the engine. Unconfigured boards retain their
@@ -565,7 +567,7 @@ impl Project {
     /// Enumerate available boards in document order. The legacy representation has one board;
     /// callers should retain its target rather than infer identity from list position or name.
     pub fn boards(&self) -> impl Iterator<Item = BoardView<'_>> {
-        self.board_target().map(|target| BoardView { project: self, target }).into_iter()
+        self.board_target().map(|target| BoardView { project: self, target, preview_revision: None }).into_iter()
     }
 
     /// Resolve the sole registered board, retaining legacy compatibility identity on old files.

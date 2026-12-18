@@ -6614,6 +6614,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             BOARD,
             Param {
+                name: "preview_profile_revision",
+                required: false,
+                summary: "Check the pinned profile's newer catalog revision against saved rules and geometry without applying it; omit rule overrides",
+                kind: ParamKind::DefinitionRevision,
+            },
+            Param {
                 name: "offset",
                 required: false,
                 summary: "Findings to skip in the canonical order, 0 to 9000; defaults to 0. Use the report's next_offset to read the next page, or after for findings beyond the offset range",

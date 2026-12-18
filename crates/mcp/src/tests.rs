@@ -4500,6 +4500,26 @@ fn fabrication_profiles_pin_through_headless_and_live_mcp() {
     assert_eq!(pin["profile"], id);
     assert_eq!(pin["revision"], 1);
     assert_eq!(pin["digest"].as_str().unwrap().len(), 64);
+
+    let mut update = set_req;
+    update["params"]["expected_revision"] = h_inspected["revision"].clone();
+    update["params"]["content"]["revision"] = json!(2);
+    update["params"]["content"]["constraints"] = json!({"copper":{"min_copper_spacing_nm":250_000}});
+    assert_eq!(
+        headless.call("engine.execute", update.clone()).unwrap(),
+        call_editor(&mut editor, &json!({"method":"engine.execute","params":update})).unwrap()
+    );
+    let before = editor.0.inspect();
+    let request = json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"preview_profile_revision":2}});
+    let preview = headless.call("engine.execute", request.clone()).unwrap();
+    assert_eq!(preview, call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap());
+    assert_eq!(
+        preview["design_check"]["profile_preview"]["changes"],
+        json!(["constraints.copper.min_copper_spacing_nm: unset → 250000", "constraints.copper.min_trace_width_nm: 100000 → unset"])
+    );
+    assert_eq!(preview["design_check"]["rules"]["clearance_nm"], 250_000);
+    assert_eq!(editor.0.inspect(), before);
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap(), before);
 }
 
 /// A netlist export with inspect:false still returns its file and leaves the project unchanged.

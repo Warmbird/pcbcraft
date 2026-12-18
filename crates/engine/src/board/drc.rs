@@ -314,6 +314,9 @@ pub struct Violation {
     pub nets: Vec<ShortNet>,
 }
 
+mod preview;
+pub use preview::ProfilePreview;
+
 /// The result of one check. `violations` lists one page of the canonical finding order;
 /// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -322,6 +325,9 @@ pub struct Report {
     /// Saved board limits below the pinned fabrication minima, independent of diagnostic overrides.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub profile_differences: Vec<String>,
+    /// Present only for a read-only re-pin preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_preview: Option<ProfilePreview>,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
@@ -444,6 +450,7 @@ impl Findings {
         Report {
             rules: effective.values,
             profile_differences: profile_differences(view),
+            profile_preview: view.profile_preview(),
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
@@ -1900,7 +1907,7 @@ impl Session {
     fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let mut view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_post_machining_support().map_err(CommandError::Unavailable)?;
         view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
@@ -1911,6 +1918,12 @@ impl Session {
         if let Some(fields) = overrides.as_object_mut() {
             for name in ["board", "offset", "after", "limit", "fingerprint"] {
                 fields.remove(name);
+            }
+            if let Some(revision) = fields.remove("preview_profile_revision") {
+                if !fields.is_empty() {
+                    return Err(CommandError::InvalidParams("A fabrication profile preview uses saved rules; omit request-local overrides.".into()));
+                }
+                view.preview_profile(&revision)?;
             }
         }
         let page = Page::from_params(params)?;

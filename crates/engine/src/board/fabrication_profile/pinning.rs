@@ -386,7 +386,7 @@ impl<'a> BoardView<'a> {
     /// Resolve the board's exact pinned fabrication profile content from the project catalog.
     pub fn pinned_fabrication_profile(self) -> Option<&'a FabricationProfile> {
         let adoption = self.fabrication_profile()?;
-        self.project().fabrication_profiles.get(adoption.profile, adoption.revision)
+        self.project().fabrication_profiles.get(adoption.profile, self.preview_revision.unwrap_or(adoption.revision))
     }
 }
 

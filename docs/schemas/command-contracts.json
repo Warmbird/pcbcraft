@@ -11014,6 +11014,11 @@
             "maximum": 9000,
             "minimum": 0,
             "type": "integer"
+          },
+          "preview_profile_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [],

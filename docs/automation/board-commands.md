@@ -136,6 +136,15 @@ never mutates design rules, copper geometry, materials or output recipes, and ch
 including a repeated pin, are unavailable on boards with active teardrops. Copper arcs
 alone do not prevent a pin change.
 
+To preview a replacement, execute `pcb.check_design` with, for example,
+`{"board":"<uuid>","preview_profile_revision":2}`. Use the newer active catalog revision of
+the pinned profile, without rule overrides. `design_check.profile_preview` compares the old and
+candidate constraints, including added and removed limits. `profile_differences` lists saved
+board minima below the candidate floors, and `violations` lists the candidate's full DRC results,
+including pre-existing findings. Only [supported minima](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
+affect DRC. Repeat the revision when paging. The preview changes neither pin nor undo history;
+apply separately with `pcb.pin_fabrication_profile` and the expected project revision.
+
 The desktop prepares profile edits on its snapshot worker. It checks native document size in
 batches and publishes only if the request still has commit authority for the captured board
 and revision. Cancellation before publication leaves the project and Undo history unchanged.

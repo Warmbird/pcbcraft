@@ -200,6 +200,56 @@ fn pinned_clearance_floor_is_read_only_and_shared_by_job_and_command() {
     assert_eq!(job_report(&s), original);
 }
 
+#[test]
+fn preview_profile_revision_checks_geometry_without_repinning() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let front = copper_layers(&s)[0];
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2;
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":front,"width_nm":200_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    let params = json!({"board":board,"preview_profile_revision":2});
+    assert!(s.execute(CHECK_DESIGN, &params).is_err());
+    let profile = crate::board::fabrication_profile::pin_clearance(&mut s, 100_000);
+    let mut content = json!(view(&s).pinned_fabrication_profile().unwrap());
+    content["revision"] = json!(2);
+    content["constraints"]["copper"]["min_copper_spacing_nm"] = json!(150_000);
+    s.apply(crate::SET_FABRICATION_PROFILE, &json!({"profile":profile,"content":content,"expected_revision":s.revision()})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    assert_eq!(count(&job_report(&s), Kind::Clearance), 0);
+    assert!(s.design_check_job(&json!({"preview_profile_revision":1})).is_err());
+    assert!(s.design_check_job(&json!({"preview_profile_revision":3})).is_err());
+    assert!(s.design_check_job(&json!({"preview_profile_revision":2,"clearance_nm":200_000})).is_err());
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert!(job.completed_source().is_none());
+    let mut report = job.take_report().unwrap();
+    assert_eq!(s.execute(CHECK_DESIGN, &params).unwrap()["design_check"], json!(report));
+    let preview = report.profile_preview.take().unwrap();
+    assert_eq!((preview.profile, preview.pinned_revision, preview.candidate_revision), (profile, 1, 2));
+    assert_eq!(preview.changes, ["constraints.copper.min_copper_spacing_nm: 100000 → 150000"]);
+    assert_eq!(report.profile_differences.len(), 1);
+    assert!(report.profile_differences[0].contains("100000 nm"));
+    assert!(report.profile_differences[0].contains("150000 nm"));
+    assert_eq!(count(&report, Kind::Clearance), 2);
+    assert!(report.violations.iter().filter(|v| v.kind == Kind::Clearance).all(|v| v.message.contains(&format!("{profile} r2"))));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    assert_eq!(view(&s).fabrication_profile().unwrap().revision, 1);
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":{"profile":profile,"revision":2},"expected_revision":s.revision()})).unwrap();
+    assert_eq!(job_report(&s), report);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).fabrication_profile().unwrap().revision, 1);
+}
+
 /// A routed connection between pads of one net is not a clearance finding, and routing it
 /// removes its unconnected item.
 #[test]

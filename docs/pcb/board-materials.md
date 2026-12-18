@@ -53,7 +53,11 @@ Portable manufacturer/process profiles are a separate resource: the
 (`pcbcraft-project/79`), and `pcb.pin_fabrication_profile` pins one exact
 `(profile, revision, digest)` on a board (`pcbcraft-board/95`). Design checks apply the
 [pinned minima](../formats/fabrication-profiles.md#pinned-minima-in-design-checks).
-Offered-stackup adoption and re-pin rule diff previews remain planned. See
+When a newer revision is available, run the board design check and select **Preview profile r…**
+in the DRC card. It shows changed constraints, saved rules below the new minima and the full
+set of findings under the proposed revision (including existing problems). **Run again** returns
+to the saved pin. The preview never changes the board or undo history. Offered-stackup adoption
+remains planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 

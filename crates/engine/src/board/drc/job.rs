@@ -45,6 +45,7 @@ impl CompletedCheck {
 /// partial report. Pair-heavy phases yield after a caller-supplied work budget.
 pub struct CheckJob {
     source: CheckSource,
+    preview_revision: Option<u32>,
     phase: u8,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
@@ -86,8 +87,14 @@ impl Session {
         self.validate_project_command(CHECK_DESIGN, params)?;
         let (view, effective, page) = self.design_check_inputs(params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        let fill = self.capture_checker_fill(view, &snapshot);
-        Ok(self.design_check_from_capture(view.target, effective, page, snapshot, fill))
+        // Keep the shared fill cache tied to the authored board. Only the diagnostics
+        // over that geometry use the proposed profile's effective rules.
+        let mut authored = view;
+        authored.preview_revision = None;
+        let fill = self.capture_checker_fill(authored, &snapshot);
+        let mut job = self.design_check_from_capture(view.target, effective, page, snapshot, fill);
+        job.preview_revision = view.preview_revision;
+        Ok(job)
     }
 
     /// Build the report job using the exact suppression decision or slot from capture. `page`
@@ -111,6 +118,7 @@ impl Session {
                 target,
                 effective,
             },
+            preview_revision: None,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -169,7 +177,8 @@ impl CheckJob {
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
     /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 15)
+        // A hypothetical check must never qualify the authored board for output.
+        (self.phase == 15 && self.preview_revision.is_none())
             .then_some(self.completed_violations)
             .flatten()
             .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
@@ -237,9 +246,10 @@ impl CheckJob {
         if budget == 0 {
             return false;
         }
-        let Some(view) = self.source.snapshot.board_view(self.source.target) else {
+        let Some(mut view) = self.source.snapshot.board_view(self.source.target) else {
             return false;
         };
+        view.preview_revision = self.preview_revision;
         let rules = self.source.effective.values;
         match self.phase {
             0 => {

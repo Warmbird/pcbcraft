@@ -455,7 +455,8 @@ routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
 profile/rule revisions, and invalidate calculations on input changes. The project
-settings UI, offered-stackup adoption and re-pin rule diff previews remain planned; pinning a profile revision on a
+settings UI and offered-stackup adoption remain planned. The DRC card and `pcb.check_design`
+can preview a newer catalog revision before re-pinning. Pinning a profile revision on a
 board does not mutate design rules, stackup setup, copper geometry or output
 recipes.
 

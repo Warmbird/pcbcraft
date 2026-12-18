@@ -1932,7 +1932,6 @@ impl PcbApp {
             drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
-            let revision = self.session.revision();
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
                 &self.session,
@@ -1941,12 +1940,22 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
+            match self.views.active.board.drc.show(ui, drc_area, &self.session, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
+                crate::board_drc::Action::PreviewProfile(revision) => {
+                    if let Some(target) = self.views.active.board.target {
+                        let drc = &mut self.views.active.board.drc;
+                        let deferred = drc.has_deferred_frame_hint();
+                        self.message = drc.request(&self.session, target, Vec::new(), Some(revision)).err();
+                        if deferred && !drc.has_deferred_frame_hint() {
+                            self.views.active.cancel_board_pending_frame();
+                        }
+                    }
+                }
                 crate::board_drc::Action::Page { trail } => self.page_drc(trail),
                 crate::board_drc::Action::Cancel { cancel_deferred_frame: true }
                 | crate::board_drc::Action::Close { cancel_deferred_frame: true } => self.views.active.cancel_board_pending_frame(),
