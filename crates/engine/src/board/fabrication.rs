@@ -30,8 +30,10 @@ pub(crate) mod drill_map_chart;
 mod file_attributes;
 mod handoff;
 pub use handoff::Handoff;
+pub mod ipc2581;
 mod object_attributes;
 mod outline_view;
+mod plot;
 mod pours;
 mod run;
 mod test_netlist;
@@ -312,12 +314,26 @@ struct Gerber {
     current: Option<usize>,
     frame: Frame,
     has_arcs: bool,
+    /// What was drawn, for a format that describes shapes itself; `None` in a Gerber-only export.
+    record: Option<plot::Record>,
 }
 
 impl Gerber {
     /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false }
+        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
+    }
+
+    /// Like [`Self::new`], also keeping what is drawn when `record` is set.
+    fn recording(frame: Frame, record: bool) -> Self {
+        Self { record: record.then(plot::Record::default), ..Self::new(frame) }
+    }
+
+    /// Keep one drawn shape, when this plot records them.
+    fn keep(&mut self, function: Option<ApertureFunction>, ink: impl FnOnce(Frame) -> plot::Ink) {
+        if let Some(record) = &mut self.record {
+            record.push(function, ink(self.frame));
+        }
     }
 
     /// Select an aperture by shape, size and function. Untagged geometry does not share
@@ -336,8 +352,14 @@ impl Gerber {
     /// Returns what `draw` returns, so a refused pad still stops the export.
     fn object<T>(&mut self, attributes: Object<'_>, draw: impl FnOnce(&mut Self) -> T) -> T {
         attributes.set(&mut self.body);
+        if let Some(record) = &mut self.record {
+            record.owner = plot::Owner::new(&attributes);
+        }
         let drawn = draw(self);
         attributes.clear(&mut self.body);
+        if let Some(record) = &mut self.record {
+            record.owner = plot::Owner::default();
+        }
         drawn
     }
 
@@ -345,6 +367,7 @@ impl Gerber {
     fn stroke(&mut self, points: &[Point], width_nm: i64, function: Option<ApertureFunction>) {
         self.aperture(Aperture::Circle(width_nm.max(1)), function);
         let Some(first) = points.first() else { return };
+        self.keep(function, |frame| plot::Ink::stroke(points, width_nm.max(1), frame));
         if points.len() == 1 {
             let _ = writeln!(self.body, "{}D03*", xy(self.frame, *first));
             return;
@@ -364,6 +387,12 @@ impl Gerber {
         if !plottable_arc(track) {
             return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
         }
+        self.keep(Some(ApertureFunction::Conductor), |frame| plot::Ink::Arc {
+            ends: [frame.to_output(track.start), frame.to_output(track.end)],
+            center: frame.to_output(track.center),
+            clockwise: track.direction == Direction::Clockwise,
+            width_nm: track.width_nm,
+        });
         let mut start = self.frame.to_output(track.start);
         let center = self.frame.to_output(track.center);
         // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
@@ -387,6 +416,7 @@ impl Gerber {
     /// (Ucamco Gerber 2026.05 §5.3.1). Leave the dictionary clear between regions.
     fn region(&mut self, polygon: &[Point], function: ApertureFunction) {
         let Some(first) = polygon.first() else { return };
+        self.keep(Some(function), |frame| plot::Ink::polygon(polygon, frame));
         function.set(&mut self.body);
         self.body.push_str("G36*\n");
         let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
@@ -505,6 +535,7 @@ impl Gerber {
 
     /// Select the pad's tagged aperture and flash at an absolute board point.
     fn flash(&mut self, point: Point, aperture: Aperture, function: ApertureFunction) {
+        self.keep(Some(function), |frame| plot::Ink::Flash { at: frame.to_output(point), aperture: aperture.clone() });
         self.aperture(aperture, Some(function));
         let _ = writeln!(self.body, "{}D03*", xy(self.frame, point));
     }
@@ -1047,6 +1078,18 @@ impl BoardView<'_> {
         if options.drill_maps && (!selection.drill() || !(-100_000_000..=100_000_000).contains(&options.drill_chart_offset_nm)) {
             return Err("Drill maps require drill output and a chart offset between -100 and 100 mm.".into());
         }
+        self.plotted_fabrication(selection, options, None)
+    }
+
+    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
+    /// another format can describe the same shapes.
+    fn plotted_fabrication(
+        self,
+        selection: Selection<'_>,
+        options: FabricationOptions,
+        mut plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
+        let recording = plots.is_some();
         self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.content() {
@@ -1137,7 +1180,7 @@ impl BoardView<'_> {
         let nets = &routed_nets;
         let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
-            pours::Pours::new(self, zone_fill.clone(), frame, |net, layer| {
+            pours::Pours::new(self, zone_fill.clone(), frame, recording, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
                 match nets.zone(net).net.filter(|name| !name.is_empty()) {
                     Some(net) => format!("copper zone of net {net} on {layer}"),
@@ -1197,7 +1240,7 @@ impl BoardView<'_> {
                 continue;
             }
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::recording(frame, recording);
             let outer = index == 0 || index + 1 == order.len();
             for (pad, placed_cardinal, reference, has_pin, net) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
@@ -1205,8 +1248,12 @@ impl BoardView<'_> {
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
-                let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
+                let number = if *has_pin { pad.number.as_str() } else { "" };
+                let pin = outer.then_some(number);
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
+                    if let Some(record) = &mut gerber.record {
+                        record.set_pin(number);
+                    }
                     gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
             }
@@ -1236,6 +1283,7 @@ impl BoardView<'_> {
                 (_, Some(Side::Back)) => "Bot",
                 _ => "Inr",
             };
+            plot::keep(&mut plots, plot::Surface::Copper(layer.id), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{}.gbr", file_part(&layer.name)),
                 contents: gerber.finish(&format!("Copper,L{},{position}", index + 1), "Positive", &frame_id, snapshot_header),
@@ -1249,7 +1297,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::recording(frame, recording);
             for (pad, placed_cardinal, ..) in &pads {
                 if let Some(land) = pad.solder_mask_opening(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
@@ -1274,6 +1322,7 @@ impl BoardView<'_> {
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            plot::keep(&mut plots, plot::Surface::Mask(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
                 contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id, snapshot_header),
@@ -1284,7 +1333,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::recording(frame, recording);
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
@@ -1297,6 +1346,7 @@ impl BoardView<'_> {
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
                 contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id, snapshot_header),
@@ -1308,9 +1358,10 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
                 continue;
             }
-            let mut glue = Gerber::new(frame);
+            let mut glue = Gerber::recording(frame, recording);
             board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
             footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
+            plot::keep(&mut plots, plot::Surface::Adhesive(side), &mut glue);
             if selection.0.is_some() || !glue.body.is_empty() {
                 files.push(Output {
                     name: format!("{base}-{label}.gbr"),
@@ -1323,7 +1374,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
                 continue;
             }
-            let mut silk = Gerber::new(frame);
+            let mut silk = Gerber::recording(frame, recording);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
                     // Filled artwork is a region, like a filled board drawing, with its outline
@@ -1346,6 +1397,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side), selection);
+            plot::keep(&mut plots, plot::Surface::Silkscreen(side), &mut silk);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
                 contents: silk.finish(&format!("Legend,{position}"), "Positive", &frame_id, snapshot_header),

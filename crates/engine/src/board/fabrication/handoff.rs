@@ -46,7 +46,7 @@ pub(super) fn package(
     assembly::unsynchronized(project).map_err(|error| error.to_string())?;
     let tables = assembly::Tables::new(project, variant).map_err(|error| error.to_string())?;
     let stem = content.map_or_else(|| assembly::stem(project, variant), |content| content.file_stem.clone());
-    fabrication.files.extend(tables.files(&stem, fabrication.origin, None));
+    fabrication.files.extend(tables.files(&stem, fabrication.origin, None).map_err(|error| error.to_string())?);
     let snapshot_sha256 = match record {
         Some(run) => run.snapshot_sha256.clone(),
         None => format!("{:x}", run::snapshot_digest(Arc::new(project.clone()))?),
