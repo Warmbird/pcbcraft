@@ -551,7 +551,8 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(report.warning_count, count);
     assert_eq!(report.findings.len(), MAX_FINDINGS);
     assert!(report.truncated);
-    assert_eq!(erc_report.rules[2].rule, RULE_ID);
-    assert_eq!(erc_report.rules[2].total_findings, count);
-    assert!(erc_report.rules[2].truncated);
+    assert_eq!(erc_report.rules[4].rule, RULE_ID);
+    assert_eq!(erc_report.rules[4].total_findings, count);
+    assert!(erc_report.rules[4].truncated);
+    assert_eq!(erc_report.total_errors(), 0);
 }

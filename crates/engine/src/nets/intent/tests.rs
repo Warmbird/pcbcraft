@@ -210,7 +210,7 @@ fn authored_electrical_intent_reference_survives_first_board_adoption() {
 }
 
 /// The one project header the writer produces; intent records never select another.
-const CURRENT: &str = crate::persistence::CURRENT_PROJECT_FORMAT;
+const CURRENT: &str = "pcbcraft-project/68";
 const CURRENT_INSTANCES: &str = "pcbcraft-instances/12";
 const PRE_INTENT_PROJECT: &str = "pcbcraft-project/63";
 const PRE_INTENT_INSTANCES: &str = "pcbcraft-instances/10";

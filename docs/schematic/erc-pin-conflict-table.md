@@ -215,8 +215,8 @@ line per cell in table order:
   },
 ```
 
-A default table omits `erc_pin_conflicts`. Resetting removes the block without
-changing the current project format. Editing a stored cell changes exactly
+A default table omits `erc_pin_conflicts`. Resetting removes the block and restores
+the earliest format that can represent the remaining data. Editing a stored cell changes exactly
 its one line. See [native project storage](../formats/native-project-storage.md#erc-pin-conflict-table).
 
 ## What a pairwise table does not check
@@ -229,7 +229,6 @@ separate ERC rules:
   reporting one "electrical type not set" warning per connected `unspecified`
   pin is handled by the separate [`unspecified_pin`](#connected-unspecified-pins-unspecified_pin)
   rule.
-
 - **Undriven nets:** multiple `input` pins on a net are `ok` pairwise; whether
   the net has at least one driving source is a net-level rule.
 - **Pull-up / pull-down presence:** `open_collector:open_collector` and

@@ -157,18 +157,19 @@ fn five_hundred_passives_and_one_output_give_no_finding_and_no_pair_enumeration(
     session.apply("project.new", &json!({})).unwrap();
     let sheet = session.project().unwrap().sheet_target();
 
-    // Place one op-amp (for its Output pin) and 125 4-pin headers (125 * 4 = 500 Passive pins).
+    // Place one op-amp (for its Output pin) and 125 4-pin headers (125 * 4 = 500 Passive pins)
+    // in a 5-column serpentine so adjacent pins wire without crossing any intermediate pin.
     apply(&mut session, PLACE_SYMBOL, json!({"definition": "op-amp", "x_nm": -25_400_000, "y_nm": 0}));
     for index in 0..125_i64 {
-        let col = index % 10;
-        let row = index / 10;
+        let col = index / 25;
+        let row = if col % 2 == 0 { index % 25 } else { 24 - (index % 25) };
         apply(
             &mut session,
             PLACE_SYMBOL,
             json!({
                 "definition": "header-4",
                 "x_nm": col * 25_400_000,
-                "y_nm": row * 25_400_000,
+                "y_nm": row * 12_700_000,
             }),
         );
     }
@@ -176,8 +177,11 @@ fn five_hundred_passives_and_one_output_give_no_finding_and_no_pair_enumeration(
     let mut chain = Vec::with_capacity(501);
     chain.push(pin_of(&session, sheet, 0, "OUT"));
     for symbol_index in 1..=125 {
-        let terminals = session.project().unwrap().symbols()[symbol_index].terminals();
+        let mut terminals = session.project().unwrap().symbols()[symbol_index].terminals();
         assert_eq!(terminals.len(), 4);
+        if ((symbol_index - 1) / 25) % 2 == 1 {
+            terminals.reverse();
+        }
         chain.extend(terminals);
     }
     assert_eq!(chain.len(), 501);
@@ -681,8 +685,9 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(pin_report.warning_count, NET_COUNT * 6);
     assert!(pin_report.truncated);
     assert!(pin_report.findings.iter().all(|f| !f.members_truncated), "truncation must be driven by MAX_FINDINGS, not members");
-    assert!(erc_report.rules[1].truncated);
-    assert_eq!(erc_report.rules[1].total_findings, NET_COUNT * 22);
+    assert_eq!(erc_report.rules[3].rule, RULE_ID);
+    assert!(erc_report.rules[3].truncated);
+    assert_eq!(erc_report.rules[3].total_findings, NET_COUNT * 22);
 }
 
 /// A net with more than `MAX_FINDING_MEMBERS` conflicting pins reports exact counts while
@@ -695,8 +700,8 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
 
     let count = MAX_FINDING_MEMBERS + 6;
     for index in 0..count {
-        let col = (index as i64) % 10;
         let row = (index as i64) / 10;
+        let col = if row % 2 == 0 { (index as i64) % 10 } else { 9 - ((index as i64) % 10) };
         apply(
             &mut session,
             PLACE_SYMBOL,
@@ -720,7 +725,8 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
     assert_eq!(pin_report.total_findings, 1);
     assert_eq!(pin_report.error_count, 1);
     assert!(pin_report.truncated);
-    assert!(report.rules[1].truncated);
+    assert_eq!(report.rules[3].rule, RULE_ID);
+    assert!(report.rules[3].truncated);
 
     let finding = &pin_report.findings[0];
     assert_eq!(finding.cell, "output:output");

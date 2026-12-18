@@ -3,7 +3,7 @@
 //!
 //! A project stores only the cells that differ from the documented default
 //! [`ConflictTable`], one sorted `"<first>:<second>": "<severity>"` line per cell. A project
-//! whose table equals the defaults omits the field; resetting does not change the format.
+//! whose table equals the defaults omits the field; resetting restores the previous envelope.
 //! The engine and MCP edit the table through [`SET_PIN_CONFLICT`]; the GUI grid editor is
 //! follow-up work.
 
