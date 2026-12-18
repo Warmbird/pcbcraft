@@ -178,11 +178,10 @@ fn unroute_follows_the_barrel_on_a_layer_without_a_land() {
 #[test]
 fn unroute_keeps_impedance_profiles_in_the_saved_board() {
     let Tee { mut session, mut args, front, arm, orphan, .. } = tee();
-    let copper = copper_layers(&session);
     let profiles = json!([{
         "id": Uuid::from_u128(1), "name": "Single-ended 50",
         "target": {"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-        "layers": [{"signal":front,"reference_below":copper[1],"dimensions":{"width_nm":150000}}]
+        "layers": [{"signal":front,"dimensions":{"width_nm":150000}}]
     }]);
     session.apply(impedance::SET, &json!({"board":args["board"],"profiles":profiles,"expected_revision":session.revision()})).unwrap();
     args["expected_revision"] = json!(session.revision());

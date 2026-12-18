@@ -8,10 +8,10 @@ fn fixture() -> (Session, Vec<Uuid>, Value) {
     let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
     let records = json!([
         {"id":Uuid::from_u128(2),"name":"Differential 100","target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":5000},
-         "layers":[{"signal":copper[1],"reference_above":copper[0],"reference_below":copper[2],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
+         "layers":[{"signal":copper[1],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
         {"id":Uuid::from_u128(1),"name":"Single-ended 50","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-         "layers":[{"signal":copper[3],"reference_above":copper[2],"dimensions":{"width_nm":180000}},
-                   {"signal":copper[0],"reference_below":copper[1],"dimensions":{"width_nm":150000}}]}
+         "layers":[{"signal":copper[3],"dimensions":{"width_nm":180000}},
+                   {"signal":copper[0],"dimensions":{"width_nm":150000}}]}
     ]);
     (session, copper, records)
 }
@@ -106,7 +106,7 @@ fn malformed_or_foreign_records_never_partially_replace_the_catalog() {
     apply_invalid(&mut s, "/0/target/tolerance_milliohm", json!(100000), "positive");
     apply_invalid(&mut s, "/0/target/mode", json!({"differential":null}), "expected a string");
     apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::nil()), "non-nil hyphenated UUID");
-    apply_invalid(&mut s, "/0/layers/0/reference_above", json!(copper[2]), "above or below");
+    apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::from_u128(87)), "must be copper");
     apply_invalid(&mut s, "/1/layers/1/signal", json!(copper[3]), "duplicate signal layer");
     apply_invalid(&mut s, "/0/layers/0/dimensions/gap_nm", json!(0), "positive width");
     apply_invalid(&mut s, "/1/layers/0/dimensions", json!({"width_nm":100000,"gap_nm":100000}), "differential pair");
@@ -136,15 +136,14 @@ fn catalog_names_use_unicode_case_folding_without_changing_stored_spelling() {
 }
 
 #[test]
-fn board_setup_cannot_move_a_declared_reference_to_the_wrong_side() {
+fn board_setup_cannot_remove_a_declared_signal_layer() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();
     let before = s.inspect();
-    let mut setup = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
-    setup["stackup"]["strata"].as_array_mut().unwrap().swap(2, 4);
+    let setup = s.project().unwrap().board_setup().unwrap().with_copper_count(2).unwrap();
     let edit = json!({"setup":setup,"expected_revision":s.revision()});
     let error = s.apply(crate::SET_BOARD_SETUP, &edit).unwrap_err().to_string();
-    assert!(error.contains("above or below"), "{error}");
+    assert!(error.contains("signal layer must be copper"), "{error}");
     assert_eq!(s.inspect(), before);
     let mut renamed = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
     renamed["layers"][0]["name"] = json!("Renamed layer");
@@ -181,7 +180,45 @@ fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
         },
         "require board setup",
     );
-    check(&|board| board["impedance_profiles"][1]["layers"][0]["reference_below"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+    check(&|board| board["impedance_profiles"][1]["layers"][0]["signal"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+}
+
+#[test]
+fn positional_records_and_independent_reference_assignments_are_rejected_at_both_boundaries() {
+    let (mut session, copper, records) = fixture();
+    set(&mut session, &records).unwrap();
+    let before = session.inspect();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let profile = &board["impedance_profiles"][1];
+    let layer = &profile["layers"][0];
+    for (pointer, replacement) in [
+        ("/1", json!([profile["id"], profile["name"], profile["target"], profile["layers"]])),
+        ("/1/target", json!(["differential", 100000, 5000])),
+        ("/1/layers/0", json!([layer["signal"], layer["dimensions"]])),
+        ("/1/layers/0/dimensions", json!([120000, 140000])),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_above":copper[0]})),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_below":copper[2]})),
+    ] {
+        let mut malformed = board.clone();
+        let profiles = &mut malformed["impedance_profiles"];
+        *profiles.pointer_mut(pointer).unwrap() = replacement;
+        for dry_run in [true, false] {
+            let request = json!({"profiles":profiles,"expected_revision":session.revision(),"dry_run":dry_run});
+            assert!(session.execute(SET, &request).is_err(), "{request}");
+            assert_eq!(session.inspect(), before);
+        }
+        let mut documents = saved.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&malformed).unwrap());
+        assert!(decode_documents(&documents).is_err(), "{malformed}");
+    }
+}
+
+#[test]
+fn typed_record_decoding_preserves_duplicate_field_errors() {
+    let error = serde_json::from_str::<Dimensions>(r#"{"width_nm":1,"width_nm":2}"#).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
 }
 
 #[test]
@@ -195,9 +232,9 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert!(profile["name"]["pattern"].as_str().is_some_and(|s| s.contains(r"\u00A0")));
         assert!(profile["name"]["not"]["pattern"].is_string());
         assert_eq!(profile["id"]["not"]["const"], json!(Uuid::nil()));
-        for name in ["signal", "reference_above", "reference_below"] {
-            assert_eq!(profile["layers"]["items"]["properties"][name], profile["id"]);
-        }
+        let row = &profile["layers"]["items"]["properties"];
+        assert_eq!(row["signal"], profile["id"]);
+        assert_eq!(row.as_object().unwrap().len(), 2);
         let target = &profile["target"]["properties"];
         assert_eq!(target["mode"]["const"], mode);
         let nominal = &target["nominal_milliohm"];

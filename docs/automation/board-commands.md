@@ -121,7 +121,7 @@ not part of `pcb.check_design` yet and cannot be waived.
 ## Impedance profiles
 
 In the PCB editor, choose **Board → Impedance Profiles** after configuring Board
-Setup. Inspect or edit targets, signal/reference layers and declared dimensions,
+Setup. Inspect or edit targets, signal layers and declared dimensions,
 then Preview or Apply profiles. Closing the editor discards an unapplied draft.
 
 Automation uses the same `pcb.set_impedance_profiles` command with the `board`
@@ -132,8 +132,9 @@ declared width and gap. Use non-nil hyphenated UUIDs for profiles and layers.
 Targets and dimensions require integer JSON tokens: write `50000`, not `50000.0`
 or `5e4`, even though JSON Schema classifies those values as integers. The
 engine also checks that names are unique after Unicode default case folding,
-UUIDs are unique, the target range is positive without overflow, and reference
-layers are on the declared side of the signal layer.
+UUIDs are unique, the target range is positive without overflow, and signal
+layers belong to the board’s copper stack. Reference assignments remain in
+board reference intent; impedance profiles do not select references.
 
 `dry_run: true` returns `revision`, `changed`, `before`, and `after` without
 editing. Apply returns `revision` and `changed`, replaces the catalog in one

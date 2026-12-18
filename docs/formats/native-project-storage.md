@@ -836,12 +836,13 @@ original spelling is stored. Profiles and layer rows are written in stable ID or
 Nominal and tolerance are unsigned 32-bit values; nominal must exceed tolerance
 and their sum must fit. Use integer JSON tokens without decimal or exponent
 notation for the target and dimensions. `layers` may be empty for a target with no declared layer details. Each row
-names a copper `signal` layer once and may name `reference_above` or
-`reference_below` copper layers by UUID in the physical stack. `dimensions`,
+names a copper `signal` layer by UUID at most once per profile. `dimensions`,
 when present, holds `width_nm` and, only for differential targets, a required
-`gap_nm`. Each declared dimension is 1–100,000,000 nm. A setup change cannot leave those layer references dangling
-or on the wrong side. Declaring a reference neither assigns a plane net nor
-checks its return path. All these records are target-only; they store no
+`gap_nm`. Each declared dimension is 1–100,000,000 nm. A setup change cannot remove a declared
+signal layer. Profiles, targets, layer rows and dimensions must be JSON objects,
+not positional arrays. Reference intent alone owns plane-net and signal-layer
+reference assignments. Binding impedance targets to that intent is deferred.
+All impedance profile records are target-only; they store no
 calculation or qualification and do not affect routing or resize existing copper.
 
 `pcb.set_impedance_profiles` replaces one board's catalog at the expected
