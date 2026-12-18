@@ -4025,7 +4025,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_REMOVAL_LIMIT,
         title: "Set Board Removal Limit",
-        summary: "Set how many selected parts Update PCB may remove without confirmation. Set 10 to restore the default.",
+        summary: "Set the board's removal limit for Update PCB. Confirm only when selected removals exceed this count. Set 10 to restore the default.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

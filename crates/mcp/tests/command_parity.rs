@@ -917,6 +917,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
             ),
+            ("pcb.set_removal_limit", Edit, json!({"board":board,"limit":3,"expected_revision":null})),
             ("pcb.set_rules", Edit, json!({"board":board,"rules":null,"expected_revision":null})),
             (
                 "pcb.set_silkscreen",
