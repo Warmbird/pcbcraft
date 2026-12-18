@@ -1985,7 +1985,8 @@ fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
     h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
     let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
     let revision = h.state().session.revision();
-    h.state_mut().run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+    h.state_mut()
+        .run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
     let sym_b = h.state().session.project().unwrap().for_sheet(second).unwrap().symbols()[0].clone();
 
     let pin_a = h
