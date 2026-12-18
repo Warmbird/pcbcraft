@@ -1375,7 +1375,9 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let variant = project.selected_variant(params)?;
-        self.pour_missing_fill(view, Selection::default())?;
+        if self.scope() == crate::SessionScope::ReadOnly {
+            super::pour_missing_fill(view, Selection::default())?;
+        }
         let Export { file, findings, counts } = view.ipc2581(variant)?;
         Ok(json!({"revision":self.revision(),"ipc2581":{"board":target.board,"files":[file],"counts":counts,"findings":findings}}))
     }
