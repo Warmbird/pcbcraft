@@ -3,7 +3,7 @@
 //! Parts are matched by component ID (`component-N`). The comparison reads two decoded
 //! projects, writes nothing and stores nothing new.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::Serialize;
 use uuid::Uuid;
@@ -110,17 +110,27 @@ impl Diff {
                     format!("old: {} ({})  new: {} ({}); {reason}", old.reference, old.symbol, new.reference, new.symbol),
                 ),
             };
-            let line = format!("{kind:<10} {reference:<8} {component:<14} {detail}");
-            text.push_str(line.trim_end());
+            if detail.is_empty() {
+                text.push_str(format!("{kind:<10} {reference:<8} {component}").trim_end());
+            } else {
+                text.push_str(&format!("{kind:<10} {reference:<8} {component:<14} {detail}"));
+            }
             text.push('\n');
         }
         text
     }
 }
 
-/// Show an absent property as `(none)`.
-fn shown(value: Option<&str>) -> &str {
-    value.unwrap_or("(none)")
+/// Show an absent property as unquoted `(none)`, and quote empty, whitespace-padded,
+/// sentinel or quote/backslash-containing present values so distinct saved values stay distinct.
+fn shown(value: Option<&str>) -> Cow<'_, str> {
+    match value {
+        None => Cow::Borrowed("(none)"),
+        Some(text) if text.is_empty() || text.trim() != text || text == "(none)" || text.contains('"') || text.contains('\\') => {
+            Cow::Owned(format!("{text:?}"))
+        }
+        Some(text) => Cow::Borrowed(text),
+    }
 }
 
 /// Append the possible counterpart of an added or removed part to its value.

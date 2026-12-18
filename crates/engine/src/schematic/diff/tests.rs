@@ -218,6 +218,8 @@ fn empty_optional_field_value_is_distinct_from_absent() {
         }]
     );
 
+    assert!(added_empty.to_text().contains("Manufacturer part number: (none) -> \"\"\n"), "{}", added_empty.to_text());
+
     let removed_empty = compare(&with_empty, &before).unwrap();
     assert_eq!(
         removed_empty.parts,
@@ -230,6 +232,37 @@ fn empty_optional_field_value_is_distinct_from_absent() {
             new: None,
         }]
     );
+    assert!(removed_empty.to_text().contains("Manufacturer part number: \"\" -> (none)\n"), "{}", removed_empty.to_text());
+}
+
+/// Optional field values with trailing whitespace, literal `(none)`, or quotes stay
+/// unambiguous in text output while JSON keeps raw null/string values.
+#[test]
+fn optional_field_text_preserves_whitespace_and_sentinel_distinctions() {
+    let mut session = fixture();
+    let absent = session.snapshot().unwrap();
+    let part = absent.components().next().unwrap();
+    let symbol = absent.symbols()[0].id();
+
+    // Absent to literal "(none)"
+    set_fields(&mut session, &symbol, part.reference(), part.value(), Some(metadata("Manufacturer part number", "(none)", false)));
+    let literal_none = session.snapshot().unwrap();
+    let added_literal_none = compare(&reopen(&absent), &reopen(&literal_none)).unwrap();
+    assert!(added_literal_none.to_text().contains("Manufacturer part number: (none) -> \"(none)\"\n"), "{}", added_literal_none.to_text());
+    let json_none: Value = serde_json::from_str(&added_literal_none.to_json().unwrap()).unwrap();
+    assert_eq!(json_none["parts"][0]["old"], Value::Null);
+    assert_eq!(json_none["parts"][0]["new"], json!("(none)"));
+
+    // "ABC" to "ABC " (trailing space must not be trimmed away)
+    set_fields(&mut session, &symbol, part.reference(), part.value(), Some(metadata("Manufacturer part number", "ABC", false)));
+    let abc = session.snapshot().unwrap();
+    set_fields(&mut session, &symbol, part.reference(), part.value(), Some(metadata("Manufacturer part number", "ABC ", false)));
+    let abc_space = session.snapshot().unwrap();
+    let trailing_space = compare(&reopen(&abc), &reopen(&abc_space)).unwrap();
+    assert!(trailing_space.to_text().contains("Manufacturer part number: ABC -> \"ABC \"\n"), "{}", trailing_space.to_text());
+    let json_space: Value = serde_json::from_str(&trailing_space.to_json().unwrap()).unwrap();
+    assert_eq!(json_space["parts"][0]["old"], json!("ABC"));
+    assert_eq!(json_space["parts"][0]["new"], json!("ABC "));
 }
 
 /// Matching 5,000 removed and 5,000 added parts uses the identity index instead of a quadratic
