@@ -110,7 +110,7 @@ fn command_checks_authority_and_reports_registry_disagreements_after_reopen() {
     s.execute(SET, &params).unwrap();
     assert!(matches!(s.apply(SET, &params), Err(CommandError::StaleRevision { .. })));
     assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([]));
-    let Entry::Pair { negative, .. } = &d.entries[2] else { unreachable!() };
+    let negative = &params["directives"][0]["entries"][2]["negative"];
     let pair = crate::nets::new_pair_id().unwrap();
     edit(&mut s, crate::nets::CREATE_PAIR, json!({"pair":pair,"positive":d.net,"negative":negative,"name":"Other"}));
     assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([d.id]));
