@@ -96,13 +96,17 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
 
     h.state_mut().apply_workspace(view, Workspace::Schematic, pcbcraft_chrome::workspace::Placement::Here);
     h.run();
-    h.state_mut().begin_impedance_profiles(view);
+    // Opening a document can focus a different tab without changing the original board view.
+    let sheet = h.state().views.active.id();
+    assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
+    h.state_mut().begin_impedance_profiles(sheet);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().rule_dialog_source(), None);
 
-    h.state_mut().apply_workspace(view, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
+    h.state_mut().apply_workspace(sheet, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
     h.run();
-    let expected = h.state().views.view(view).unwrap().input(&h.state().session).unwrap();
+    let view = h.state().views.active.id();
+    let expected = h.state().views.active.input(&h.state().session).unwrap();
     crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     assert_eq!(h.state().rule_dialog_source(), Some(expected));
