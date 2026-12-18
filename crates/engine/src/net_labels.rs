@@ -403,20 +403,36 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        crate::erc::finish(self.build_topology_batched(source_page, &mut crate::erc::Batch::default()))
+        self.topology_with_contacts(source_page, |_, _| true)
+    }
+
+    /// Filter geometric marker contacts for paste trials without changing explicit links.
+    pub(crate) fn topology_with_contacts(
+        &self,
+        source_page: Option<(usize, usize)>,
+        include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+    ) -> Connectivity {
+        crate::erc::finish(self.build_graph_batched(source_page, true, include, &mut crate::erc::Batch::default()))
     }
 
     /// Build the electrical groups without display hashing for a cold ERC snapshot.
     pub(crate) async fn build_topology_batched(&self, source_page: Option<(usize, usize)>, batch: &mut crate::erc::Batch) -> Connectivity {
-        self.build_graph_batched(source_page, true, batch).await
+        self.build_graph_batched(source_page, true, |_, _| true, batch).await
     }
 
     /// Leave repeated logical pins separate to detect conflicting connections across units.
     pub(crate) async fn build_unaliased_named_graph_batched(&self, batch: &mut crate::erc::Batch) -> Connectivity {
-        self.build_graph_batched(None, false, batch).await
+        self.build_graph_batched(None, false, |_, _| true, batch).await
     }
 
-    async fn build_graph_batched(&self, source_page: Option<(usize, usize)>, alias: bool, batch: &mut crate::erc::Batch) -> Connectivity {
+    /// Build aliased or independent unit connections using the same sheet and route index.
+    async fn build_graph_batched(
+        &self,
+        source_page: Option<(usize, usize)>,
+        alias: bool,
+        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+        batch: &mut crate::erc::Batch,
+    ) -> Connectivity {
         let mut symbols = Vec::new();
         for symbol in self.all_symbols() {
             batch.item().await;
@@ -470,9 +486,13 @@ impl Project {
                 if !matches!(end, WireEndpoint::Label(_))
                     && let Some(ends) = contacts.get(&(at.x_nm, at.y_nm))
                 {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
                 }
-                routes.visit_contacts(at, |target| links.push([end, target]));
+                routes.visit_contacts(at, |target| {
+                    if include(end, target) {
+                        links.push([end, target]);
+                    }
+                });
             }
         }
         let mut graph = if alias {
