@@ -357,22 +357,25 @@ fn routing_layers_retained_net_requires_review_after_endpoint_change() {
     let layer = crate::board::track::tests::copper_layers(&s)[0];
     let query = json!({"project":project,"board":board,"net":net});
     edit(&mut s, layers::SET, json!({"project":project,"board":board,"kind":"net","owner":net,"layers":[layer]})).unwrap();
+    edit(&mut s, layers::SET_VIAS, json!({"project":project,"board":board,"kind":"net","owner":net,"vias":["through"]})).unwrap();
     edit(&mut s, crate::CONNECT_PINS, connect(2)).unwrap();
     assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["requires_review"], true);
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["requires_review"], true);
     let saved = encode_packed(s.snapshot().unwrap()).unwrap();
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["allowed_layers"], json!([layer]));
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["allowed_vias"], json!(["through"]));
     s.open_snapshot(decode_packed(&saved).unwrap().project);
     assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["requires_review"], true);
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["requires_review"], true);
 }
 
-#[test]
-fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
+fn policy_fixture() -> (Session, Uuid, Uuid, Uuid, Uuid, Value) {
     let mut s = routed_fixture();
     let board = board_id(&s);
     let project = s.project().unwrap().id();
     let copper = crate::board::track::tests::copper_layers(&s);
-    let class = class(&mut s, "Layer policy");
+    let class = class(&mut s, "Routing policy");
     let area = Uuid::from_u128(42);
     let region = json!({"id":area,"name":"Isolation","layers":copper,"containment":"center",
         "outline":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":2000000,"y_nm":2000000}},"clearance_nm":300000});
@@ -381,6 +384,54 @@ fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
     let net = registry["nets"][0]["id"].clone();
     let target = json!({"kind":"persistent","project":project,"scope":registry["scope"],"net":net});
     edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    (s, project, board, class, area, net)
+}
+
+#[test]
+fn via_types_intersect_and_round_trip_without_claiming_process_support() {
+    let (mut s, project, board, class, area, net) = policy_fixture();
+    let policy = |kind: &str, owner: Value, vias: Value| json!({"project":project,"board":board,"kind":kind,"owner":owner,"vias":vias});
+    let query = json!({"project":project,"board":board,"net":net,"regions":[area]});
+    let set_net = policy("net", net.clone(), json!(["microvia", "through"]));
+    edit(&mut s, layers::SET_VIAS, set_net.clone()).unwrap();
+    edit(&mut s, layers::SET_VIAS, policy("net_class", json!(class), json!(["through", "blind"]))).unwrap();
+    let reply = s.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(reply["allowed_vias"], json!(["through"]));
+    assert_eq!(reply["sources"][0]["vias"], json!(["through", "microvia"]));
+    assert_eq!(reply["evaluation"], "not_evaluated");
+    edit(&mut s, layers::SET_VIAS, policy("region", json!(area), json!(["buried"]))).unwrap();
+    let conflict = s.execute(layers::INSPECT_VIAS, &query).unwrap();
+    assert_eq!(conflict["conflict"], true);
+    assert_eq!(conflict["allowed_vias"], json!([]));
+    assert_eq!(conflict["sources"].as_array().unwrap().len(), 3);
+    let before = s.snapshot().unwrap();
+    for bad in [json!(["unknown"]), json!(["blind", "blind"]), json!([{"through":null}]), json!(null)] {
+        assert!(edit(&mut s, layers::SET_VIAS, policy("region", json!(area), bad)).is_err());
+    }
+    assert!(edit(&mut s, layers::SET_VIAS, policy("region", json!(class), json!(["blind"]))).is_err());
+    let mut stale = set_net;
+    stale["expected_revision"] = json!(0);
+    assert!(s.apply(layers::SET_VIAS, &stale).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["allowed_vias"], json!(["through"]));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(docs, encode_documents(reopened.clone()).unwrap());
+    assert_eq!(reopened.routing_vias, before.routing_vias);
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    entry["routing_vias_v1"][0]["vias"] = json!(["microvia", "through"]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    assert!(decode_documents(&docs).is_err());
+    edit(&mut s, layers::SET_VIAS, policy("region", json!(area), json!([]))).unwrap();
+    assert_eq!(s.execute(layers::INSPECT_VIAS, &query).unwrap()["allowed_vias"], json!(["through"]));
+}
+
+#[test]
+fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
+    let (mut s, project, board, class, area, net) = policy_fixture();
+    let copper = crate::board::track::tests::copper_layers(&s);
     let policy = |kind: &str, owner: Value, layers: Value| json!({"project":project,"board":board,"kind":kind,"owner":owner,"layers":layers});
     let query = json!({"project":project,"board":board,"net":net,"regions":[area]});
     let set_net = policy("net", net.clone(), json!([copper[1], copper[0]]));
@@ -449,6 +500,7 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
             "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "routing_policy" if kind == "allowed_vias" => json!(layers::SET_VIAS),
             "routing_policy" if kind == "allowed_layers" => json!(layers::SET),
             "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
             _ => panic!("unknown owner for {kind}"),

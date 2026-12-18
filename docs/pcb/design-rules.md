@@ -33,8 +33,8 @@ cannot be authored through the catalogue or passed to `rules.create`.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
-- `pair_class` reserves pair targets. `routing_policy` owns allowed layers
-  and reserves via and reference-net requirements. A logical reference requirement is
+- `pair_class` reserves pair targets. `routing_policy` owns allowed layers and via types
+  and reserves reference-net requirements. A logical reference requirement is
   distinct from [board reference planes](reference-planes.md).
 
 Discovery does not inspect assignments, resolve conflicts or verify physical
@@ -66,6 +66,26 @@ its silent absorption into a named net: the merged net receives a fresh ID and
 the old policy stays on its original owner for review. Reapply the intended
 assignment or clear the old policy. These are authoring targets (`not_evaluated`),
 not router or DRC enforcement or proof of electrical performance.
+
+## Allowed via types
+
+Use `rules.set_vias` from the shared engine or MCP with the same project,
+board, revision and owner fields as `rules.set_layers`. Supply `vias` instead
+of `layers`, for example `["through", "blind"]`. The four intent categories
+are `through`, `blind`, `buried` and `microvia` (a separate process category,
+not implicitly included in blind or buried). `[]` clears just the via policy.
+A board is required, but its stack and process profile need not yet exist.
+
+`rules.inspect_vias` accepts the same query as `rules.inspect_layers`. The
+`allowed_vias` intersection starts with all four categories and narrows with
+each applicable source. A through-only class and a buried-only region conflict.
+No selection or an applicable source requiring review gives `null`, not a
+promise that any type works. Reauthoring a layer set does not confirm a stale
+via set, or vice versa. In **Effective net rules**, select a persistent net to
+inspect saved targets before regions and see conditional region sources.
+Use `regions` in the command for a specific intersection. `not_evaluated`
+means no span, stack, fabrication capability or electrical analysis was checked;
+these targets neither enable new via geometry nor enforce routing.
 
 ## The rule record
 

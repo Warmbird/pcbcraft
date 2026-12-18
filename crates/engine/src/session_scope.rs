@@ -144,6 +144,7 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::INSPECT
             | design_rules::KINDS
             | design_rules::layers::INSPECT
+            | design_rules::layers::INSPECT_VIAS
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES

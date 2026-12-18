@@ -595,6 +595,8 @@ struct ProjectDocument {
     #[serde(default, deserialize_with = "present")]
     routing_layers_v1: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present")]
+    routing_vias_v1: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
     footprint_choices: Option<Vec<crate::board::assignment::Assignment>>,
@@ -1152,6 +1154,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("{ENTRY_POINT}: routing_layers_v1 requires {CURRENT_PROJECT_FORMAT}"));
     }
     let routing_layers = project.routing_layers_v1.take().map(crate::design_rules::layers::decode).transpose()?.unwrap_or_default();
+    if !current_format && project.routing_vias_v1.is_some() {
+        return Err(format!("{ENTRY_POINT}: routing_vias_v1 requires {CURRENT_PROJECT_FORMAT}"));
+    }
+    let routing_vias = project.routing_vias_v1.take().map(crate::design_rules::layers::decode_vias).transpose()?.unwrap_or_default();
     if !current_format && project.design_rules.is_some() {
         return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
     }
@@ -1821,6 +1827,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_classes: Arc::default(),
         design_rules: Arc::default(),
         routing_layers: Arc::default(),
+        routing_vias: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -3117,6 +3124,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.design_rules = Arc::new(design_rules);
     crate::design_rules::layers::validate_boards(project_data, &routing_layers)?;
     project_data.routing_layers = routing_layers.into();
+    crate::design_rules::layers::validate_boards(project_data, &routing_vias)?;
+    project_data.routing_vias = routing_vias.into();
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
@@ -3929,6 +3938,11 @@ impl DocumentsEncoder {
                     if !p.routing_layers.is_empty() {
                         crate::design_rules::layers::validate_boards(p, &p.routing_layers)?;
                         writeln!(self.bytes, "  \"routing_layers_v1\": {},", serde_json::to_string(&p.routing_layers).map_err(|e| e.to_string())?)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if !p.routing_vias.is_empty() {
+                        crate::design_rules::layers::validate_boards(p, &p.routing_vias)?;
+                        writeln!(self.bytes, "  \"routing_vias_v1\": {},", serde_json::to_string(&p.routing_vias).map_err(|e| e.to_string())?)
                             .map_err(|e| e.to_string())?;
                     }
                     if has_rules {

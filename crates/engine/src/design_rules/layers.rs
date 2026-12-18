@@ -1,4 +1,4 @@
-//! Board-qualified allowed copper sets. An owner is a key, never a display name.
+//! Board-qualified allowed copper and via type sets. An owner is a key, never a display name.
 use super::{MAX_RULES, Project, Session, Uuid, Value, json};
 use crate::{CommandError, board::setup::LayerPurpose, nets::State};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,32 @@ use std::collections::BTreeSet;
 pub const SET: &str = "rules.set_layers";
 /// List policies and intersect the ones applicable to an explicit context.
 pub const INSPECT: &str = "rules.inspect_layers";
+
+/// Replace or clear one board-qualified via type policy.
+pub const SET_VIAS: &str = "rules.set_vias";
+/// Inspect via type intent, not fabrication capability.
+pub const INSPECT_VIAS: &str = "rules.inspect_vias";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ViaType {
+    Through,
+    Blind,
+    Buried,
+    Microvia,
+}
+
+pub(crate) const VIA_TYPES: [ViaType; 4] = [ViaType::Through, ViaType::Blind, ViaType::Buried, ViaType::Microvia];
+
+pub(crate) fn parse_vias(value: &Value) -> Option<Vec<ViaType>> {
+    let values = value.as_array()?;
+    if values.len() > VIA_TYPES.len() || !values.iter().all(Value::is_string) {
+        return None;
+    }
+    let mut vias: Vec<ViaType> = serde_json::from_value(value.clone()).ok()?;
+    vias.sort();
+    (!vias.windows(2).any(|pair| pair[0] == pair[1])).then_some(vias)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,7 +49,10 @@ pub(crate) struct Policy {
     board: Uuid,
     kind: Kind,
     owner: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     layers: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vias: Vec<ViaType>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     endpoints: Option<[u8; 32]>,
 }
@@ -39,8 +68,23 @@ impl Policy {
 }
 
 pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
+    decode_set(value, false)
+}
+
+pub(crate) fn decode_vias(value: Value) -> Result<Vec<Policy>, String> {
+    decode_set(value, true)
+}
+
+fn decode_set(value: Value, via_policy: bool) -> Result<Vec<Policy>, String> {
     let rows = value.as_array().ok_or("Expected a routing policy list.")?;
-    if rows.is_empty() || rows.len() > MAX_RULES || rows.iter().any(|row| !row.is_object() || !row["kind"].is_string()) {
+    if rows.is_empty()
+        || rows.len() > MAX_RULES
+        || rows.iter().any(|row| {
+            !row.is_object()
+                || !row["kind"].is_string()
+                || if via_policy { row.get("layers").is_some() || parse_vias(&row["vias"]).is_none() } else { row.get("vias").is_some() }
+        })
+    {
         return Err("Invalid routing policy list.".into());
     }
     let policies: Vec<Policy> = serde_json::from_value(value).map_err(|error| error.to_string())?;
@@ -48,7 +92,8 @@ pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
         || policies.iter().any(|p| {
             p.board.is_nil()
                 || p.owner.is_nil()
-                || p.layers.is_empty()
+                || (p.layers.is_empty() && p.vias.is_empty())
+                || p.vias.windows(2).any(|pair| pair[0] >= pair[1])
                 || p.layers.len() > 64
                 || p.layers.iter().any(Uuid::is_nil)
                 || p.layers.windows(2).any(|pair| pair[0] >= pair[1])
@@ -113,28 +158,33 @@ impl<'a> Context<'a> {
 }
 
 impl Session {
-    pub(crate) fn set_layers(&mut self, params: &Value) -> Result<(), CommandError> {
+    pub(crate) fn set_policy(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let context = Context::new(project, params)?;
         let board = context.board;
         let kind: Kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let owner = id(params, "owner")?;
-        let layers = parse_layers(&params["layers"]).ok_or_else(|| CommandError::InvalidParams("Invalid copper layer set.".into()))?;
-        let mut policies = project.routing_layers.as_ref().clone();
+        let (layers, vias, mut policies) = if command == SET_VIAS {
+            let vias = parse_vias(&params["vias"]).ok_or_else(|| CommandError::InvalidParams("Invalid via type set.".into()))?;
+            (Vec::new(), vias, project.routing_vias.as_ref().clone())
+        } else {
+            let layers = parse_layers(&params["layers"]).ok_or_else(|| CommandError::InvalidParams("Invalid copper layer set.".into()))?;
+            (layers, Vec::new(), project.routing_layers.as_ref().clone())
+        };
         let position = policies.binary_search_by_key(&(board, kind, owner), Policy::key);
-        if layers.is_empty() {
+        if layers.is_empty() && vias.is_empty() {
             policies.remove(position.map_err(|_| CommandError::InvalidParams("No policy to clear.".into()))?);
         } else {
             if !context.active(kind, owner) || layers.iter().any(|layer| !context.copper.contains(layer)) {
-                return Err(CommandError::InvalidParams("Choose a current owner and copper layers on this board.".into()));
+                return Err(CommandError::InvalidParams("Choose a current owner and valid routing targets on this board.".into()));
             }
             let endpoints = if kind == Kind::Net {
                 Some(project.routing_endpoints([owner])?.remove(&owner).ok_or_else(|| CommandError::Unavailable("Missing net endpoints.".into()))?)
             } else {
                 None
             };
-            let policy = Policy { board, kind, owner, layers, endpoints };
+            let policy = Policy { board, kind, owner, layers, vias, endpoints };
             match position {
                 Ok(i) if policies[i] == policy => return Ok(()),
                 Ok(i) => policies[i] = policy,
@@ -144,12 +194,29 @@ impl Session {
         }
         let mut candidate = project.clone();
         candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
-        candidate.routing_layers = policies.into();
+        if command == SET_VIAS {
+            candidate.routing_vias = policies.into();
+        } else {
+            candidate.routing_layers = policies.into();
+        }
         self.change(candidate)
     }
 
-    pub(crate) fn inspect_layers(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
+    pub(crate) fn inspect_policy(&self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        let mut reply = self.open_project()?.routing_policy(params, command == INSPECT_VIAS)?;
+        reply["revision"] = json!(self.revision());
+        Ok(reply)
+    }
+}
+
+impl Project {
+    /// Inspect saved via type sources and their intersection for the given board and net.
+    pub fn via_policy(&self, board: Uuid, net: Uuid) -> Result<Value, CommandError> {
+        self.routing_policy(&json!({"project":self.id(), "board":board, "net":net}), true)
+    }
+
+    fn routing_policy(&self, params: &Value, via_policy: bool) -> Result<Value, CommandError> {
+        let project = self;
         let context = Context::new(project, params)?;
         let mut targets = BTreeSet::new();
         let mut inherited = BTreeSet::new();
@@ -176,11 +243,13 @@ impl Session {
                 targets.insert((Kind::Region, region));
             }
         }
-        let rows = project.routing_layers.iter().filter(|p| p.board == context.board);
+        let policies = if via_policy { &project.routing_vias } else { &project.routing_layers };
+        let rows = policies.iter().filter(|p| p.board == context.board);
         let endpoints = project.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
         let mut allowed = context.copper.clone();
+        let mut vias = BTreeSet::from(VIA_TYPES);
         let mut sources = Vec::new();
-        let mut unresolved = context.copper.is_empty() && !targets.is_empty();
+        let mut unresolved = !via_policy && context.copper.is_empty() && !targets.is_empty();
         for p in rows {
             let applies = targets.contains(&(p.kind, p.owner));
             let review = !context.active(p.kind, p.owner)
@@ -190,15 +259,32 @@ impl Session {
             if applies {
                 unresolved |= review;
                 if !review {
-                    allowed.retain(|layer| p.layers.contains(layer));
+                    if via_policy {
+                        vias.retain(|via| p.vias.contains(via));
+                    } else {
+                        allowed.retain(|layer| p.layers.contains(layer));
+                    }
                 }
             }
-            sources.push(json!({"kind":p.kind,"owner":p.owner,"layers":p.layers,"applies":applies,"requires_review":review}));
+            let mut source = json!({"kind":p.kind,"owner":p.owner,"applies":applies,"requires_review":review});
+            if via_policy {
+                source["vias"] = json!(p.vias);
+            } else {
+                source["layers"] = json!(p.layers);
+            }
+            sources.push(source);
         }
         let resolved = !targets.is_empty() && !unresolved;
         // An unresolved source cannot widen an already empty intersection of current policies.
-        let conflict = !targets.is_empty() && !context.copper.is_empty() && allowed.is_empty();
-        Ok(json!({"revision":self.revision(),"project":project.id(),"board":context.board,"evaluation":"not_evaluated",
-            "sources":sources,"allowed_layers":resolved.then_some(&allowed),"conflict":conflict,"requires_review":unresolved}))
+        let mut reply = json!({"project":project.id(),"board":context.board,"evaluation":"not_evaluated",
+            "sources":sources,"requires_review":unresolved});
+        if via_policy {
+            reply["allowed_vias"] = json!(resolved.then_some(&vias));
+            reply["conflict"] = json!(vias.is_empty());
+        } else {
+            reply["allowed_layers"] = json!(resolved.then_some(&allowed));
+            reply["conflict"] = json!(!targets.is_empty() && !context.copper.is_empty() && allowed.is_empty());
+        }
+        Ok(reply)
     }
 }

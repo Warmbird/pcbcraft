@@ -31372,6 +31372,39 @@
         "type": "object"
       }
     },
+    "rules.inspect_vias": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "regions": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "project",
+          "board"
+        ],
+        "type": "object"
+      }
+    },
     "rules.kinds": {
       "params": {
         "additionalProperties": false,
@@ -31444,6 +31477,58 @@
           "kind",
           "owner",
           "layers"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.set_vias": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "net",
+              "net_class",
+              "region"
+            ]
+          },
+          "owner": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "project": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "vias": {
+            "items": {
+              "enum": [
+                "through",
+                "blind",
+                "buried",
+                "microvia"
+              ]
+            },
+            "maxItems": 4,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "project",
+          "board",
+          "kind",
+          "owner",
+          "vias"
         ],
         "type": "object"
       }

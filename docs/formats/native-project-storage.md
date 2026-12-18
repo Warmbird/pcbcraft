@@ -1510,6 +1510,16 @@ This detects changes even when a net UUID survives, without saving a second
 connectivity graph. Missing or changed references stay inspectable for review;
 see [allowed routing layers](../pcb/design-rules.md#allowed-routing-layers).
 
+### Allowed via types
+
+`routing_vias_v1` is an independent optional list in the current project
+header, omitted when empty. It follows the same 1024-entry limit, board and
+owner ordering, and net endpoint fingerprint rules as `routing_layers_v1`.
+Instead of `layers`, each record carries `vias`: a nonempty unique subset in
+canonical order `through`, `blind`, `buried`, `microvia`. Unknown types and
+out-of-order entries are rejected. Absence adds no restriction and older
+headers without via targets retain their original meaning.
+
 ### Design rule records
 
 `pcbcraft-project/68` may carry an optional `design_rules` record in

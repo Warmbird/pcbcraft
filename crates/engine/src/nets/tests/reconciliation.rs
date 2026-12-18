@@ -398,8 +398,9 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
         Class,
         Zone,
         Layers,
+        Vias,
     }
-    for kind in [Authored::Appearance, Authored::Class, Authored::Zone, Authored::Layers] {
+    for kind in [Authored::Appearance, Authored::Class, Authored::Zone, Authored::Layers, Authored::Vias] {
         let (mut session, sheet1, sheet2, r1_pin1, gnd_id, _) = two_sheet_gnd_fixture();
         if matches!(kind, Authored::Zone | Authored::Layers) {
             apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
@@ -423,6 +424,11 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
                 apply(&mut session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class_id]}));
             }
             Authored::Zone => add_zone_on_net(&mut session, anon_id),
+            Authored::Vias => {
+                let project = session.project().unwrap();
+                let policy = json!({"project":project.id(),"board":project.net_scope().id,"kind":"net","owner":anon_id,"vias":["through"]});
+                apply(&mut session, crate::design_rules::layers::SET_VIAS, policy);
+            }
             Authored::Layers => {
                 let project = session.project().unwrap();
                 let layer = crate::board::track::tests::copper_layers(&session)[0];
@@ -445,10 +451,12 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
                 State::Retired { reason: Retirement::Merged, successors, .. } if successors == &vec![merged]
             ));
         }
-        if matches!(kind, Authored::Layers) {
+        if matches!(kind, Authored::Layers | Authored::Vias) {
             let project = session.project().unwrap();
             let query = json!({"project":project.id(),"board":project.net_scope().id,"net":merged});
-            let reply = session.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+            let inspect =
+                if matches!(kind, Authored::Vias) { crate::design_rules::layers::INSPECT_VIAS } else { crate::design_rules::layers::INSPECT };
+            let reply = session.execute(inspect, &query).unwrap();
             assert_eq!(reply["sources"].as_array().unwrap().len(), 1);
             let source = &reply["sources"][0];
             assert_eq!(source["owner"], json!(anon_id));

@@ -105,6 +105,7 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
         }
     }
     ids.extend(before.routing_layers.iter().filter_map(|policy| policy.referenced_net(old_scope.id)));
+    ids.extend(before.routing_vias.iter().filter_map(|policy| policy.referenced_net(old_scope.id)));
     for zone in &before.board.zones {
         ids.insert(zone.net);
     }

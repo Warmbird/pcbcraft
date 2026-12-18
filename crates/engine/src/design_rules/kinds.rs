@@ -22,8 +22,11 @@ pub fn catalogue() -> Value {
         "kind":"allowed_layers", "owner":"routing_policy", "targets":["net","net_class","region"],
         "unit":null, "authoring_command":super::layers::SET
     }));
+    kinds.push(json!({
+        "kind":"allowed_vias", "owner":"routing_policy", "targets":["net","net_class","region"],
+        "unit":null, "authoring_command":super::layers::SET_VIAS, "values":super::layers::VIA_TYPES
+    }));
     for (kind, owner, target, unit) in [
-        ("allowed_vias", "routing_policy", "net", None),
         ("reference_net", "routing_policy", "net", None),
         ("impedance_target", "electrical_intent", "net", Some("ohm")),
         ("impedance_tolerance", "electrical_intent", "net", Some("ohm")),

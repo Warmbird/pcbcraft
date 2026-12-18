@@ -154,6 +154,7 @@ pub(super) struct Edit {
     net_index: Option<usize>,
     net_search: String,
     target: Option<ClassTarget>,
+    via_report: Option<Result<Value, String>>,
     classes: BTreeSet<Uuid>,
     original_classes: BTreeSet<Uuid>,
     bindings: Vec<ClassBinding>,
@@ -367,6 +368,7 @@ impl Edit {
             net_index: None,
             net_search: String::new(),
             target: None,
+            via_report: None,
             classes: BTreeSet::new(),
             original_classes: BTreeSet::new(),
             bindings: Vec::new(),
@@ -401,12 +403,59 @@ impl Edit {
         self.classes = bindings.iter().map(|binding| binding.class).collect();
         self.original_classes = self.classes.clone();
         self.target = Some(target);
+        self.refresh_vias();
         self.bindings = bindings;
         self.net_index = Some(index);
         self.selection_error = None;
         self.error = None;
         Ok(())
     }
+    // Capture once per selection or owned revision, never rebuild connectivity each frame.
+    fn refresh_vias(&mut self) {
+        self.via_report = match (self.project.board_target(), &self.target) {
+            (Some(board), Some(ClassTarget::Persistent { net, .. })) => Some(self.project.via_policy(board.board, *net).map_err(|e| e.to_string())),
+            _ => None,
+        };
+    }
+
+    fn show_vias(&self, ui: &mut egui::Ui) {
+        let Some(report) = &self.via_report else { return };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                ui.label(shell::error(error));
+                return;
+            }
+        };
+        let Some(sources) = report["sources"].as_array().filter(|rows| !rows.is_empty()) else { return };
+        let types = |value: &Value| value.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        form::section(ui, "Saved via targets · not evaluated", |ui| {
+            if report["conflict"] == true {
+                ui.label(shell::error("Conflicting via types"));
+            }
+            if report["requires_review"] == true {
+                ui.label(shell::error("Review changed via policy sources"));
+            } else if report["conflict"] != true {
+                ui.label(format!("Net and classes (before regions): {}", types(&report["allowed_vias"])));
+            }
+            for row in sources.iter().filter(|r| r["applies"] == true || r["kind"] == "region") {
+                let status = if row["requires_review"] == true {
+                    " · review"
+                } else if row["kind"] == "region" {
+                    " · conditional"
+                } else {
+                    ""
+                };
+                ui.label(format!(
+                    "{} {}: {}{status}",
+                    row["kind"].as_str().unwrap_or_default(),
+                    row["owner"].as_str().unwrap_or_default(),
+                    types(&row["vias"])
+                ));
+            }
+        });
+    }
+
     /// Read one owner's requirement through the same inspection path as `electrical_intent.inspect`.
     fn load_voltage(&mut self, index: usize) -> Result<(), String> {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
@@ -959,6 +1008,7 @@ impl Edit {
     pub(super) fn context_after_owned_command(&mut self, source: ViewInput, project: Arc<Project>) {
         self.source = source;
         self.project = project;
+        self.refresh_vias();
     }
     /// Render into the caller's scroll owner. A host with a board target can open its net palette.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
@@ -1066,6 +1116,7 @@ impl Edit {
                     ui.label(shell::error(error));
                 }
                 if let Some(net) = edit.net_index.and_then(|index| edit.nets.get(index)).filter(|_| edit.target.is_some()) {
+                    edit.show_vias(ui);
                     form::section(ui, "Assigned classes", |ui| {
                         if edit.project.net_classes().definitions.is_empty() {
                             ui.label(shell::dim("No class definitions"));

@@ -219,6 +219,7 @@ impl Fragment {
         fragment.net_registry = Arc::default();
         fragment.design_rules = Arc::default();
         fragment.routing_layers = Arc::default();
+        fragment.routing_vias = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();

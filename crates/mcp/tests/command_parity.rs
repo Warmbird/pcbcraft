@@ -805,6 +805,12 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"project":project,"board":board,"kind":"net_class","owner":class,"layers":copper_stack,"expected_revision":null}),
             ),
+            (
+                "rules.set_vias",
+                Edit,
+                json!({"project":project,"board":board,"kind":"net_class","owner":class,"vias":["through"],"expected_revision":null}),
+            ),
+            ("rules.inspect_vias", Payload("sources"), json!({"project":project,"board":board})),
             ("rules.inspect_layers", Payload("sources"), json!({"project":project,"board":board})),
         ],
     );

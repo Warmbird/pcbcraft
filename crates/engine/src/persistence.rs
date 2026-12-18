@@ -632,6 +632,7 @@ impl Encoder {
             || project.board.rules.is_some()
             || !project.design_rules.is_empty()
             || !project.routing_layers.is_empty()
+            || !project.routing_vias.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -1209,6 +1210,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         design_rules: Arc::default(),
         routing_layers: Arc::default(),
+        routing_vias: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
