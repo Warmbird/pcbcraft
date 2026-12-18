@@ -36,8 +36,12 @@ footprint's alignment fields:
 - `model.align_two_points`: registers two model points onto two target points
   or footprint pads, refusing span mismatches beyond `tolerance_nm`.
 - `model.align_auto`: centres and seats a model on its footprint bounds,
-  choosing the best 90° aspect and optional pin-1 orientation.
+  choosing the quarter turn that best matches the footprint aspect ratio.
+  Pin 1 breaks ties between equally good orientations.
 
+Use `dry_run: true` to preview a different `source_frame` or, for automatic
+alignment, a different `model`. Applying an alignment changes neither field,
+so supplied values must match the footprint’s bound model record.
 All three commands are refused in read-only sessions (`OutOfScope`).
 
 While STEP models load, you can orbit the board and inspect components as they

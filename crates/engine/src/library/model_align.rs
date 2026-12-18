@@ -460,11 +460,32 @@ fn parse_face_selector(value: &Value) -> Result<FaceSelector, CommandError> {
 /// Enforces `dry_run` preview vs one-undo-step apply to the placed footprint's bound model alignment.
 pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result<Value, CommandError> {
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-    if !dry_run {
-        session.check_revision(params)?;
-    }
     let project = session.project.as_deref();
     let libraries = &session.libraries;
+    let board_id = params.get("board").and_then(Value::as_str);
+    let target = if dry_run {
+        None
+    } else {
+        session.check_revision(params)?;
+        let fp_id = params
+            .get("footprint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
+        let project = project.ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
+        // Only alignment is persisted. Reject hypothetical inputs before reading geometry or editing.
+        let (definition, frame) = resolve_alignment_target(project, board_id, fp_id, libraries)?;
+        if let Some(model) = parse_optional::<Reference>(params, "model")?
+            && model != definition
+        {
+            return Err(CommandError::InvalidParams("`model` must match the footprint's bound model".into()));
+        }
+        if let Some(requested) = parse_optional::<SourceFrame>(params, "source_frame")?
+            && Some(requested) != frame
+        {
+            return Err(CommandError::InvalidParams("`source_frame` must match the bound model's source frame".into()));
+        }
+        Some((project, fp_id))
+    };
     let (alignment, mut reply) = match id {
         ALIGN_FACE => align_face(params, project, libraries)?,
         ALIGN_TWO_POINTS => align_two_points(params, project, libraries)?,
@@ -472,24 +493,13 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
         _ => return Err(CommandError::Unknown(id.to_owned())),
     };
 
-    if dry_run {
+    let Some((project, fp_id)) = target else {
         reply["dry_run"] = json!(true);
         reply["applied"] = json!(false);
         reply["revision"] = json!(session.revision);
         return Ok(reply);
-    }
-
-    let fp_id = params
-        .get("footprint")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
-    let board_id = params.get("board").and_then(Value::as_str);
-    let candidate = apply_alignment_to_footprint(
-        session.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?,
-        board_id,
-        fp_id,
-        alignment,
-    )?;
+    };
+    let candidate = apply_alignment_to_footprint(project, board_id, fp_id, alignment)?;
     session.change(candidate)?;
     reply["dry_run"] = json!(false);
     reply["applied"] = json!(true);
@@ -854,7 +864,8 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let target_z_nm: i64 = parse_optional(params, "target_z_nm")?.unwrap_or(0);
     let footprint_id: Option<String> = parse_optional(params, "footprint")?;
     let board_id: Option<String> = parse_optional(params, "board")?;
-    let model_ref: Option<Reference> = parse_optional(params, "model")?;
+    // On apply the reference has already been checked; use the footprint's actual frame and geometry.
+    let model_ref: Option<Reference> = if params.get("dry_run") == Some(&Value::Bool(true)) { parse_optional(params, "model")? } else { None };
 
     if source_frame.is_none() {
         source_frame = if model_ref.is_some() {
@@ -921,14 +932,14 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
     let (model_min, model_max) = transform_bounds(&sf_tf, raw_min, raw_max);
     let model_pin1_tf = model_pin1.map(|p| sf_tf.apply_point_nm([p.x_nm, p.y_nm, p.z_nm]));
 
-    let fp_w = (fp.max_x_nm - fp.min_x_nm) as f64;
-    let fp_d = (fp.max_y_nm - fp.min_y_nm) as f64;
+    let fp_w = i128::from(fp.max_x_nm - fp.min_x_nm);
+    let fp_d = i128::from(fp.max_y_nm - fp.min_y_nm);
     let fp_cx = (fp.min_x_nm as f64 + fp.max_x_nm as f64) * 0.5;
     let fp_cy = (fp.min_y_nm as f64 + fp.max_y_nm as f64) * 0.5;
 
     struct AutoChoice {
         deg: u32,
-        aspect_err: f64,
+        aspect_err: i128,
         pin1_err: f64,
         rmin: [i64; 3],
         rmax: [i64; 3],
@@ -939,9 +950,10 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         let mdeg = deg * 1000;
         let rot = Transform { axes: RotationMdeg { x: 0, y: 0, z: mdeg }.to_axes(), translation_nm: [0; 3] };
         let (rmin, rmax) = transform_bounds(&rot, model_min, model_max);
-        let rw = (rmax[0] - rmin[0]) as f64;
-        let rd = (rmax[1] - rmin[1]) as f64;
-        let aspect_err = (rw - fp_w).abs() + (rd - fp_d).abs();
+        let rw = i128::from(rmax[0] - rmin[0]);
+        let rd = i128::from(rmax[1] - rmin[1]);
+        // Compare width / (width + depth) without division: quarter turns preserve the denominator.
+        let aspect_err = (rw * fp_d - rd * fp_w).abs();
         let pin1_err = if let (Some(mp1), Some(fp1)) = (model_pin1_tf, fp_pin1) {
             let rcx = (rmin[0] as f64 + rmax[0] as f64) * 0.5;
             let rcy = (rmin[1] as f64 + rmax[1] as f64) * 0.5;
@@ -955,7 +967,7 @@ fn align_auto(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
         let is_better = match &best_choice {
             None => true,
             Some(best) => {
-                if (aspect_err - best.aspect_err).abs() > 1.0 {
+                if aspect_err != best.aspect_err {
                     aspect_err < best.aspect_err
                 } else {
                     pin1_err + 1.0 < best.pin1_err
@@ -1034,6 +1046,16 @@ fn resolve_footprint_step_bytes(
     fp_id: &str,
     libraries: &Catalog,
 ) -> Result<(Arc<crate::library::parts::ModelRecord>, Arc<[u8]>), CommandError> {
+    let (reference, _) = resolve_alignment_target(project, board_id, fp_id, libraries)?;
+    resolve_model_bytes(&reference, Some(project), libraries)
+}
+
+fn resolve_alignment_target(
+    project: &Project,
+    board_id: Option<&str>,
+    fp_id: &str,
+    libraries: &Catalog,
+) -> Result<(Reference, Option<SourceFrame>), CommandError> {
     let _target = project.resolve_board(board_id)?;
     let numeric = fp_id
         .strip_prefix("footprint-")
@@ -1059,8 +1081,8 @@ fn resolve_footprint_step_bytes(
     if resolved.bodies.iter().any(|b| b.kicad_rotation) {
         return Err(CommandError::Unavailable(format!("footprint {fp_id} uses imported STEP bodies rather than a native library model binding")));
     }
-    let reference = resolved.definition.as_ref().ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
-    resolve_model_bytes(reference, Some(project), libraries)
+    let reference = resolved.definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
+    Ok((reference, resolved.source_frame))
 }
 
 fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {

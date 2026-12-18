@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use pcbcraft_engine::board::model_pose::{component_pose, composed_model_pose, model_to_footprint_transform};
+pub use pcbcraft_engine::board::model_pose::component_pose;
 use pcbcraft_engine::board::view::{BoardTarget, BoardView};
 use pcbcraft_geometry::{AssemblyPart, Body, GeometryError, Occurrence, Transform, write_step_assembly};
 

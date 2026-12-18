@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::{
     Session, SessionScope,
-    board::model_pose::composed_model_pose,
+    board::model_pose::component_pose,
     library::{
         parts::{Alignment, PointNm, SourceFrame},
         sources::{Documents, NativeSource},
@@ -250,6 +250,24 @@ fn align_two_points_handles_pitch_mismatch_tolerance_anchors_and_rejects_coincid
     assert_eq!(bad_target.code(), crate::error_codes::ErrorCode::InvalidParams);
 }
 
+#[test]
+fn align_auto_matches_aspect_even_when_both_model_dimensions_exceed_the_footprint() {
+    let mut session = Session::default();
+    // Both orientations have 7 mm summed size error, but only a quarter turn puts the long axis along Y.
+    let auto = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "model_bounds": {"min_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "max_nm": {"x_nm": 8_000_000, "y_nm": 4_000_000, "z_nm": 1_000_000}},
+                "footprint_bounds": {"min_x_nm": 0, "max_x_nm": 2_000_000, "min_y_nm": 0, "max_y_nm": 3_000_000},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(auto["rotation_deg"], 90);
+    assert_eq!(auto["size_mismatch_nm"], json!([2_000_000, 5_000_000]));
+}
+
 /// Acceptance test 5: `model.align_auto` centers, seats onto Z = 0, selects the best 90° aspect
 /// and pin-1 orientation from both explicit bounds and real STEP geometry, and is idempotent on
 /// already-aligned bounds.
@@ -338,7 +356,7 @@ fn align_auto_centers_seats_and_orients_from_step_geometry_and_explicit_bounds_w
 
 /// Acceptance test 6: all three `model.align_*` commands are discoverable in the shared catalog,
 /// refused in ReadOnly sessions with `OutOfScope` (even on `dry_run: true`), and their returned
-/// alignments compose cleanly with `composed_model_pose()` / `component_pose()`.
+/// alignments compose cleanly with `component_pose()`.
 #[test]
 fn align_helpers_are_authoring_scoped_discoverable_and_compose_with_component_pose() {
     for id in [ALIGN_FACE, ALIGN_TWO_POINTS, ALIGN_AUTO] {
@@ -391,7 +409,8 @@ fn align_helpers_are_authoring_scoped_discoverable_and_compose_with_component_po
     let alignment = parse_alignment(&two).unwrap();
     assert_eq!(alignment.offset, Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }));
     assert_eq!(alignment.rotation_mdeg, Some(RotationMdeg { x: 0, y: 0, z: 90_000 }));
-    let pose = composed_model_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, 1_600_000, Some(&alignment), None);
+    let local = model_to_footprint_transform(Some(&alignment), None);
+    let pose = component_pose(Point { x_nm: 10_000_000, y_nm: 10_000_000 }, 180, true, 1_600_000, &local);
     assert_eq!(pose.translation_nm, [11_000_000, -12_000_000, -2_100_000]);
     assert_eq!(pose.axes, [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]);
 }
@@ -957,6 +976,29 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
     let bounds_face =
         session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": "model_min_z", "model_bounds": bounds, "dry_run": true})).unwrap();
     assert_eq!(parse_alignment(&bounds_face).unwrap().offset, Some(PointNm { x_nm: 0, y_nm: 0, z_nm: -1_000_000 }));
+
+    // Hypothetical inputs are previewable but cannot describe an edit to this binding.
+    let before = session.inspect()["project"]["board"]["footprints"][0]["model"].clone();
+    let revision = session.revision();
+    let origin = json!({"x_nm": 0, "y_nm": 0, "z_nm": 0});
+    let points = json!([origin, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}]);
+    let other_frame = json!({"origin_offset": {"x_nm": 0, "y_nm": 0, "z_nm": 2_000_000}});
+    for (cmd, mut params) in [
+        (ALIGN_FACE, json!({"point_nm": origin, "normal": [0, 0, -1], "source_frame": other_frame})),
+        (ALIGN_TWO_POINTS, json!({"model_points": points, "target_points": points, "source_frame": other_frame})),
+        (ALIGN_AUTO, json!({"model_bounds": bounds, "source_frame": other_frame})),
+        (ALIGN_AUTO, json!({"model_bounds": bounds, "model": {"library": "parts-demo", "id": "different", "revision": 1}})),
+    ] {
+        params["footprint"] = json!(fp_id);
+        params["dry_run"] = json!(true);
+        assert_eq!(session.execute(cmd, &params).unwrap()["applied"], false);
+        params["dry_run"] = json!(false);
+        params["expected_revision"] = json!(revision);
+        let err = session.execute(cmd, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"], before);
+    }
 
     // 4. align_auto with explicit model_bounds applies the pinned source_frame in preview and apply.
     let auto_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": bounds, "dry_run": true})).unwrap();

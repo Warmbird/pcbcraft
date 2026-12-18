@@ -113,23 +113,9 @@ pub fn imported_model_to_footprint_transform(alignment: Option<&Alignment>, scal
 
 /// Compose the world pose in `board/1` using [`component_pose`], applying KiCad's bottom-side
 /// 180° Z reconciliation when `kicad_rotation` is true (matching the 3D render workspace).
-pub fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_nm: i64, local: &Transform, kicad_rotation: bool) -> Transform {
+fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_nm: i64, local: &Transform, kicad_rotation: bool) -> Transform {
     let eff_rotation = if kicad_rotation && bottom { (rotation % 360 + 180) % 360 } else { rotation };
     component_pose(position, eff_rotation, bottom, thickness_nm, local)
-}
-
-/// Compose the complete world pose `P = T(x, -y, 0) · Rz(r) · S · A · F` in the `board/1` frame
-/// from placement, board thickness, binding alignment and record source frame.
-pub fn composed_model_pose(
-    position: Point,
-    rotation: u16,
-    bottom: bool,
-    thickness_nm: i64,
-    alignment: Option<&Alignment>,
-    source_frame: Option<&SourceFrame>,
-) -> Transform {
-    let local = model_to_footprint_transform(alignment, source_frame);
-    component_pose(position, rotation, bottom, thickness_nm, &local)
 }
 
 /// Metadata-only binding classification reported during ordinary inspection (no STEP I/O).
@@ -285,12 +271,6 @@ pub struct ResolvedModelBody {
 }
 
 impl ResolvedModelBody {
-    /// Compute the world pose for an explicit `position`, `rotation`, `bottom` and `thickness_nm`,
-    /// reusing this body's resolved local transform and KiCad bottom-side convention.
-    pub fn pose_for(&self, position: Point, rotation: u16, bottom: bool, thickness_nm: i64) -> Transform {
-        placement_world_pose(position, rotation, bottom, thickness_nm, &self.model_to_footprint, self.kicad_rotation)
-    }
-
     /// JSON representation for one resolved visible model body.
     pub fn inspect(&self, thickness_nm: Option<i64>) -> Value {
         let mut out = json!({
@@ -366,16 +346,6 @@ pub struct ResolvedFootprintModel {
 }
 
 impl ResolvedFootprintModel {
-    /// Compute the world pose for an explicit `position`, `rotation`, `bottom` and `thickness_nm`,
-    /// reusing the resolved alignment, source frame and KiCad bottom-side convention.
-    pub fn pose_for(&self, position: Point, rotation: u16, bottom: bool, thickness_nm: i64) -> Option<Transform> {
-        if let [body] = self.bodies.as_slice() {
-            return Some(body.pose_for(position, rotation, bottom, thickness_nm));
-        }
-        let local = self.model_to_footprint.as_ref()?;
-        Some(component_pose(position, rotation, bottom, thickness_nm, local))
-    }
-
     /// JSON representation published on placed footprints in `project.inspect` / MCP inspection.
     pub fn inspect(&self) -> Value {
         let mut out = json!({
@@ -632,7 +602,8 @@ mod tests {
         };
 
         // Case 1: Identity SourceFrame (Z-up, zero origin offset).
-        let pose = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), None);
+        let local = model_to_footprint_transform(Some(&alignment), None);
+        let pose = component_pose(position, 180, true, thickness_nm, &local);
         let expected =
             Transform { axes: [[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]], translation_nm: [11_000_000, -12_000_000, -2_100_000] };
         assert_transform_within_nm(&pose, &expected, 1);
@@ -642,7 +613,8 @@ mod tests {
 
         // Case 2: Y-up + origin_offset SourceFrame composed with the same binding alignment & placement.
         let source_frame = SourceFrame { up_axis: Some(UpAxis::Y), origin_offset: Some(PointNm { x_nm: 100_000, y_nm: -200_000, z_nm: -350_000 }) };
-        let pose_with_sf = composed_model_pose(position, 180, true, thickness_nm, Some(&alignment), Some(&source_frame));
+        let local = model_to_footprint_transform(Some(&alignment), Some(&source_frame));
+        let pose_with_sf = component_pose(position, 180, true, thickness_nm, &local);
         let expected_with_sf =
             Transform { axes: [[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], translation_nm: [11_200_000, -12_100_000, -1_750_000] };
         assert_transform_within_nm(&pose_with_sf, &expected_with_sf, 1);
