@@ -126,7 +126,8 @@ impl LabelNamesWork {
                 }
                 let source = if label.style.global() { net_names::Source::Global } else { net_names::Source::Local };
                 let placement = net_names::Placement { source, sheet: target, object: label.object_id(), at: label.at };
-                self.by_name.entry(label.name.clone()).or_default().push(placement);
+                let resolved = contacts.expressions.get(target, &label.name);
+                self.by_name.entry(resolved.into_owned()).or_default().push(placement);
             }
             for symbol in sheet.symbols.iter() {
                 meter.visit().await;
@@ -144,7 +145,8 @@ impl LabelNamesWork {
                     object: symbol.id(),
                     at: pin_position(symbol, pin.offset),
                 };
-                self.by_name.entry(component.value().to_owned()).or_default().push(placement);
+                let resolved = contacts.expressions.get(target, component.value());
+                self.by_name.entry(resolved.into_owned()).or_default().push(placement);
             }
         }
         for name in self.by_name.keys() {

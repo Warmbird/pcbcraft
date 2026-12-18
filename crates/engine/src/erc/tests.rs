@@ -84,11 +84,12 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "no_connect_pin_connected", "net_names", "label_names"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names", "label_names"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
-    assert_eq!(rules()[1].title, "Connected no-connect pins");
-    assert_eq!(rules()[2].title, "Net name conflicts");
-    assert_eq!(rules()[3].title, "Label name conflicts");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[3].title, "Connected no-connect pins");
+    assert_eq!(rules()[4].title, "Net name conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -104,7 +105,13 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[3].title, rules()[3].title);
     assert_eq!(report.rules[3].total_findings, 0);
     assert!(!report.rules[3].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.rules[4].title, rules()[4].title);
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert!(!report.rules[4].truncated);
+    assert_eq!(report.rules[5].title, "Label name conflicts");
+    assert_eq!(report.rules[5].total_findings, 0);
+    assert!(!report.rules[5].truncated);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -243,7 +250,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
 }
 
-/// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
+/// Closing a project immediately clears the kept ERC report before a new project opens.
 #[test]
 fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandError> {
     let mut s = Session::default();
@@ -462,6 +469,51 @@ fn wired_no_connect_pin_reports_one_error_and_unwiring_clears_it() {
     let cleared_nc = cleared.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
     assert_eq!(cleared_nc.total_findings, 0);
     assert!(cleared_nc.findings.is_empty());
+}
+
+/// Rerun both rules after each history transition and compare finding bytes, not session revisions.
+#[test]
+fn wired_nc_and_conflicting_names_follow_undo_redo_and_document_reopen() {
+    fn rerun(s: &mut Session, expected_pins: usize, expected_names: usize) -> Vec<u8> {
+        s.execute(RUN, &json!({})).unwrap();
+        let (report, status) = s.erc_report().unwrap();
+        assert_eq!(status, Status::Current);
+        let pins = report.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap();
+        let names = report.net_names().unwrap();
+        assert_eq!(pins.findings.len(), expected_pins);
+        assert_eq!(names.findings.len(), expected_names);
+        serde_json::to_vec(&(&pins.findings, names)).unwrap()
+    }
+
+    let mut s = nc_device_fixture();
+    let p = s.project().unwrap();
+    let nc = p.symbols()[0].terminals()[1];
+    let passive = p.symbols()[1].terminals()[0];
+    s.apply(CONNECT_PINS, &json!({"from":nc.inspect(),"to":passive.inspect(),"expected_revision":s.revision()})).unwrap();
+    let wired = rerun(&mut s, 1, 0);
+    s.apply("edit.undo", &json!({})).unwrap();
+    rerun(&mut s, 0, 0);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(rerun(&mut s, 1, 0), wired);
+
+    for (pin, name) in [(nc, "A"), (passive, "B")] {
+        let at = s.project().unwrap().terminal_position(pin).unwrap();
+        let params = json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()});
+        s.apply(crate::net_labels::ADD, &params).unwrap();
+    }
+    let conflict = rerun(&mut s, 1, 1);
+    s.apply("edit.undo", &json!({})).unwrap();
+    rerun(&mut s, 1, 0);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(rerun(&mut s, 1, 1), conflict);
+
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+    assert_eq!(rerun(&mut s, 1, 1), conflict);
+    let id = s.project().unwrap().net_labels()[1].object_id();
+    s.apply(crate::net_labels::DELETE, &json!({"id":id,"expected_revision":s.revision()})).unwrap();
+    rerun(&mut s, 1, 0);
 }
 
 /// `no_connect_pin_connected` uses each pin's selected alternate electrical type over its primary type.
@@ -701,8 +753,8 @@ fn wide_nc_symbol(pin_count: usize) -> String {
     .to_string()
 }
 
-/// Index each sheet identity once and probe exactly one child record per block. The other
-/// observed operations on these empty sheets are the 64 individual index retirements.
+/// Index each sheet identity once and probe exactly one child record per block across contacts,
+/// bus, and hierarchy-pairing stages, plus individual index retirements (4 * 64 + 3 * 63 = 445).
 #[test]
 fn hierarchical_erc_steps_index_and_probe_each_child_once() {
     let mut s = Session::default();
@@ -726,7 +778,10 @@ fn hierarchical_erc_steps_index_and_probe_each_child_once() {
             break;
         }
     }
-    assert_eq!(visits, 64 + 63 + 64);
+    // 64 sheet index + 63 child probes (Contacts::build), 64 empty sheet checks (BusWork),
+    // 64 sheet scans + 63 placed-block probes + 64 label scans (HierarchyPairingWork),
+    // and 64 + 63 individual index retirements.
+    assert_eq!(visits, 4 * 64 + 3 * 63);
     assert_eq!(text(&job.take_report().unwrap()), text(&run(s.project().unwrap(), s.revision())));
 }
 
@@ -863,6 +918,8 @@ fn no_connect_pin_connected_wide_symbol_work_is_linear_and_cancellable() {
     assert_eq!(batched_findings.rule_pin_findings(NO_CONNECT_PIN_CONNECTED.id).unwrap().total_findings, 4);
     assert!(batched_findings.no_connect().unwrap().total_findings > 0);
     let sync_findings = run(findings_session.project().unwrap(), findings_session.revision());
+    assert!(batched_findings.total_errors() >= 4, "connected no-connect pins must count as errors");
+    assert_eq!(batched_findings.total_errors(), sync_findings.total_errors(), "batched ErcJob total_errors must match synchronous run");
     assert_eq!(
         serde_json::to_vec(&batched_findings).unwrap(),
         serde_json::to_vec(&sync_findings).unwrap(),
@@ -912,4 +969,51 @@ fn component_by_id_resolves_canonical_ids_and_rejects_malformed_spellings() {
     for invalid in ["", "component-0", "component-01", "component-99999", "symbol-1", "component-abc"] {
         assert!(project.component_by_id(invalid).is_none(), "{invalid:?} must not resolve");
     }
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    // Cooperative ErcJob produces byte-identical hierarchy_pairing output.
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), ran["erc_report"]);
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
 }

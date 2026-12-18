@@ -52,8 +52,50 @@ fn assert_batched_parity(s: &Session, step_size: usize) -> erc::Report {
     let mut job = s.prepare_erc(&json!({})).unwrap();
     while !job.step(step_size) {}
     let batched = job.take_report().unwrap();
+    assert_eq!(batched.total_errors(), expected.total_errors(), "batched ErcJob total_errors must match synchronous erc::run");
     assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&expected).unwrap(), "batched ErcJob must match synchronous erc::run");
     batched
+}
+
+/// Late and missing designators must share a single incremental uniqueness pass, even
+/// when reached through a parameter. Page references must not rebuild Browser order.
+#[test]
+fn cooperative_erc_indexes_nested_expressions_once() {
+    use crate::parameters::{PAGE_BUILDS, REFERENCE_SCANS, SET};
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    for i in 0..32 {
+        resistor(&mut s, sheet, i * 20 * G);
+    }
+    let p = s.project().unwrap();
+    let reference = p.reference(p.symbols().last().unwrap()).to_owned();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":sheet.id(),"name":"Child","x_nm":0,"y_nm":40*G}));
+    apply(&mut s, SET, json!({"scope":"project","name":"LATE","value":format!("${{{reference}:REFERENCE}}-${{#}}-${{##}}")}));
+    let at = point(0, -30 * G);
+    for name in ["${LATE}", "${ABSENT:VALUE}", "P${#}-${##}"] {
+        label(&mut s, sheet, name, "local", at);
+    }
+    let expected = erc::run(s.project().unwrap(), s.revision());
+    let names = &expected.net_names().unwrap().findings[0].names;
+    for name in [format!("{reference}-1-2"), "${ABSENT:VALUE}".into(), "P1-2".into()] {
+        assert!(names.iter().any(|n| n.name == name), "missing {name}: {names:?}");
+    }
+    let mut job = s.prepare_erc(&json!({})).unwrap();
+    REFERENCE_SCANS.set(0);
+    PAGE_BUILDS.set(0);
+    loop {
+        let before = REFERENCE_SCANS.get();
+        erc::reset_observed();
+        let done = job.step(1);
+        assert!(erc::observed_count() <= 1);
+        assert!(REFERENCE_SCANS.get() - before <= 1);
+        assert_eq!(PAGE_BUILDS.get(), 0);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(REFERENCE_SCANS.get(), 32);
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&expected).unwrap());
 }
 
 /// Label SDA wired to label I2C_DATA: one warning that lists both names with their sheet,
@@ -108,15 +150,13 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
     assert!(before.iter().any(|(name, all)| name == "I2C_DATA" && all.len() == 2), "{before:?}");
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(
-        rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["no_connect", "no_connect_pin_connected", "net_names", "label_names"]
-    );
-    assert_eq!(rules[2]["title"], erc::NET_NAMES.title);
-    assert_eq!(rules[2]["total_findings"], 1);
-    assert_eq!(rules[2]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
-    assert_eq!(rules[2]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
-    assert_eq!(rules[2]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
+    let rule_ids: Vec<_> = rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect();
+    assert_eq!(rule_ids, ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names", "label_names"]);
+    assert_eq!(rules[4]["title"], erc::NET_NAMES.title);
+    assert_eq!(rules[4]["total_findings"], 1);
+    assert_eq!(rules[4]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
+    assert_eq!(rules[4]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
+    assert_eq!(rules[4]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
     let (report, _) = s.erc_report().unwrap();
     assert_eq!(report.net_names().unwrap().total_findings, 1);
     assert_eq!(names(&s), before);
@@ -126,7 +166,7 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
 /// One name, repeated names, bus labels, hierarchical ports with one authored label, and
 /// unconnected labels with different names are not conflicts.
 #[test]
-fn one_name_per_net_bus_labels_and_hierarchical_ports_are_not_reported() {
+fn hierarchical_ports_join_authored_names_without_adding_a_name() {
     let mut s = session();
     let sheet = s.project().unwrap().sheet_target();
     let (a, _) = label(&mut s, sheet, "SDA", "local", point(0, 0));
@@ -149,6 +189,17 @@ fn one_name_per_net_bus_labels_and_hierarchical_ports_are_not_reported() {
     assert!(report.findings.is_empty());
     assert!(!report.truncated);
     assert_batched_parity(&s, 4);
+
+    // A second authored name across the sheet pin does conflict; PORT_A itself is not a name.
+    let (child_local, _) = label(&mut s, child, "CHILD_SIG", "local", point(10 * G, 0));
+    wire(&mut s, child, &json!({"label":format!("label-{interface}")}), &child_local);
+    let report = assert_batched_parity(&s, 1);
+    let names = report.net_names().unwrap();
+    assert_eq!(names.total_findings, 1);
+    let finding = &names.findings[0];
+    assert_eq!(finding.rule, MULTIPLE_NAMES);
+    let placements = finding.names.iter().map(|name| (name.name.as_str(), name.placements[0].sheet)).collect::<Vec<_>>();
+    assert_eq!(placements, [("CHILD_SIG", child), ("PARENT_SIG", sheet)]);
 }
 
 /// A power symbol's Value is an authored name: GND joined to a label AGND is reported, and
@@ -197,7 +248,7 @@ fn equal_conflicts_on_two_sheets_have_distinct_keys() {
     let report = s.project().unwrap().check_net_names();
     assert_eq!(report.total_findings, 2);
     let ran = s.execute(RUN, &json!({})).unwrap();
-    let wire_findings = ran["erc_report"]["rules"][2]["result"]["net_names"]["findings"].as_array().unwrap();
+    let wire_findings = ran["erc_report"]["rules"][4]["result"]["net_names"]["findings"].as_array().unwrap();
     let keys = wire_findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys, ["multiple_net_names/Root%3A%3AI2C_DATA", "multiple_net_names/Second%3A%3AI2C_DATA"], "qualified keys escape separators");
     for finding in &report.findings {
@@ -345,7 +396,7 @@ fn batched_net_names_honors_one_record_steps_cold_snapshot_and_mid_run_discard()
 
     // Mid-run discard inside net_names retires all partial state in bounded one-record steps.
     let mut partial = ErcJob::new(source);
-    while partial.progress().completed < 4 {
+    while partial.progress().stage != erc::NET_NAMES.title {
         assert!(!partial.step(1));
     }
     assert_eq!(partial.progress().stage, erc::NET_NAMES.title);

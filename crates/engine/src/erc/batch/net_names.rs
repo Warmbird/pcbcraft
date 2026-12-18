@@ -23,7 +23,7 @@ use uuid::Uuid;
 type RailMarkers = BTreeMap<i64, Vec<(i64, WireEndpoint, i32)>>;
 type DetailUses = BTreeMap<String, (usize, Vec<net_names::Placement>)>;
 
-fn pop_vec_map<K: Ord, V>(map: &mut BTreeMap<K, Vec<V>>) -> bool {
+pub(super) fn pop_vec_map<K: Ord, V>(map: &mut BTreeMap<K, Vec<V>>) -> bool {
     let Some(mut entry) = map.first_entry() else {
         return false;
     };
@@ -37,7 +37,7 @@ fn pop_vec_map<K: Ord, V>(map: &mut BTreeMap<K, Vec<V>>) -> bool {
     true
 }
 
-fn pop_nested_vec<V>(vecs: &mut Vec<Vec<V>>) -> bool {
+pub(super) fn pop_nested_vec<V>(vecs: &mut Vec<Vec<V>>) -> bool {
     let Some(last) = vecs.last_mut() else {
         return false;
     };
@@ -152,7 +152,10 @@ pub(super) struct NetNamesWork {
     interfaces: Vec<Vec<WireEndpoint>>,
     junctions: Vec<Vec<u64>>,
     by_terminal: BTreeMap<Terminal, usize>,
+    by_junction: BTreeMap<u64, usize>,
+    by_interface: BTreeMap<WireEndpoint, usize>,
     net_names: Vec<Vec<String>>,
+    graph_built: bool,
     display_endpoints: BTreeMap<WireEndpoint, (Anchor, String)>,
     display_named: BTreeMap<WireEndpoint, String>,
     current_group: BTreeMap<Anchor, String>,
@@ -223,6 +226,8 @@ impl NetNamesWork {
             || pop_nested_vec(&mut self.interfaces)
             || pop_nested_vec(&mut self.junctions)
             || self.by_terminal.pop_first().is_some()
+            || self.by_junction.pop_first().is_some()
+            || self.by_interface.pop_first().is_some()
             || pop_nested_vec(&mut self.net_names)
             || self.display_endpoints.pop_first().is_some()
             || self.display_named.pop_first().is_some()
@@ -310,6 +315,25 @@ impl NetNamesWork {
         segments.join("/")
     }
 
+    pub(super) fn net_of(&self, endpoint: WireEndpoint) -> Option<usize> {
+        match endpoint {
+            WireEndpoint::Terminal(pin) => self.by_terminal.get(&pin).copied(),
+            WireEndpoint::Junction(id) => self.by_junction.get(&id).copied(),
+            _ => self.by_interface.get(&endpoint).copied(),
+        }
+    }
+
+    pub(super) fn net_names(&self, index: usize) -> &[String] {
+        self.net_names.get(index).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) async fn ensure_graph(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
+        if !self.graph_built {
+            self.build_graph(project, contacts, meter).await;
+            self.graph_built = true;
+        }
+    }
+
     async fn build_graph(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
         for sheet in project.sheets.iter() {
             meter.visit().await;
@@ -348,7 +372,8 @@ impl NetNamesWork {
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
                 let source = if label.style.global() { net_names::Source::Global } else { net_names::Source::Local };
                 let placement = net_names::Placement { source, sheet: sheet_target, object: label.object_id(), at: label.at };
-                self.anchors.insert(end, (label.name.clone(), placement));
+                let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
+                self.anchors.insert(end, (resolved, placement));
             }
             for label in sheet.labels.iter() {
                 meter.visit().await;
@@ -357,8 +382,11 @@ impl NetNamesWork {
                 self.endpoint_positions.insert(end, label.at);
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
                 self.ensure_node(end);
-                self.endpoint_names.insert(end, (1, label.name.clone()));
-                self.local_names.insert(label.name.clone(), end);
+                let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
+                self.endpoint_names.insert(end, (1, resolved.clone()));
+                if let Some(previous) = self.local_names.insert(resolved, end) {
+                    self.link(previous, end);
+                }
             }
             for block in sheet.subsheets.iter() {
                 meter.visit().await;
@@ -391,7 +419,8 @@ impl NetNamesWork {
                 if !label.style.contact() {
                     continue;
                 }
-                self.link_marker(WireEndpoint::NetLabel(label.id), &label.name, label.at, label.style.global(), meter).await;
+                let resolved = contacts.expressions.get(sheet_target, &label.name);
+                self.link_marker(WireEndpoint::NetLabel(label.id), &resolved, label.at, label.style.global(), meter).await;
             }
             for symbol in sheet.symbols.iter() {
                 meter.visit().await;
@@ -403,12 +432,15 @@ impl NetNamesWork {
                 let Some(pin_number) = PinNumber::new(&pin.number) else { continue };
                 let end = WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number));
                 let at = pin_position(symbol, pin.offset);
-                let value = component.value();
+                let resolved = contacts.expressions.get(sheet_target, component.value());
                 self.anchors.insert(
                     end,
-                    (value.to_owned(), net_names::Placement { source: net_names::Source::Power, sheet: sheet_target, object: symbol.id(), at }),
+                    (
+                        resolved.clone().into_owned(),
+                        net_names::Placement { source: net_names::Source::Power, sheet: sheet_target, object: symbol.id(), at },
+                    ),
                 );
-                self.link_marker(end, value, at, true, meter).await;
+                self.link_marker(end, &resolved, at, true, meter).await;
             }
             while let Some(((x, y), rep)) = self.point_rep.pop_first() {
                 meter.visit().await;
@@ -587,11 +619,13 @@ impl NetNamesWork {
             }
             while let Some(id) = self.dfs_points.pop_first() {
                 meter.visit().await;
-                self.dfs_points_out.push(observe(id));
+                self.by_junction.insert(observe(id), net_index);
+                self.dfs_points_out.push(id);
             }
             while let Some(port) = self.dfs_ports.pop_first() {
                 meter.visit().await;
-                self.dfs_ports_out.push(observe(port));
+                self.by_interface.insert(observe(port), net_index);
+                self.dfs_ports_out.push(port);
             }
             let group = std::mem::take(&mut self.dfs_group_out);
             let points = std::mem::take(&mut self.dfs_points_out);
@@ -693,6 +727,7 @@ impl NetNamesWork {
         let project_id = project.id();
         for sheet in project.sheets.iter() {
             meter.visit().await;
+            let sheet_target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
             let occ_id = project.occurrence_id(sheet);
             let sheet_path = self.sheet_path(project, contacts, sheet.sheet_id);
             for label in sheet.net_labels.iter() {
@@ -702,7 +737,7 @@ impl NetNamesWork {
                     continue;
                 }
                 let end = WireEndpoint::NetLabel(label.id);
-                self.display_named.insert(end, label.name.clone());
+                self.display_named.insert(end, contacts.expressions.get(sheet_target, &label.name).into_owned());
                 self.display_endpoints.entry(end).or_insert_with(|| {
                     (
                         Anchor { kind: AnchorKind::Label, project: project_id, scope, occurrence: occ_id, object: label.id, terminal: String::new() },
@@ -714,7 +749,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let label = observe(label);
                 let end = WireEndpoint::Label(label.id);
-                self.display_named.insert(end, label.name.clone());
+                self.display_named.insert(end, contacts.expressions.get(sheet_target, &label.name).into_owned());
                 self.display_endpoints.entry(end).or_insert_with(|| {
                     (
                         Anchor { kind: AnchorKind::Port, project: project_id, scope, occurrence: occ_id, object: label.id, terminal: String::new() },
@@ -732,8 +767,10 @@ impl NetNamesWork {
                 {
                     let pin = &symbol.unit_definition().pins()[index];
                     if let Some(pin_number) = PinNumber::new(&pin.number) {
-                        self.display_named
-                            .insert(WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number)), component.value().to_owned());
+                        self.display_named.insert(
+                            WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number)),
+                            contacts.expressions.get(sheet_target, component.value()).into_owned(),
+                        );
                     }
                 }
                 if !has_component {
@@ -986,7 +1023,7 @@ impl NetNamesWork {
         if !contacts.multiple_authored {
             return net_names::Report::default();
         }
-        self.build_graph(project, contacts, meter).await;
+        self.ensure_graph(project, contacts, meter).await;
         self.assign_display_names(project, contacts, meter).await;
         let mut total_findings = 0;
         for index in 0..self.nets.len() {

@@ -121,7 +121,7 @@ fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == Tokens::get().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
                 {
                     Some(*points)
                 }
@@ -1372,13 +1372,28 @@ fn wide_erc_app(parts: usize) -> PcbApp {
     app
 }
 
+/// The dialog must not start a third snapshot worker or publish on admission failure.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn erc_dialog_shares_snapshot_capacity() {
+    use crate::{board_drc::jobs, no_connect::ErcPoll};
+    let _lock = jobs::native_test_lock();
+    let _slots = jobs::occupy_snapshot_workers();
+    let mut app = wide_erc_app(1);
+    app.erc_runner.enable_native_worker();
+    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
+    assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Error(message) if message.contains("capacity")));
+    assert!(!app.erc_runner.busy());
+    assert!(app.session.erc_report().is_none());
+}
+
 /// Exercise each browser discard entry point after both placement and logical pin indexing.
 #[test]
 fn erc_runner_detaches_populated_jobs_and_drains_before_replacement() {
     use crate::no_connect::ErcPoll;
     let mut app = wide_erc_app(64);
     for action in ["cancel", "stale", "restart"] {
-        app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+        app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
         while app.erc_runner.progress().unwrap().completed < 2 {
             assert!(matches!(app.erc_runner.poll(&mut app.session), ErcPoll::Running));
         }
@@ -1391,7 +1406,7 @@ fn erc_runner_detaches_populated_jobs_and_drains_before_replacement() {
             _ => {
                 // The second replacement is still cold: it must not displace the populated retiree.
                 for _ in 0..2 {
-                    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap()).unwrap();
+                    app.erc_runner.start(app.session.prepare_erc(&json!({})).unwrap());
                 }
                 app.erc_runner.cancel("Check canceled");
             }
@@ -1425,11 +1440,10 @@ fn erc_dialog_cancels_in_flight_check_and_discards_stale_edit_before_publish() {
     let revision = h.state().session.revision();
     let inspected = h.state().session.inspect();
 
-    // Start ERC and advance past the modal's first-frame sizing pass: the check stays in flight with progress + Cancel check.
+    // Start ERC and settle the fresh modal's sizing pass: the check stays in flight with progress.
     h.state_mut().run_erc();
-    h.step();
-    h.step();
-    assert!(h.state().erc_pending(), "wide schematic check should still be running after one bounded step");
+    h.run_steps(2);
+    assert!(h.state().erc_pending(), "wide schematic check should still be running after bounded steps");
     assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish prematurely");
     assert!(h.query_by_label_contains(&format!("Checking revision {revision}")).is_some());
     h.get_by_label("Cancel check");
@@ -1668,8 +1682,7 @@ fn erc_editor_bounds_detail_work_and_rejects_canceled_or_obsolete_runs() {
     let mut h = named_pairs(125);
     let rev_before = h.state().session.revision();
     h.state_mut().run_erc();
-    h.step();
-    h.step();
+    h.run_steps(2);
     assert!(h.state().erc_pending(), "500-conflict check must stay in flight across frames");
     assert!(h.state().session.erc_report().is_none());
     assert!(h.query_by_label_contains(&format!("Checking revision {rev_before}")).is_some());
@@ -1906,7 +1919,7 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     }
     let revision = app.session.revision();
     let snapshot = app.session.snapshot().unwrap();
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     #[cfg(not(target_arch = "wasm32"))]
     {
         h.state_mut().automation.observing = true;
@@ -1948,8 +1961,7 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     h.hover_at(button_rect.center());
     h.run_steps(3);
     assert_eq!(painted(&h, &button_label), before_hover + 1, "hovering the bounded Show button displays its full tooltip");
-    h.get_by_role_and_label(egui::Role::Button, &button_label).click();
-    h.run();
+    click(&mut h, &button_label);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.schematic.selection.single_net_label(), first_id);
     assert_eq!(h.state().session.revision(), revision);
@@ -1976,13 +1988,9 @@ fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(128).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
-    while h.state().erc_pending() {
-        h.step();
-    }
-    h.run();
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
     assert_eq!(inspection.row_builds, 1);
     assert!(inspection.has_cached_rows());
@@ -2002,9 +2010,6 @@ fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     assert_eq!(inspection.row_builds, 1);
 
     click(&mut h, "Run again");
-    while h.state().erc_pending() {
-        h.step();
-    }
     h.run();
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
     assert!(inspection.has_cached_rows());
@@ -2034,9 +2039,6 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.run();
 
     h.state_mut().run_erc();
-    while h.state().erc_pending() {
-        h.step();
-    }
     h.run();
 
     let summary = format!("{long_ref} pin 1 · Unconnected pin");
@@ -2060,4 +2062,38 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
 }

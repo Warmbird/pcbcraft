@@ -104,8 +104,9 @@ pub(super) fn authored_names(project: &Project) -> (BTreeMap<WireEndpoint, (Stri
         for label in sheet.net_labels.iter().filter(|label| label.style.contact()) {
             let source = if label.style.global() { Source::Global } else { Source::Local };
             let placement = Placement { source, sheet: target, object: label.object_id(), at: label.at };
-            note(&label.name);
-            names.insert(WireEndpoint::NetLabel(label.id), (label.name.clone(), placement));
+            let resolved = project.resolved_net_name_on_sheet(target, &label.name);
+            note(&resolved);
+            names.insert(WireEndpoint::NetLabel(label.id), (resolved.into_owned(), placement));
         }
         for symbol in sheet.symbols.iter() {
             let Some(number) = symbol.definition.power_terminal() else { continue };
@@ -115,9 +116,9 @@ pub(super) fn authored_names(project: &Project) -> (BTreeMap<WireEndpoint, (Stri
             let Some(pin_number) = PinNumber::new(&pin.number) else { continue };
             let end = WireEndpoint::Terminal(Terminal::with_number(symbol.ordinal, pin_number));
             let placement = Placement { source: Source::Power, sheet: target, object: symbol.id(), at: pin_position(symbol, pin.offset) };
-            let value = component.value();
-            note(value);
-            names.insert(end, (value.to_owned(), placement));
+            let resolved = project.resolved_net_name_on_sheet(target, component.value());
+            note(&resolved);
+            names.insert(end, (resolved.into_owned(), placement));
         }
     }
     (names, multiple)

@@ -6,9 +6,12 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
+//! and bus entry assignments ([`Project::check_buses`]), unmatched hierarchical labels on
+//! sheets without a parent placement ([`hierarchy_pairing::check`]), connected `no_connect`-type
+//! pins, and conflicting authored net names.
 
-use crate::{CommandError, Project, Session, no_connect, schematic::ElectricalType};
+use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -16,8 +19,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub mod conflict_table;
+pub mod hierarchy_pairing;
 pub mod label_names;
 pub mod net_names;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -36,6 +42,8 @@ pub struct Rule {
 #[derive(Clone, Copy)]
 enum RuleKind {
     NoConnect,
+    Bus,
+    HierarchyPairing,
     ConnectedPin,
     NetNames,
     LabelNames,
@@ -45,6 +53,8 @@ impl RuleKind {
     fn evaluate(self, project: &Project, revision: u64, connectivity: &no_connect::PinConnectivity) -> RuleResult {
         match self {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
+            Self::Bus => bus_rule(project, revision),
+            Self::HierarchyPairing => hierarchy_pairing_rule(project, revision),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
             Self::LabelNames => RuleResult::LabelNames(label_names::evaluate(project)),
@@ -62,6 +72,13 @@ impl Rule {
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", kind: RuleKind::NoConnect };
 
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: RuleKind::Bus };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: RuleKind::HierarchyPairing };
+
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
 pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
@@ -72,7 +89,7 @@ pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts",
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", kind: RuleKind::LabelNames };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, NO_CONNECT_PIN_CONNECTED, NET_NAMES, LABEL_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, NO_CONNECT_PIN_CONNECTED, NET_NAMES, LABEL_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -145,17 +162,32 @@ pub struct PinFindingsReport {
     pub truncated: bool,
 }
 
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
+/// Report hierarchical labels on sheets without a parent placement across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
-    /// Net-name conflict findings, listing every conflicting authored name and its placements.
+    /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
+    /// finding and 16 placements per name.
     NetNames(net_names::Report),
-    /// Label-name conflict findings for case-only differences and local/global reuse.
+    /// Case-only differences and local/global reuse.
     LabelNames(label_names::Report),
 }
 
@@ -164,9 +196,24 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
             Self::LabelNames(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label and connected no-connect pin
+    /// is an error; net-name conflicts are warnings.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::PinFindings(report) => report.total_findings,
+            Self::NetNames(_) | Self::LabelNames(_) => 0,
         }
     }
 
@@ -174,6 +221,8 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
             Self::LabelNames(report) => report.truncated,
@@ -184,7 +233,23 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+        }
+    }
+
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
         }
     }
 
@@ -192,23 +257,20 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
         }
+    }
+
+    /// The label-name conflict report, when this is the label-names rule.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        if let Self::LabelNames(report) = self { Some(report) } else { None }
     }
 
     /// This result as a net-name conflict report, when it comes from the net-names rule.
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::LabelNames(_) => None,
-        }
-    }
-
-    /// This result as a label-name conflict report, when it comes from the label-names rule.
-    pub fn label_names(&self) -> Option<&label_names::Report> {
-        match self {
-            Self::LabelNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinFindings(_) | Self::NetNames(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::LabelNames(_) => None,
         }
     }
 }
@@ -244,16 +306,38 @@ pub enum Status {
 }
 
 impl Report {
+    /// Build the current-result command payload. Deferred callers can do this on the
+    /// worker, but must still validate and publish the source before sending the reply.
+    pub fn current_reply(&self) -> Value {
+        json!({"revision": self.revision, "status": Status::Current, "erc_report": self})
+    }
+
     /// Current only for the same project at the same revision. Session revisions never repeat,
     /// so a project edit, or an Undo or Redo of one, after the run always makes it stale.
     pub fn status(&self, project: uuid::Uuid, revision: u64) -> Status {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
     /// Every pin-addressed finding across all pin-findings rules, in registry order.
     pub fn pin_findings(&self) -> impl Iterator<Item = &no_connect::Finding> {
         self.rules.iter().filter_map(|run| run.result.pin_findings()).flat_map(|report| report.findings.iter())
@@ -355,13 +439,14 @@ impl Session {
 
     /// Publish a completed ERC report atomically only if the captured opening and revision are
     /// still current. Stale or unauthorized sessions refuse without touching kept state.
-    pub fn publish_erc(&mut self, source: &ErcSource, report: Arc<Report>) -> Result<Value, CommandError> {
+    /// Installation alone does not materialize a command reply on the editor thread.
+    pub fn publish_erc(&mut self, source: &ErcSource, report: Arc<Report>) -> Result<(), CommandError> {
         self.authorize_command(RUN)?;
         if !source.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
         self.erc = Some(report);
-        self.erc_reply()
+        Ok(())
     }
 
     /// The latest report of this project and its status against the current revision, if any.
@@ -394,9 +479,22 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => report.current_reply(),
         })
     }
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static RELEASED_BUS_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn reset_observed() {
+    batch::OBSERVED.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn observed_count() -> usize {
+    batch::OBSERVED.get()
 }
 
 #[cfg(test)]

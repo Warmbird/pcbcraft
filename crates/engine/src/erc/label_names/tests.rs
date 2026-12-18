@@ -173,7 +173,7 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][3]["result"]["label_names"];
+        let report = &ran["erc_report"]["rules"][5]["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];
@@ -326,11 +326,11 @@ fn the_erc_run_reports_label_names_without_editing() {
     let before_nets = nets(&s);
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(rules[3]["rule"], erc::LABEL_NAMES.id);
-    assert_eq!(rules[3]["title"], "Label name conflicts");
-    assert_eq!(rules[3]["total_findings"], 1);
-    assert_eq!(rules[3]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
-    assert_eq!(rules[3]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
+    assert_eq!(rules[5]["rule"], erc::LABEL_NAMES.id);
+    assert_eq!(rules[5]["title"], "Label name conflicts");
+    assert_eq!(rules[5]["total_findings"], 1);
+    assert_eq!(rules[5]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
+    assert_eq!(rules[5]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
     assert_eq!(s.erc_report().unwrap().0.label_names().unwrap().total_findings, 1);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
