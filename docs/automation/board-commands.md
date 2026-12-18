@@ -243,12 +243,6 @@ The rules, in this order, are:
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
-- `reference_designators`: `result.reference_designators` contains errors for
-  case-sensitive duplicates (`duplicate_reference/<reference>/<part_1>,<part_2>,...`)
-  and unannotated references ending in `?` or empty (`unannotated_reference/<part>`).
-  Findings name the affected parts and each placed sheet, symbol, unit and position.
-  At most 256 detailed findings are retained; `total_findings` is exact.
-
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
@@ -263,7 +257,11 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
-
+- `reference_designators`: `result.reference_designators` contains errors for
+  case-sensitive duplicates (`duplicate_reference/<reference>/<part_1>,<part_2>,...`)
+  and unannotated references ending in `?` or empty (`unannotated_reference/<part>`).
+  Findings name the affected parts and each placed sheet, symbol, unit and position.
+  At most 256 detailed findings are retained; `total_findings` is exact.
 - `multi_unit_consistency`: `result.multi_unit_consistency` contains errors for
   conflicting symbol or selected part identities (`unit_part_mismatch`, with `part_labels`),
   values (`unit_value_mismatch`), footprints (`unit_footprint_mismatch`)
