@@ -99,7 +99,7 @@ impl BoardChoices {
         let intent = board.reference_intent();
         Self {
             nets: board.inspect_zone_nets().map(|rows| {
-                crate::board_net_choice::net_choices(&rows)
+                crate::board_net_choice::net_choices(&rows, |anchor| board.parse_net_anchor(anchor).ok())
                     .into_iter()
                     .filter_map(|choice| {
                         let id = choice.id?;

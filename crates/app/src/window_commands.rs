@@ -3647,7 +3647,7 @@ mod live {
             let mut code = |command: &str, params: Value| {
                 let request = json!({"method": "engine.execute", "params": {"command": command, "params": params}});
                 let failure =
-                    pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &request).expect_err(command);
+                    pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).expect_err(command);
                 (failure.code().to_owned(), failure.message().to_owned())
             };
             for id in &ids {
@@ -3685,7 +3685,7 @@ mod live {
             let before = app.session.inspect();
             let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
                 let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app, ctx: &ctx }, &request)
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
             };
             let select = |symbol: &Value| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
             let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
@@ -3762,7 +3762,7 @@ mod live {
             let sheet_id = "00000000-0000-0000-0000-000000000003";
             let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
                 let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app, ctx: &ctx }, &request)
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
             };
             let select = |symbol: &str| json!({"view":view.0,"items":{"symbols":[symbol],"wires":[]}});
             let inspect = |symbol: &str| {
@@ -3818,7 +3818,7 @@ mod live {
             uuid_target["symbol"] = uuid.clone();
             let call = |app: &mut PcbApp, command: &str, version: u32, params: Value| {
                 let request = json!({"method":"engine.execute","params":{"command":command,"version":version,"inspect":false,"params":params}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app, ctx: &ctx }, &request)
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app, ctx: &ctx }, &request)
             };
 
             // Mixed API 1 duplicate representing the same live symbol fails atomically.
@@ -3913,7 +3913,7 @@ mod live {
             let before = app.session.inspect();
             INSPECTION_SHEETS_VISITED.with(|count| count.set(0));
             let ctx = egui::Context::default();
-            let error = pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
+            let error = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
             // Missing symbols stop the call after ownership validation, before the selection handler.
             assert_eq!(error.code(), "not_found", "{error}");
             assert_eq!(INSPECTION_SHEETS_VISITED.with(std::cell::Cell::get), 64);
@@ -3934,7 +3934,7 @@ mod live {
                     if let Some(params) = &given {
                         request["params"]["params"] = params.clone();
                     }
-                    let result = pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &request);
+                    let result = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request);
                     if matches!(id, "view.center" | "ui.handles") {
                         let error = result.unwrap_err();
                         assert_eq!(error.code(), "invalid_params");
@@ -3961,16 +3961,16 @@ mod live {
                 let request = json!({"method":"engine.execute","params":{"command":id,"params":params}});
                 app.dialog = crate::Dialog::About;
                 let blocked =
-                    pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
+                    pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
                 assert_eq!(blocked.code(), "unavailable");
                 assert!(blocked.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{blocked}");
                 assert_eq!(blocked.details()["blocker"], "dialog", "{blocked:?}");
                 assert_eq!(blocked.details()["dialog"]["kind"], "about", "{blocked:?}");
                 let ui = json!({"method":"engine.execute","params":{"command":"ui.inspect","params":null}});
-                pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &ui).unwrap();
+                pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &ui).unwrap();
                 app.dialog = crate::Dialog::None;
                 let permitted =
-                    pcbcraft_mcp::live::call_editor(&mut crate::live_editor::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
+                    pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
                 assert_eq!(permitted.code(), code);
                 assert!(permitted.message().contains(reason), "{permitted}");
                 assert_eq!(app.session.inspect(), before);
