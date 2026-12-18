@@ -15,7 +15,7 @@ pub(crate) const COMMANDS: [Command; 2] = [
     Command {
         id: EXPORT_STACKUP_IPC2581,
         title: "Export IPC-2581 Stackup",
-        summary: "Read a revision C uniform stack document and named unmapped fields; unknown required dimensions are not invented.",
+        summary: "Export a uniform stack as IPC-2581 revision C. Report unmapped fields and reject unknown required dimensions.",
         params: &[
             BOARD,
             Param {
@@ -30,7 +30,7 @@ pub(crate) const COMMANDS: [Command; 2] = [
     Command {
         id: PREVIEW_STACKUP_IPC2581,
         title: "Preview IPC-2581 Stackup",
-        summary: "Read one revision B/C uniform stack into a normalized setup candidate, transient warnings/properties and setup preview token; no authored edit.",
+        summary: "Preview a uniform IPC-2581 revision B or C stack. Return a normalized setup, warnings, reported properties and an Apply token without editing the board.",
         params: &[
             BOARD,
             Param {
@@ -97,7 +97,7 @@ impl Session {
             }
         }
         bounded(&result)?;
-        let preview = self.prepare_normalized_board_setup_preview(&request, &imported.setup, pruned)?;
+        let preview = self.prepare_board_setup_preview(&request, Some(pruned))?;
         result["board_setup_preview"] = json!(preview.report);
         bounded(&result)?;
         check_reply(&result)?;

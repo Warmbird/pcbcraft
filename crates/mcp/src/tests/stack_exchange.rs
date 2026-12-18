@@ -172,6 +172,13 @@ fn live_stack_review_requires_commit_authorization_before_replacing_authority() 
     assert_eq!(denied.code(), ErrorCode::Cancelled.as_str());
     assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), prior_token);
 
+    let timed_denial = crate::live::call_editor_with_package_commit_timed(&mut editor, &request, &mut crate::timing::EditorTiming::default(), || {
+        Err(Failure::new(ErrorCode::Cancelled, "Timed preview denied"))
+    })
+    .unwrap_err();
+    assert_eq!(timed_denial.code(), ErrorCode::Cancelled.as_str());
+    assert_eq!(json!(editor.0.board_setup_preview().unwrap().plan_token), prior_token);
+
     let stale = json!({"method":"engine.execute","params":{"command":PREVIEW_STACKUP_IPC2581,"params":{"xml":exported["ipc2581"]["xml"],"expected_revision":revision - 1},"inspect":false}});
     let stale_err = call_editor_with_package_commit(&mut editor, &stale, || panic!("stale IPC-2581 preview requested commit authority")).unwrap_err();
     assert_eq!(stale_err.code(), ErrorCode::StaleRevision.as_str());
