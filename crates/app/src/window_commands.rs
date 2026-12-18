@@ -516,7 +516,7 @@ mod live {
                     let ids = json!({"type":"array","uniqueItems":true,"items":uuid});
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    let mut graphics = json!({"type":"array","items":{"type":"string"}});
+                    let mut graphics = json!({"type":"array","uniqueItems":true,"items":{"type":"string"}});
                     graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
                     let mut markers = pcbcraft_engine::selection::Selection::marker_schema();
                     markers["items"]["oneOf"][0]["properties"]["part"] = uuid.clone();

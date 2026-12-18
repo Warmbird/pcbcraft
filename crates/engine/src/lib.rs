@@ -8537,6 +8537,8 @@ impl Session {
             return self.preview_edit(id, params);
         }
         if schematic::align::is_preview(id, params) {
+            let resolved = self.resolve_object_uuids(id, params)?;
+            let params = resolved.as_ref();
             self.validate_project_command(id, params)?;
             return self.preview_symbol_arrangement(id, params);
         }
@@ -8550,6 +8552,9 @@ impl Session {
         if id == JOIN_WIRES {
             return self.join_wires(params);
         }
+        let request_params = params;
+        let resolved = self.resolve_object_uuids(id, params)?;
+        let params = resolved.as_ref();
         if id == schematic::place_fields::PLACE_FIELDS {
             return self.place_fields(params);
         }
@@ -8559,9 +8564,6 @@ impl Session {
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
         }
-        let request_params = params;
-        let resolved = self.resolve_object_uuids(id, params)?;
-        let params = resolved.as_ref();
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
@@ -8860,8 +8862,8 @@ impl Session {
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
         }
         if id == SET_BOARD_SETUP {
-            self.apply_board_setup_with_commit(params, || Ok(()))?;
-            return Ok(self.inspect());
+            self.apply_board_setup_with_commit(params, || Ok::<_, CommandError>(()))?;
+            return Ok(inspect(self));
         }
         if id == SET_OUTLINE_DIMENSION {
             self.validate_project_command(id, params)?;
@@ -9255,6 +9257,16 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if board::track::preparation::can_prepare_copper_edit(id, params) {
+            self.edit_tracks(id, params)?;
+            return Ok(self.revision);
+        }
+        let resolved = self.resolve_object_uuids(id, params)?;
+        self.apply_observed(id, resolved.as_ref(), params)
+    }
+
+    /// Dispatch normalized addresses but retain the caller's request for observers.
+    fn apply_observed(&mut self, id: &str, params: &Value, request_params: &Value) -> Result<u64, CommandError> {
         if id == schematic::place_fields::PLACE_FIELDS {
             self.place_fields(params)?;
             return Ok(self.revision);
@@ -9267,16 +9279,6 @@ impl Session {
             self.route_wire(params)?;
             return Ok(self.revision);
         }
-        if board::track::preparation::can_prepare_copper_edit(id, params) {
-            self.edit_tracks(id, params)?;
-            return Ok(self.revision);
-        }
-        let resolved = self.resolve_object_uuids(id, params)?;
-        self.apply_observed(id, resolved.as_ref(), params)
-    }
-
-    /// Dispatch normalized addresses but retain the caller's request for observers.
-    fn apply_observed(&mut self, id: &str, params: &Value, request_params: &Value) -> Result<u64, CommandError> {
         if board::track::preparation::can_prepare_copper_edit(id, request_params) {
             self.edit_tracks(id, request_params)?;
             return Ok(self.revision);
