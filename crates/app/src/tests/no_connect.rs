@@ -121,7 +121,7 @@ fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == Tokens::get().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
                 {
                     Some(*points)
                 }
@@ -969,7 +969,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1031,6 +1033,63 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     h.get_by_label("Run again");
 }
 
+/// Two wired inputs produce a navigable warning even when no-connect is clear.
+#[test]
+fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
+    check_driver_row("input", "No driver for 2 input pin(s) (warning)");
+}
+
+#[test]
+fn erc_dialog_navigates_to_conflicting_outputs() {
+    check_driver_row("output", "2 conflicting drivers (error)");
+}
+
+fn check_driver_row(kind: &str, summary: &str) {
+    use pcbcraft_engine::{CONNECT_PINS, library::sources};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"input-pin","revision":1,"name":"Input pin",
+        "reference_prefix":"U","default_value":"Input",
+        "terminals":[{"id":"1","electrical_type":kind}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    app.run(sources::LOAD, &json!({"source":"custom","documents":{"library.json":library.to_string(),"symbols/input.json":symbol.to_string()}}));
+    let definition = app.session.libraries().latest_symbol("erc-fixture", "input-pin").unwrap();
+    for x_nm in [0, 12_700_000] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let symbols = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.no_connect().unwrap().total_findings, 0);
+    assert_eq!(report.total_findings, 1);
+    let name = if kind == "input" {
+        &report.undriven_input().unwrap().findings[0].net_name
+    } else {
+        &report.multiply_driven().unwrap().findings[0].net_name
+    };
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label(&format!("{name} · {summary}"));
+    assert!(h.query_by_label("No problems found.").is_none());
+    click(&mut h, &format!("Show {name}"));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbols[0].as_str()));
+}
+
 /// A schematic with nothing to report says so plainly instead of showing an empty list.
 #[test]
 fn erc_dialog_empty_state_says_no_problems_found() {
@@ -1038,7 +1097,7 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
@@ -1070,8 +1129,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1210,14 +1270,141 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
 
+/// The ERC dialog resolves component references via a single index pass and caches the built rows
+/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// and Run again rebuilds it once for the new report.
+#[test]
+fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for index in 0..200 {
+        let revision = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    assert_eq!(inspection.row_builds, 1);
+    assert!(inspection.has_cached_rows());
+    h.get_by_label("No-connect markers: 0 · Findings: 800");
+    h.get_by_label("J1 pin 1 · Unconnected pin");
+
+    for _ in 0..5 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
+    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    assert_eq!(inspection.row_builds, 1);
+
+    click(&mut h, "Run again");
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert!(inspection.has_cached_rows());
+    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 2);
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    h.state_mut().run_erc();
+    h.run();
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+}
+
 /// The ERC dialog and live MCP report the same missing differential-pair member error for a
 /// declared USB pair when only USB_P remains in the schematic.
 #[test]
 fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
-    use pcbcraft_engine::{
-        erc, net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
-    };
+    use pcbcraft_engine::{erc, net_labels, nets};
     let mut app = PcbApp::default();
     app.parts.open = false;
     app.properties_open = false;
@@ -1241,17 +1428,10 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
     let pos_id = net_id("USB_P");
     let neg_id = net_id("USB_N");
     let neg_label = app.session.project().unwrap().net_labels()[1].object_id();
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    entry["format"] = json!("pcbcraft-project/45");
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
-        "id": "00000000-0000-0000-0000-000000009000",
-        "positive": pos_id,
-        "negative": neg_id,
-        "name": "USB"
-    }]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    let pair = nets::new_pair_id().unwrap();
+    app.session
+        .apply(nets::CREATE_PAIR, &json!({"pair":pair,"name":"USB","positive":pos_id,"negative":neg_id,"expected_revision":app.session.revision()}))
+        .unwrap();
     let rev = app.session.revision();
     app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
 
@@ -1259,7 +1439,7 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
     h.get_by_label("No-connect markers: 0 · Findings: 1");
     assert!(h.query_by_label("No problems found.").is_none());
     h.get_by_label("Differential pair USB · Error");
@@ -1369,100 +1549,4 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     h.run();
     assert!(!h.state().erc_pending());
     assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
-}
-
-/// The ERC dialog resolves component references via a single index pass and caches the built rows
-/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
-/// and Run again rebuilds it once for the new report.
-#[test]
-fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
-    let mut app = PcbApp::default();
-    app.parts.open = false;
-    app.properties_open = false;
-    app.run("project.new", &json!({}));
-    for index in 0..200 {
-        let revision = app.session.revision();
-        app.run(
-            PLACE_SYMBOL,
-            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
-        );
-        assert!(app.message.is_none(), "{:?}", app.message);
-    }
-    for view in app.views.all_mut() {
-        view.filters_open = false;
-    }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
-    open_erc(&mut h);
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
-    assert_eq!(inspection.row_builds, 1);
-    assert!(inspection.has_cached_rows());
-    h.get_by_label("No-connect markers: 0 · Findings: 800");
-    h.get_by_label("J1 pin 1 · Unconnected pin");
-
-    for _ in 0..5 {
-        h.run();
-    }
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
-    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
-
-    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
-    h.run();
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
-    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
-    assert_eq!(inspection.row_builds, 1);
-
-    click(&mut h, "Run again");
-    h.run();
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
-    assert!(inspection.has_cached_rows());
-    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
-
-    for _ in 0..3 {
-        h.run();
-    }
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
-    assert_eq!(inspection.row_builds, 2);
-}
-
-/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
-#[test]
-fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
-    let mut h = editor(300., true);
-    h.ctx.global_style_mut(|style| {
-        style.interaction.tooltip_delay = 0.0;
-        style.interaction.show_tooltips_only_when_still = false;
-    });
-    let symbol = h.state().session.project().unwrap().symbols()[0].id();
-    let revision = h.state().session.revision();
-    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
-    h.state_mut()
-        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    h.run();
-
-    h.state_mut().run_erc();
-    h.run();
-
-    let summary = format!("{long_ref} pin 1 · Unconnected pin");
-    let painted_full = |h: &Harness<'_, PcbApp>| {
-        h.output()
-            .shapes
-            .iter()
-            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
-            .count()
-    };
-    let painted_truncated = |h: &Harness<'_, PcbApp>| {
-        h.output()
-            .shapes
-            .iter()
-            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
-    };
-    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
-    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
-
-    let row_label = h.get_by_label(summary.as_str()).rect();
-    h.hover_at(row_label.center());
-    h.run_steps(3);
-    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
 }

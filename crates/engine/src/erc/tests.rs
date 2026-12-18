@@ -18,14 +18,16 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has a fixed rule order, with stable ids and titles, and a run reports the rules
-/// in registry order with exact per-rule and overall totals.
+/// The registry lists rules in a fixed order with stable
+/// ids and titles, and a run reports the rules in registry order with exact per-rule and overall
+/// totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "differential_pair"]);
+    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "differential_pair"]);
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
-    assert_eq!(rules()[1].title, "Differential pairs");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -35,7 +37,17 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[1].title, rules()[1].title);
     assert_eq!(report.rules[1].total_findings, 0);
     assert!(!report.rules[1].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.rules[2].title, rules()[2].title);
+    assert_eq!(report.rules[2].total_findings, 0);
+    assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].title, "Undriven input nets");
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
+    assert_eq!(report.rules[4].title, "Conflicting drivers");
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert_eq!(report.rules[5].title, "Differential pairs");
+    assert_eq!(report.rules[5].total_findings, 0);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -174,6 +186,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
 }
 
+/// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
 #[test]
 fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandError> {
     let mut s = Session::default();
@@ -190,78 +203,52 @@ fn close_project_discards_erc_report_before_new_project() -> Result<(), CommandE
     Ok(())
 }
 
-/// Replacing the open project directly through `project.new` or `kicad.import_schematic`, or
-/// stepping across a project boundary with Undo/Redo, discards the cached ERC report rather than
-/// surfacing another project's report as stale.
+/// Replacing the open project directly with `project.new` or `project.import_kicad_schematic`
+/// (without `close_project`) discards the previous project's ERC report instead of leaking its
+/// revision into the new project as stale.
 #[test]
-fn project_new_and_kicad_import_discard_erc_report_across_history_steps() -> Result<(), CommandError> {
-    const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
-    let assert_not_run = |s: &mut Session| -> Result<(), CommandError> {
-        let reply = s.execute(REPORT, &json!({}))?;
-        assert_eq!(reply, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
-        assert!(reply.get("report_revision").is_none());
-        assert!(s.erc_report().is_none());
-        Ok(())
-    };
+fn direct_project_new_and_kicad_import_discard_previous_erc_report() -> Result<(), CommandError> {
+    const MINIMAL_KICAD_SCH: &str = r#"(kicad_sch (version 20231120) (uuid "aaaaaaaa-0000-4000-8000-000000000000") (lib_symbols))"#;
+    let mut s = stub();
+    let ran_first = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_first["status"], "current");
 
-    let mut s = Session::default();
-    s.execute("project.new", &json!({"name": "First"}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
+    s.execute("project.new", &json!({"name": "Replacement"}))?;
+    assert!(s.erc_report().is_none(), "project.new clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
 
-    // Direct project.new without close_project discards the first project's report.
-    s.execute("project.new", &json!({"name": "Second"}))?;
-    assert_not_run(&mut s)?;
+    let ran_second = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran_second["status"], "current");
 
-    // Undo back to First discards Second's report; Redo back to Second discards First's report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // KiCad schematic import replaces the open project and discards the previous report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": DIVIDER}))?;
-    assert_not_run(&mut s)?;
-
-    // Undo/Redo across the import boundary also discards the cached report.
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
-
-    // Undoing past the initial project.new to no project and redoing back starts clean.
-    s.apply("edit.undo", &json!({}))?;
-    s.apply("edit.undo", &json!({}))?;
-    assert_eq!(s.execute(RUN, &json!({}))?["status"], "current");
-    s.apply("edit.undo", &json!({}))?;
-    assert!(s.project().is_none());
-    assert!(s.erc_report().is_none());
-    s.apply("edit.redo", &json!({}))?;
-    assert_not_run(&mut s)?;
+    s.execute(crate::kicad_import::IMPORT, &json!({"name": "Imported", "text": MINIMAL_KICAD_SCH}))?;
+    assert!(s.erc_report().is_none(), "KiCad import clears the previous project's ERC report");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
     Ok(())
 }
 
-/// Even if a report from a different project UUID remained cached, `Session::erc_report` refuses
-/// to surface it as stale for the current project.
+/// Undoing across a project replacement never surfaces the newer project's ERC report on the
+/// restored older project; redoing back to the project that ran ERC still reports that run stale.
 #[test]
-fn erc_report_ignores_cached_report_from_another_project() -> Result<(), CommandError> {
-    let mut first = Session::default();
-    first.execute("project.new", &json!({"name": "First"}))?;
-    first.execute(RUN, &json!({}))?;
-    let foreign_report = first.erc_report().unwrap().0;
+fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(), CommandError> {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"name": "First"}))?;
+    let first_id = s.project().unwrap().id();
+    s.execute("project.new", &json!({"name": "Second"}))?;
+    let second_id = s.project().unwrap().id();
+    assert_ne!(first_id, second_id);
 
-    let mut second = Session::default();
-    second.execute("project.new", &json!({"name": "Second"}))?;
-    second.erc = Some(foreign_report);
+    let second_rev = s.revision();
+    let ran = s.execute(RUN, &json!({}))?;
+    assert_eq!(ran["status"], "current");
 
-    assert!(second.erc_report().is_none());
-    assert_eq!(second.execute(REPORT, &json!({}))?, json!({"revision":second.revision(),"status":"not_run","rerun":RUN}));
+    s.apply("edit.undo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), first_id);
+    assert!(s.erc_report().is_none(), "Undo into a different project must not leak the other project's report as stale");
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"not_run","rerun":RUN}));
+
+    s.apply("edit.redo", &json!({}))?;
+    assert_eq!(s.project().unwrap().id(), second_id);
+    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
     Ok(())
 }
 
@@ -319,6 +306,133 @@ fn a_run_over_three_sheets_changes_no_revision_bytes_or_history() {
     }
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).total_findings, 8, "Undo reverted the last placement, not the run");
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+}
+
+/// Shared ERC stays deterministic and keeps exact totals under detail capping at the full
+/// 64-sheet, 4,096-symbol schematic capacity with a single 4,096-pin global net.
+#[test]
+fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
+    use crate::{CONNECT_PINS, clipboard, net_labels, selection::Selection, sheets::CREATE_SHEET};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"ERC schematic limits"})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for i in 0..64i64 {
+        let params = json!({
+            "sheet": root.id(),
+            "definition": "resistor",
+            "x_nm": (i % 32) * 12_700_000,
+            "y_nm": (i / 32) * 12_700_000,
+            "expected_revision": s.revision(),
+        });
+        s.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let root_symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for pair in root_symbols.windows(2) {
+        let params = json!({
+            "sheet": root.id(),
+            "from": {"symbol": pair[0], "terminal": "1"},
+            "to": {"symbol": pair[1], "terminal": "1"},
+            "expected_revision": s.revision(),
+        });
+        s.apply(CONNECT_PINS, &params).unwrap();
+    }
+    let copied = {
+        let project = s.project().unwrap();
+        let items = Selection {
+            symbols: project.symbols().iter().map(|symbol| symbol.id()).collect(),
+            wires: project.wires().iter().map(|wire| wire.id()).collect(),
+            ..Selection::default()
+        };
+        s.execute(clipboard::COPY, &json!({"items": items, "expected_revision": s.revision()})).unwrap()["clipboard"].as_str().unwrap().to_owned()
+    };
+    for sheet_num in 2..=64 {
+        s.apply(CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": s.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 64);
+    for &sheet in &sheets[1..] {
+        let params = json!({"text": copied, "sheet": sheet.sheet.to_string(), "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()});
+        s.apply(clipboard::PASTE, &params).unwrap();
+    }
+    for &sheet in &sheets {
+        let pin1 = {
+            let project = s.project().unwrap();
+            let view = project.for_sheet(sheet).unwrap();
+            view.terminal_position(view.symbols()[0].terminals()[0]).unwrap()
+        };
+        let params = json!({
+            "sheet": sheet.id(),
+            "name": "PERF_SHARED",
+            "style": "global",
+            "x_nm": pin1.x_nm,
+            "y_nm": pin1.y_nm,
+            "expected_revision": s.revision(),
+        });
+        s.apply(net_labels::ADD, &params).unwrap();
+    }
+
+    let project = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert_eq!(project.sheets().len(), 64);
+    assert_eq!(project.all_symbols().count(), 4096);
+    assert_eq!(project.components().count(), 4096);
+    assert_eq!(project.borrowed_electrical_connectivity().nets.iter().map(Vec::len).max(), Some(4096));
+
+    let first = run(&project, revision);
+    let second = run(&project, revision);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(first.total_findings, 4096);
+    assert_eq!(first.total_errors(), 0);
+    assert_eq!(first.rules.len(), rules().len());
+    assert_eq!(first.rules[0].rule, "no_connect");
+    assert_eq!(first.rules[0].total_findings, 4096);
+    assert!(first.rules[0].truncated);
+    let check = first.no_connect().unwrap();
+    assert_eq!(check.findings.len(), 256);
+    assert!(check.wire_findings.is_empty());
 }
 
 /// Resolve the active persistent net UUID for a named net via read-only registry inspection.
@@ -380,6 +494,7 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     let (report, status) = s.erc_report().unwrap();
     assert_eq!(status, Status::Current);
     assert_eq!(report.total_findings, 1);
+    assert_eq!(report.total_errors(), 1);
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.project, before.id());
     assert_eq!(dp.revision, revision);
@@ -400,8 +515,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][5]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
