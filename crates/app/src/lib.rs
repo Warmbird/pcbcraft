@@ -2256,7 +2256,15 @@ impl PcbApp {
                 .and_then(|target| project.board_view(target))
                 .map_or(egui::Rect::NOTHING, |board| view.camera.board_selection_bounds(board, &selection))
         } else {
-            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| crate::window_commands::schematic_selection_bounds(ctx, &project, &view.camera, &view.schematic.selection, view.schematic.selected_hierarchy))
+            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| {
+                crate::window_commands::schematic_selection_bounds(
+                    ctx,
+                    &project,
+                    &view.camera,
+                    &view.schematic.selection,
+                    view.schematic.selected_hierarchy,
+                )
+            })
         };
         if view.camera.request_frame(bounds) {
             if view.workspace == Workspace::Board {

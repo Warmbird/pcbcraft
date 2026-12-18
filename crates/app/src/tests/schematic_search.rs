@@ -188,7 +188,7 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(live_mcp_json, gui_json);
 
     let mut headless_mcp = pcbcraft_mcp::Headless::with_scope(SessionScope::ReadOnly, Some(Arc::clone(&before)));
-    let headless_reply = pcbcraft_mcp::call_tool(&mut headless_mcp, "execute", &json!({"command":SEARCH,"params":{"query":"10k"}}));
+    let headless_reply = pcbcraft_mcp::call_tool(&mut headless_mcp, "execute", &json!({"command":SEARCH,"params":{"query":"10k"}}), None);
     let mut headless_normalized = mcp_tool_json(&headless_reply);
     // Headless opened a fresh snapshot at revision 0; compare everything except revision.
     let mut gui_normalized = gui_json.clone();
@@ -201,6 +201,49 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), history);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+}
+
+#[test]
+fn compact_search_returns_keyboard_focus_and_keeps_other_panes_independent() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let (mut app, sheets, _) = twelve_10k_across_three_sheets();
+        app.preferences.theme = theme;
+        app.home = false;
+        let mut h = Harness::builder().with_size(egui::vec2(760., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let ctx = h.ctx.clone();
+        h.state_mut().split_editors(&ctx, true);
+        h.run();
+        let source = h.state().views.active.id();
+        let peer = crate::ViewId(1);
+        assert_ne!(source, peer);
+        let untouched = h.state().views.view(peer).unwrap().camera.saved_state();
+        h.state_mut().open_schematic_search();
+        let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog else { panic!("search not open") };
+        search.query = "10k".into();
+        h.run();
+        h.key_press(Key::ArrowUp);
+        h.run();
+        let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("search closed early") };
+        assert_eq!(search.selected, 11);
+        let hit = search.report().unwrap().hits[4].clone();
+        h.key_press(Key::Enter);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[2])));
+        let opened = h.state().views.active.id();
+        let canvas = h.get_by_label(&format!("Schematic canvas {}", opened.0 + 1)).rect();
+        assert!(canvas.width() > 100. && canvas.height() > 100., "{canvas:?}");
+        assert_eq!(h.state().views.view(peer).unwrap().camera.saved_state(), untouched);
+        assert!(h.state().views.view(peer).unwrap().schematic.selection.is_empty());
+        let host = h.state_mut().views.detach_view(opened).unwrap();
+        h.state_mut().jump_to_search_hit(&ctx, opened, &hit).unwrap();
+        let app = h.state();
+        let focused = app.views.hosts[&host].focused;
+        assert_eq!(app.views.view(focused).unwrap().target(), Some(DocumentTarget::Sheet(sheets[1])));
+        assert_eq!(app.views.view(peer).unwrap().target(), Some(DocumentTarget::Sheet(sheets[0])));
+        assert!(app.views.view(peer).unwrap().schematic.selection.is_empty());
+    }
 }
 
 /// Unified search across designators, values, hidden component fields, net labels, hierarchical

@@ -159,6 +159,7 @@ impl Hit {
 /// Complete read-only search response carrying the snapshot revision and bounded hits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    pub project: Uuid,
     pub revision: u64,
     pub query: String,
     pub mode: Mode,
@@ -608,7 +609,10 @@ impl Project {
         let parsed_mode = if parsed.is_some() { ParsedMode::Query } else { ParsedMode::Text };
         let needle_lower = trimmed.to_lowercase();
 
-        let assignments = self.effective_package_assignments();
+        // Share part.inspect_fields' physical-component projection; each placed unit below
+        // still contributes its own destination, displayed value and field visibility.
+        let rows = self.component_rows();
+        let components: BTreeMap<_, _> = rows.iter().map(|row| (row.component.as_str(), row)).collect();
         let part_group_names: BTreeMap<Uuid, &str> = self.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
         let class_names: BTreeMap<Uuid, &str> = self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect();
         let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { self.classified_terminals().unwrap_or_default() };
@@ -665,7 +669,7 @@ impl Project {
             // 1. Symbols (placed component units): designator, value, visible & hidden fields,
             //    footprint, part groups, connected nets & net classes.
             for symbol in sheet.symbols.iter() {
-                let component = self.component(symbol);
+                let component = components.get(symbol.component_id().as_str());
                 let base_ref = self.reference(symbol);
                 let display_ref = symbol.display_reference(&base_ref);
                 let mut references = vec![display_ref.clone()];
@@ -678,8 +682,7 @@ impl Project {
 
                 let fields: Vec<SymbolField<'_>> = component
                     .map(|part| {
-                        part.metadata
-                            .fields
+                        part.fields
                             .iter()
                             .map(|(id, field)| SymbolField {
                                 id: id.as_str(),
@@ -692,10 +695,8 @@ impl Project {
                     .unwrap_or_default();
 
                 let mut footprint_names = Vec::new();
-                if let Some(assignment) = assignments.get(&symbol.component) {
-                    if let Some(def) = self.assignment_definition(&assignment.key()) {
-                        footprint_names.push(def.name.clone());
-                    }
+                if let Some(assignment) = component.and_then(|row| row.footprint.as_ref()) {
+                    footprint_names.push(assignment.name.clone());
                     if !footprint_names.iter().any(|n| n == &assignment.definition) {
                         footprint_names.push(assignment.definition.clone());
                     }
@@ -911,7 +912,16 @@ impl Project {
             }
         }
 
-        Ok(Report { revision, query: trimmed.to_owned(), mode: request.mode, parsed_mode, total_hits, truncated: total_hits > hits.len(), hits })
+        Ok(Report {
+            project: self.id(),
+            revision,
+            query: trimmed.to_owned(),
+            mode: request.mode,
+            parsed_mode,
+            total_hits,
+            truncated: total_hits > hits.len(),
+            hits,
+        })
     }
 }
 

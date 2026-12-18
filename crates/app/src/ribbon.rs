@@ -309,7 +309,13 @@ const ANALYZE: &[Group] = &[
     Group {
         title: "Reports",
         tools: &[
-            tool(Action::Find, "Find", Icon::ZoomSelection, "Find components, fields, nets and notes across all sheets", Some(keymap::SCHEMATIC_SEARCH)),
+            tool(
+                Action::Find,
+                "Find",
+                Icon::ZoomSelection,
+                "Find components, fields, nets and notes across all sheets",
+                Some(keymap::SCHEMATIC_SEARCH),
+            ),
             tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, None),
             tool(Action::Variants, "Variants", Icon::Bom, crate::assembly_variants::VARIANTS_DESCRIPTION, None),

@@ -132,7 +132,7 @@ impl PcbApp {
 
     /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb), selecting
     /// it, and framing it through upstream's framing path.
-    fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit) -> Result<(), String> {
+    pub(super) fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit) -> Result<(), String> {
         let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
         let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
             .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
@@ -179,7 +179,7 @@ impl PcbApp {
             };
             if report.truncated {
                 format!(
-                    "Showing {} of {} hits across {} sheet{} · {}",
+                    "Showing {} of {} hits · {} sheet{} shown · {}",
                     report.hits.len(),
                     report.total_hits,
                     sheet_count,
@@ -274,6 +274,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 if controls::named_button(ui, can_jump, "Jump to hit", "dialog:schematic_search:jump").clicked() {
                     jump_index = Some(search.selected.min(hit_count.saturating_sub(1)));
+                    close = true;
                 }
                 if controls::named_button(ui, can_jump && hit_count > 1, "Previous", "dialog:schematic_search:prev").clicked() {
                     step_delta = -1;
@@ -288,6 +289,8 @@ impl PcbApp {
         if let Ok(next_mode) = Mode::parse(&mode_key) {
             search.mode = next_mode;
         }
+        // Input and activation may arrive together. Never jump using the previous query's rows.
+        search.refresh(&project, revision);
         if let Some(index) = clicked {
             search.selected = index;
             jump_index = Some(index);
