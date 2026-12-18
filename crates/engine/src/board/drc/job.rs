@@ -336,12 +336,10 @@ impl CheckJob {
             }
             4 => {
                 if let Some(preparation) = &mut self.core_report {
-                    if !preparation.step(view, budget) {
+                    if !preparation.step(view, budget, &mut self.found) {
                         return false;
                     }
-                    if let Some(short) = self.core_report.take().and_then(super::core_contact::Preparation::into_short) {
-                        self.found.push(short);
-                    }
+                    self.core_report = None;
                     self.core_projection = None;
                 } else if self.core_projection.is_none() {
                     view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);

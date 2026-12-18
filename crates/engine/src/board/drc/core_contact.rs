@@ -1,4 +1,5 @@
 //! Project authored core contacts onto accepted or live intended net membership, not copper islands.
+mod digest;
 mod prepare;
 pub(super) use prepare::Preparation;
 
@@ -10,6 +11,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Contacts {
     terminals: BTreeMap<usize, BTreeSet<TerminalKey>>,
     items: BTreeSet<String>,
@@ -29,20 +31,21 @@ impl Contacts {
         let memberships = (&mut projection.intrinsic).zip(&mut projection.terminals);
         for ((land, item), (net, terminal)) in lands.iter().zip(items).zip(memberships) {
             if land.core_contact
-                && let (Some(net), Some(terminal)) = (net, terminal)
+                && let Some(net) = net
             {
                 self.at.get_or_insert(item.at);
                 self.items.insert(item.name.clone());
-                self.terminal_count += usize::from(self.terminals.entry(net).or_default().insert(terminal));
+                let row = self.terminals.entry(net).or_default();
+                if let Some(terminal) = terminal {
+                    self.terminal_count += usize::from(row.insert(terminal));
+                }
             }
         }
     }
 
     /// Label participating identities and construct the single result after accumulation.
     pub(super) fn short(self, view: BoardView<'_>) -> Option<Violation> {
-        let mut pending = Preparation::new(self);
-        while !pending.step(view, 1024) {}
-        pending.into_short()
+        Preparation::new(self).short(view)
     }
 }
 
@@ -53,7 +56,15 @@ fn net_rows(terminals: BTreeMap<usize, BTreeSet<TerminalKey>>, view: BoardView<'
         .into_iter()
         .map(|(net, terminals)| ShortNet {
             net,
-            name: baseline.and_then(|baseline| baseline.net_name(net)).or_else(|| graph.map(|graph| graph.net_name(net))).unwrap_or_default(),
+            name: view
+                .project()
+                .board
+                .local_nets
+                .name(net)
+                .map(str::to_owned)
+                .or_else(|| baseline.and_then(|baseline| baseline.net_name(net)))
+                .or_else(|| graph.map(|graph| graph.net_name(net)))
+                .unwrap_or_default(),
             terminals: terminals.into_iter().collect(),
         })
         .collect()
@@ -80,17 +91,30 @@ impl BoardView<'_> {
         let baseline = board.baseline.as_ref();
         let accepted = baseline.map(|board| board.terminal_net_index());
         let graph = baseline.is_none().then(|| project.electrical_connectivity());
+        let jumpers = crate::board::pad_groups::accepted_jumpers(self);
         let mut terminals = BTreeMap::<usize, BTreeSet<TerminalKey>>::new();
         for (footprint, pad) in pads {
             let Some(number) = PinNumber::new(&pad.number) else { continue };
-            let Some((component, terminal)) = footprint.component_pin(number) else { continue };
-            let net = if let Some(accepted) = &accepted {
-                accepted.get(&(component, terminal)).copied()
-            } else {
-                project.component_terminal(component, terminal).and_then(|terminal| graph.as_ref()?.net_index_for(terminal))
-            };
+            let address = crate::board::Pad { board: None, footprint: footprint.id, number };
+            let pin = footprint.component_pin(number);
+            let assigned = pin.and_then(|(component, terminal)| {
+                if let Some(accepted) = &accepted {
+                    accepted.get(&(component, terminal)).copied()
+                } else {
+                    graph.as_ref()?.net_index_for(project.component_terminal(component, terminal)?)
+                }
+            });
+            let net = board
+                .local_nets
+                .pad(address)
+                .map(|(net, _)| net)
+                .or(assigned)
+                .or_else(|| jumpers.get(&footprint.id)?.iter().find(|set| set.pads.contains(number.as_str())).map(|set| set.net));
             let Some(net) = net else { continue };
-            terminals.entry(net).or_default().insert(TerminalKey { component, terminal: terminal.to_owned() });
+            let row = terminals.entry(net).or_default();
+            if let Some((component, terminal)) = pin {
+                row.insert(TerminalKey { component, terminal: terminal.to_owned() });
+            }
         }
         net_rows(terminals, self, graph.as_ref())
     }

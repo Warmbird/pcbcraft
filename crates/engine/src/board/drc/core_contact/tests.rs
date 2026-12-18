@@ -105,7 +105,7 @@ fn resumable_findings(s: &Session) -> Result<Vec<Value>, Box<dyn std::error::Err
         }
     }
     assert!(core_steps > 0, "the contact stage must yield before exhausting its work");
-    assert!(preparation_steps >= 10, "item, net, terminal and message preparation must yield independently");
+    assert!(preparation_steps >= 4, "two items and at least one net must yield independently");
     let report = job.take_report().ok_or("resumable check did not finish")?;
     Ok(report.violations.into_iter().filter(|finding| finding.kind == Kind::CoreShort).map(serde_json::to_value).collect::<Result<_, _>>()?)
 }
@@ -183,7 +183,72 @@ fn core_contact_short_survives_report_cap() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Large contact reports move at most seven records per call, including the final call.
+/// Board-owned pads have no component terminals but still participate in intended membership.
+#[test]
+fn core_contact_local_nets() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::local_nets::{LocalNets, Row};
+    use std::sync::Arc;
+    for second in [1, 2] {
+        let mut s = fixture("VOUT", true)?;
+        let mut snapshot = s.snapshot().ok_or("missing snapshot")?;
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+        let mut rows = vec![Row::Net { id: 1, name: "Local A".into() }, Row::Net { id: 2, name: "Local B".into() }];
+        for (placement, net) in board.footprints.iter_mut().zip([1, second]) {
+            placement.component = 0;
+            placement.board_reference = Some(format!("J{}", placement.id));
+            placement.mapping = Some(BTreeMap::new());
+            rows.push(Row::Pad { footprint: placement.id, pad: "1".into(), net });
+        }
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board)?);
+        s.open_snapshot(snapshot);
+        let nets = view(&s).core_connected_nets();
+        assert_eq!(nets.len(), second as usize);
+        assert!(nets.iter().all(|net| net.terminals.is_empty()));
+        assert_eq!(nets[0].name, "Local A");
+        let sync = findings(&mut s)?;
+        assert_eq!(resumable_findings(&s)?, sync);
+        if second == 1 {
+            assert!(sync.is_empty());
+        } else {
+            assert_eq!(nets[1].name, "Local B");
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0]["nets"], serde_json::to_value(nets)?);
+            assert_eq!(sync[0]["items"].as_array().map(Vec::len), Some(2));
+        }
+    }
+    Ok(())
+}
+
+/// Only the auxiliary pad touches the core. Its accepted jumper supplies the intended net.
+#[test]
+fn core_contact_accepted_jumper() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    let mut s = fixture("VOUT", true)?;
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()}))?;
+    let mut snapshot = s.snapshot().ok_or("missing snapshot")?;
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = board.footprints[0].key().ok_or("missing key")?;
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).ok_or("missing definition")?);
+    let marked = definition.pads.iter_mut().find(|pad| pad.core_contact).ok_or("missing contact")?;
+    let mut auxiliary = marked.clone();
+    marked.core_contact = false;
+    auxiliary.number = "3".into();
+    auxiliary.center.y_nm += 3_000_000;
+    definition.pads.push(auxiliary);
+    definition.jumper_groups = vec![crate::board::pad_groups::Group { id: "bridge".into(), pads: vec!["1".into(), "3".into()] }];
+    s.open_snapshot(snapshot);
+    let nets = view(&s).core_connected_nets();
+    assert_eq!(nets.len(), 2);
+    assert!(nets.iter().all(|net| net.terminals.is_empty()));
+    assert_eq!(nets.iter().map(|net| net.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["GND", "VOUT"]));
+    let sync = findings(&mut s)?;
+    assert_eq!(sync.len(), 1);
+    assert_eq!(sync[0]["nets"], serde_json::to_value(nets)?);
+    assert_eq!(resumable_findings(&s)?, sync);
+    Ok(())
+}
+
+/// Budget one covers preparation, digest, page insertion and disposal of excluded detail.
 #[test]
 fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std::error::Error>> {
     let s = fixture("VOUT", true)?;
@@ -194,18 +259,28 @@ fn core_contact_large_report_preparation_is_bounded() -> Result<(), Box<dyn std:
         contacts.terminals.entry(component as usize % 2).or_default().insert(TerminalKey { component, terminal: "1".into() });
         contacts.terminal_count += 1;
     }
-    let mut preparation = Preparation::new(contacts);
-    let (_, total) = preparation.progress();
-    assert_eq!(total, 4096 + 6);
-    for expected in (7..total).step_by(7) {
-        assert!(!preparation.step(view, 7));
-        assert_eq!(preparation.progress(), (expected, total));
+    use crate::board::drc::{Cursor, Findings, Page};
+    let after = Cursor((Kind::CoreShort, 0, 0, Vec::new(), 0));
+    for cursor in [None, Some(after)] {
+        let page = Page { after: cursor, ..Page::default() };
+        let mut sync = Findings::new(page.clone());
+        sync.push(contacts.clone().short(view).ok_or("missing short")?);
+        let mut found = Findings::new(page);
+        let mut preparation = Preparation::new(contacts.clone());
+        let digest_end = 4096 + 6 + 4096 + 5;
+        assert_eq!(preparation.progress(), (0, digest_end));
+        let total = digest_end + if sync.before == 1 { 4096 + 2 } else { 0 };
+        for expected in 1..=total {
+            assert_eq!(preparation.step(view, 1, &mut found), expected == total);
+            assert_eq!(preparation.progress().0, expected);
+            assert_eq!(found.total, usize::from(expected >= digest_end));
+        }
+        assert_eq!(preparation.progress(), (total, total));
+        assert_eq!(found.fingerprint, sync.fingerprint);
+        assert_eq!(found.before, sync.before);
+        assert_eq!(found.counts, sync.counts);
+        assert_eq!(found.listed, sync.listed);
     }
-    assert!(preparation.step(view, 7));
-    assert_eq!(preparation.progress(), (total, total));
-    let finding = preparation.into_short().ok_or("missing short")?;
-    assert_eq!(finding.items.len(), 2048);
-    assert_eq!(finding.nets.iter().map(|net| net.terminals.len()).sum::<usize>(), 2048);
     Ok(())
 }
 

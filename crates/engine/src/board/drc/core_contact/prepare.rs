@@ -1,8 +1,9 @@
 //! Drain accumulated contacts into an owned finding without a board-sized final step.
-use super::{Contacts, ShortNet, Violation};
+use super::{Contacts, ShortNet, Violation, digest::Stream};
 use crate::{
     board::{
-        drc::Kind,
+        drc::{Findings, Kind},
+        local_nets::LocalNets,
         update::{Baseline, NetState, TerminalKey},
         view::BoardView,
     },
@@ -20,6 +21,9 @@ pub(in crate::board::drc) struct Preparation {
     completed: usize,
     message_size: usize,
     message_cursor: usize,
+    stream: Stream,
+    digest_units: usize,
+    discard_units: usize,
 }
 
 struct NetRow {
@@ -96,21 +100,76 @@ impl Preparation {
             nets: Vec::with_capacity(nets),
         });
         let remaining = items + contacts.terminal_count + nets * if finding.is_some() { 3 } else { 2 };
-        Self { contacts, active: None, finding, remaining, completed: 0, message_size: PREFIX.len(), message_cursor: 0 }
+        let digest_units = if finding.is_some() { items + contacts.terminal_count + 2 * nets + 1 } else { 0 };
+        Self {
+            contacts,
+            active: None,
+            finding,
+            remaining,
+            completed: 0,
+            message_size: PREFIX.len(),
+            message_cursor: 0,
+            stream: Stream::default(),
+            digest_units,
+            discard_units: 0,
+        }
     }
 
     /// Progress includes additional legacy candidates once their net row is reached.
     pub(in crate::board::drc) fn progress(&self) -> (usize, usize) {
-        (self.completed, self.completed + self.remaining)
+        (self.completed, self.completed + self.remaining + self.digest_units + self.discard_units)
+    }
+
+    /// The synchronous collector hashes its finished Violation through the ordinary path.
+    pub(super) fn short(mut self, view: BoardView<'_>) -> Option<Violation> {
+        self.digest_units = 0;
+        while !self.prepare(view, 1024) {}
+        self.finding
+    }
+
+    /// Charge the digest and disposal of a cursor-excluded finding to the same budget.
+    pub(in crate::board::drc) fn step(&mut self, view: BoardView<'_>, budget: usize, found: &mut Findings) -> bool {
+        let before = self.completed;
+        if !self.prepare(view, budget) {
+            return false;
+        }
+        for _ in (self.completed - before)..budget {
+            let Some(finding) = &mut self.finding else { break };
+            if self.discard_units > 0 {
+                if finding.items.pop().is_none() && !finding.nets.last_mut().is_some_and(|row| row.terminals.pop().is_some()) {
+                    finding.nets.pop();
+                }
+                self.discard_units -= 1;
+                self.completed += 1;
+                if self.discard_units == 0 {
+                    break;
+                }
+            } else {
+                self.digest_units -= 1;
+                self.completed += 1;
+                if let Some(digest) = self.stream.step(finding) {
+                    debug_assert_eq!(self.digest_units, 0);
+                    let units = finding.items.len() + finding.nets.len() + self.contacts.terminal_count;
+                    self.finding = self.finding.take().and_then(|short| found.push_hashed(short, found.total, &digest));
+                    if self.finding.is_some() {
+                        self.discard_units = units;
+                    }
+                }
+            }
+        }
+        self.digest_units == 0 && self.discard_units == 0
     }
 
     /// Consume at most `budget` items, terminals, net transitions, or message/name units.
-    pub(in crate::board::drc) fn step(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+    fn prepare(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+        if self.remaining == 0 {
+            return true;
+        }
         let project = view.project();
         let baseline = project.board.baseline.as_deref();
         let graph = (self.finding.is_some() && baseline.is_none()).then(|| project.borrowed_electrical_connectivity());
         for _ in 0..budget.min(self.remaining) {
-            self.unit(baseline, graph);
+            self.unit(baseline, graph, &project.board.local_nets);
             self.remaining -= 1;
             self.completed += 1;
         }
@@ -118,7 +177,7 @@ impl Preparation {
     }
 
     /// Consume exactly one unit; every record enters the final vectors in sorted order.
-    fn unit(&mut self, baseline: Option<&Baseline>, graph: Option<&Connectivity>) {
+    fn unit(&mut self, baseline: Option<&Baseline>, graph: Option<&Connectivity>, local: &LocalNets) {
         if let Some(item) = self.contacts.items.pop_first() {
             if let Some(finding) = &mut self.finding {
                 finding.items.push(item);
@@ -135,7 +194,9 @@ impl Preparation {
             }
             if let Some(finding) = &mut self.finding {
                 let net = active.row.net;
-                let label = if let Some((base, state)) = baseline.and_then(|base| Some((base, base.nets.get(net)?))) {
+                let label = if let Some(name) = local.name(net) {
+                    Some(name.to_owned())
+                } else if let Some((base, state)) = baseline.and_then(|base| Some((base, base.nets.get(net)?))) {
                     active.legacy.step(base, state)
                 } else {
                     Some(graph.map(|g| g.net_name(net)).unwrap_or_default())
@@ -166,6 +227,7 @@ impl Preparation {
             return;
         }
         if let Some(finding) = &mut self.finding {
+            let start = finding.message.len();
             if self.message_cursor == 0 {
                 finding.message = String::with_capacity(self.message_size);
                 finding.message.push_str(PREFIX);
@@ -174,14 +236,11 @@ impl Preparation {
             }
             let row = &finding.nets[self.message_cursor];
             let _ = write!(finding.message, "{} (net {})", row.name, row.net + 1);
+            if self.digest_units != 0 {
+                self.stream.message(finding, start);
+            }
             self.message_cursor += 1;
         }
-    }
-
-    /// Move the completed detail out without cloning a board-sized sort key or message.
-    pub(in crate::board::drc) fn into_short(self) -> Option<Violation> {
-        debug_assert_eq!(self.remaining, 0);
-        self.finding
     }
 }
 

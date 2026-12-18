@@ -120,9 +120,7 @@ pub struct Fingerprint([u64; 2]);
 
 impl Fingerprint {
     /// Add one finding's digest; the result does not depend on the order findings arrive in.
-    fn add(&mut self, violation: &Violation) {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+    fn add_digest(&mut self, digest: &[u8; 32]) {
         for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
             *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
         }
@@ -409,14 +407,21 @@ impl Findings {
     /// Bridges use the component's snapshot-local index so a compact cursor can recover the
     /// item tie-breaker from that component before streaming the rest of the board.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(serde_json::to_vec(&violation).unwrap_or_default());
+        self.push_hashed(violation, ordinal, &digest.into());
+    }
+
+    /// Return unlisted detail so a cooperative producer can release it incrementally.
+    fn push_hashed(&mut self, violation: Violation, ordinal: usize, digest: &[u8; 32]) -> Option<Violation> {
         let items = if matches!(violation.kind, Kind::CoreShort | Kind::NoOutline) { Vec::new() } else { violation.items.clone() };
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, ordinal);
-        self.fingerprint.add(&violation);
+        self.fingerprint.add_digest(digest);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
         if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
             self.before += 1;
-            return;
+            return Some(violation);
         }
         let retained = self.page.retained();
         if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
@@ -424,6 +429,9 @@ impl Findings {
             if self.listed.len() > retained {
                 self.listed.pop_last();
             }
+            None
+        } else {
+            Some(violation)
         }
     }
 
