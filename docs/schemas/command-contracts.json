@@ -142,21 +142,14 @@
                 "additionalProperties": false,
                 "properties": {
                   "insulation": {
-                    "oneOf": [
-                      {
-                        "enum": [
-                          "functional",
-                          "basic",
-                          "supplementary",
-                          "double",
-                          "reinforced"
-                        ],
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
+                    "enum": [
+                      "functional",
+                      "basic",
+                      "supplementary",
+                      "double",
+                      "reinforced"
+                    ],
+                    "type": "string"
                   },
                   "material_group": {
                     "oneOf": [
@@ -203,6 +196,13 @@
                     ]
                   }
                 },
+                "required": [
+                  "insulation"
+                ],
+                "type": "object"
+              },
+              {
+                "maxProperties": 0,
                 "type": "object"
               },
               {

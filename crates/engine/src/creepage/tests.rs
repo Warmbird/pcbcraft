@@ -201,6 +201,14 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     session.apply("project.new", &json!({"create_board": false})).unwrap();
     let a = create_class(&mut session, "A");
     let b = create_class(&mut session, "B");
+    apply(
+        &mut session,
+        SET_REQUIREMENT,
+        json!({"class_a": a, "class_b": b, "requirement": {
+            "insulation": "basic", "pollution_degree": null, "material_group": null, "overvoltage_category": null
+        }}),
+    );
+    assert!(session.project().unwrap().insulation_requirement(a, b).is_some());
     session.apply("project.rename", &json!({"name": "Temp"})).unwrap();
     session.apply("edit.undo", &Value::Null).unwrap();
 
@@ -208,6 +216,18 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     let before_rev = session.revision();
     let before_history = (session.undo.len(), session.redo.len());
     assert_eq!(before_history.1, 1, "redo entry must survive failed mutations");
+
+    // A nonempty object is never a clear, even if all of its fields are null.
+    for field in ["insulation", "pollution_degree", "material_group", "overvoltage_category"] {
+        let mut params = json!({"expected_revision": before_rev, "class_a": a, "class_b": b, "requirement": {(field): null}});
+        params["dry_run"] = json!(true);
+        assert!(matches!(session.execute(SET_REQUIREMENT, &params), Err(CommandError::InvalidParams(_))));
+        params["dry_run"] = json!(false);
+        assert!(matches!(session.apply(SET_REQUIREMENT, &params), Err(CommandError::InvalidParams(_))));
+        assert!(Arc::ptr_eq(&before_snap, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), before_rev);
+        assert_eq!((session.undo.len(), session.redo.len()), before_history);
+    }
 
     // Stale revision.
     assert_eq!(
