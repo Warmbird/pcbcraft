@@ -427,7 +427,8 @@ impl<'a> BoardView<'a> {
         self.base_rules().with_profile(self.pinned_fabrication_profile())
     }
 
-    pub(crate) fn base_rules(self) -> Effective {
+    /// Authored or built-in defaults for editing, before applying any fabrication profile.
+    pub fn base_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
         let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
         let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
