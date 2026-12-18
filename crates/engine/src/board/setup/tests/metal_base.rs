@@ -688,7 +688,7 @@ fn metal_base_refuses_legacy_opposite_copper_and_plated_padstack_never_aliases_f
     let mut opp = legacy.land();
     opp.width_nm += 200_000;
     opp.height_nm += 200_000;
-    legacy.opposite_copper = Some(opp);
+    legacy.opposite_copper = Some(Box::new(opp));
 
     let layers = CopperLayers::resolve(Some(&metal_setup), legacy.copper, false);
     assert!(opposite_land(&before.board.footprints()[0], &legacy, &layers).is_none());
