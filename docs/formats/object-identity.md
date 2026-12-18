@@ -130,13 +130,14 @@ leaf, not the whole table. Empty paths are pruned on deletion.
 
 Opening a project that saved no schematic UUIDs allocates a fresh UUID for
 each existing object without changing the source files. Opening that same
-unsaved source again allocates independently. The next Save persists the IDs
-even if no edit was made. Subsequent opens of that saved project retain them.
-The first Save upgrades the file: it writes the current project format and adds
-an optional `uuid` to every component and sheet object record. The UUIDs do not
-change the current project or sheet format numbers. A build
-without UUID support refuses a file that carries them, because the native
-documents deny unknown fields. See [native project storage](native-project-storage.md#object-uuid-records).
+unsaved source again allocates independently. The next Save (desktop Save,
+browser Download, or headless `file.save`) upgrades the file to
+`pcbcraft-project/79` and persists the IDs even if no edit was made. Subsequent
+opens of that saved project retain them. Every component and sheet schematic
+object record in `pcbcraft-project/79` carries a required `uuid` field; sheet
+format numbers do not change for them. Older builds refuse `pcbcraft-project/79`
+cleanly with a newer-format message instead of failing on an unknown field.
+See [native project storage](native-project-storage.md#object-uuid-records).
 
 ## Gaps and limits
 

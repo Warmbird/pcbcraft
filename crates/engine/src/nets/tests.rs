@@ -669,7 +669,7 @@ fn net_appearance_respects_board_instances_format() {
     // This fixture substitutes historical headers, which cannot carry schematic UUIDs.
     let saved = encode_without_object_ids(session.project().unwrap());
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     let instances_path = crate::persistence::test_board_path(&saved).replace("board.json", "instances.json");
     let instances: Value = serde_json::from_slice(&saved[&instances_path]).unwrap();
     assert_eq!(instances["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);

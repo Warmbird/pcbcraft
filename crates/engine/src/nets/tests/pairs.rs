@@ -48,7 +48,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
         let path = session.project().unwrap().instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let mut stored: Value = serde_json::from_slice(&before[&path]).unwrap();
         assert!(stored_registry(&mut stored)["pairs"][0].get("state").is_none());
-        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
         }
@@ -87,7 +87,7 @@ fn output_recipe_preserves_differential_pairs_and_instance_header() {
     let (mut session, pair, _) = paired(true);
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     let reopened = decode_documents(&before).unwrap();
     let board = reopened.board_target().unwrap().board;
     let path = reopened.instances_document_path().unwrap();
@@ -128,7 +128,7 @@ fn pair_storage_gets_fresh_uuids_on_open() {
         let (session, pair, _) = paired(board);
         let project = crate::persistence::adopt_paper(session.project().unwrap().without_held_ids());
         let old = encode_documents(project).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&old[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&old[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let reopened = decode_documents(&old).unwrap();
         let sheet_path = format!("sheets/{}.json", reopened.sheet_target().id());
         assert_eq!(serde_json::from_slice::<Value>(&old[&sheet_path]).unwrap()["format"], crate::persistence::CURRENT_SHEET_FORMAT);
@@ -168,7 +168,7 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         let symbol = session.project().unwrap().symbols()[0].id();
         let before = saved(&session);
         let mut entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let embedded_registry = entry["schematic_instances"]["net_registry"].clone();
         let instance_path = session.project().unwrap().instances_document_path();
         open(&mut session, crate::persistence::decode_documents(&before).unwrap());
@@ -177,7 +177,7 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         assert_eq!(serde_json::from_slice::<Value>(&identified[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         let locked = saved(&session);
         entry = serde_json::from_slice(&locked[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if let Some(path) = instance_path {
             assert_eq!(locked[&path], before[&path]);
             let mut instance: Value = serde_json::from_slice(&locked[&path]).unwrap();
@@ -360,7 +360,7 @@ fn optional_pairs_keep_the_current_project_format_and_refuse_mismatched_instance
         Arc::make_mut(&mut without.net_registry).pairs = Arc::default();
         let lower = encode_documents(Arc::new(without)).unwrap();
         let entry: Value = serde_json::from_slice(&lower[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let mut stored: Value = serde_json::from_slice(&lower[&path]).unwrap();
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -779,7 +779,7 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
 
             candidate.object_ids = Arc::default();
             let docs = encode_documents(Arc::new(candidate.clone())).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             let stored: Value = serde_json::from_slice(&docs[&path]).unwrap();
             if board {
                 assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -808,7 +808,7 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
             };
             let lower = without_pairs(candidate);
             assert_eq!(without_pairs((*reopened).clone()), lower);
-            assert_eq!(serde_json::from_slice::<Value>(&lower[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(serde_json::from_slice::<Value>(&lower[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             if board {
                 assert_eq!(serde_json::from_slice::<Value>(&lower[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }

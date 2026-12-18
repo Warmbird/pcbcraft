@@ -677,7 +677,7 @@ fn pin_function_storage_with_output_recipes_keeps_the_current_header() {
         let saved = session.project().unwrap().without_held_ids();
         let docs = encode_documents(saved.clone()).unwrap();
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-        assert_eq!(stored["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(stored["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
         assert_eq!(stored["components"][0].get("designator_locked").is_some(), locked);
         let reopened = decode_documents(&docs).unwrap();
