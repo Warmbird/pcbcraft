@@ -294,7 +294,7 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
 }
 
 /// Lazy versioned persistence: projects without insulation requirements stay at project/68 with
-/// identical bytes; adding a requirement writes project/73; folder and packed archive round-trip
+/// identical bytes; adding a requirement writes project/79; folder and packed archive round-trip
 /// identically; corrupted/mismatched headers and unknown/non-canonical fields are rejected.
 #[test]
 fn lazy_native_storage_round_trip_and_strict_validation() {
@@ -358,13 +358,13 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     let old_header = edit_doc(&saved_docs, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&old_header).is_err());
 
-    let empty_under_73 = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
-    assert!(decode_documents(&empty_under_73).is_err());
+    let empty_under_79 = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
+    assert!(decode_documents(&empty_under_79).is_err());
 
-    let missing_under_73 = edit_doc(&saved_docs, ENTRY_POINT, |v| {
+    let missing_under_79 = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("insulation_requirements");
     });
-    assert!(decode_documents(&missing_under_73).is_err());
+    assert!(decode_documents(&missing_under_79).is_err());
 
     let unknown_field = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v["insulation_requirements"][0]["derived_creepage_nm"] = json!(1_000_000);
