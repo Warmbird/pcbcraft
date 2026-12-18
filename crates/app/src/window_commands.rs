@@ -312,6 +312,7 @@ mod live {
     use pcbcraft_chrome::workspace::PanelStyle;
 
     const REVEAL_SCHEMATIC_OBJECT: &str = "view.reveal_schematic_object";
+    const REVEAL_SCHEMATIC_NOTE: &str = "view.reveal_schematic_note";
     // These two fields have the same exact 0..=u64::MAX wire domain as a remap runtime ID.
     const REVEAL_ID: pcbcraft_engine::authoring::remap::Scalar = pcbcraft_engine::authoring::remap::Scalar::Runtime;
     const CANONICAL_UUID_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
@@ -1434,6 +1435,23 @@ mod live {
             title: "Zoom to Selection",
             summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
+        },
+        WindowCommand {
+            id: REVEAL_SCHEMATIC_NOTE,
+            title: "Reveal Schematic Note",
+            summary: "Frame a note returned by schematic.search. Use the report project and revision with the hit's sheet and object_id.",
+            params: &[
+                Param { name: "view", summary: "View ID from editor inspection as a decimal string", required: true, kind: Kind::RevealId },
+                Param { name: "project", summary: "Project UUID from the search report", required: true, kind: Kind::CanonicalUuid },
+                Param { name: "sheet", summary: "Sheet UUID from the note hit", required: true, kind: Kind::CanonicalUuid },
+                Param { name: "object_id", summary: "Text object ID from the note hit", required: true, kind: Kind::Name },
+                Param {
+                    name: "expected_revision",
+                    summary: "Project revision that produced the result, as a decimal string",
+                    required: true,
+                    kind: Kind::RevealId,
+                },
+            ],
         },
         WindowCommand {
             id: REVEAL_SCHEMATIC_OBJECT,
@@ -2594,14 +2612,15 @@ mod live {
         }
 
         pub(crate) fn run_live_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), pcbcraft_mcp::Failure> {
+            use pcbcraft_engine::schematic::navigation;
             use pcbcraft_engine::{CommandError, error_codes::ErrorCode};
             use pcbcraft_mcp::Failure;
-            if id != REVEAL_SCHEMATIC_OBJECT {
+            if !matches!(id, REVEAL_SCHEMATIC_OBJECT | REVEAL_SCHEMATIC_NOTE) {
                 return self.run_window_command(ctx, id, params).map_err(Failure::from);
             }
             let invalid = |name| Failure::new(ErrorCode::InvalidParams, format!("Invalid `{name}` for `{id}`"));
             let view = ViewId(REVEAL_ID.parse(&params["view"]).map_err(|_| invalid("view"))?);
-            let object = canonical_uuid(&params["uuid"]).ok_or_else(|| invalid("uuid"))?;
+            let note = id == REVEAL_SCHEMATIC_NOTE;
             let revision = REVEAL_ID.parse(&params["expected_revision"]).map_err(|_| invalid("expected_revision"))?;
             self.view_window(view)?;
             if self.views.view(view).is_some_and(|view| view.auxiliary()) {
@@ -2612,9 +2631,22 @@ mod live {
             if revision != current {
                 return Err(CommandError::StaleRevision { current }.into());
             }
-            let dest = pcbcraft_engine::schematic::navigation::locate_destination(project, object)
-                .ok_or_else(|| CommandError::NotFound("No live schematic object has this UUID.".into()))?;
-            self.open_search_destination(ctx, view, &dest, false)?;
+            let dest = if note {
+                let project_id = canonical_uuid(&params["project"]).ok_or_else(|| invalid("project"))?;
+                let sheet = canonical_uuid(&params["sheet"]).ok_or_else(|| invalid("sheet"))?;
+                let text = params["object_id"].as_str().ok_or_else(|| invalid("object_id"))?;
+                let target = project
+                    .sheets()
+                    .find(|s| project.id() == project_id && s.target.id() == sheet)
+                    .ok_or_else(|| CommandError::NotFound("The searched project or sheet is no longer open.".into()))?;
+                navigation::locate_object(project, target.target, &navigation::Target::Text(text.to_owned()))
+                    .ok_or_else(|| CommandError::NotFound("The searched note no longer exists on this sheet.".into()))?
+            } else {
+                let object = canonical_uuid(&params["uuid"]).ok_or_else(|| invalid("uuid"))?;
+                navigation::locate_destination(project, object)
+                    .ok_or_else(|| CommandError::NotFound("No live schematic object has this UUID.".into()))?
+            };
+            self.open_search_destination(ctx, view, &dest, note)?;
             self.sync_library_focus();
             self.repaint_editors(ctx);
             Ok(())

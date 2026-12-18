@@ -203,6 +203,71 @@ fn search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_note_reveal_checks_search_address_and_only_frames_the_source_pane() {
+    let (mut app, sheets, _) = twelve_10k_across_three_sheets();
+    app.home = false;
+    let rev = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::sheet_text::ADD,
+            &json!({"sheet":sheets[1].id(),"text":"thermal note","x_nm":20_320_000,"y_nm":-5_080_000,"expected_revision":rev}),
+        )
+        .unwrap();
+    app.session.apply("project.rename", &json!({"name":"Redo sentinel"})).unwrap();
+    app.session.apply("edit.undo", &json!({})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let live = |app: &mut PcbApp, command: &str, params: Value| {
+        pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app, ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+        )
+    };
+    let peer = h.state().views.active.id();
+    h.state_mut().split_editors(&ctx, true);
+    h.run();
+    let source = h.state().views.active.id();
+    assert_ne!(source, peer);
+    let untouched = h.state().views.view(peer).unwrap().camera.saved_state();
+    let before = h.state().session.snapshot().unwrap();
+    let history = h.state().session.inspect();
+    let report = live(h.state_mut(), SEARCH, json!({"query":"thermal note"})).unwrap();
+    let hit = &report["hits"][0];
+    let id = hit["object_id"].as_str().unwrap();
+    let command = "view.reveal_schematic_note";
+    let mut params = json!({"view":source.0.to_string(),"project":report["project"],"sheet":hit["sheet"],"object_id":id,
+        "expected_revision":report["revision"].to_string()});
+    for (field, wrong) in [
+        ("project", json!(sheets[0].id())),
+        ("sheet", json!(sheets[0].id())),
+        ("view", json!(u64::MAX.to_string())),
+        ("expected_revision", json!("0")),
+    ] {
+        let mut invalid = params.clone();
+        invalid[field] = wrong;
+        live(h.state_mut(), command, invalid).unwrap_err();
+        assert_eq!(h.state().views.active.id(), source);
+    }
+    live(h.state_mut(), command, params.clone()).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheets[1])));
+    assert_eq!(h.state().views.active.schematic.selection.texts, BTreeSet::from([id.to_owned()]));
+    let other = h.state().views.view(peer).unwrap();
+    assert_eq!(other.target(), Some(DocumentTarget::Sheet(sheets[0])));
+    assert_eq!(other.camera.saved_state(), untouched);
+    assert!(other.schematic.selection.is_empty());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), history);
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheet_text::DELETE, &json!({"sheet":sheets[1].id(),"id":id,"expected_revision":rev})).unwrap();
+    live(h.state_mut(), command, params.clone()).unwrap_err();
+    params["expected_revision"] = json!(h.state().session.revision().to_string());
+    live(h.state_mut(), command, params).unwrap_err();
+}
+
 #[test]
 fn compact_search_returns_keyboard_focus_and_keeps_other_panes_independent() {
     for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {

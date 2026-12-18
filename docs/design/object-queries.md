@@ -9,6 +9,11 @@ command.
 `schematic.search` evaluates text or object queries across all schematic sheets.
 Use Ctrl+F or Analyze → Find to select and frame a result. The report includes
 the total and up to 1,000 hits; refine the query if truncated.
+In a live editor, use `view.reveal_schematic_object` with the hit's `uuid`.
+For a free text note, use `view.reveal_schematic_note` with the report's
+`project` and the hit's `sheet` and `object_id` instead. Both commands take
+`view` (the originating editor view ID) and `expected_revision` (the report
+revision) as decimal strings. Search again if the target is stale.
 
 ## Grammar
 
