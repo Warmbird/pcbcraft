@@ -436,9 +436,8 @@ fn plan_moves<'a>(
             })
             .collect();
         choices.sort_unstable();
-        let chosen = choices
-            .into_iter()
-            .find_map(|(loose, target, _, slot)| pin_map(source.first, slot).ok().map(|pins| (loose, target, slot, pins)));
+        let chosen =
+            choices.into_iter().find_map(|(loose, target, _, slot)| pin_map(source.first, slot).ok().map(|pins| (loose, target, slot, pins)));
         if let Some((loose, target, slot, pins)) = chosen {
             slots.entry(slot).or_default().remove(&(loose, target));
             moves.push(Move { symbol: source.first, sheet: source.sheet, target, slot, pins });
