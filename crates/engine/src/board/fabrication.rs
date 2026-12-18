@@ -1761,7 +1761,9 @@ impl Session {
         let captured = capture_fabrication(view, content.as_ref(), selected_outputs, false, variant)?;
         let archive = match captured.archive {
             Some(archive) => archive,
-            None => zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)?,
+            None => zip_with_manifest(&captured.fabrication.files, &captured.manifest)
+                .map(|bytes| Archive { bytes })
+                .map_err(CommandError::Unavailable)?,
         };
         Ok(PreparedExport { archive, preflight: view.lifecycle_report() })
     }
@@ -1925,11 +1927,7 @@ impl ReportJob {
 
     /// Describe the active phase without walking the board.
     pub fn progress(&self) -> Progress {
-        if self.generated.is_none() {
-            Progress { stage: "Generating fabrication files", completed: 0, total: 1 }
-        } else {
-            self.preflight.progress()
-        }
+        if self.generated.is_none() { Progress { stage: "Generating fabrication files", completed: 0, total: 1 } } else { self.preflight.progress() }
     }
 
     /// Allow cancellation between file generation and advisory work, and between advisory batches.
@@ -1940,14 +1938,12 @@ impl ReportJob {
                 let result = match &self.mode {
                     ReportMode::Direct { content, selected_outputs, pour_missing, variant } => {
                         let variant = variant.and_then(|id| source.snapshot.assembly_variants().iter().find(|build| build.id == id));
-                        source
-                            .snapshot
-                            .board_view(source.target())
-                            .ok_or_else(|| CommandError::Unavailable("board unavailable".into()))
-                            .and_then(|board| {
+                        source.snapshot.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into())).and_then(
+                            |board| {
                                 capture_fabrication(board, content.as_ref(), *selected_outputs, *pour_missing, variant)
                                     .map(|captured| ReportOutput::Direct { fabrication: captured.fabrication, manifest: captured.manifest })
-                            })
+                            },
+                        )
                     }
                     ReportMode::Recipe { capture, variant } => {
                         let variant = variant.and_then(|id| source.snapshot.assembly_variants().iter().find(|build| build.id == id));

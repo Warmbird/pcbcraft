@@ -1935,11 +1935,8 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let session = &self.session;
             let view = self.views.active.id();
-            if self.views.active.board.drc.refresh_hidden_layers_hint(
-                session,
-                self.views.active.board.target,
-                &self.views.active.board.hidden_layers,
-            ) {
+            if self.views.active.board.drc.refresh_hidden_layers_hint(session, self.views.active.board.target, &self.views.active.board.hidden_layers)
+            {
                 ui.ctx().request_repaint();
             }
             let board = &mut self.views.active.board;
