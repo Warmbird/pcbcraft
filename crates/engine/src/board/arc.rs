@@ -32,7 +32,6 @@ pub const UNSUPPORTED: &str = "this operation does not support boards with circu
 /// Why each entry is here:
 /// - merging tracks looks for other copper at a joint among vias and pads only;
 /// - unrouting and the voltage-drop context walk pads, straight tracks and vias only;
-/// - pair routing plans two straight paths and has no arc-aware acceptance;
 /// - a board cannot hold teardrops and circular tracks together.
 pub(crate) fn lacks_support(command: &str) -> bool {
     use super::{power, teardrop, track};
@@ -41,7 +40,6 @@ pub(crate) fn lacks_support(command: &str) -> bool {
         track::MERGE_TRACKS
             | track::UNROUTE_CONNECTION
             | track::UNROUTE_PART
-            | track::ROUTE_PAIR
             | power::VOLTAGE_DROP_CONTEXT
             | teardrop::EDIT_TEARDROPS
     )
