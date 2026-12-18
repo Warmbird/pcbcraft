@@ -1271,6 +1271,18 @@ fn over_limit_removals_require_fresh_dialog_confirmation() {
     h.set_size(egui::vec2(620.0, 650.0));
     h.run();
     open(&mut h);
+    let expected = h
+        .state()
+        .session
+        .cached_board_update()
+        .unwrap()
+        .removal_safety
+        .parts
+        .iter()
+        .map(|part| format!("{} ({})", part.reference, part.part_id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 11);
+    h.get_by_label(&expected[0]);
     let confirm = "Confirm part removals";
     let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
     let primary = "Update PCB";

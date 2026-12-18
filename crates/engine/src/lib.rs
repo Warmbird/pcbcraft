@@ -328,6 +328,7 @@ enum ParamKind {
     CircleFootprintIds,
     PartIds,
     BoardUpdateChangeIds,
+    RemovalLimit,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -1128,6 +1129,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::RemovalLimit => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
@@ -2147,6 +2149,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::RemovalLimit => value.as_u64().and_then(|n| u32::try_from(n).ok()).map(|_| ()).ok_or("must be a nonnegative 32-bit integer"),
             Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
@@ -2557,7 +2560,7 @@ pub use board::replication::layout::COPY_BLOCK_LAYOUT;
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
-pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
+pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, SET_REMOVAL_LIMIT};
 pub use library::sources::APPLY_FOOTPRINT_REVISION;
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
@@ -4017,6 +4020,16 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "footprint", summary: "Placed footprint ID from the addressed board", kind: ParamKind::FootprintId },
             Param { required: true, name: "reference", summary: "Proposed shared reference, such as R50", kind: ParamKind::Text },
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: SET_REMOVAL_LIMIT,
+        title: "Set Board Removal Limit",
+        summary: "Set how many selected parts Update PCB may remove without confirmation. Set 10 to restore the default.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { required: true, name: "limit", summary: "Maximum unconfirmed removals", kind: ParamKind::RemovalLimit },
         ],
     },
     Command {
@@ -8539,6 +8552,7 @@ impl Session {
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
             | APPLY_UPDATE
+            | SET_REMOVAL_LIMIT
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
             | PLACE_ASSIGNED_FOOTPRINT
@@ -9938,6 +9952,7 @@ impl Session {
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
@@ -10157,6 +10172,7 @@ impl Session {
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
                 | APPLY_UPDATE
+                | SET_REMOVAL_LIMIT
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -10478,6 +10494,7 @@ impl Session {
                 self.preview_reference_rename(params)?;
             }
             APPLY_UPDATE => self.apply_board_update(params)?,
+            SET_REMOVAL_LIMIT => self.set_removal_limit(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
@@ -11605,12 +11622,17 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
+        if before.reference_intent == after.reference_intent
+            && before.dimension_follow == after.dimension_follow
+            && before.removal_limit == after.removal_limit
+            && before.rules == after.rules
+        {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.removal_limit = before.removal_limit;
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();
             (

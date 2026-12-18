@@ -345,6 +345,8 @@ pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
 /// Format 93 vocabulary, all optional, plus required non-default reference readability.
 /// Earlier formats omit the field entirely and keep their previous bytes.
 pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
+/// Format 95 accepts format 94 records optionally and requires a non-default removal limit.
+pub(crate) const REMOVAL_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/95";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -908,6 +910,8 @@ struct BoardDocument {
     /// How a turn keeps placement dimensions; only `keep_layout` is stored, under format 90.
     #[serde(default, deserialize_with = "present")]
     dimension_follow: Option<crate::board::relations::Follow>,
+    #[serde(default, deserialize_with = "present")]
+    removal_limit: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
     /// The sticky pad-override compatibility marker, hidden by higher headers that choose
@@ -1896,6 +1900,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             pad_override_format: None,
             relations: None,
             dimension_follow: None,
+            removal_limit: None,
             local_nets: None,
             via_protection: None,
             zones: None,
@@ -1941,7 +1946,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
     let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
     let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
-    let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
+    let limit_format = board.format == REMOVAL_LIMIT_BOARD_FORMAT;
+    if limit_format != board.removal_limit.is_some() || board.removal_limit == Some(crate::board::update::DEFAULT_REMOVAL_LIMIT) {
+        return Err(format!("board.json: a non-default removal_limit and {REMOVAL_LIMIT_BOARD_FORMAT} require each other"));
+    }
+    let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT || limit_format;
     let silkscreen = board
         .silkscreen
         .as_ref()
@@ -1964,7 +1973,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 .map_err(|error| format!("board.json: {error}"))
         })
         .transpose()?;
-    if readable_text_format && silkscreen.is_none_or(|settings| settings.text_readability.is_default()) {
+    if board.format == READABLE_TEXT_BOARD_FORMAT && silkscreen.is_none_or(|settings| settings.text_readability.is_default()) {
         return Err(format!("board.json: board format {READABLE_TEXT_BOARD_FORMAT} requires a non-default silkscreen text_readability"));
     }
     let parallel_run_vocabulary = parallel_run_format || pair_member_format || readable_text_format;
@@ -2491,6 +2500,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
+            | REMOVAL_LIMIT_BOARD_FORMAT
             | READABLE_TEXT_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
@@ -2529,6 +2539,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
+            | REMOVAL_LIMIT_BOARD_FORMAT
             | READABLE_TEXT_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
@@ -2984,6 +2995,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         baseline.validate_assets(project_data)?;
     }
     Arc::make_mut(&mut project_data.board).relations = relations;
+    Arc::make_mut(&mut project_data.board).removal_limit = board.removal_limit;
     Arc::make_mut(&mut project_data.board).dimension_follow = board.dimension_follow.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).setup = setup;
     Arc::make_mut(&mut project_data.board).silkscreen = silkscreen;
@@ -3277,7 +3289,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = READABLE_TEXT_BOARD_FORMAT;
+    const NEWEST: &'static str = REMOVAL_LIMIT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -5286,6 +5298,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
             || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
             || crate::board::matching_groups::has_path_members(&board.matching_groups)
+            || board.removal_limit.is_some()
             || board.dimension_follow == crate::board::relations::Follow::KeepLayout
             || checks.drawing_format.has_code
             || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
@@ -5314,6 +5327,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     }
     if let Some(protection) = board.via_protection {
         writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
+    }
+    if let Some(limit) = board.removal_limit {
+        writeln!(bytes, "  \"removal_limit\": {limit},").map_err(|e| e.to_string())?;
     }
     if board.dimension_follow == crate::board::relations::Follow::KeepLayout {
         bytes.write_all(b"  \"dimension_follow\": \"keep_layout\",\n").map_err(|e| e.to_string())?;
@@ -5475,7 +5491,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {
+    if board.removal_limit.is_some() {
+        REMOVAL_LIMIT_BOARD_FORMAT
+    } else if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {
         READABLE_TEXT_BOARD_FORMAT
     } else if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
         PAIR_MEMBER_BOARD_FORMAT

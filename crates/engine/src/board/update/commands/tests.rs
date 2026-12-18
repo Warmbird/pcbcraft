@@ -1504,7 +1504,21 @@ fn removal_safety_refuses_thirty_percent_without_confirmation() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.open_snapshot(decode_documents(&saved).unwrap());
     let report = plan(&mut session);
-    assert_eq!(report["removal_safety"], json!({"accepted_parts":40,"limit":10,"unblocked_removals":12}));
+    let parts = report["removal_safety"]["parts"].as_array().unwrap();
+    assert_eq!(report["removal_safety"]["limit"], 10);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    let removed: Vec<_> = accepted
+        .components
+        .iter()
+        .filter(|(id, _)| !session.project().unwrap().components.contains_key(id))
+        .map(|(id, part)| (format!("component-{id}"), part.reference.clone()))
+        .collect();
+    assert_eq!(removed.len(), 12);
+    assert_eq!(parts.len(), removed.len());
+    for (part, (id, reference)) in parts.iter().zip(removed) {
+        assert_eq!(part["part_id"], id);
+        assert_eq!(part["reference"], reference);
+    }
     let token = &report["plan_token"];
     let revision = session.revision();
     let before = session.snapshot().unwrap();
@@ -1529,20 +1543,26 @@ fn removal_safety_refuses_thirty_percent_without_confirmation() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
 
-/// Fractional thresholds round down, and added parts do not dilute the old population.
+/// The fixed limit survives reopening, while undo and reset recover the original bytes.
 #[test]
-fn removal_safety_uses_accepted_population_and_inclusive_boundary() {
-    for (accepted_parts, limit) in [(43, 10), (44, 11)] {
-        let mut session = removal_fixture(accepted_parts, false);
-        stage_removals(&mut session, 11);
-        stage_parts(&mut session, 1, true);
-        let report = plan(&mut session);
-        assert_eq!(report["removal_safety"], json!({"accepted_parts":accepted_parts,"limit":limit,"unblocked_removals":11}));
-        let revision = session.revision();
-        let result = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision}));
-        assert_eq!(result.is_ok(), limit == 11, "{result:?}");
-        assert_eq!(session.revision(), revision + u64::from(limit == 11));
-    }
+fn removal_limit_round_trip_and_inclusive_boundary() {
+    let mut session = removal_fixture(44, false);
+    stage_removals(&mut session, 11);
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(plan(&mut session)["removal_safety"]["limit"], 10);
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":11}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_ne!(original, saved);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    let report = plan(&mut session);
+    assert_eq!(report["removal_safety"]["limit"], 11);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    session.apply("edit.undo", &json!({})).unwrap();
+    edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":10}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
 }
 
 /// Count parts, not checkboxes. Deferring a shared choice omits both connected removals.
@@ -1560,6 +1580,6 @@ fn removal_safety_counts_each_part_in_a_selected_group() {
     assert!(error.to_string().contains("remove 11 of 20 accepted parts (limit 10)"), "{error}");
     edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[group]}));
     let residual = plan(&mut session);
-    assert_eq!(residual["removal_safety"], json!({"accepted_parts":11,"limit":10,"unblocked_removals":2}));
+    assert_eq!(residual["removal_safety"]["parts"].as_array().unwrap().len(), 2);
     assert_eq!(session.project().unwrap().board.footprints().len(), 2);
 }

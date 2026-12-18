@@ -36,6 +36,7 @@ pub(super) struct Edit {
     place_new_footprints: bool,
     filters: form::Filters,
     excluded: BTreeSet<u32>,
+    limit_draft: String,
     selected_removals: usize,
     confirm_removals: bool,
     selection_needs_review: bool,
@@ -82,6 +83,7 @@ enum Action {
     Initialize,
     Review,
     Apply,
+    SaveLimit(u32),
     Assign(u64),
     Probe(usize),
     PlaceAll,
@@ -96,7 +98,10 @@ impl Edit {
 
     /// Only the current selection may use the user's confirmation.
     fn removals_authorized(&self, limit: Option<usize>) -> bool {
-        self.confirm_removals || limit.is_none_or(|limit| self.selected_removals <= limit)
+        limit.is_some_and(|limit| {
+            self.limit_draft.parse::<u32>().ok().map(|value| value as usize) == Some(limit)
+                && (self.confirm_removals || self.selected_removals <= limit)
+        })
     }
 
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
@@ -137,6 +142,7 @@ impl PcbApp {
             place_new_footprints: true,
             filters: form::Filters::default(),
             excluded: BTreeSet::new(),
+            limit_draft: String::new(),
             selected_removals: 0,
             confirm_removals: false,
             selection_needs_review: false,
@@ -171,7 +177,8 @@ impl PcbApp {
         edit.plan = Some(preview.plan_token);
         edit.source = source;
         edit.excluded.clear();
-        edit.selected_removals = preview.removal_safety.unblocked_removals;
+        edit.limit_draft = preview.removal_safety.limit.to_string();
+        edit.selected_removals = preview.removal_safety.parts.len();
         edit.confirm_removals = false;
         edit.selection_needs_review = false;
         edit.report = report_entries(&preview);
@@ -292,16 +299,46 @@ impl PcbApp {
                                 ui.label("Uncheck changes to leave them for later. Related rows are checked together.");
                             }
                             let safety = preview.removal_safety;
+                            pcbcraft_chrome::controls::collapsing(
+                                ui,
+                                "removal_limit",
+                                &format!("Removal limit: {}", safety.limit),
+                                false,
+                                None,
+                                |ui| {
+                                    ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
+                                    pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    if let Ok(limit) = edit.limit_draft.parse::<u32>() {
+                                        if pcbcraft_chrome::controls::named_button(
+                                            ui,
+                                            limit as usize != safety.limit,
+                                            "Save removal limit",
+                                            "board_update:save_limit",
+                                        )
+                                        .clicked()
+                                        {
+                                            action = Action::SaveLimit(limit);
+                                        }
+                                    } else {
+                                        ui.label("Enter a whole number from 0 to 4294967295.");
+                                    }
+                                },
+                            );
                             if edit.selected_removals > safety.limit {
                                 ui.label(format!(
                                     "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",
                                     edit.selected_removals, safety.accepted_parts, safety.limit
                                 ));
+                                egui::ScrollArea::vertical().id_salt(("removal_parts", &report_scope)).max_height(72.0).show(ui, |ui| {
+                                    for part in safety.selected_parts(&edit.excluded) {
+                                        ui.label(format!("{} ({})", part.reference, part.part_id));
+                                    }
+                                });
                                 pcbcraft_chrome::controls::checkbox(ui, &mut edit.confirm_removals, "Confirm part removals");
                             }
                             selection_changed = draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
                             if selection_changed {
-                                edit.selected_removals = safety.selected_removals(&edit.excluded);
+                                edit.selected_removals = safety.selected_parts(&edit.excluded).count();
                                 edit.confirm_removals = false;
                             }
                             if let Some(project) = project.as_ref() {
@@ -383,6 +420,17 @@ impl PcbApp {
                 .map_err(|error| error.to_string())
                 .and_then(|_| {
                     edit.phase = Phase::Review;
+                    self.review_board_update(&mut edit)
+                }),
+            Action::SaveLimit(limit) if current_plan => self
+                .session
+                .apply(
+                    pcbcraft_engine::SET_REMOVAL_LIMIT,
+                    &json!({"board":edit.board.map(|board|board.board),"expected_revision":edit.source.revision,"limit":limit}),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|_| {
+                    self.views.sync(&self.session);
                     self.review_board_update(&mut edit)
                 }),
             Action::Review => {
