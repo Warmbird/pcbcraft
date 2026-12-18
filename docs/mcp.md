@@ -581,7 +581,9 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 
 `pcb.analyze_track_capacity` checks every routed track of one addressed net
 against a requested current and an allowed temperature rise with the published
-IPC-2221 relationship. The request takes a scoped net target, persistent or
+IPC-2221 relationship by default. Select `method.name: ipc2152_v1` and supply
+parsed JSON in `method.chart_file` for chart lookup instead. Missing data never
+falls back to the formula. The request takes a scoped net target, persistent or
 derived as the net-class chooser accepts, a current in exact amperes and a
 temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
 copper thickness with basis, outer or inner class, typed capacity and status —

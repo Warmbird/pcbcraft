@@ -599,6 +599,8 @@ enum ParamKind {
     DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
+    /// Track capacity model and any user-supplied chart data.
+    CapacityMethod,
     /// Exact overrides of an impedance cross-section's stackup values.
     ImpedanceSection,
     /// An impedance estimate's cover: `none` or an explicit planar cover.
@@ -1023,6 +1025,7 @@ impl ParamKind {
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::CapacityMethod => board::power::chart::schema(),
             Self::ImpedanceSection => board::impedance::section_schema(),
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
@@ -1756,6 +1759,7 @@ impl ParamKind {
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
+            Self::CapacityMethod => board::power::chart::validate(value),
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
@@ -6198,7 +6202,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
-        summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        summary: "Check a net's routed tracks against a target current. Uses IPC-2221 by default or a user-supplied IPC-2152 chart at the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
         params: &[
             BOARD,
             Param {
@@ -6208,6 +6212,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Default ipc2221_v1 or ipc2152_v1 with parsed JSON chart_file contents (positive canonical decimal strings for A and K)",
+                kind: ParamKind::CapacityMethod,
+            },
             Param {
                 name: "temperature_rise",
                 required: true,

@@ -15,7 +15,7 @@ later input mode.
 
 ## Method
 
-Capacity is calculated with the published IPC-2221 relationship
+Omit `method` or pass `{"name":"ipc2221_v1"}` to use the published IPC-2221 relationship
 `I = k · ΔT^0.44 · A^0.725`, where `A` is the cross-section in square mils and
 `k` is `0.048` for outer copper layers and `0.024` for inner layers. The chart
 behind this relationship is published as figure 6-4 of IPC-2221B and reproduced
@@ -43,6 +43,42 @@ Coverage limits are explicit, never silent:
   assumption in the method block.
 - A request exactly equal to the calculated capacity is within it, matching the
   clearance convention that an exact match passes.
+
+## Using your own IPC-2152 chart
+
+To use a chart instead of the formula, add the following `method` object to
+`params`. Read your JSON file on the client and place its parsed contents in
+`chart_file`, not a path. These rows are invented to show the format; **do not
+use them for design**. No chart is bundled. Selecting `ipc2152_v1` without a
+file returns an error, never an IPC-2221 fallback.
+
+```json
+{
+  "name": "ipc2152_v1",
+  "chart_file": {
+    "source": "fictional-example-only",
+    "rise_k": "10",
+    "rows": [
+      {"layer_class":"outer", "thickness_nm":35000, "width_nm":190000, "capacity_a":"1"},
+      {"layer_class":"outer", "thickness_nm":35000, "width_nm":210000, "capacity_a":"2.123"}
+    ]
+  }
+}
+```
+
+Identify the chart and conditions in `source` (1–128 characters). Supply
+1–4096 rows at one `rise_k` matching the request exactly. Use positive
+canonical decimal strings for kelvin and amperes and positive integer
+nanometres for dimensions. For each `inner` or `outer` class and finished
+thickness, widths must be unique and capacity must not decrease with width.
+
+The lookup matches class and thickness exactly. At a listed width it uses
+that row; between widths it uses the narrower row. Missing curves and widths
+outside the supplied range return `outside_chart` with null capacity, not a
+pass. The report names the supplied source. The caller must choose data
+appropriate to the board and cooling conditions. This comparison neither
+verifies ampacity nor certifies compliance, and it does not change authored
+targets or the IPC-2221A minimum-width rule.
 
 ## Commands
 
