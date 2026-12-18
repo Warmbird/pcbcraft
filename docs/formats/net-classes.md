@@ -188,8 +188,9 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-`clearance_to` is optional. Removal guards cover both `clearance_to` and
-class references in scoped rules, including matrix cells.
+`clearance_to` is optional and `class_pairs` is omitted when no entry applies.
+Even with `rebind`, removal is refused if another class's `clearance_to` or a
+design rule's scope names the class, including either side of a matrix cell.
 
 Both queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `net_classes` catalog. Commands
