@@ -5,6 +5,7 @@ use crate::{
     board::{
         clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
         drc::Outline,
+        footprint_rule_area::Restriction,
         geometry::Contour,
         view::BoardTarget,
         work::yield_unit,
@@ -251,6 +252,11 @@ impl Probe<'_, '_> {
             return Ok(Some(Stop::new("outline", None)));
         }
         let checks = self.overlay.probe(&contour, &[self.track.layer], Some(ObstacleId::Source(self.source)))?;
+        let source =
+            self.overlay.object(ObstacleId::Source(self.source)).ok_or_else(|| CommandError::Unavailable("Track contour unavailable.".into()))?;
+        if let Some(area) = checks.authority.restricted_area(&contour, &[self.track.layer], Restriction::Tracks, &source.intended_nets)? {
+            return Ok(Some(Stop::new("rule_area", Some(&area))));
+        }
         for check in checks.decisions {
             let Some(other) = self.overlay.object(check.obstacle) else { continue };
             let attached = matches!(check.obstacle, ObstacleId::Source(index) if contacts.sources.binary_search(&index).is_ok());
@@ -510,61 +516,80 @@ struct Target {
     pad_stop: Option<Stop>,
 }
 
-/// Plain retrace of every unlocked row to its target, independent of UUID order:
-/// 1. every row that must shrink is installed at its target first (shrinking at a fixed
-///    centerline cannot create a violation);
-/// 2. every row is planned against that same shared state, with no installs in between;
-/// 3. all plans are installed, and any row that grew is re-checked against the settled
-///    selection; rows whose growth clashes with another selected row's growth keep their
-///    shrink-only width (at least the minimum) and report the clash;
-/// 4. contacts are verified against the settled selection, and each narrowing is recorded
-///    as both the narrowing and the row's stop, so widening never contradicts it.
+/// Try the ceilings together first. On conflict, share space by trying equal increments
+/// from the most significant bit down. Only clashing increments are undone; reducing a
+/// capsule cannot invalidate a successful clearance probe. Unlike discrete widening,
+/// retrace can keep a partial gain. The last pass consumes any residual space in physical
+/// order (including an indivisible nanometre), never selection or UUID order.
+async fn grow_together(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], ceilings: &[i64]) -> Result<(), CommandError> {
+    let mut active: Vec<_> = (0..rows.len()).filter(|&i| rows[i].width_nm < ceilings[i]).collect();
+    let mut step = 1_i64 << MAX_WIDTH_NM.ilog2().saturating_add(1);
+    while !active.is_empty() && step > 0 {
+        let mut trials = Vec::new();
+        for &i in &active {
+            yield_unit().await;
+            let old = rows[i].width_nm;
+            rows[i].install(overlay, ceilings[i].min(old + step))?;
+            trials.push((i, old));
+        }
+        let mut rejected = Vec::new();
+        for (i, old) in trials {
+            yield_unit().await;
+            let row = &rows[i];
+            if row.probe(overlay, outline).clearance(row.width_nm, &row.contacts)?.is_some() {
+                rejected.push((i, old));
+            }
+        }
+        for (i, old) in rejected {
+            yield_unit().await;
+            rows[i].install(overlay, old)?;
+        }
+        active.retain(|&i| rows[i].width_nm < ceilings[i]);
+        step /= 2;
+    }
+    active.sort_by_key(|&i| {
+        let track = &rows[i].track;
+        let a = (track.start.x_nm, track.start.y_nm);
+        let b = (track.end.x_nm, track.end.y_nm);
+        (a.min(b), a.max(b))
+    });
+    for i in active {
+        yield_unit().await;
+        let row = &mut rows[i];
+        let (width, _) = row.probe(overlay, outline).largest_clear(row.width_nm, ceilings[i], &row.contacts)?;
+        row.install(overlay, width)?;
+    }
+    Ok(())
+}
+
+/// Reserve minimum widths, then recover existing legal copper before sharing remaining
+/// clearance. This settles forced shrinkage (including rule areas) before any growth.
+/// Derive stops from the final overlay, not from a transient collision during planning.
 async fn retrace(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
     for (row, target) in rows.iter_mut().zip(targets) {
+        yield_unit().await;
         if let Some(target) = target {
-            row.install(overlay, row.track.width_nm.min(target.capped))?;
+            row.install(overlay, target.minimum)?;
         }
     }
-    let floor: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
-    let mut plans = Vec::with_capacity(rows.len());
+    let mut caps = Vec::with_capacity(rows.len());
+    let mut existing = Vec::with_capacity(rows.len());
     for (row, target) in rows.iter().zip(targets) {
         yield_unit().await;
-        plans.push(match target {
-            Some(target) => Some(row.probe(overlay, outline).largest_clear(target.minimum, target.capped, &row.contacts)?),
-            None => None,
-        });
+        let cap = match target {
+            Some(target) => row.probe(overlay, outline).largest_clear(target.minimum, target.capped, &row.contacts)?.0,
+            None => row.width_nm,
+        };
+        caps.push(cap);
+        existing.push(row.track.width_nm.min(cap));
     }
-    for (row, plan) in rows.iter_mut().zip(&plans) {
-        if let Some((width, _)) = plan {
-            row.install(overlay, *width)?;
-        }
-    }
-    let mut clashes = Vec::new();
-    for (i, (row, plan)) in rows.iter().zip(&plans).enumerate() {
+    grow_together(overlay, outline, rows, &existing).await?;
+    grow_together(overlay, outline, rows, &caps).await?;
+    for (row, target) in rows.iter_mut().zip(targets) {
         yield_unit().await;
-        if let Some((width, _)) = plan
-            && *width > floor[i]
-            && let Some(stop) = row.probe(overlay, outline).clearance(*width, &row.contacts)?
-        {
-            clashes.push((i, stop));
-        }
-    }
-    for (i, stop) in &clashes {
-        let minimum = targets[*i].as_ref().map_or(floor[*i], |target| target.minimum);
-        let width = floor[*i].max(minimum);
-        rows[*i].install(overlay, width)?;
-        plans[*i] = Some((width, Some(stop.clone())));
-    }
-    for (i, _) in &clashes {
-        yield_unit().await;
-        let row = &rows[*i];
-        if row.probe(overlay, outline).clearance(row.width_nm, &row.contacts)?.is_some() {
-            return Err(CommandError::InvalidParams(format!("Track {} cannot meet its minimum width without a violation.", row.track.id)));
-        }
-    }
-    for ((row, target), plan) in rows.iter_mut().zip(targets).zip(plans) {
-        yield_unit().await;
-        let (Some(target), Some((width, stop))) = (target, plan) else { continue };
+        let Some(target) = target else { continue };
+        let width = row.width_nm;
+        let stop = if width < target.capped { row.probe(overlay, outline).clearance(width + 1, &row.contacts)? } else { None };
         if let Some(stop) = row.probe(overlay, outline).retain_contacts(width, &row.contacts) {
             return Err(CommandError::InvalidParams(format!("Retracing {} would disconnect {}.", row.track.id, stop.blocker.unwrap_or_default())));
         }
@@ -631,10 +656,15 @@ async fn prepare(
     report_budget: usize,
 ) -> Result<PreparedRetrace, CommandError> {
     let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board".into()))?;
-    let selected = super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?;
-    if selected.is_empty() || selected.len() > MAX_SELECTION {
-        return Err(CommandError::InvalidParams(format!("Select 1 to {MAX_SELECTION} straight track segments.")));
-    }
+    let (mut selected, membership) = match (params.get("tracks"), params.get("target")) {
+        (Some(_), None) => (super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?, None),
+        (None, Some(net)) => {
+            let net = crate::nets::ClassTarget::parse(net)?;
+            let (membership, _) = crate::board::power::resolve_net_membership(snapshot, view, &net)?;
+            (BTreeSet::new(), Some(membership))
+        }
+        _ => return Err(CommandError::InvalidParams("give either tracks or target".into())),
+    };
     let mut spec: Option<Widen> = params.get("widen").map(parse_widen).transpose().map_err(CommandError::InvalidParams)?;
     let mut sorted = false;
     if let Some(spec) = &mut spec {
@@ -656,10 +686,17 @@ async fn prepare(
         }
         if item.kind == ObjectKind::Track
             && let Ok(id) = Uuid::parse_str(&item.name)
-            && selected.contains(&id)
+            && (selected.contains(&id) || membership.is_some_and(|net| item.intended_nets.contains(&net)))
         {
+            selected.insert(id);
+            if selected.len() > MAX_SELECTION {
+                break;
+            }
             sources.insert(id, index);
         }
+    }
+    if selected.is_empty() || selected.len() > MAX_SELECTION {
+        return Err(CommandError::InvalidParams(format!("Select 1 to {MAX_SELECTION} straight track segments.")));
     }
     let mut overlay = query.overlay();
     let outline = view.outline_edges();

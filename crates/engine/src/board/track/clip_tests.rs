@@ -78,6 +78,11 @@ fn clip_three_free_stubs_retains_test_point_and_copper_connectivity() {
     assert_eq!(tracks(&s), BTreeSet::from([keep]));
     assert_eq!(after.tracks[&keep], after.pads[&land.key]);
     assert!(same_partition(&before, &after, &drops));
+    let repeat = params(&s, &tracks(&s), false);
+    let unchanged = s.execute(CLIP_DANGLING_TRACKS, &repeat).unwrap();
+    assert_eq!(unchanged["clip_dangling_tracks"]["changed"], false);
+    assert_eq!(unchanged["clip_dangling_tracks"]["removed"], json!([]));
+    assert_eq!(s.revision(), revision + 1);
     let restored = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
     let final_view = restored.board_view(restored.board_target().unwrap()).unwrap();
     assert_eq!(final_view.tracks(), view(&s).tracks());
