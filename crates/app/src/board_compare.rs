@@ -530,6 +530,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::PlacementOrigin => "placement origin",
         BoardData::PlacementDimensions => "placement dimensions",
         BoardData::ReferenceIntent => "reference planes",
+        BoardData::ElectricalTargets => "electrical targets",
         BoardData::AssemblyProfiles => "assembly profiles",
         BoardData::BoardNets => "board-only nets",
         BoardData::AcceptedConnections => "connections taken from the schematic",

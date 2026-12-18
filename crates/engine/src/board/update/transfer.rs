@@ -113,8 +113,14 @@ impl DirectiveReview {
     ) -> Result<(), CommandError> {
         let net = directive.net;
         let scope = Scope { boards: Some(vec![board]), nets: Some(vec![net]), net_classes: None };
-        let mut found = false;
-        for rule in next.design_rules().iter().filter(|r| r.scope == scope && r.kind == kind && r.priority == priority) {
+        let mut found = None;
+        for rule in next.design_rules().iter().filter(|r| {
+            r.kind == kind
+                && r.priority == priority
+                && r.scope.nets.as_ref().is_some_and(|ids| ids.binary_search(&net).is_ok())
+                && r.scope.boards.as_ref().is_none_or(|ids| ids.binary_search(&board).is_ok())
+                && r.scope.net_classes.is_none()
+        }) {
             if rule.value_nm != value_nm || !rule.enabled.live || !rule.enabled.full {
                 self.conflicts.push(format!(
                     "{net}: {} {value_nm} nm conflicts with rule {} ({} nm, priority {priority}); review its value and enablement.",
@@ -122,12 +128,17 @@ impl DirectiveReview {
                     rule.id,
                     rule.value_nm
                 ));
-            } else {
-                self.messages.push(format!("{net}: keep rule {} ({} {value_nm} nm, priority {priority}).", rule.id, kind.as_str()));
+                return Ok(());
             }
-            found = true;
+            if rule.scope == scope {
+                found = Some(rule.id);
+            }
         }
-        if !found {
+        if let Some(id) = found {
+            self.messages.push(format!("{net}: keep rule {id} ({} {value_nm} nm, priority {priority}).", kind.as_str()));
+        } else if next.design_rules().len() >= design_rules::MAX_RULES {
+            self.conflicts.push(format!("{net}: no space for another design rule."));
+        } else {
             let id = crate::fresh_id()?;
             let name = format!("Schematic {} {}", directive.id, kind.as_str());
             let rule = Rule { id, revision: 1, name, kind, scope, value_nm, priority, enabled: Enabled { live: true, full: true } };
