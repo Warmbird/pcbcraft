@@ -221,6 +221,108 @@ fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
     assert_in1_connected(&session);
 }
 
+fn inner_zone(session: &mut Session, target: Value, left: i64, right: i64) {
+    let layer = four_copper(session)[2];
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": layer, "target": target, "options": ZoneOptions::default(),
+                "points": [pt(left, 17_000_000), pt(right, 17_000_000), pt(right, 23_000_000), pt(left, 23_000_000)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+}
+
+#[test]
+fn restored_land_recuts_the_adjacent_foreign_pour_before_export() {
+    let mut session = four_layer_fixture();
+    let nets = session.project().unwrap().inspect_net_registry().unwrap();
+    let target = |i: usize| json!({"kind": "derived", "anchor": nets["nets"][i]["anchor"]});
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": pt(20_000_000, 20_000_000), "target": target(0),
+                "via_diameter_nm": 1_000_000, "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    inner_zone(&mut session, target(0), 17_000_000, 20_050_000);
+    inner_zone(&mut session, target(1), 20_400_000, 23_000_000);
+    let board = view(&session);
+    let report = board.check_design(Rules::default());
+    assert!(!report.violations.iter().any(|v| v.kind == Kind::Clearance), "{report:?}");
+    let fill = board.filled_zones().unwrap().unwrap();
+    let covered = |x| fill.zones.iter().flat_map(|z| &z.islands).any(|island| island.region.contains([x, 20_000_000]).unwrap() == Some(true));
+    assert!(!covered(20_690_000));
+    assert!(covered(20_710_000));
+    let files = board.fabrication_outputs().unwrap();
+    let inner = &files.iter().find(|f| f.contents.contains("Copper,L3,Inr")).unwrap().contents;
+    assert!(inner.contains("ViaPad"));
+    // The clearance arc's rightmost vertex includes the two-nanometre fill reserve.
+    assert!(inner.contains("X20700002Y-20000000"), "{inner}");
+}
+
+#[test]
+fn annulus_only_zone_contact_joins_pad_islands_and_removes_an_airwire() {
+    let mut session = four_layer_fixture();
+    let front = four_copper(&session)[0];
+    let mut pads: Vec<_> = view(&session)
+        .footprints()
+        .map(|fp| {
+            let pad = fp.pads.into_iter().find(|p| p.number == "2").unwrap();
+            (pad.center, (fp.id, pad.number))
+        })
+        .collect();
+    pads.sort_by_key(|p| p.0.x_nm);
+    for (center, _) in &pads[..2] {
+        let at = pt(center.x_nm, 20_000_000);
+        add_via(&mut session, at, Some(json!({"unconnected_lands": "remove"})));
+        session
+            .apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 200_000, "points": [center, at], "expected_revision": session.revision()}))
+            .unwrap();
+    }
+    let board = view(&session);
+    let target = board.net_class_target_for_copper(&board.vias()[0].id.to_string()).unwrap().unwrap();
+    let before = board.ratsnest_with_copper(&board.copper().unwrap()).unwrap().lines.len();
+    // The right via anchors the island; only a restored annulus reaches it on the left.
+    inner_zone(&mut session, json!(target), pads[0].0.x_nm + 220_000, pads[1].0.x_nm + 1_000_000);
+    session.execute(REFILL_ZONES, &json!({})).unwrap();
+    let board = view(&session);
+    let fill = board.filled_zones().unwrap().unwrap();
+    let root = fill.copper.pads[&pads[0].1];
+    assert_eq!(root, fill.copper.pads[&pads[1].1]);
+    assert!(board.vias().iter().all(|via| fill.copper.vias[&via.id] == root));
+    assert_eq!(board.ratsnest_with_copper(&fill.copper).unwrap().lines.len() + 1, before);
+}
+
+#[test]
+fn neighboring_via_restores_only_the_layer_where_its_copper_reaches_the_barrel() {
+    let mut session = four_layer_fixture();
+    let [_, in1, in2, _] = four_copper(&session);
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_lands": "remove"})));
+    let id = view(&session).vias()[0].id;
+    add_via(
+        &mut session,
+        pt(20_700_000, 20_000_000),
+        Some(json!({"copper": [
+            {"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}},
+            {"layer": {"side": "inner", "index": 2}, "feature": {"kind": "omitted"}}
+        ]})),
+    );
+    let board = view(&session);
+    let via = board.vias().iter().find(|v| v.id == id).unwrap();
+    assert_eq!(board.via_copper_diameter_on(via, in1), Some(600_000));
+    assert_eq!(board.via_copper_diameter_on(via, in2), None);
+    let files = board.fabrication_outputs().unwrap();
+    let flashes = |layer: &str| files.iter().find(|f| f.contents.contains(layer)).unwrap().contents.matches("D03*").count();
+    assert_eq!(flashes("Copper,L2,Inr"), 2);
+    assert_eq!(flashes("Copper,L3,Inr"), 0);
+}
+
 /// Opposite-net track near an unconnected inner layer neither falsely connects nor triggers
 /// clearance against the suppressed land; the same geometry on a connected inner layer violates
 /// clearance. Also checks custom `unconnected_inner: circle` diameter and DRC annular ring checks.

@@ -724,6 +724,45 @@ pub(in crate::board) fn compute_cancellable(
     check_cancel(canceled)?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
+    if view.zones().is_empty() || !view.has_dynamic_unconnected_inner() {
+        return compute_pass(view, canceled, report);
+    }
+
+    // Start from bare-board contacts, never the previous display fill. A pour can
+    // restore a land, changing foreign cuts, thermal geometry and island roots.
+    // Publish only a pass whose own material resolves to its input conductors.
+    use super::padstack::inner_lands::{InnerLandResolution, Pin, Work};
+    let resolve = |fill: Option<Arc<Fill>>| {
+        if let Some(hit) = InnerLandResolution::cached(view, fill.as_ref()) {
+            return Ok(hit);
+        }
+        let mut work = Work::new(view, fill);
+        while !work.step(view, 4096) {
+            check_cancel(canceled)?;
+        }
+        Ok::<_, String>(work.publish(view))
+    };
+    let mut lands = resolve(None)?;
+    for pass in 0..8 {
+        check_cancel(canceled)?;
+        let fill = {
+            let _pin = Pin::new(view, Some(&lands));
+            compute_pass(view, canceled, &mut |n| {
+                if pass == 0 {
+                    report(n);
+                }
+            })?
+        };
+        let next = resolve(Some(fill.clone()))?;
+        if next == lands {
+            return Ok(fill);
+        }
+        lands = next;
+    }
+    Err("Zone fill and inner copper lands did not stabilize.".into())
+}
+
+fn compute_pass(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;

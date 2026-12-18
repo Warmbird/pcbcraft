@@ -103,7 +103,7 @@ impl ResolvedPadLayer {
 /// Per-board snapshot resolution of inner-layer connectivity and dynamic copper lands.
 ///
 /// Immutable once built; shared through the project's inner-land cache for its snapshot.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct InnerLandResolution {
     vias: BTreeMap<Uuid, Vec<ResolvedViaLayer>>,
     pads: BTreeMap<(String, String), Vec<ResolvedPadLayer>>,
@@ -750,8 +750,8 @@ impl Work {
 
     /// Whether same-net-compatible copper (or a same-net zone island) touches `contour` on
     /// `layer`. Only items whose four-axis bounds meet the contour's are tested; the probe
-    /// counts the bounds-tree records visited. A pad (`own_pad`) also connects through
-    /// another same-net via; a via (`own_pad` = `None`) does not count other vias.
+    /// counts the bounds-tree records visited. Exclude the query via by node and all
+    /// groups of the query pad by key, but allow other same-net conductors.
     fn touches(
         &self,
         node: usize,
@@ -778,7 +778,7 @@ impl Work {
             Feature::Pad { node: other, contour: pad } => {
                 own_pad.is_none_or(|own| *own != lands[*other].key) && islands.same_net(node, *other) && contour.touches(pad)
             }
-            Feature::Via { node: other, contour: via } => own_pad.is_some() && islands.same_net(node, *other) && contour.touches(via),
+            Feature::Via { node: other, contour: via } => node != *other && islands.same_net(node, *other) && contour.touches(via),
         })
     }
 
