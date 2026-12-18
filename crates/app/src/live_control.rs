@@ -4880,8 +4880,8 @@ mod package_completion_tests {
             if mode == 0 || mode == 6 {
                 assert_eq!(answer["result"]["status"], "current", "mode={mode}: {answer}");
                 assert_eq!(answer["result"]["revision"], expected_revision);
-                assert_eq!(answer["result"]["erc_report"]["rules"][4]["rule"], erc::NET_NAMES.id);
-                assert_eq!(answer["result"]["erc_report"]["rules"][5]["rule"], erc::LABEL_NAMES.id);
+                assert_eq!(answer["result"]["erc_report"]["rules"][6]["rule"], erc::NET_NAMES.id);
+                assert_eq!(answer["result"]["erc_report"]["rules"][7]["rule"], erc::LABEL_NAMES.id);
                 if mode == 0 {
                     let report = app.session.erc_report().unwrap().0;
                     assert_eq!(report.bus().unwrap().findings[0].names.len(), 96);

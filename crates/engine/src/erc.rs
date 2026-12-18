@@ -8,7 +8,7 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
 //! and bus entry assignments ([`Project::check_buses`]), unmatched hierarchical labels on
-//! sheets without a parent placement ([`hierarchy_pairing::check`]), connected `no_connect`-type
+//! sheets without a parent placement ([`hierarchy_pairing::check`]), undriven inputs, conflicting drivers, connected `no_connect`-type
 //! pins, and conflicting authored net names.
 
 use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
@@ -22,7 +22,10 @@ use std::sync::{
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod label_names;
+pub mod multiply_driven;
 pub mod net_names;
+mod net_pins;
+pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -44,6 +47,8 @@ enum RuleKind {
     NoConnect,
     Bus,
     HierarchyPairing,
+    UndrivenInput,
+    MultiplyDriven,
     ConnectedPin,
     NetNames,
     LabelNames,
@@ -55,6 +60,8 @@ impl RuleKind {
             Self::NoConnect => no_connect_rule(project, revision, connectivity),
             Self::Bus => bus_rule(project, revision),
             Self::HierarchyPairing => hierarchy_pairing_rule(project, revision),
+            Self::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::check(project, revision)),
+            Self::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision)),
             Self::ConnectedPin => no_connect_pin_connected_rule(project, revision, connectivity),
             Self::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
             Self::LabelNames => RuleResult::LabelNames(label_names::evaluate(project)),
@@ -79,6 +86,12 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: Ru
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: RuleKind::HierarchyPairing };
 
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", kind: RuleKind::UndrivenInput };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", kind: RuleKind::MultiplyDriven };
+
 /// Pin of effective type `no_connect` connected to any net (wire, stub, label or direct contact).
 pub const NO_CONNECT_PIN_CONNECTED: Rule = Rule { id: "no_connect_pin_connected", title: "Connected no-connect pins", kind: RuleKind::ConnectedPin };
 
@@ -89,7 +102,7 @@ pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts",
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", kind: RuleKind::LabelNames };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, NO_CONNECT_PIN_CONNECTED, NET_NAMES, LABEL_NAMES];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, NO_CONNECT_PIN_CONNECTED, NET_NAMES, LABEL_NAMES];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -182,6 +195,10 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
     /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
@@ -198,6 +215,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
             Self::LabelNames(report) => report.total_findings,
@@ -212,6 +231,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(_) | Self::LabelNames(_) => 0,
         }
@@ -223,6 +244,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
             Self::LabelNames(report) => report.truncated,
@@ -233,7 +256,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            _ => None,
         }
     }
 
@@ -241,7 +264,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            _ => None,
         }
     }
 
@@ -249,7 +272,23 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::PinFindings(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            _ => None,
         }
     }
 
@@ -257,20 +296,23 @@ impl RuleResult {
     pub fn pin_findings(&self) -> Option<&PinFindingsReport> {
         match self {
             Self::PinFindings(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::NetNames(_) | Self::LabelNames(_) => None,
+            _ => None,
         }
-    }
-
-    /// The label-name conflict report, when this is the label-names rule.
-    pub fn label_names(&self) -> Option<&label_names::Report> {
-        if let Self::LabelNames(report) = self { Some(report) } else { None }
     }
 
     /// This result as a net-name conflict report, when it comes from the net-names rule.
     pub fn net_names(&self) -> Option<&net_names::Report> {
         match self {
             Self::NetNames(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::PinFindings(_) | Self::LabelNames(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The label-name conflict report, when this is the label-names rule.
+    pub fn label_names(&self) -> Option<&label_names::Report> {
+        match self {
+            Self::LabelNames(report) => Some(report),
+            _ => None,
         }
     }
 }
@@ -336,6 +378,16 @@ impl Report {
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
     /// Every pin-addressed finding across all pin-findings rules, in registry order.

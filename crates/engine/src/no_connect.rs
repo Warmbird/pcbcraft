@@ -404,12 +404,12 @@ impl Project {
             && connectivity.placed(part.ordinal, &pin.number)
             && !connectivity.connected(part.ordinal, &pin.number, false)
         {
-            let target = Target { part: part.id(), terminal: pin.number.clone() };
-            report.finding(
-                "unconnected_pin",
-                &target,
-                if report.findings.len() < MAX_FINDINGS { connectivity.appearances(self, part.ordinal, &pin.number) } else { Vec::new() },
-            );
+            if report.findings.len() < MAX_FINDINGS {
+                let target = Target { part: part.id(), terminal: pin.number.clone() };
+                report.finding("unconnected_pin", &target, connectivity.appearances(self, part.ordinal, &pin.number));
+            } else {
+                report.total_findings += 1;
+            }
         }
     }
 

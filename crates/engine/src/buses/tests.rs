@@ -237,7 +237,7 @@ fn unnamed_bus_is_one_warning() {
     assert_eq!(erc.bus().unwrap().total_findings, 1);
     assert_eq!(
         erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(),
-        ["no_connect", "bus", "hierarchy_pairing", "no_connect_pin_connected", "net_names", "label_names"]
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "no_connect_pin_connected", "net_names", "label_names"]
     );
     let mut job = s.prepare_erc(&json!({})).unwrap();
     while !job.step(1) {}
