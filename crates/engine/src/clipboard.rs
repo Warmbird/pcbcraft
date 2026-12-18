@@ -290,7 +290,8 @@ impl Fragment {
     /// ranges and slots. These feature envelopes permit locks and use flat scope when
     /// `root_sheet` is omitted or null. All versions reject board owners, orphan scope and
     /// invalid records before destination edits or identity allocation.
-    /// Version 16 requires saved ranges on copied child sheets and can carry earlier features.
+    /// Version 16 requires binary STEP payloads and forbids saved annotation ranges.
+    /// Version 17 requires saved ranges on copied child sheets and permits binary STEP payloads.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));

@@ -280,10 +280,12 @@ fn plan<'a>(project: &Project, targets: &[Target<'a>], parts: impl Iterator<Item
                 continue;
             }
             let Some((prefix, number)) = ranges::displayed_slot(reference) else { continue };
-            let ranged = owners.iter().any(|part| ranges::claims_range(part, prefix, policies.get(&part.ordinal).copied()));
+            // Duplicate repair reserves the literal, but only its remaining owners claim the slot.
+            let mut retained = owners.iter().filter(|part| !to_rename.contains(&part.ordinal));
+            let ranged = retained.clone().any(|part| ranges::claims_range(part, prefix, policies.get(&part.ordinal).copied()));
             let (collision, in_scope) = kept.entry((prefix, number)).or_insert((false, false));
             *collision |= !numeric.allows(prefix, number, ranged);
-            *in_scope |= owners.iter().any(|part| target_rank.contains_key(&part.ordinal));
+            *in_scope |= retained.any(|part| target_rank.contains_key(&part.ordinal));
             numeric.record(prefix, number, ranged);
         }
         errors.extend(kept.into_iter().filter_map(|((prefix, number), (collision, in_scope))| {

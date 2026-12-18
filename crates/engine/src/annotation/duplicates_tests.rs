@@ -173,6 +173,49 @@ fn ranged_duplicate_repair_reserves_the_locked_slot_and_reopens() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+fn mixed_slot_merge(ranged_keeper: bool) -> (Session, Uuid) {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let first = base.project().unwrap().sheet_target().id();
+    base.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":base.revision()})).unwrap();
+    let second = base.project().unwrap().sheets().nth(1).unwrap().target.id();
+    let keeper = place(&mut base, PLACE_RESISTOR, json!({"sheet":first,"x_nm":0,"y_nm":0}));
+    let sibling = place(&mut base, PLACE_RESISTOR, json!({"sheet":first,"x_nm":6_000_000,"y_nm":0}));
+    let departing = place(&mut base, PLACE_RESISTOR, json!({"sheet":second,"x_nm":0,"y_nm":0}));
+    set_ref(&mut base, &keeper, "R1", true, first);
+    set_ref(&mut base, &sibling, "R1_A", false, first);
+    let (sheet, start) = if ranged_keeper { (first, 1) } else { (second, 100) };
+    let rules = json!([{"prefix":"R","start":start,"end":start + 1}]);
+    base.apply(ranges::SET, &json!({"sheet":sheet,"ranges":rules,"expected_revision":base.revision()})).unwrap();
+    let ordinal = base.project().unwrap().all_symbols().find(|unit| unit.id() == departing).unwrap().component;
+    (open_docs(&merge_duplicate_references(&base, &[(ordinal, "R1")])), second)
+}
+
+#[test]
+fn duplicate_repair_releases_the_departing_ranged_claim() {
+    let (mut session, _) = mixed_slot_merge(false);
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let preview = session.execute(PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let rows = preview["annotation_preview"]["rows"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|row| row["proposed"].as_str().unwrap()).collect::<Vec<_>>(), ["R1", "R1_A", "R100"]);
+    session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
+    let reopened = open_docs(&encode_documents(session.snapshot().unwrap()).unwrap());
+    assert_eq!(reopened.project().unwrap().components().map(|part| part.reference()).collect::<Vec<_>>(), ["R1", "R1_A", "R100"]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn duplicate_repair_reports_a_retained_ranged_collision_only_in_scope() {
+    let (mut session, second) = mixed_slot_merge(true);
+    let scoped = session.execute(PREVIEW, &json!({"sheet":second,"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(scoped["annotation_preview"]["errors"], json!([]));
+    let preview = session.execute(PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(preview["annotation_preview"]["errors"], json!([{"code":"ranged_slot_collision","prefix":"R","number":1}]));
+    assert!(matches!(session.apply(APPLY, &json!({"token":preview["token"]})), Err(CommandError::Unavailable(_))));
+}
+
 /// Locked-vs-unlocked duplicate: the locked part keeps the reference even when it appears
 /// later in the chosen annotation order, and the unlocked claimant gets the next free reference.
 #[test]
