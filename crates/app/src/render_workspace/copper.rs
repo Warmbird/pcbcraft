@@ -628,7 +628,7 @@ mod tests {
                     "at": {"x_nm": 10_000_000, "y_nm": 10_000_000},
                     "via_diameter_nm": 600_000,
                     "via_drill_nm": 300_000,
-                    "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                    "pad_stack": {"unconnected_lands": "remove"},
                     "expected_revision": session.revision(),
                 }),
             )
