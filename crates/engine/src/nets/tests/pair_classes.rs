@@ -173,8 +173,10 @@ fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
 fn stored_pair_class_rejects_equivalent_positional_record() {
     let (mut session, pair) = fixture(true);
     apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(&mut session, net_classes::CREATE, json!({"name":"Signals","rules":{"clearance_nm":120000}}));
     let net_class = session.project().unwrap().net_classes().definitions[0].id;
     let layers: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    assert_eq!(layers.len(), 2);
     for layer in layers {
         apply(
             &mut session,
