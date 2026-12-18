@@ -102,6 +102,7 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
+            | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
             | board::circular_guide::INSPECT_GUIDES
@@ -129,6 +130,7 @@ pub fn is_read_command(id: &str) -> bool {
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM
