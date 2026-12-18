@@ -623,6 +623,7 @@ fn gloss_respects_footprint_track_rule_area() {
         holes: Vec::new(),
         layers: vec![CopperSelector::Mounting],
         disallow: vec![Restriction::Tracks],
+        allow_pad_nets: Vec::new(),
     };
     let def = board_data.definitions.values_mut().find(|def| def.id == fp.definition && def.revision == fp.definition_revision).unwrap();
     std::sync::Arc::make_mut(def).rule_areas.push(area);

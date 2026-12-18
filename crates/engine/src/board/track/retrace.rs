@@ -5,6 +5,7 @@ use crate::{
     board::{
         clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
         drc::Outline,
+        footprint_rule_area::Restriction,
         geometry::Contour,
         view::BoardTarget,
         work::yield_unit,
@@ -251,6 +252,11 @@ impl Probe<'_, '_> {
             return Ok(Some(Stop::new("outline", None)));
         }
         let checks = self.overlay.probe(&contour, &[self.track.layer], Some(ObstacleId::Source(self.source)))?;
+        let source =
+            self.overlay.object(ObstacleId::Source(self.source)).ok_or_else(|| CommandError::Unavailable("Track contour unavailable.".into()))?;
+        if let Some(area) = checks.authority.restricted_area(&contour, &[self.track.layer], Restriction::Tracks, &source.intended_nets)? {
+            return Ok(Some(Stop::new("rule_area", Some(&area))));
+        }
         for check in checks.decisions {
             let Some(other) = self.overlay.object(check.obstacle) else { continue };
             let attached = matches!(check.obstacle, ObstacleId::Source(index) if contacts.sources.binary_search(&index).is_ok());
@@ -631,10 +637,15 @@ async fn prepare(
     report_budget: usize,
 ) -> Result<PreparedRetrace, CommandError> {
     let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board".into()))?;
-    let selected = super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?;
-    if selected.is_empty() || selected.len() > MAX_SELECTION {
-        return Err(CommandError::InvalidParams(format!("Select 1 to {MAX_SELECTION} straight track segments.")));
-    }
+    let (mut selected, membership) = match (params.get("tracks"), params.get("target")) {
+        (Some(_), None) => (super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?, None),
+        (None, Some(net)) => {
+            let net = crate::nets::ClassTarget::parse(net)?;
+            let (membership, _) = crate::board::power::resolve_net_membership(snapshot, view, &net)?;
+            (BTreeSet::new(), Some(membership))
+        }
+        _ => return Err(CommandError::InvalidParams("give either tracks or target".into())),
+    };
     let mut spec: Option<Widen> = params.get("widen").map(parse_widen).transpose().map_err(CommandError::InvalidParams)?;
     let mut sorted = false;
     if let Some(spec) = &mut spec {
@@ -656,10 +667,17 @@ async fn prepare(
         }
         if item.kind == ObjectKind::Track
             && let Ok(id) = Uuid::parse_str(&item.name)
-            && selected.contains(&id)
+            && (selected.contains(&id) || membership.is_some_and(|net| item.intended_nets.contains(&net)))
         {
+            selected.insert(id);
+            if selected.len() > MAX_SELECTION {
+                break;
+            }
             sources.insert(id, index);
         }
+    }
+    if selected.is_empty() || selected.len() > MAX_SELECTION {
+        return Err(CommandError::InvalidParams(format!("Select 1 to {MAX_SELECTION} straight track segments.")));
     }
     let mut overlay = query.overlay();
     let outline = view.outline_edges();

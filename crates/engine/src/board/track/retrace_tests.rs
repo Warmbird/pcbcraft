@@ -52,6 +52,102 @@ fn run(s: &mut Session, p: &Value) -> Value {
     s.execute(RETRACE_TRACKS, p).unwrap()["retrace_tracks"].clone()
 }
 
+/// Retrace a named net to its class width, leaving free copper alone. A placed pad relation
+/// requires a budgeted post-edit contact walk before the prepared edit can be committed.
+#[test]
+fn retrace_net_class_steps_through_relation_contacts() {
+    use crate::board::{
+        power::tests::command::drop_command::net_pads,
+        relations::tests::{add as relate, origin, pick},
+    };
+    let mut s = super::tests::routed_fixture();
+    let b = view(&s).target.board;
+    let l = super::tests::copper_layers(&s)[0];
+    let (_, pads, target) = net_pads(&s);
+    let a = pads[0].2;
+    let chosen = add(&mut s, b, l, 200_000, &[(a.x_nm, a.y_nm), (a.x_nm, a.y_nm + 4_000_000)]);
+    let free = add(&mut s, b, l, 200_000, &[(0, 60_000_000), (4_000_000, 60_000_000)]);
+    s.apply(crate::net_classes::CREATE, &json!({"name":"Wide","rules":{"preferred_track_width_nm":300_000},"expected_revision":s.revision()}))
+        .unwrap();
+    let class = s.project().unwrap().net_classes().definitions[0].id;
+    s.apply(crate::nets::SET_CLASSES, &json!({"target":target,"classes":[class],"expected_revision":s.revision()})).unwrap();
+    let pad = pick(&mut s, 0, "pad.center", Some("1"));
+    relate(&mut s, "horizontal", origin(), pad);
+    let before = track(&s, chosen[0]);
+    let counts = |s: &mut Session| s.execute(crate::CHECK_DESIGN, &json!({"board":b})).unwrap()["design_check"]["counts"].clone();
+    let baseline = counts(&mut s);
+    let mut p = json!({"board":b,"target":target,"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit_owned(RETRACE_TRACKS, p.clone()).unwrap();
+    let mut saw_contacts = false;
+    while !job.step(1) {
+        saw_contacts |= job.progress().stage == "Preparing pad contacts";
+    }
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(saw_contacts);
+    s.commit_copper_edit_with_report(prepared).unwrap();
+    assert_eq!(track(&s, chosen[0]), Track { width_nm: 300_000, ..before });
+    assert_eq!(track(&s, free[0]).width_nm, 200_000);
+    assert_eq!(counts(&mut s), baseline);
+    p["expected_revision"] = json!(s.revision());
+    assert_eq!(run(&mut s, &p)["changed"], false);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(track(&s, chosen[0]).width_nm, 200_000);
+}
+
+/// A keepout 0.175 mm from the centerline caps a continuous retrace just below 0.35 mm;
+/// stepped widening reaches 0.30 mm but cannot take the 0.40 mm step.
+#[test]
+fn retrace_and_widen_stop_at_footprint_rule_area() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    for stepped in [false, true] {
+        let mut s = super::tests::routed_fixture();
+        let b = view(&s).target.board;
+        let l = super::tests::copper_layers(&s)[0];
+        let rules = RuleValues { preferred_track_width_nm: if stepped { 250_000 } else { 400_000 }, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":rules})).unwrap();
+        let ids = add(&mut s, b, l, 200_000, &[(0, 10_000_000), (6_000_000, 10_000_000)]);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let fp = board.footprints()[0].clone();
+        let local = |x, y| Point { x_nm: x - fp.x_nm, y_nm: y - fp.y_nm };
+        let def = board.definitions.values_mut().find(|d| d.id == fp.definition && d.revision == fp.definition_revision).unwrap();
+        Arc::make_mut(def).rule_areas.push(RuleArea {
+            id: "retrace-limit".into(),
+            name: Some("Width Limit".into()),
+            boundary: vec![local(2_000_000, 10_175_000), local(4_000_000, 10_175_000), local(4_000_000, 12_000_000), local(2_000_000, 12_000_000)],
+            holes: vec![],
+            layers: vec![CopperSelector::Mounting],
+            disallow: vec![Restriction::Tracks],
+            allow_pad_nets: vec![],
+        });
+        s.open_snapshot(Arc::new(project));
+        let mut p = basic(&s, b, &ids);
+        if stepped {
+            p["widen"] = json!({"steps_nm":{(l.to_string()):[300_000,400_000]}});
+        }
+        let report = run(&mut s, &p);
+        let stop = &report["segments"][0]["stop"];
+        assert_eq!(stop["reason"], "rule_area", "{report}");
+        assert!(stop["blocker"].as_str().unwrap().contains("Width Limit"));
+        let width = track(&s, ids[0]).width_nm;
+        if stepped {
+            assert_eq!(width, 300_000);
+        } else {
+            assert!((349_990..=350_000).contains(&width), "{report}");
+        }
+        let drc = s.execute(crate::CHECK_DESIGN, &json!({"board":b})).unwrap();
+        let counts = drc["design_check"]["counts"].as_object().unwrap();
+        for kind in ["rule_area", "clearance", "short"] {
+            assert_eq!(counts.get(kind).and_then(Value::as_u64).unwrap_or(0), 0, "{drc}");
+        }
+        p["expected_revision"] = json!(s.revision());
+        assert_eq!(run(&mut s, &p)["changed"], false);
+    }
+}
+
 /// 0.13 mm spacing derives from the fixture rule (IPC-2221A §6.3 Table 6-1 B4, 31–50 V).
 #[test]
 fn retrace_to_rule_width_unchanged_without_widen() {

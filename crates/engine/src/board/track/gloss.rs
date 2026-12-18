@@ -709,7 +709,8 @@ impl<'a> GlossContext<'a> {
             return Ok(false);
         }
         let contour = Contour::capsule(a, b, width_nm as f64 / 2.);
-        if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks)?.is_some() {
+        let nets = &self.query.objects()[first_src].intended_nets;
+        if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, nets)?.is_some() {
             return Ok(false);
         }
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
