@@ -179,9 +179,7 @@ pub(crate) fn embedded_payload<'a>(project: &'a Project, record: &ModelRecord) -
         Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => Ok(bytes),
         // Another record with the same SHA-256 adopted these bytes; their size differs from this
         // record's, so only this record reports a mismatch.
-        Some(bytes) => {
-            Err((PayloadFault::HashMismatch, format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes)))
-        }
+        Some(bytes) => Err((PayloadFault::HashMismatch, format!("{path} has {} bytes; the record says {}", bytes.len(), record.geometry.size_bytes))),
         None if project.rejected_model_assets.contains(&path) => Err((PayloadFault::HashMismatch, format!("{path} differs from the record"))),
         None => Err((PayloadFault::GeometryUnavailable, format!("the project does not carry {path}"))),
     }
