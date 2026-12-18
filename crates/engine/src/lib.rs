@@ -2852,7 +2852,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::power_nets::SET_EXTERNAL_SOURCE,
         title: "Set External Power Source",
-        summary: "Declare, update or remove an explicit external-supply marker with a reason on a persistent net or logical component pin. Supplying a reason marks the net or pin's rail as externally powered for power-net ERC; null removes an existing declaration. Undoable.",
+        summary: "Set or remove an external power source. Supply a reason to mark a persistent net or logical component pin as externally powered for ERC; null removes the declaration. Undoable.",
         params: &[
             EXPECTED_REVISION,
             Param {

@@ -533,6 +533,7 @@ fn schematic_cases(coverage: &mut Coverage) {
     let project = s.project().unwrap();
     let part = project.part_instance_addresses().next().unwrap();
     let unused_pin = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    let supply = json!({"kind":"pin","part":unused_pin.part,"terminal":unused_pin.terminal});
     let symbols = json!({"symbols":[isolated],"wires":[]});
     let land_pattern_check = json!({
         "library": "basic-components",
@@ -620,6 +621,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 json!({"id":bus,"points":[{"x_nm":0,"y_nm":-25_400_000},{"x_nm":50_800_000,"y_nm":-25_400_000}],"expected_revision":null}),
             ),
             ("schematic.set_bus_entry", Edit, json!({"id":entry,"x_nm":5_080_000,"y_nm":-25_400_000,"direction":"up_left","expected_revision":null})),
+            ("schematic.set_external_power_source", Edit, json!({"target":supply,"reason":"Bench supply","expected_revision":null})),
             ("schematic.set_graphic", Edit, json!({"id":graphic,"stroke_width_nm":254_000,"expected_revision":null})),
             ("schematic.set_net_label", Edit, json!({"id":label,"name":"RESET","style":"local","x_nm":0,"y_nm":10_160_000,"expected_revision":null})),
             ("schematic.set_symbol_fields", Edit, json!({"symbol":a,"reference":"R10","value":"2k2","expected_revision":null})),

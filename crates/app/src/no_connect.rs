@@ -106,7 +106,6 @@ struct Row {
     label: String,
     summary: String,
     positions: Vec<Navigation>,
-    issue: Option<&'static str>,
 }
 
 /// A geometric hit carries a stable authored address and the exact snapped placement point.
@@ -319,7 +318,7 @@ fn push_power_net_rows(report: &erc::power_nets::Report, rows: &mut Vec<Row>) {
     rows.reserve(report.findings.len() + report.external_sources.len());
     for finding in &report.findings {
         let positions = finding.members.iter().flat_map(|member| member.appearances.iter()).take(1).map(Navigation::from).collect();
-        rows.push(Row { removable: None, issue: Some(finding.rule), label: finding.net.clone(), summary: finding.message.clone(), positions });
+        rows.push(Row { removable: None, label: finding.net.clone(), summary: finding.message.clone(), positions });
     }
     for entry in &report.external_sources {
         let label = match &entry.target {
@@ -337,7 +336,7 @@ fn push_power_net_rows(report: &erc::power_nets::Report, rows: &mut Vec<Row>) {
             (_, false, _) => format!("External supply ({label}, unresolved): {}", entry.reason),
         };
         let positions = entry.appearances.iter().take(1).map(Navigation::from).collect();
-        rows.push(Row { removable: Some(Removable::ExternalPowerSource(entry.target.clone())), label, summary, positions, issue: None });
+        rows.push(Row { removable: Some(Removable::ExternalPowerSource(entry.target.clone())), label, summary, positions });
     }
 }
 
@@ -352,7 +351,7 @@ impl PcbApp {
             let label = format!("{name} pin {}", target.terminal);
             let summary = row_summary(&label, issue);
             let removable = (issue != Some("unconnected_pin")).then(|| Removable::NoConnect(Attachment::Pin(target.clone())));
-            Row { removable, label, summary, positions: appearances.iter().map(Navigation::from).collect(), issue }
+            Row { removable, label, summary, positions: appearances.iter().map(Navigation::from).collect() }
         };
         let mut rows = Vec::with_capacity(report.findings.len() + report.markers.len() + report.wire_findings.len() + report.wire_markers.len());
         rows.extend(report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
@@ -361,13 +360,13 @@ impl PcbApp {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, Some(finding.rule));
             let removable = (finding.rule != "dangling_wire").then(|| Removable::NoConnect(Attachment::WireEnd(finding.target.clone())));
-            Row { removable, label, summary, positions: vec![Navigation::from(&finding.appearance)], issue: Some(finding.rule) }
+            Row { removable, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
         }));
         rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| {
             let label = "wire end".to_owned();
             let summary = row_summary(&label, None);
             let removable = Some(Removable::NoConnect(Attachment::WireEnd(marker.target.clone())));
-            Row { removable, label, summary, positions: vec![Navigation::from(&marker.appearance)], issue: None }
+            Row { removable, label, summary, positions: vec![Navigation::from(&marker.appearance)] }
         }));
         rows
     }
@@ -390,7 +389,7 @@ impl PcbApp {
                 let reason = finding.reason.unwrap_or("Conflicting connection types");
                 let severity = finding.severity.as_str();
                 let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
-                Row { removable: None, label, summary, positions: position.into_iter().collect(), issue: Some(finding.rule) }
+                Row { removable: None, label, summary, positions: position.into_iter().collect() }
             })
             .collect()
     }
@@ -403,7 +402,7 @@ impl PcbApp {
             .map(|finding| {
                 let label = format!("{} ({})", finding.name, finding.child.sheet.path);
                 let summary = format!("{label} · {}", rule_label(finding.rule));
-                Row { removable: None, label, summary, positions: vec![Navigation::from(&finding.appearance)], issue: Some(finding.rule) }
+                Row { removable: None, label, summary, positions: vec![Navigation::from(&finding.appearance)] }
             })
             .collect()
     }
@@ -569,7 +568,7 @@ impl PcbApp {
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
-                    let Some(Row { removable, label, summary, positions, .. }) = rows.get(index) else { continue };
+                    let Some(Row { removable, label, summary, positions }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {
                         let show = input.is_some() && !positions.is_empty();
