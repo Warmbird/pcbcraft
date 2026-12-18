@@ -24,7 +24,7 @@ and class resolution.
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
 | `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
 | `scope` | The objects the rule applies to (below). |
-| `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
+| `value_nm` or `rule_set` | Exactly one: an inline integer nanometre value in the kind's range, or the UUID of a named set supplying this kind. |
 | `priority` | An integer from 0 to 4,294,967,295. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
 | `enabled` | `{"live": bool, "full": bool}`: whether the rule is checked while editing, and in a full design check. The two are independent. |
 
@@ -62,21 +62,64 @@ additional terms. Within a level, the highest priority wins, then the lowest
 rule UUID. The result contains `revision`, the complete `winner` rule and its
 `level`. With no match, `winner` and `level` are both null.
 
+## Named sets and class-pair cells
+
+Create a set once, then reuse its UUID from `rules.inspect` in place of
+`value_nm` on any number of rules. A set has a name and a nonempty `values`
+map using the same dimensions, ranges and consistency checks as a net class.
+It has no scope and never applies by itself. For example:
+
+```json
+{"command":"rules.create","params":{"expected_revision":5,
+ "definition":{"name":"Isolation","values":{"clearance_nm":300000,"min_track_width_nm":250000}}}}
+```
+
+A unary scope reads the dimension named by `kind`. When it wins, `rules.inspect`
+returns its `winner` with the effective `value_nm` and reference UUID, and the
+source set as `rule_set` alongside it. Use the authored record from the list,
+not the expanded winner, as the starting point for edits.
+
+To assign a clearance to a matrix cell, use a `class_pair` of two distinct
+class UUIDs. Their order does not matter. The only other selector allowed is
+`boards`. The pair resolver has no mode switch, so use `clearance_nm` with
+both checks enabled. These cells do not participate in unary lookup.
+
+```json
+{"command":"rules.create","params":{"expected_revision":6,
+ "definition":{"name":"Power to logic","kind":"clearance_nm",
+  "scope":{"class_pair":["<power UUID>","<logic UUID>"]},"rule_set":"<set UUID>",
+  "priority":0,"enabled":{"live":true,"full":true}}}}
+```
+
+For each matching pair, a board-specific cell beats a project cell; ties
+use highest priority, then lowest rule UUID. To override one pair, create a
+cell for that pair with `boards` and an inline `value_nm` or another set.
+`net_classes.resolve` with two class sets reports the selected `cells`,
+including each authored rule, effective value and any source set. The
+strictest selected value, existing `clearance_to` minima and both objects'
+own clearance requirements all contribute to the final maximum.
+
+To change a shared value, use `rules.update` with the set UUID as `rule` and
+the complete replacement `name` and `values` as `definition`. All references
+see the change together, in one undo step. The set's revision changes, not
+the references' revisions. Remove references first before deleting the set
+or dropping a dimension they use. Set and rule identities are not interchangeable.
+
 ## Commands
 
 Edits name boards only in a scope. Each edit
 takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 - `rules.create` takes `definition`: an object with `name`, `kind`, `scope`,
-  `value_nm`, `priority` and `enabled`, all required. The rule gets a fresh
-  UUID and revision 1. A project can hold up to 1,024 rules, including disabled
-  rules. At the limit, update an existing rule or remove one before creating another.
+  `value_nm` or `rule_set`, `priority` and `enabled`; or `name` and `values`
+  for a set. Each gets a fresh UUID and revision 1. A project can hold up to
+  1,024 rules and sets combined, including disabled rules. At the limit, update an existing rule or remove one before creating another.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
-- `rules.inspect` without `resolve` returns `revision` and `rules`, in
-  ascending UUID order. Both forms work in read-only sessions. Project inspection also
-  lists the project's `design_rules`.
+- `rules.inspect` without `resolve` returns `revision`, `rules` and `sets`,
+  each list in ascending UUID order. Both forms work in read-only sessions.
+  Project inspection also lists `design_rules` and `rule_sets`.
 
 ```json
 {"command":"rules.create","params":{"expected_revision":4,
@@ -106,6 +149,7 @@ not know it refuse it as an unknown field:
   ]},
 ```
 
-Each rule is on its own line, in ascending UUID order. A project without rules
-omits the record, so its bytes are unchanged. Board documents do not change. See
+Each rule is on its own line, in ascending UUID order. Named sets and class-pair
+cells select `pcbcraft-design-rules/2`, which also stores a `sets` array.
+A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).

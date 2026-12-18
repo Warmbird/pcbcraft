@@ -435,7 +435,7 @@ impl Project {
             }
         }
         let class_pairs: Vec<_> = class_pairs.into_values().collect();
-        let cells = self.matrix_cells(&objects[0].classes, &objects[1].classes, board.map(|target| target.board));
+        let cells = self.matrix_cells(&objects[0].classes, &objects[1].classes, board.map(|target| target.board))?;
         let minima = class_pairs.iter().map(|entry| entry.value_nm).chain(cells.iter().map(|cell| cell.value_nm));
         let clearance_nm = minima.fold(pair_clearance(left, right), pair_clearance);
         Ok(PairResolution { board, clearance_nm, contributions, objects, conflicts, class_pairs, cells })

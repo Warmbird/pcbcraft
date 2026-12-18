@@ -76,6 +76,12 @@ impl Catalog {
         Some(&self.sets[index])
     }
 
+    pub(super) fn dimension(&self, rule: &Rule) -> Result<(i64, Option<&Arc<RuleSet>>), CommandError> {
+        let source = self.source(rule);
+        let value = rule.value_nm.or_else(|| source?.values.get(&rule.kind).copied());
+        value.map(|nm| (nm, source)).ok_or_else(|| CommandError::InvalidParams(format!("Missing dimension for rule {}.", rule.id)))
+    }
+
     pub(super) fn validate_sets(&self) -> Result<(), String> {
         if self.sets.windows(2).any(|pair| pair[0].id >= pair[1].id) {
             return Err("Rule sets must have unique identities in ascending order.".into());
@@ -143,7 +149,7 @@ impl Project {
 
     /// Choose once per unordered pair, even if both objects belong to both classes.
     /// Board selectors outrank project cells before priority and stable identity.
-    pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Vec<Cell> {
+    pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Result<Vec<Cell>, CommandError> {
         let mut cells = BTreeMap::new();
         let rank = |rule: &Rule| (rule.scope.boards.is_some(), rule.priority, Reverse(rule.id));
         for rule in self.design_rules() {
@@ -161,9 +167,8 @@ impl Project {
         cells
             .into_values()
             .map(|rule| {
-                let rule_set = self.design_rules.source(rule).cloned();
-                let value_nm = rule.value_nm.unwrap_or_else(|| rule_set.as_ref().expect("validated rule set").values[&rule.kind]);
-                Cell { rule: Arc::clone(rule), value_nm, rule_set }
+                let (value_nm, source) = self.design_rules.dimension(rule)?;
+                Ok(Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned() })
             })
             .collect()
     }

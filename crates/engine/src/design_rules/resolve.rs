@@ -45,8 +45,7 @@ impl Project {
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
         }
-        Ok(self
-            .design_rules()
+        self.design_rules()
             .iter()
             .map(AsRef::as_ref)
             .filter(|rule: &&Rule| {
@@ -58,10 +57,10 @@ impl Project {
             })
             .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id)))
             .map(|rule| {
-                let rule_set = self.design_rules.source(rule).map(AsRef::as_ref);
-                let value_nm = rule.value_nm.unwrap_or_else(|| rule_set.expect("validated rule set").values[&kind]);
-                Resolved { rule, rule_set, value_nm }
-            }))
+                let (value_nm, source) = self.design_rules.dimension(rule)?;
+                Ok(Resolved { rule, rule_set: source.map(AsRef::as_ref), value_nm })
+            })
+            .transpose()
     }
 }
 

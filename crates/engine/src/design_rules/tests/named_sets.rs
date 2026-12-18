@@ -33,6 +33,10 @@ fn one_set_edit_updates_two_cells_and_a_unary_scope_with_one_undo() {
         assert_eq!(result["winner"]["value_nm"], value);
         assert_eq!(result["rule_set"]["name"], "Isolation");
         assert_eq!(result["level"], "board");
+        let pair = s.execute(crate::net_classes::RESOLVE, &json!({"classes":[a],"other_classes":[b]})).unwrap();
+        assert_eq!(pair["resolution"]["cells"][0]["rule"]["id"], json!(ab));
+        assert_eq!(pair["resolution"]["cells"][0]["rule_set"]["id"], json!(set));
+        assert_eq!(pair["resolution"]["clearance_nm"], value);
         let project = s.project().unwrap();
         for (other, id) in [(b, ab), (c, ac)] {
             let pair = project.resolve_class_clearance(&[a], &[other], Some(board)).unwrap();
