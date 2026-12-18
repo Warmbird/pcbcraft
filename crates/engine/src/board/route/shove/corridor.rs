@@ -120,7 +120,7 @@ impl Corridor {
             ..request.clone()
         };
         let nets = &object.intended_nets;
-        let self_spacing = if request.merge_same_net { 0. } else { track.width_nm as f64 + search.query.membership_clearance(nets, nets) as f64 };
+        let clearance = search.query.membership_clearance(nets, nets);
 
         for extension in 0..left.len() + right.len() - 1 {
             let earliest = extension.saturating_sub(right.len() - 1);
@@ -144,7 +144,7 @@ impl Corridor {
                 let path = simplify(&path);
                 if path.len() <= super::super::super::track::MAX_PATH_POINTS
                     && path.iter().all(crate::wire::valid_point)
-                    && chains::legal_stroke(&path, self_spacing).await
+                    && chains::legal_stroke(search.query, &path, track.layer, track.width_nm, clearance, request.merge_same_net).await
                 {
                     if search.progress.load(Ordering::Relaxed) >= search.budget {
                         return Err(Stop::Exhausted);
@@ -234,7 +234,7 @@ mod tests {
         };
         let from = at(-400_000, 100_000);
         let toward = at(-300_000, 300_000);
-        let push = Push { from, toward, collision: [from, toward], piece: 0, hit: 0 };
+        let push = Push { from, toward, collision: [from, toward], piece: 0, hit: 0, lateral: None };
         assert_eq!(crossing_station(&track, false, push), 0.3);
         assert_eq!(crossing_station(&track, true, push), 0.7);
     }

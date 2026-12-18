@@ -92,6 +92,27 @@ fn reopen(session: &Session) {
     assert_eq!(encode_documents(decode_packed(&encode_packed(project).unwrap()).unwrap().project).unwrap(), documents);
 }
 
+/// Point scope overrides just clearance, not class identity or routing preferences.
+#[test]
+fn board_rule_area_overrides_class_spacing_at_a_contact() {
+    use net_classes::ContributionStatus::{Active, Overridden};
+    let (mut session, power, _) = classified();
+    let layer = copper_layers(&session)[0];
+    let (_, at) = pad(&session, 0, "1");
+    let board = view(&session).target.board;
+    let area = json!({"id":Uuid::from_u128(42),"name":"BGA","layers":[layer],"containment":"entire","clearance_nm":100_000,
+        "outline":{"min":at,"max":{"x_nm":at.x_nm+1000,"y_nm":at.y_nm+1000}}});
+    apply(&mut session, crate::SET_RULES, json!({"board":board,"rules":rules::Values::default(),"rule_areas":[area]}));
+    for pickup in [Some(layer), None] {
+        let policy = view(&session).route_rules_at(at, pickup).unwrap().unwrap();
+        assert_eq!(policy.resolution.classes, vec![power]);
+        assert_eq!(policy.track_width(None).unwrap(), 500_000);
+        assert_eq!(policy.clearance_nm().unwrap(), 100_000);
+        let statuses: Vec<_> = policy.resolution.contribution_statuses(Property::ClearanceNm).map(|(_, status)| status).collect();
+        assert_eq!(statuses, [Overridden, Overridden, Active]);
+    }
+}
+
 /// Different contacts supply different defaults, and the exact same policies reach commands,
 /// preparation inspection, authored copper and the read-only MCP result.
 #[test]
@@ -426,7 +447,7 @@ fn class_spacing_uses_exact_contours_and_strict_boundaries() {
     for shape in [PadShape::Circle, PadShape::Oval, PadShape::RoundedRectangle, PadShape::Rectangle] {
         for (rotation, bottom) in [(0, false), (90, false), (0, true), (90, true)] {
             let (width, height) = if shape == PadShape::Circle { (800000, 800000) } else { (1000000, 600000) };
-            let mut session = drc::contour_tests::fixture(shape, width, height, Point { x_nm: 10000000, y_nm: 0 }, 200000);
+            let mut session = drc::contour_tests::fixture(shape.clone(), width, height, Point { x_nm: 10000000, y_nm: 0 }, 200000);
             let terminal = session.project().unwrap().symbols()[0].terminals()[0];
             let at = session.project().unwrap().terminal_position(terminal).unwrap();
             apply(&mut session, crate::net_labels::ADD, json!({"name":"Shape","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
