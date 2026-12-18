@@ -1528,10 +1528,20 @@ persistent net UUID in this project's registry), and `entries` (1–16 objects):
 - `kind: "reference"`: `net`, a required reference net UUID distinct from
   either signal member. At most one reference.
 
-`Session::set_schematic_directives` replaces the declarations for a specific
-project and revision in one undo step. Project inspection exposes the records
-and lists directives with ambiguous or retired targets in
-`directives_needing_review`. Never substitute a matching name or a successor.
+Use `schematic.set_directives` through `engine.execute` with the inspected
+`project` UUID, `expected_revision` and complete `directives` array (empty
+clears it). This project-wide command calls `Session::set_schematic_directives`
+in one undo step. Read `project.schematic_directives` and
+`project.directives_needing_review` after editing. Ambiguous or retired targets
+need review. A split or merge of the subject, negative or reference sets the
+optional `topology_changed` flag even if the UUID survives. Preserve it on
+unrelated edits; after checking the branches, re-submit the reviewed declaration
+with the flag false or omitted. Never substitute a matching name or a successor.
+
+A request can precede assignment. Existing registry pairs and class bindings
+remain authoritative: inspection also flags an overlapping pair with different
+members, polarity or name, a pair awaiting review, or a nonempty assignment
+missing a requested class. Correct the request or the registry to reconcile it.
 A class must be removed from declarations before deleting it. These are
 unverified requests, not applied board rules, memberships, differential pairs
 or evidence of a filled plane. Selection copies do not carry them.
