@@ -398,6 +398,28 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     assert_eq!(reopened.fabrication_profiles, session.project().unwrap().fabrication_profiles);
 }
 
+#[test]
+fn profile_pin_preserves_readability_and_unpin_restores_format_94() {
+    use crate::board::silkscreen::{Settings, TextReadability};
+
+    let (mut session, board) = project_with_board();
+    let readable = Settings { text_readability: TextReadability::BottomOrRight, ..Settings::default() };
+    session.apply(crate::SET_SILKSCREEN, &json!({"settings": readable, "expected_revision": session.revision()})).unwrap();
+    let id = install_test_profile(&mut session);
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = board_path(&before);
+    assert_eq!(serde_json::from_slice::<Value>(&before[&path]).unwrap()["format"], "pcbcraft-board/94");
+    pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/95");
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.silkscreen, Some(readable));
+    assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
+    session.open_snapshot(reopened);
+    pin_profile(&mut session, board, Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
+}
+
 /// Every malformed, tampered or mismatched persistence format is refused cleanly.
 #[test]
 fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() {
@@ -437,16 +459,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/94 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/95 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 95"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 95"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);
