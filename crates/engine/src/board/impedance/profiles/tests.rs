@@ -591,6 +591,8 @@ fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
         net_assignment: None,
+        stitch_group: None,
+        protection: None,
     }));
     board.vias.sort_by_key(|via| via.id);
     let path = project.board_document_path().unwrap();

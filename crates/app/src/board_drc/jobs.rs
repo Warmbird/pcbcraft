@@ -177,6 +177,7 @@ impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
 }
 
 impl Work for pcbcraft_engine::board::impedance::ProfileJob {
+    type Source = CheckSource;
     type Output = Result<pcbcraft_engine::board::impedance::PreparedProfiles, pcbcraft_engine::CommandError>;
     fn source(&self) -> &CheckSource {
         self.source()

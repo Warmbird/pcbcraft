@@ -1189,8 +1189,9 @@ fn impedance_board_format_keeps_unedited_native_bytes() {
         json!({"profiles":[{"id":uuid::Uuid::from_u128(1),"name":"Target 50",
         "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":1000},"layers":[]}]}),
     );
-    let path = s.project().unwrap().board_document_path().unwrap();
-    let mut source = encode_documents(s.snapshot().unwrap()).unwrap();
+    let snapshot = Arc::new(s.snapshot().unwrap().with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+    let path = snapshot.board_document_path().unwrap();
+    let mut source = encode_documents(snapshot).unwrap();
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&source[&path]).unwrap()["format"], IMPEDANCE_BOARD_FORMAT);
     source.get_mut(&path).unwrap().extend_from_slice(b"\n \t");
     let dir = tempfile::tempdir().unwrap();
@@ -1198,7 +1199,7 @@ fn impedance_board_format_keeps_unedited_native_bytes() {
     folder::save(&root, None, &source, &mut |_| Ok(())).unwrap();
     let loaded = load(&root).unwrap();
     assert!(!loaded.target.needs_upgrade());
-    let documents = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents.as_deref()).unwrap();
+    let documents = working_documents(&loaded.snapshot, Some(&loaded.snapshot), loaded.target.documents()).unwrap();
     assert_eq!(documents, source);
 }
 
