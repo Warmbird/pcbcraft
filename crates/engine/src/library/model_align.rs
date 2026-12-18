@@ -1142,7 +1142,7 @@ fn infer_source_frame(
         return Some(sf);
     }
     if let Some(reference) = model_ref {
-        if let Some(record) = project.and_then(|p| p.pinned_models().get(reference)) {
+        if let Some(record) = project.and_then(|p| p.pinned_models().get(reference).cloned()) {
             return record.source_frame;
         }
         let key = crate::library::sources::Key {
