@@ -47,7 +47,7 @@ fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
     click(&mut h, "Board setup");
     click(&mut h, "Apply board setup");
     let before = h.state().session.inspect();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     click(&mut h, "Add profile");
     replace(&mut h, "Profile name", " Target 50 ");
@@ -71,7 +71,7 @@ fn board_ribbon_can_author_preview_and_reopen_impedance_profiles() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().impedance_profiles()[0].name, "Target 50");
     assert_eq!(h.state().session.revision(), before["revision"].as_u64().unwrap() + 1);
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     h.get_by_label("Target 50");
     click(&mut h, "Close");
     click(&mut h, "Undo");
@@ -96,14 +96,18 @@ fn impedance_profiles_modal_guard_preserves_active_dialog_and_requires_board_vie
 
     h.state_mut().apply_workspace(view, Workspace::Schematic, pcbcraft_chrome::workspace::Placement::Here);
     h.run();
-    h.state_mut().begin_impedance_profiles(view);
+    // Opening a document can focus a different tab without changing the original board view.
+    let sheet = h.state().views.active.id();
+    assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
+    h.state_mut().begin_impedance_profiles(sheet);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().rule_dialog_source(), None);
 
-    h.state_mut().apply_workspace(view, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
+    h.state_mut().apply_workspace(sheet, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
     h.run();
-    let expected = h.state().views.view(view).unwrap().input(&h.state().session).unwrap();
-    click(&mut h, "Impedance Profiles");
+    let view = h.state().views.active.id();
+    let expected = h.state().views.active.input(&h.state().session).unwrap();
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     assert_eq!(h.state().rule_dialog_source(), Some(expected));
     h.state_mut().begin_board_setup(view);
@@ -129,7 +133,7 @@ fn board_ribbon_can_bind_net_classes_to_impedance_profiles() {
     assert_eq!(h.state().message, None);
     let class = h.state().session.project().unwrap().net_classes().definitions.iter().find(|def| def.name == "USB Pair").unwrap().id;
     let before = h.state().session.inspect();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     click(&mut h, "Add profile");
     replace(&mut h, "Profile name", "Pair 90");
     click(&mut h, "USB Pair");
@@ -153,7 +157,7 @@ fn board_ribbon_can_bind_net_classes_to_impedance_profiles() {
         pcbcraft_engine::persistence::IMPEDANCE_BINDING_BOARD_FORMAT
     );
     let applied = h.state().session.inspect();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert_eq!(h.get_by_label("USB Pair").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     // Binding the same net class to a second profile is refused cleanly on Preview.
     click(&mut h, "Add profile");
@@ -162,6 +166,7 @@ fn board_ribbon_can_bind_net_classes_to_impedance_profiles() {
     click(&mut h, "Preview");
     h.run();
     assert_eq!(h.state().session.inspect(), applied);
+    h.run_steps(3);
     h.get_by_label("impedance profile Other 100: bound net classes must be non-nil and bound to only one profile");
     click(&mut h, "Close");
     click(&mut h, "Undo");
@@ -1079,4 +1084,115 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod reference;
+
+/// At a compact Board Setup width, each solder mask card keeps its short labels, the thickness
+/// unit beside the input and the empty-field examples unelided and inside their clip. The
+/// examples are presentation only: applying the untouched cards stores no mask entry.
+#[test]
+fn solder_mask_cards_keep_labels_unit_and_examples_readable_when_narrow() {
+    let mut h = harness(700.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Physical stackup");
+    // Return the visible text shapes for `text` on the row of `input`, failing if any is elided.
+    let shown = |h: &Harness<'_, PcbApp>, text: &str, input: egui::Rect| -> Vec<egui::Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(drawn) if drawn.galley.job.text == text => {
+                    let rect = egui::Rect::from_min_size(drawn.pos, drawn.galley.size());
+                    let on_row = rect.center().y > input.top() && rect.center().y < input.bottom();
+                    (on_row && shape.clip_rect.contains_rect(rect)).then(|| {
+                        assert!(!drawn.galley.elided, "{text} must not be elided");
+                        rect
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let unit = h.state().preferences.units;
+    for side in ["Front", "Back"] {
+        for (field, label, example) in [
+            ("thickness", "Thickness", solder_mask::thickness_example(unit)),
+            ("Dk", "Dk", "e.g. 3.8"),
+            ("loss tangent", "Loss tangent", "Optional, e.g. 0.02"),
+        ] {
+            let name = format!("{side} solder mask {field}");
+            h.get_by_role_and_label(egui::Role::TextInput, &name).scroll_to_me();
+            h.run();
+            assert!(h.query_by_label_contains("Leave a side blank when its mask is unknown").is_some());
+            let node = h.get_by_role_and_label(egui::Role::TextInput, &name);
+            assert!(node.value().is_none_or(|value| value.is_empty()), "{name} must start blank");
+            let input = node.rect();
+            assert!(shown(&h, label, input).iter().any(|rect| rect.right() <= input.left()), "{name}: label {label} beside the input");
+            assert!(shown(&h, example, input).iter().any(|rect| input.contains_rect(*rect)), "{name}: example inside the input");
+            if field == "thickness" {
+                assert!(shown(&h, unit.symbol(), input).iter().any(|rect| rect.left() >= input.right()), "{name}: unit beside the input");
+            }
+        }
+    }
+    click(&mut h, "Apply board setup");
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert!(setup.solder_mask(Side::Front).is_none() && setup.solder_mask(Side::Back).is_none());
+}
+
+/// The Silkscreen page lets the user choose reference-designator readability (Off, Bottom or
+/// right, Bottom or left), applies it atomically with Undo, and carries it across profile imports.
+#[test]
+fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile() {
+    use pcbcraft_engine::board::{
+        setup::profile::SetupProfile,
+        silkscreen::{Settings, TextReadability},
+    };
+
+    let mut h = harness(1200.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or right");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let current = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().silkscreen().text_readability
+    };
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+
+    // Reopening shows the saved choice, switching to Bottom or left applies, and Undo steps back.
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or left");
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrLeft);
+
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::Off);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Profile import adopts text_readability into the staged draft and shows it in the summary.
+    click(&mut h, "Board setup");
+    let source = h.state().session.project().unwrap().boards().next().unwrap().setup_draft(2).unwrap();
+    let profile =
+        SetupProfile::new("Readable profile".into(), source, Settings { text_readability: TextReadability::BottomOrRight, ..Settings::default() })
+            .unwrap();
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::Imported(Box::new(profile)))).unwrap();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.text_readability, TextReadability::BottomOrRight);
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
 }

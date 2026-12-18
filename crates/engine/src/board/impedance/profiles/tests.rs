@@ -8,10 +8,10 @@ fn fixture() -> (Session, Vec<Uuid>, Value) {
     let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
     let records = json!([
         {"id":Uuid::from_u128(2),"name":"Differential 100","target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":5000},
-         "layers":[{"signal":copper[1],"reference_above":copper[0],"reference_below":copper[2],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
+         "layers":[{"signal":copper[1],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
         {"id":Uuid::from_u128(1),"name":"Single-ended 50","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-         "layers":[{"signal":copper[3],"reference_above":copper[2],"dimensions":{"width_nm":180000}},
-                   {"signal":copper[0],"reference_below":copper[1],"dimensions":{"width_nm":150000}}]}
+         "layers":[{"signal":copper[3],"dimensions":{"width_nm":180000}},
+                   {"signal":copper[0],"dimensions":{"width_nm":150000}}]}
     ]);
     (session, copper, records)
 }
@@ -106,7 +106,7 @@ fn malformed_or_foreign_records_never_partially_replace_the_catalog() {
     apply_invalid(&mut s, "/0/target/tolerance_milliohm", json!(100000), "positive");
     apply_invalid(&mut s, "/0/target/mode", json!({"differential":null}), "expected a string");
     apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::nil()), "non-nil hyphenated UUID");
-    apply_invalid(&mut s, "/0/layers/0/reference_above", json!(copper[2]), "above or below");
+    apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::from_u128(87)), "must be copper");
     apply_invalid(&mut s, "/1/layers/1/signal", json!(copper[3]), "duplicate signal layer");
     apply_invalid(&mut s, "/0/layers/0/dimensions/gap_nm", json!(0), "positive width");
     apply_invalid(&mut s, "/1/layers/0/dimensions", json!({"width_nm":100000,"gap_nm":100000}), "differential pair");
@@ -136,15 +136,14 @@ fn catalog_names_use_unicode_case_folding_without_changing_stored_spelling() {
 }
 
 #[test]
-fn board_setup_cannot_move_a_declared_reference_to_the_wrong_side() {
+fn board_setup_cannot_remove_a_declared_signal_layer() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();
     let before = s.inspect();
-    let mut setup = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
-    setup["stackup"]["strata"].as_array_mut().unwrap().swap(2, 4);
+    let setup = s.project().unwrap().board_setup().unwrap().with_copper_count(2).unwrap();
     let edit = json!({"setup":setup,"expected_revision":s.revision()});
     let error = s.apply(crate::SET_BOARD_SETUP, &edit).unwrap_err().to_string();
-    assert!(error.contains("above or below"), "{error}");
+    assert!(error.contains("signal layer must be copper"), "{error}");
     assert_eq!(s.inspect(), before);
     let mut renamed = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
     renamed["layers"][0]["name"] = json!("Renamed layer");
@@ -181,7 +180,45 @@ fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
         },
         "require board setup",
     );
-    check(&|board| board["impedance_profiles"][1]["layers"][0]["reference_below"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+    check(&|board| board["impedance_profiles"][1]["layers"][0]["signal"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+}
+
+#[test]
+fn positional_records_and_independent_reference_assignments_are_rejected_at_both_boundaries() {
+    let (mut session, copper, records) = fixture();
+    set(&mut session, &records).unwrap();
+    let before = session.inspect();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let profile = &board["impedance_profiles"][1];
+    let layer = &profile["layers"][0];
+    for (pointer, replacement) in [
+        ("/1", json!([profile["id"], profile["name"], profile["target"], profile["layers"]])),
+        ("/1/target", json!(["differential", 100000, 5000])),
+        ("/1/layers/0", json!([layer["signal"], layer["dimensions"]])),
+        ("/1/layers/0/dimensions", json!([120000, 140000])),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_above":copper[0]})),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_below":copper[2]})),
+    ] {
+        let mut malformed = board.clone();
+        let profiles = &mut malformed["impedance_profiles"];
+        *profiles.pointer_mut(pointer).unwrap() = replacement;
+        for dry_run in [true, false] {
+            let request = json!({"profiles":profiles,"expected_revision":session.revision(),"dry_run":dry_run});
+            assert!(session.execute(SET, &request).is_err(), "{request}");
+            assert_eq!(session.inspect(), before);
+        }
+        let mut documents = saved.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&malformed).unwrap());
+        assert!(decode_documents(&documents).is_err(), "{malformed}");
+    }
+}
+
+#[test]
+fn typed_record_decoding_preserves_duplicate_field_errors() {
+    let error = serde_json::from_str::<Dimensions>(r#"{"width_nm":1,"width_nm":2}"#).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
 }
 
 #[test]
@@ -197,9 +234,9 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert_eq!(profile["id"]["not"]["const"], json!(Uuid::nil()));
         assert_eq!(profile["classes"]["uniqueItems"], true);
         assert_eq!(profile["classes"]["items"]["not"], profile["id"]["not"]);
-        for name in ["signal", "reference_above", "reference_below"] {
-            assert_eq!(profile["layers"]["items"]["properties"][name], profile["id"]);
-        }
+        let row = &profile["layers"]["items"]["properties"];
+        assert_eq!(row["signal"], profile["id"]);
+        assert_eq!(row.as_object().unwrap().len(), 2);
         let target = &profile["target"]["properties"];
         assert_eq!(target["mode"]["const"], mode);
         let nominal = &target["nominal_milliohm"];
@@ -367,6 +404,8 @@ fn teardrop_board_profile_preparation_yields_and_skips_unchanged_teardrop_valida
 
 #[test]
 fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+
     let (mut s, _, records) = fixture();
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().last().unwrap().id();
@@ -379,13 +418,13 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
     let footprint = s.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
     let mut properties = s.project().unwrap().board_view(target).unwrap().pad_properties(&footprint, "1").unwrap().effective.clone();
     properties.width_nm += 30_000;
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
     let overridden_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = test_board_path(&overridden_60);
     assert_eq!(serde_json::from_slice::<Value>(&overridden_60[&path]).unwrap()["format"], "pcbcraft-board/60");
 
     // Resetting the last pad override keeps pcbcraft-board/60 without any stored pad_overrides.
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
     let baseline_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let base_board: Value = serde_json::from_slice(&baseline_60[&path]).unwrap();
     assert_eq!(base_board["format"], "pcbcraft-board/60");
@@ -435,7 +474,6 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
 
 fn add_board_text(s: &mut Session) {
     use crate::board::setup::LayerPurpose;
-
     let target = s.project().unwrap().board_target().unwrap();
     let layer = s.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
     let text = json!({
@@ -575,51 +613,21 @@ fn ordinary_graphic_edit_on_profile_board_skips_synchronous_board_size_count() {
 }
 
 #[test]
-fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
+fn profile_edit_still_enforces_the_native_board_document_budget() {
     use crate::{
-        board::track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, MAX_TRACKS, MAX_VIAS, Track, Via},
+        board::track::{capacity_tests::fill_board_to_slack, tests::routed_fixture},
         persistence::MAX_DOCUMENT_BYTES,
-        schematic::Point,
     };
 
-    const MM: i64 = 1_000_000;
-    let (mut s, copper, records) = fixture();
+    let mut s = routed_fixture();
+    let records = json!([{"id":Uuid::from_u128(1),"name":"Single-ended 50","layers":[],
+        "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500}}]);
     let mut project = s.project().unwrap().clone();
-    let board = Arc::make_mut(&mut project.board);
-    let sparse_point = |i: usize, y: i64| Point { x_nm: (-600 + (i % 256) as i64) * MM, y_nm: (y + (i / 256) as i64) * MM };
-    board.tracks.extend((0..MAX_TRACKS - 1).map(|i| {
-        let start = sparse_point(i, -800);
-        Track {
-            id: Uuid::from_u128(i as u128 + 1),
-            locked: false,
-            layer: copper[0],
-            width_nm: 200_000,
-            start,
-            end: Point { x_nm: start.x_nm + 200_000, y_nm: start.y_nm },
-        }
-    }));
-    board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
-        test_points: Default::default(),
-        id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
-        locked: false,
-        at: sparse_point(i, -500),
-        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
-        drill_nm: DEFAULT_VIA_DRILL_NM,
-        net_assignment: None,
-    }));
-    board.vias.sort_by_key(|via| via.id);
     let path = project.board_document_path().unwrap();
-    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
-    let sample = &project.board.tracks[0];
-    let locked = Track { locked: true, ..sample.clone() };
-    let growth = serde_json::to_vec(&locked).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
-    let locks = (MAX_DOCUMENT_BYTES - bytes - 32) / growth;
-    assert!(locks < MAX_TRACKS - 1);
-    for track in &mut Arc::make_mut(&mut project.board).tracks[..locks] {
-        track.locked = true;
-    }
+    fill_board_to_slack(&mut project, 32);
     let saved = encode_documents(Arc::new(project)).unwrap();
-    assert!((32..32 + growth).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
+    assert_eq!(saved[&path].len(), MAX_DOCUMENT_BYTES - 32);
+    let limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
 
     s.open_snapshot(decode_documents(&saved).unwrap());
     let before = s.inspect();
@@ -627,7 +635,7 @@ fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
     let revision = s.revision();
     for dry_run in [true, false] {
         let error = s.execute(SET, &json!({"profiles":records,"expected_revision":revision,"dry_run":dry_run})).unwrap_err();
-        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("board document exceeds the 16 MiB limit")), "{error:?}");
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains(&limit)), "{error:?}");
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert_eq!(s.inspect(), before);
