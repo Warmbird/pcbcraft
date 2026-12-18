@@ -58,6 +58,11 @@ async fn sheet_paths_batched(project: &Project, batch: &mut crate::erc::Batch) -
     resolved
 }
 
+/// Use the same naming pass for synchronous topology transactions and ERC.
+pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
+    crate::erc::finish(assign_batched(project, graph, &mut crate::erc::Batch::default()));
+}
+
 /// Derive all primary names together so qualification is project-wide, before sheet projection.
 /// Stored net numbers own generated names. Legacy graphs project the same numbers that their
 /// next topology transaction will adopt, without mutating the document during inspection.

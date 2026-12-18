@@ -849,8 +849,8 @@ fn cold_named_graph_builds_in_cancellable_batches_and_matches_sync_graph() {
     assert_eq!(serde_json::to_value(&warm.report).unwrap(), serde_json::to_value(&sync).unwrap());
 }
 
-/// Measure cold and warm batched ERC timings across 1,024 labeled symbols (one shared name and
-/// 1,024 separate nets) and 4,096 symbols, printing total time and the longest single batch.
+/// Compare cold and warm batched ERC across 1,024 labeled symbols (one shared name and
+/// 1,024 separate nets) and 4,096 symbols, checking yields and identical reports.
 #[test]
 fn erc_large_schematic_scale_timings() {
     let measure = |session: &Session| {

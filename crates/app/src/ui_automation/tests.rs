@@ -4532,7 +4532,7 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:1:show")})).is_err());
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:1:show")})).is_ok());
-    click_handle(&mut h, "dialog:no_connect_check:close");
+    click_handle(&mut h, "erc_report:close");
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 
     // Part B: multi-part unit_value_mismatch verifies `MultiUnitRow::Part` rows render without
