@@ -507,6 +507,13 @@ Choose **Show** to navigate to an unmatched label finding. ERC also reports boar
 parts with no assigned footprint or one that cannot be found in pinned copies, built-in
 footprints or active libraries. **Show** selects and centers the part on its sheet.
 Library changes also make the report stale; choose **Run again** to refresh it.
+
+No-connect and footprint checks run in batches. You can cancel between batches,
+including just before the final bus and hierarchy checks. Those checks run together
+without interruption. Bus entries can require rebuilding connectivity for the whole
+project, so the browser may pause or a desktop worker may take time to stop.
+Canceled results are discarded.
+
 Parent sheet-pin mismatch,
 boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).

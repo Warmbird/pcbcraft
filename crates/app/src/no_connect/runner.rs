@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Work units processed per incremental batch or native cancellation check.
+/// No-connect and footprint units per batch. Synchronous finalization ignores this budget.
 const BATCH_BUDGET: usize = 256;
 
 /// Cached dialog rows keyed by the exact immutable report snapshot and project revision.

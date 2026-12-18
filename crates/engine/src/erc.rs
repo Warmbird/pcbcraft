@@ -303,8 +303,10 @@ impl RunJob {
         Progress { stage, completed, total }
     }
 
-    /// Advance no-connect or footprint work by `budget` units. The final step also runs the
-    /// synchronous bus and hierarchy checks before returning `true` for the complete report.
+    /// Advance no-connect or footprint work by `budget` units (at least one). Yield once
+    /// more before finalization so callers can cancel by dropping the job. The final call
+    /// ignores `budget`: bus entries can initialize the entire named connectivity graph,
+    /// and hierarchy pairing scans and sorts unmatched labels. Neither check yields.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
@@ -317,47 +319,50 @@ impl RunJob {
             }
             1 => {
                 if self.footprint.step(budget) {
-                    if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
-                        let project = &self.source.snapshot;
-                        let bus = project.check_buses();
-                        let pairing = hierarchy_pairing::check(project, self.source.revision);
-                        let rules = vec![
-                            RuleRun {
-                                rule: NO_CONNECT.id,
-                                title: NO_CONNECT.title,
-                                total_findings: nc.total_findings,
-                                truncated: nc.truncated,
-                                result: RuleResult::NoConnectCheck(nc),
-                            },
-                            RuleRun {
-                                rule: BUS.id,
-                                title: BUS.title,
-                                total_findings: bus.total_findings,
-                                truncated: bus.truncated,
-                                result: RuleResult::BusCheck(bus),
-                            },
-                            RuleRun {
-                                rule: HIERARCHY_PAIRING.id,
-                                title: HIERARCHY_PAIRING.title,
-                                total_findings: pairing.total_findings,
-                                truncated: pairing.truncated,
-                                result: RuleResult::HierarchyPairing(pairing),
-                            },
-                            RuleRun {
-                                rule: FOOTPRINT.id,
-                                title: FOOTPRINT.title,
-                                total_findings: fp.total_findings,
-                                truncated: fp.truncated,
-                                result: RuleResult::FootprintCheck(fp),
-                            },
-                        ];
-                        let total_findings = rules.iter().map(|run| run.total_findings).sum();
-                        self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
-                    }
                     self.phase = 2;
-                    return true;
                 }
                 false
+            }
+            2 => {
+                if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
+                    let project = &self.source.snapshot;
+                    let bus = project.check_buses();
+                    let pairing = hierarchy_pairing::check(project, self.source.revision);
+                    let rules = vec![
+                        RuleRun {
+                            rule: NO_CONNECT.id,
+                            title: NO_CONNECT.title,
+                            total_findings: nc.total_findings,
+                            truncated: nc.truncated,
+                            result: RuleResult::NoConnectCheck(nc),
+                        },
+                        RuleRun {
+                            rule: BUS.id,
+                            title: BUS.title,
+                            total_findings: bus.total_findings,
+                            truncated: bus.truncated,
+                            result: RuleResult::BusCheck(bus),
+                        },
+                        RuleRun {
+                            rule: HIERARCHY_PAIRING.id,
+                            title: HIERARCHY_PAIRING.title,
+                            total_findings: pairing.total_findings,
+                            truncated: pairing.truncated,
+                            result: RuleResult::HierarchyPairing(pairing),
+                        },
+                        RuleRun {
+                            rule: FOOTPRINT.id,
+                            title: FOOTPRINT.title,
+                            total_findings: fp.total_findings,
+                            truncated: fp.truncated,
+                            result: RuleResult::FootprintCheck(fp),
+                        },
+                    ];
+                    let total_findings = rules.iter().map(|run| run.total_findings).sum();
+                    self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
+                }
+                self.phase = 3;
+                true
             }
             _ => true,
         }
@@ -404,8 +409,9 @@ impl Session {
         Some((cached.report.clone(), status))
     }
 
-    /// Capture the current immutable project and catalog snapshots in O(1) for a bounded,
-    /// cancellable ERC run. Never mutates project data, history or revision.
+    /// Capture the current immutable project and catalog snapshots in O(1). Callers can
+    /// cancel between steps, not during synchronous bus and hierarchy finalization (see
+    /// [`RunJob::step`]). Never mutates authored project data, history or revision.
     pub fn erc_run_job(&self) -> Result<RunJob, CommandError> {
         self.open_project()?;
         let snapshot = self.project.clone().ok_or_else(|| CommandError::Unavailable("No open project".into()))?;

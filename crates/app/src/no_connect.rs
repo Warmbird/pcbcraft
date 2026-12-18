@@ -309,9 +309,10 @@ impl PcbApp {
         }
     }
 
-    /// Start a bounded read-only ERC run over the current immutable snapshots without blocking
-    /// the UI thread, and open the report dialog. Publication happens only while project and
-    /// library authority remain current; MCP's `schematic.erc_report` reads that same report.
+    /// Queue read-only ERC and open the report dialog. Cancellation is checked between steps.
+    /// The last step runs bus and hierarchy checks synchronously, including a possible cold
+    /// connectivity rebuild. This can block a browser frame or delay native worker shutdown.
+    /// Only current results are published to the dialog and MCP's `schematic.erc_report`.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
         match self.erc.start(&self.session, None) {

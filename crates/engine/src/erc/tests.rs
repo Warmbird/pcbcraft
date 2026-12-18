@@ -725,7 +725,7 @@ fn erc_report_command_summary_names_library_staleness() {
     assert!(summary.contains(RUN), "{summary}");
 }
 
-/// Stepped [`RunJob`] keeps a cold `named_graph` cache cold while deriving identical connectivity
+/// Without bus entries, [`RunJob`] keeps a cold `named_graph` cache cold while deriving identical connectivity
 /// across local/global labels, wire-path contacts, hierarchy pins, and dangling wire ends.
 #[test]
 fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
@@ -817,6 +817,54 @@ fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
     let mut warm_job = s.erc_run_job().unwrap();
     while !warm_job.step(7) {}
     assert_eq!(serde_json::to_vec(&warm_job.take_report().unwrap()).unwrap(), expected_bytes);
+}
+
+/// Bus entries need the shared named graph, unlike the private incremental no-connect analysis.
+/// Canceling at the last yield must avoid both the cold build and publication of a partial report.
+#[test]
+fn run_job_yields_before_synchronous_bus_and_hierarchy_finalization() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    s.apply(
+        crate::buses::PLACE_ENTRY,
+        &json!({"sheet":root.id(),"x_nm":25_400_000,"y_nm":0,"direction":"down_right","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    for i in 0..60_i64 {
+        s.apply(
+            crate::hierarchy::ADD_LABEL,
+            &json!({"sheet":root.id(),"name":format!("PORT_{i}"),"direction":"output","x_nm":0,"y_nm":i * 2_540_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let mut project = (*s.snapshot().unwrap()).clone();
+    project.named_graph = Arc::default();
+    let mut cold = Session::default();
+    cold.open_snapshot(Arc::new(project));
+    let expected = run(s.project().unwrap(), cold.libraries(), cold.revision());
+    assert!(expected.bus().unwrap().total_findings > 0);
+    assert_eq!(expected.hierarchy_pairing().unwrap().total_findings, 60);
+    for cancel in [true, false] {
+        let mut job = cold.erc_run_job().unwrap();
+        let mut steps = 0;
+        while job.progress().stage != "Finishing electrical rules check" {
+            assert!(!job.step(1));
+            steps += 1;
+            assert!(steps < 5000);
+        }
+        assert!(steps >= 60);
+        assert!(job.take_report().is_none());
+        assert!(cold.project().unwrap().cached_electrical_connectivity().is_none());
+        if cancel {
+            drop(job);
+            continue;
+        }
+        assert!(job.step(1));
+        assert!(cold.project().unwrap().cached_electrical_connectivity().is_some());
+        let report = job.take_report().unwrap();
+        assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&expected).unwrap());
+    }
 }
 
 /// Wire-end no-connect checking is budgeted per element rather than per sheet: even on a single
