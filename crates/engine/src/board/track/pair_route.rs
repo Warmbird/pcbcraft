@@ -632,7 +632,10 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
         return Err(CommandError::InvalidParams(format!("the pair's nets {positive_name} and {negative_name} are connected to each other")));
     }
     let between = query.membership_clearance(&[positive_membership], &[negative_membership]);
-    if gap_nm < between {
+    // Only reject on net membership alone when no area on a routed layer could allow
+    // this gap. The actual track and via bounds below decide coverage and overlaps.
+    let may_relax = |area: &crate::board::rule_area::RuleArea| area.clearance_nm <= gap_nm && area.layers.iter().any(|id| layers.contains(id));
+    if gap_nm < between && !query.geometry().areas.iter().any(may_relax) {
         return Err(CommandError::InvalidParams(format!(
             "gap_nm {gap_nm} is below the {between} nm clearance between {positive_name} and {negative_name}; widen the gap or relax the rule"
         )));
@@ -1038,7 +1041,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let b_layers = b_layer.as_ref().map_or(stack.as_slice(), std::slice::from_ref);
                 let between =
                     crate::board::rule_area::resolve(&query.geometry().areas, between, (a.bounds(), a_layers), (b.bounds(), b_layers)).clearance_nm;
-                if gap + 1e-3 < between as f64 {
+                if gap <= 0. || gap + 1e-3 < between as f64 {
                     let at = a.gap_midpoint(b);
                     let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
                     let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
