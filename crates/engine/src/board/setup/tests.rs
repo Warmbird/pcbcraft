@@ -287,7 +287,7 @@ fn malformed_setups_never_change_state() {
         ("/stackup/strata/1/material", json!(" padded ")),
         ("/layers/0/name", json!(" ")),
         ("/layers/0/name", json!("a".repeat(81))),
-        ("/layers/0/purpose", json!("future-conductor")),
+        ("/layers/0/purpose", json!(42)),
         ("/layers/0/side", Value::Null),
         ("/stackup/strata/0/layer", json!(Uuid::from_u128(1))),
         ("/stackup/strata/1/id", base["stackup"]["id"].clone()),
@@ -301,6 +301,11 @@ fn malformed_setups_never_change_state() {
         c.pointer_mut(parent).unwrap()[key] = value;
         candidates.push(c);
     }
+    // An unknown purpose falls back to User, which cannot serve as stack copper.
+    // Layer order follows UUIDs, so select an actual conductor rather than index zero.
+    let mut c = base.clone();
+    layer(&mut c, "Top")["purpose"] = json!("future-conductor");
+    candidates.push(c);
     let mut c = base.clone();
     c["stackup"]["strata"][2] = c["stackup"]["strata"][0].clone();
     candidates.push(c);

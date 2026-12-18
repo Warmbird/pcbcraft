@@ -1889,6 +1889,16 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("then").is_some());
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
+        // Only the two new sided purposes and the optional drawing role extend layer records (#1696).
+        if matches!(
+            name.as_str(),
+            board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP | crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP
+        ) {
+            let layer = props["setup"]["properties"]["layers"]["items"]["properties"].as_object_mut().unwrap();
+            assert_eq!(layer.remove("role"), Some(board::layer_role::LayerRole::schema()), "{name}");
+            let purposes = layer["purpose"]["enum"].as_array_mut().unwrap();
+            assert_eq!(purposes.drain(7..9).collect::<Vec<_>>(), [json!("assembly"), json!("body_3d")]);
+        }
         match name.as_str() {
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {
