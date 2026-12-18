@@ -31,7 +31,9 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
 
 - `model.align_face`: seats a chosen model face (`model_min_z`, `model_max_z`,
   `{pick: [nx, ny, nz]}`, or explicit `point_nm` and `normal`) onto the board
-  plane or target point.
+  plane or target point. For oblique `{pick: [nx, ny, nz]}` without `point_nm`,
+  the supporting plane is derived from bound STEP geometry; when only
+  axis-aligned `model_bounds` are supplied, provide `point_nm`.
 - `model.align_two_points`: registers two model points onto two target points
   or footprint pads, refusing span mismatches beyond `tolerance_nm`.
 - `model.align_auto`: centres and seats a model on its footprint bounds,

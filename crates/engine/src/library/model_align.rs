@@ -719,10 +719,11 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
             ([0, 0, max[2]], [0.0, 0.0, 1.0])
         }
         Some(FaceSelector::Pick(normal)) => {
+            let raw_n = normalize(normal).ok_or_else(bad_normal)?;
             if let Some(p) = explicit_point {
                 let sf_tf = source_frame_transform(source_frame);
                 (sf_tf.apply_point_nm([p.x_nm, p.y_nm, p.z_nm]), normalize(sf_tf.apply_vector(normal)).ok_or_else(bad_normal)?)
-            } else {
+            } else if cardinal_axis(raw_n).is_some() {
                 let (raw_min, raw_max, sf) =
                     resolve_bounds_for_face(explicit_bounds, footprint_id.as_deref(), board_id.as_deref(), project, libraries)?;
                 if source_frame.is_none() {
@@ -731,7 +732,34 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
                 let sf_tf = source_frame_transform(source_frame);
                 let (min, max) = transform_bounds(&sf_tf, raw_min, raw_max);
                 let n = normalize(sf_tf.apply_vector(normal)).ok_or_else(bad_normal)?;
-                (std::array::from_fn(|i| if n[i] >= 0.0 { max[i] } else { min[i] }), n)
+                let (axis, positive) = cardinal_axis(n).ok_or_else(bad_normal)?;
+                let mut p = [0_i64; 3];
+                p[axis] = if positive { max[axis] } else { min[axis] };
+                (p, n)
+            } else {
+                if explicit_bounds.is_some() {
+                    return Err(CommandError::InvalidParams(
+                        "`point_nm` is required for an oblique `face.pick` normal when only axis-aligned `model_bounds` are provided.".into(),
+                    ));
+                }
+                let fp_id = footprint_id.as_deref().ok_or_else(|| {
+                    CommandError::InvalidParams(
+                        "provide `point_nm` or a placed `footprint` with a bound 3D model for an oblique `face.pick` normal.".into(),
+                    )
+                })?;
+                let project = project.ok_or_else(|| CommandError::Unavailable("open a project to resolve a placed footprint".into()))?;
+                let (record, bytes) = resolve_footprint_step_bytes(project, board_id.as_deref(), fp_id, libraries)?;
+                if source_frame.is_none() {
+                    source_frame = record.source_frame;
+                }
+                let sf_tf = source_frame_transform(source_frame);
+                let n = normalize(sf_tf.apply_vector(normal)).ok_or_else(bad_normal)?;
+                let sup_axes = rotation_between_normals(n, [0.0, 0.0, -1.0]);
+                let sup_frame = Transform { axes: sup_axes, translation_nm: [0; 3] }.compose(&sf_tf);
+                let (rot_min, rot_max) = step_bounding_box_in_frame(&bytes, &sup_frame)?;
+                let q_sup = [(rot_min[0] as f64 + rot_max[0] as f64) * 0.5, (rot_min[1] as f64 + rot_max[1] as f64) * 0.5, rot_min[2] as f64];
+                let p = apply_axes(transpose_axes(sup_axes), q_sup).map(|v| v.round() as i64);
+                (p, n)
             }
         }
         None => {
@@ -1269,6 +1297,10 @@ fn resolve_model_bytes(
 }
 
 fn step_bounding_box(bytes: &[u8]) -> Result<([i64; 3], [i64; 3]), CommandError> {
+    step_bounding_box_in_frame(bytes, &Transform::IDENTITY)
+}
+
+fn step_bounding_box_in_frame(bytes: &[u8], frame: &Transform) -> Result<([i64; 3], [i64; 3]), CommandError> {
     let read = pcbcraft_geometry::read_step(bytes).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     if !read.refused.is_empty() {
         return Err(CommandError::Unavailable(format!("STEP reader refused {} solid item(s): {}", read.refused.len(), read.refused[0].message)));
@@ -1277,11 +1309,12 @@ fn step_bounding_box(bytes: &[u8]) -> Result<([i64; 3], [i64; 3]), CommandError>
     let mut max = [i64::MIN; 3];
     let mut any = false;
     for placement in &read.placements {
+        let placement_tf = frame.compose(&placement.transform);
         let body = read
             .bodies
             .get(placement.body)
             .ok_or_else(|| CommandError::Unavailable("STEP placement references missing body".into()))?
-            .transformed(&placement.transform)
+            .transformed(&placement_tf)
             .map_err(|e| CommandError::Unavailable(e.to_string()))?;
         let bbox = body.bounding_box().map_err(|e| CommandError::Unavailable(e.to_string()))?;
         for i in 0..3 {
@@ -1348,6 +1381,25 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
         return None;
     }
     Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+/// If unit vector `n` aligns with a cardinal axis (`±X`, `±Y`, `±Z`), return `(axis, positive)`.
+fn cardinal_axis(n: [f64; 3]) -> Option<(usize, bool)> {
+    const CARDINAL_TOL: f64 = 1e-12;
+    let mut found = None;
+    for (axis, &c) in n.iter().enumerate() {
+        if c.abs() > CARDINAL_TOL {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((axis, c > 0.0));
+        }
+    }
+    found
+}
+
+fn transpose_axes(axes: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]))
 }
 
 fn apply_axes(axes: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {

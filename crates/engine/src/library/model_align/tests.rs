@@ -1593,3 +1593,196 @@ fn prepare_model_align_defers_step_reads_and_invalidates_on_project_or_catalog_c
     session.install_library_source("native-parts", Arc::new(refreshed)).unwrap();
     assert!(!job_for_cat.source().is_current(&session), "catalog update must invalidate captured source");
 }
+
+/// Review 11a F1 regression: an oblique `face.pick` without `point_nm` must never seat a
+/// fictitious axis-aligned bounding-box corner outside the solid. When only axis-aligned
+/// `model_bounds` are supplied, oblique picks without `point_nm` are refused; when a bound STEP
+/// solid is resolved, the actual supporting plane is derived from transformed STEP geometry.
+/// Cardinal picks and explicit `point_nm` continue to work in both preview and draft modes.
+#[test]
+fn align_face_oblique_pick_uses_real_geometry_or_requires_point_nm() {
+    use pcbcraft_geometry::substrate::{BoardPoint as SubPoint, OutlinePath};
+
+    // Build a triangular prism with x >= 0, z >= 0, x + z <= 1 mm, extruded along Y in [0, 2 mm].
+    // Its sloped face lies on x + z = 1 mm with outward normal [1, 0, 1]; the AABB corner (1, *, 1)
+    // lies outside the prism by 1 / sqrt(2) mm (~707_107 nm).
+    let prism_outline = [OutlinePath { points: vec![SubPoint([0, 0]), SubPoint([1_000_000, 0]), SubPoint([0, 1_000_000])], closed: true }];
+    let prism_step = pcbcraft_geometry::substrate::build(&prism_outline, &[], 2_000_000).ok().map(|prism_z| {
+        // Rx(+90°) + T(0, 2 mm, 0) maps (x, y, z) -> (x, 2 mm - z, y).
+        let to_y_extrusion = Transform { axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], translation_nm: [0, 2_000_000, 0] };
+        let prism = prism_z.transformed(&to_y_extrusion).unwrap();
+        let bbox = prism.bounding_box().unwrap();
+        assert_eq!(bbox.min_nm, [0, 0, 0]);
+        assert_eq!(bbox.max_nm, [1_000_000, 2_000_000, 1_000_000]);
+        pcbcraft_geometry::write_step("prism", &[prism]).unwrap()
+    });
+
+    let model_bytes: Vec<u8> = prism_step.clone().unwrap_or_else(|| include_bytes!("../../../../geometry/tests/fixtures/step/box.step").to_vec());
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "prism-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(&model_bytes));
+    docs.insert(
+        "models/prism-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "prism-body",
+            "revision": 1,
+            "name": "Triangular Prism",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": model_bytes.len()}
+        })
+        .to_string(),
+    );
+    let bytes_for_reader = model_bytes.clone();
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |_| Ok(bytes_for_reader.clone()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    let prism_bounds = json!({
+        "min_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0},
+        "max_nm": {"x_nm": 1_000_000, "y_nm": 2_000_000, "z_nm": 1_000_000}
+    });
+
+    // 1. Oblique pick with only axis-aligned `model_bounds` and no `point_nm` is refused in both preview and draft.
+    let rev = session.revision();
+    let refused_preview = session
+        .execute(ALIGN_FACE, &json!({"face": {"pick": [1.0, 0.0, 1.0]}, "model_bounds": prism_bounds, "dry_run": true}))
+        .unwrap_err();
+    assert_eq!(refused_preview.code(), crate::error_codes::ErrorCode::InvalidParams);
+    let refused_draft = session
+        .execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "model_bounds": prism_bounds, "expected_revision": rev}))
+        .unwrap_err();
+    assert_eq!(refused_draft.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert_eq!(session.revision(), rev);
+
+    // 2. All 6 cardinal picks without `point_nm` remain supported with `model_bounds` and seat real face points onto Z = 0.
+    for (normal, real_face_pt) in [
+        ([1.0, 0.0, 0.0], [1_000_000, 500_000, 0]),
+        ([-1.0, 0.0, 0.0], [0, 500_000, 500_000]),
+        ([0.0, 1.0, 0.0], [250_000, 2_000_000, 250_000]),
+        ([0.0, -1.0, 0.0], [250_000, 0, 250_000]),
+        ([0.0, 0.0, 1.0], [0, 500_000, 1_000_000]),
+        ([0.0, 0.0, -1.0], [500_000, 500_000, 0]),
+    ] {
+        let reply = session.execute(ALIGN_FACE, &json!({"face": {"pick": normal}, "model_bounds": prism_bounds, "dry_run": true})).unwrap();
+        let tf = parse_alignment(&reply).map_or(Transform::IDENTITY, |a| a.to_transform());
+        let seated = tf.apply_point_nm(real_face_pt);
+        assert!(seated[2].abs() <= 1, "cardinal pick {normal:?} left face point at z={}", seated[2]);
+    }
+
+    // 3. Explicit `point_nm` on the sloped face works with oblique `face.pick` in both preview and draft.
+    let explicit_preview = session
+        .execute(
+            ALIGN_FACE,
+            &json!({
+                "face": {"pick": [1.0, 0.0, 1.0]},
+                "point_nm": {"x_nm": 500_000, "y_nm": 1_000_000, "z_nm": 500_000},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    let explicit_draft = session
+        .execute(
+            ALIGN_FACE,
+            &json!({
+                "footprint": fp_id,
+                "face": {"pick": [1.0, 0.0, 1.0]},
+                "point_nm": {"x_nm": 500_000, "y_nm": 1_000_000, "z_nm": 500_000},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(explicit_draft["applied"], true);
+    assert_eq!(explicit_draft["alignment"], explicit_preview["alignment"]);
+    let explicit_tf = parse_alignment(&explicit_draft).unwrap().to_transform();
+    for pt in [[1_000_000, 0, 0], [0, 2_000_000, 1_000_000], [500_000, 1_000_000, 500_000]] {
+        assert!(explicit_tf.apply_point_nm(pt)[2].abs() <= 1, "explicit oblique pick missed real face point {pt:?}");
+    }
+
+    // 4. With real STEP geometry bound to the footprint (no `point_nm`, no `model_bounds`),
+    // oblique `face.pick` derives the real supporting plane from STEP geometry in both preview and draft.
+    if prism_step.is_some() {
+        let preview = session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "dry_run": true})).unwrap();
+        let draft = session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "expected_revision": rev})).unwrap();
+        assert_eq!(draft["applied"], true);
+        assert_eq!(draft["alignment"], preview["alignment"]);
+        assert_eq!(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"], draft["alignment"]);
+        assert_eq!(session.revision(), rev);
+
+        let draft_alignment: Alignment = serde_json::from_value(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"].clone()).unwrap();
+        let tf = draft_alignment.to_transform();
+        // Every real point on the sloped face x + z = 1 mm lands on Z = 0 (never +0.707107 mm).
+        for face_pt in [[1_000_000, 0, 0], [0, 0, 1_000_000], [1_000_000, 2_000_000, 0], [0, 2_000_000, 1_000_000], [500_000, 1_000_000, 500_000]] {
+            let landed = tf.apply_point_nm(face_pt);
+            assert!(landed[2].abs() <= 1, "STEP oblique pick did not seat real face point {face_pt:?}: landed={landed:?}");
+        }
+        // The right-angle edge opposite the sloped face rests at +1/sqrt(2) mm above Z = 0.
+        let opposite = tf.apply_point_nm([0, 0, 0]);
+        assert!((opposite[2] - 707_107).abs() <= 2, "opposite edge should sit at +707_107 nm, got {opposite:?}");
+        let n_out = tf.apply_vector(normalize([1.0, 0.0, 1.0]).unwrap());
+        assert!((n_out[2] + 1.0).abs() < 1e-5, "transformed outward normal must face -Z: {n_out:?}");
+
+        // Also verify oblique STEP pick with a non-trivial Y-up + origin_offset source_frame.
+        let sf_json = json!({"up_axis": "y", "origin_offset": {"x_nm": 100_000, "y_nm": -200_000, "z_nm": 300_000}});
+        let sf: SourceFrame = serde_json::from_value(sf_json.clone()).unwrap();
+        let sf_preview = session
+            .execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "source_frame": sf_json, "dry_run": true}))
+            .unwrap();
+        let sf_alignment = parse_alignment(&sf_preview).unwrap();
+        let composed = model_to_footprint_transform(Some(&sf_alignment), Some(&sf));
+        for face_pt in [[1_000_000, 0, 0], [0, 2_000_000, 1_000_000], [500_000, 1_000_000, 500_000]] {
+            let landed = composed.apply_point_nm(face_pt);
+            assert!(landed[2].abs() <= 1, "source-framed STEP oblique pick missed {face_pt:?}: landed={landed:?}");
+        }
+        let sf_opposite = composed.apply_point_nm([0, 0, 0]);
+        assert!((sf_opposite[2] - 707_107).abs() <= 2, "source-framed opposite edge: {sf_opposite:?}");
+    }
+}
