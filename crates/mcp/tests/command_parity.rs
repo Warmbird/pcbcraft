@@ -638,7 +638,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ),
             ("schematic.set_bus_entry", Edit, json!({"id":entry,"x_nm":5_080_000,"y_nm":-25_400_000,"direction":"up_left","expected_revision":null})),
             (
-                engine::erc::SET_PIN_CONFLICT,
+                "schematic.set_erc_pin_conflict",
                 EditReport("erc_pin_conflict_change"),
                 json!({"cell":"output:output","severity":"warning","expected_revision":null}),
             ),
