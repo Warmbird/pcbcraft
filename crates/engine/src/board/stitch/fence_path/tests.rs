@@ -156,3 +156,21 @@ fn pair_rejects_double_crossover_despite_matching_endpoints() {
     assert!(align_pair_legs(&positive, &negative).is_err());
     assert!(align_pair_legs(&positive, &reverse_chain(&negative)).is_err());
 }
+
+#[test]
+fn pair_rejects_interior_arc_crossover() -> Result<(), CommandError> {
+    // The upper semicircle dips across the straight member twice between parallel feeds.
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: Uuid::from_u128(2),
+        width_nm: 150_000,
+        center: point(6_000_000, 2_000_000),
+        start: point(2_000_000, 2_000_000),
+        end: point(10_000_000, 2_000_000),
+        direction: Direction::Clockwise,
+    };
+    let positive = [line((0, 0), (12_000_000, 0))];
+    let negative = [line((0, 2_000_000), (2_000_000, 2_000_000)), Leg::arc(&arc, false)?, line((10_000_000, 2_000_000), (12_000_000, 2_000_000))];
+    assert!(align_pair_legs(&positive, &negative).is_err());
+    Ok(())
+}

@@ -116,8 +116,11 @@ fn fence(s: &mut Session, extra: Value) -> Result<Value, CommandError> {
     s.execute(FENCE_ROUTE, &params)
 }
 
-fn findings(s: &Session) -> crate::board::drc::Report {
-    view(s).check_design(view(s).effective_rules().values)
+// Compare every finding, not the snapshot-specific class-rule index of copper objects.
+fn findings(s: &Session) -> Vec<crate::board::drc::Violation> {
+    let report = view(s).check_design(view(s).effective_rules().values);
+    assert_eq!(report.total, report.violations.len());
+    report.violations
 }
 
 /// Connect the entire fence corridor to the two top-side GND pads at y = 20 mm.
