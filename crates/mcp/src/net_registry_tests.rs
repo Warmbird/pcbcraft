@@ -1469,20 +1469,25 @@ fn external_impedance_shares_live_and_headless_mcp_contracts() {
     assert_eq!(read_only_error.code(), ErrorCode::OutOfScope.as_str());
     let live_rev = live.session.revision();
     let imported_live = call_editor(&mut live, &json!({"method":"engine.execute","params":import_params(live_rev)})).unwrap();
-    assert_eq!(imported_live["external_impedance_result"]["status"], "imported");
-    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source"], "Polar Si9000e");
-    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source_id"], "CASE-L1-50R");
-    assert_eq!(imported_live["external_impedance_result"]["provenance"]["source_revision"], "rev-2");
+    assert_eq!(imported_live["external_impedance_result"]["status"], "external");
+    assert_eq!(imported_live["external_impedance_result"]["method"]["provenance"]["source"], "Polar Si9000e");
+    assert_eq!(imported_live["external_impedance_result"]["method"]["provenance"]["source_id"], "CASE-L1-50R");
+    assert_eq!(imported_live["external_impedance_result"]["method"]["provenance"]["source_revision"], "rev-2");
     let imported_headless = headless.call("engine.execute", import_params(initial_live["revision"].as_u64().unwrap())).unwrap();
-    assert_eq!(imported_headless["external_impedance_result"]["status"], "imported");
+    assert_eq!(imported_headless["external_impedance_result"]["status"], "external");
     let target_query = json!({
         "command": INSPECT_EXTERNAL_IMPEDANCE,
         "inspect": false,
         "params": {"board": board, "target": {"min_milliohm": 45_000, "max_milliohm": 55_000}}
     });
     let inspected_live = call_editor(&mut live, &json!({"method":"engine.execute","params":target_query})).unwrap();
-    assert_eq!(inspected_live["external_impedance"]["counts"], json!({"total": 1, "imported": 1, "stale": 0}));
+    assert_eq!(inspected_live["external_impedance"]["counts"], json!({"total": 1, "current": 1, "stale": 0}));
     assert_eq!(inspected_live["external_impedance"]["results"][0]["band"]["decision"], "keep");
+    let result = &inspected_live["external_impedance"]["results"][0];
+    assert_eq!(result["estimate"], json!({"z0_ohms": 50.2, "width_nm": 200_000}));
+    assert_eq!(result["estimate"], imported_headless["external_impedance_result"]["estimate"]);
+    assert_eq!(result["interval_ohms"], json!([49.2, 51.2]));
+    assert_eq!(result["band"]["target"], target_query["params"]["target"]);
     let id = imported_live["external_impedance_result"]["id"].clone();
     let remove_rev = live.session.revision();
     let removed = call_editor(
@@ -1496,7 +1501,7 @@ fn external_impedance_shares_live_and_headless_mcp_contracts() {
     .unwrap();
     assert_eq!(removed["removed"]["id"], id);
     let after = call_editor(&mut live, &json!({"method":"engine.execute","params":inspect_query})).unwrap();
-    assert_eq!(after["external_impedance"]["counts"], json!({"total": 0, "imported": 0, "stale": 0}));
+    assert_eq!(after["external_impedance"]["counts"], json!({"total": 0, "current": 0, "stale": 0}));
 }
 
 /// A candidate preview returns authored matches on both adapters with project inspection off,

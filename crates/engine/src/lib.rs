@@ -6388,7 +6388,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::impedance::INSPECT_EXTERNAL_IMPEDANCE,
         title: "Inspect External Impedance",
-        summary: "Inspect imported impedance results. Reports the current stack_revision, provenance, stale reasons and optional target-band decisions. Read-only.",
+        summary: "Inspect imported impedance results. Reports external status, stack_revision, method, inputs, estimate, staleness and optional band decisions. Read-only.",
         params: &[
             BOARD,
             Param {

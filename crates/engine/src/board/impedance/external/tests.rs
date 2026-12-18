@@ -78,7 +78,7 @@ fn board_format(docs: &Documents) -> String {
     serde_json::from_slice::<Value>(&docs[&path]).unwrap()["format"].as_str().unwrap().to_owned()
 }
 
-/// Importing a single-ended and differential result stores full provenance, marks them `imported`
+/// Importing a single-ended and differential result stores full provenance, marks them `external`
 /// (distinct from PCBCraft-calculated estimates), and exposes them through both inspection commands
 /// and `session.inspect()`.
 #[test]
@@ -107,16 +107,19 @@ fn imports_single_ended_and_differential_results_with_provenance() {
     assert_eq!(se["dry_run"], false);
     assert_eq!(se["current_stack_revision"], rev);
     let se_entry = &se["external_impedance_result"];
-    assert_eq!(se_entry["status"], "imported");
+    assert_eq!(se_entry["status"], "external");
     assert_eq!(se_entry["stale"], false);
-    assert_eq!(se_entry["stale_reasons"], json!([]));
-    assert!(se_entry["label"].as_str().unwrap().contains("not computed by PCBCraft"));
-    assert_eq!(se_entry["provenance"], sample_provenance());
-    assert_eq!(se_entry["impedance_milliohm"], 50_150);
-    assert!((se_entry["impedance_ohms"].as_f64().unwrap() - 50.15).abs() < 1e-9);
-    assert_eq!(se_entry["uncertainty_milliohm"], 1_250);
-    assert_eq!(se_entry["effective_dk_millionths"], 3_420_000);
-    assert_eq!(se_entry["delay_fs_per_mm"], 6_160);
+    assert_eq!(se_entry["reasons"], json!([]));
+    assert_eq!(se_entry["label"], crate::board::impedance::EXTERNAL_LABEL);
+    assert_eq!(se_entry["unverified"], false);
+    assert_eq!(se_entry["board"]["board"], se["board"]);
+    assert_eq!(se_entry["method"]["provenance"], sample_provenance());
+    assert_eq!(se_entry["method"]["name"], sample_provenance()["method"]);
+    assert_eq!(se_entry["method"]["uncertainty_milliohm"], 1_250);
+    assert_eq!(se_entry["inputs"]["stack_revision"], rev);
+    assert_eq!(se_entry["estimate"], json!({"z0_ohms": 50.15, "effective_dk": 3.42, "delay_ps_per_mm": 6.16, "width_nm": 210_000}));
+    assert_eq!(se_entry["interval_ohms"], json!([48.9, 51.4]));
+    assert_eq!(se_entry["band"], Value::Null);
 
     let diff = apply(
         &mut s,
@@ -140,23 +143,23 @@ fn imports_single_ended_and_differential_results_with_provenance() {
         }),
     );
     let diff_id = diff["external_impedance_result"]["id"].clone();
-    assert_eq!(diff["external_impedance_result"]["status"], "imported");
-    assert_eq!(diff["external_impedance_result"]["gap_nm"], 150_000);
+    assert_eq!(diff["external_impedance_result"]["status"], "external");
+    assert_eq!(diff["external_impedance_result"]["estimate"], json!({"zdiff_ohms": 89.8, "width_nm": 125_000, "gap_nm": 150_000}));
     // reference_layers are normalized into canonical ascending UUID order.
     let mut expected_refs = vec![layers[1], layers[3]];
     expected_refs.sort();
-    assert_eq!(diff["external_impedance_result"]["reference_layers"], json!(expected_refs));
+    assert_eq!(diff["external_impedance_result"]["inputs"]["reference_layers"], json!(expected_refs));
 
     let inspected = s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(inspected["external_impedance"]["counts"], json!({"total": 2, "imported": 2, "stale": 0}));
+    assert_eq!(inspected["external_impedance"]["counts"], json!({"total": 2, "current": 2, "stale": 0}));
     assert_eq!(inspected["external_impedance"]["current_stack_revision"], rev);
 
     let one = s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({"id": diff_id})).unwrap();
-    assert_eq!(one["external_impedance"]["counts"], json!({"total": 1, "imported": 1, "stale": 0}));
-    assert_eq!(one["external_impedance"]["results"][0]["id"], diff_id);
+    assert_eq!(one["external_impedance"]["counts"], json!({"total": 1, "current": 1, "stale": 0}));
+    assert_eq!(one["external_impedance"]["results"][0], diff["external_impedance_result"]);
 
     let project_inspect = s.inspect();
-    assert_eq!(project_inspect["project"]["boards"][0]["external_impedance_results"].as_array().unwrap().len(), 2);
+    assert_eq!(project_inspect["project"]["boards"][0]["external_impedance_results"], inspected["external_impedance"]["results"]);
 }
 
 /// Invalid provenance, dates, bounds, mode/gap combinations, non-copper layers, missing setup,
@@ -280,7 +283,7 @@ fn refuses_invalid_fields_layers_and_stale_stack_authority() {
     dry["dry_run"] = json!(true);
     let preview = s.execute(IMPORT_EXTERNAL_IMPEDANCE, &dry).unwrap();
     assert_eq!(preview["dry_run"], true);
-    assert_eq!(preview["external_impedance_result"]["status"], "imported");
+    assert_eq!(preview["external_impedance_result"]["status"], "external");
     assert_eq!(s.revision(), before_rev);
     assert_eq!(save(&s), before_saved);
 
@@ -327,24 +330,24 @@ fn stackup_material_copper_and_mask_edits_invalidate_while_display_edits_stay_cu
     apply(&mut s, ADD_TRACKS, json!({"layer": layers[0], "width_nm": 200_000, "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 10_000_000, "y_nm": 0}]}));
     assert_eq!(current_stack_rev(&s), initial_rev);
     let after_display = s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(after_display["external_impedance"]["counts"], json!({"total": 1, "imported": 1, "stale": 0}));
-    assert_eq!(after_display["external_impedance"]["results"][0]["layer_name"], "Top Signal Renamed");
+    assert_eq!(after_display["external_impedance"]["counts"], json!({"total": 1, "current": 1, "stale": 0}));
+    assert_eq!(after_display["external_impedance"]["results"][0]["inputs"]["layer_name"], "Top Signal Renamed");
 
     // 1) Dielectric thickness edit -> stale!
     let mut dielectric_edit = s.inspect()["project"]["board"]["setup"].clone();
     dielectric_edit["stackup"]["strata"][1]["thickness_nm"] = json!(220_000);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": dielectric_edit}));
     let after_dielectric = s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(after_dielectric["external_impedance"]["counts"], json!({"total": 1, "imported": 0, "stale": 1}));
+    assert_eq!(after_dielectric["external_impedance"]["counts"], json!({"total": 1, "current": 0, "stale": 1}));
     let entry = &after_dielectric["external_impedance"]["results"][0];
-    assert_eq!(entry["status"], "stale");
+    assert_eq!(entry["status"], "external");
     assert_eq!(entry["stale"], true);
-    assert_eq!(entry["provenance"], sample_provenance());
-    assert!(!entry["stale_reasons"].as_array().unwrap().is_empty());
+    assert_eq!(entry["method"]["provenance"], sample_provenance());
+    assert!(!entry["reasons"].as_array().unwrap().is_empty());
 
     // Undo restores exact stack_revision -> back to imported!
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["status"], "imported");
+    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["stale"], false);
 
     // 2) Material Dk edit (new material revision + explicit ply reference update) -> stale!
     let mut dk_edit = s.inspect()["project"]["board"]["setup"].clone();
@@ -352,14 +355,14 @@ fn stackup_material_copper_and_mask_edits_invalidate_while_display_edits_stay_cu
     dk_edit["materials"][0]["dielectric"][0]["dk_millionths"] = json!(4_300_000);
     dk_edit["stackup"]["strata"][1]["construction"]["plies"][0]["material"]["revision"] = json!(2);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": dk_edit}));
-    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["status"], "stale");
+    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["stale"], true);
     s.apply("edit.undo", &Value::Null).unwrap();
 
     // 3) Copper thickness edit -> stale!
     let mut cu_edit = s.inspect()["project"]["board"]["setup"].clone();
     cu_edit["stackup"]["strata"][0]["thickness_nm"] = json!(18_000);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": cu_edit}));
-    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["status"], "stale");
+    assert_eq!(s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap()["external_impedance"]["results"][0]["stale"], true);
     s.apply("edit.undo", &Value::Null).unwrap();
 
     // 4) Solder mask edit -> stale!
@@ -367,7 +370,7 @@ fn stackup_material_copper_and_mask_edits_invalidate_while_display_edits_stay_cu
     mask_edit["stackup"]["front_solder_mask"]["dk_millionths"] = json!(3_900_000);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": mask_edit}));
     let stale_after_mask = s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(stale_after_mask["external_impedance"]["results"][0]["status"], "stale");
+    assert_eq!(stale_after_mask["external_impedance"]["results"][0]["stale"], true);
 
     // Re-importing with old stack_revision is refused; with new stack_revision via replace_id succeeds in place!
     let new_rev = current_stack_rev(&s);
@@ -408,7 +411,7 @@ fn stackup_material_copper_and_mask_edits_invalidate_while_display_edits_stay_cu
         }),
     );
     assert_eq!(refreshed["external_impedance_result"]["id"], id);
-    assert_eq!(refreshed["external_impedance_result"]["status"], "imported");
+    assert_eq!(refreshed["external_impedance_result"]["status"], "external");
     // Identical re-import is a no-op (revision stays unchanged).
     let rev_before_noop = s.revision();
     let noop = apply(
@@ -473,7 +476,9 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
     // Keep: [49, 51] inside [48, 52].
     let keep =
         s.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({"id": qualified_id, "target": {"min_milliohm": 48_000, "max_milliohm": 52_000}})).unwrap();
-    assert_eq!(keep["external_impedance"]["results"][0]["band"]["decision"], "keep");
+    let kept = &keep["external_impedance"]["results"][0];
+    assert_eq!(kept["interval_ohms"], json!([49.0, 51.0]));
+    assert_eq!(kept["band"], json!({"target": {"min_milliohm": 48_000, "max_milliohm": 52_000}, "decision": "keep", "reason": null}));
 
     // TooCloseToCall: [49, 51] straddles [50, 55].
     let overlap =
@@ -512,7 +517,11 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
             &json!({"id": qualified_id, "target": {"min_milliohm": 45_000, "max_milliohm": 55_000}, "error_bound_millionths": 20_000}),
         )
         .unwrap();
-    assert_eq!(stale_band["external_impedance"]["results"][0]["status"], "stale");
+    let historical = &stale_band["external_impedance"]["results"][0];
+    assert_eq!(historical["stale"], true);
+    assert_eq!(historical["status"], "external");
+    assert_eq!(historical["interval_ohms"], Value::Null);
+    assert_eq!(historical["estimate"]["z0_ohms"], 50.0);
     assert_eq!(stale_band["external_impedance"]["results"][0]["band"]["decision"], Value::Null);
     assert!(stale_band["external_impedance"]["results"][0]["band"]["reason"].as_str().unwrap().contains("stale"));
 }
@@ -555,8 +564,8 @@ fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     let mut reopened_session = Session::default();
     reopened_session.open_snapshot(reopened);
     let inspected = reopened_session.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(inspected["external_impedance"]["counts"], json!({"total": 1, "imported": 1, "stale": 0}));
-    assert_eq!(inspected["external_impedance"]["results"][0]["provenance"], sample_provenance());
+    assert_eq!(inspected["external_impedance"]["counts"], json!({"total": 1, "current": 1, "stale": 0}));
+    assert_eq!(inspected["external_impedance"]["results"][0]["method"]["provenance"], sample_provenance());
 
     // Header gates: 88 refuses external_impedance_results; 95 without them is refused; 96 is newer.
     let path = test_board_path(&with_import);
@@ -566,16 +575,17 @@ fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     assert!(decode_documents(&bad_date).unwrap_err().contains("provenance.date"));
 
     let record = &reopened_session.project().unwrap().board.external_impedance_results[0];
-    let target = ImpedanceInterval::new(45.0, 55.0).unwrap();
-    let missing_setup = format_result(record, None, Some(target), None);
+    let raw = json!({"min_milliohm": 45_000, "max_milliohm": 55_000});
+    let target = (parse_target(&raw).unwrap(), &raw);
+    let missing_setup = format_result(record, None, None, Some(target), None);
     assert_eq!(missing_setup["band"]["decision"], Value::Null);
     assert_eq!(missing_setup["band"]["reason"], "imported result is stale: board has no stackup setup");
     let mut missing_layer = record.clone();
     missing_layer.reference_layers = vec![Uuid::from_u128(0xdead)];
-    let missing = format_result(&missing_layer, reopened_session.project().unwrap().board_setup(), Some(target), None);
+    let missing = format_result(&missing_layer, None, reopened_session.project().unwrap().board_setup(), Some(target), None);
     assert!(missing["band"]["reason"].as_str().unwrap().contains("reference copper layer"));
     assert!(!missing["band"]["reason"].as_str().unwrap().contains("changed"));
-    assert_eq!(missing_setup["stale_reasons"], json!(["board has no stackup setup"]));
+    assert_eq!(missing_setup["reasons"], json!(["board has no stackup setup"]));
     assert!(!missing_setup["label"].as_str().unwrap().contains("changed"));
 
     let mut as_88 = with_import.clone();
@@ -610,7 +620,7 @@ fn persists_under_board_format_95_with_undo_redo_and_strict_header_gates() {
     let mut stale_session = Session::default();
     stale_session.open_snapshot(reopened_stale);
     let stale_report = stale_session.execute(INSPECT_EXTERNAL_IMPEDANCE, &json!({})).unwrap();
-    assert_eq!(stale_report["external_impedance"]["results"][0]["status"], "stale");
+    assert_eq!(stale_report["external_impedance"]["results"][0]["stale"], true);
 
     // Undo back to plain import, then remove the result -> format returns to exact plain bytes!
     s.apply("edit.undo", &Value::Null).unwrap();

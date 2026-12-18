@@ -45,8 +45,8 @@ pub(crate) use command::{
     cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
 };
 pub use external::{
-    CouplingMode, ExternalImpedanceResult, ExternalImpedanceStatus, ExternalProvenance, IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE,
-    REMOVE_EXTERNAL_IMPEDANCE, stack_revision,
+    CouplingMode, ExternalImpedanceResult, ExternalProvenance, IMPORT_EXTERNAL_IMPEDANCE, INSPECT_EXTERNAL_IMPEDANCE, REMOVE_EXTERNAL_IMPEDANCE,
+    stack_revision,
 };
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.

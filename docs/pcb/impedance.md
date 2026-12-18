@@ -154,9 +154,9 @@ compared, and that is different from `too_close_to_call`.
 
 ## External impedance results
 
-For structures outside the built-in microstrip estimate—such as stripline,
-differential pairs, coplanar waveguides or fab-verified stackup tables—import
-results produced by an external field solver or controlled document with
+Use `pcb.calculate_impedance` for supported stripline estimates. To record a
+field-solver or fabricator value for any cross-section, including structures
+without a built-in estimate such as coplanar waveguides, import results with
 `pcb.import_external_impedance`, inspect them with
 `pcb.inspect_external_impedance`, and delete them with
 `pcb.remove_external_impedance`. All three commands work identically live and
@@ -178,10 +178,22 @@ Every imported record carries:
 - `stack_revision`: the board's current canonical electrical stackup
   fingerprint (`v1:<64 hex>`) returned by `pcb.inspect_external_impedance`.
 
-Imported results always report `status: "imported"` (with an explicit label
-stating that the value was imported, not computed by PCBCraft) while the
-board's current `stack_revision` matches and every referenced copper layer
-still exists. They are never presented as PCBCraft-calculated estimates.
+The import, inspection, removal and project reports use the shared impedance
+result envelope. `status: "external"` and the label identify a value supplied
+by an external source, not a PCBCraft calculation. As for other `external`
+results, `unverified` is false; this does not attest to the source's accuracy
+or currency. Check `stale` and `reasons` before using a number. Inspection
+counts records by `total`, `current` and `stale`.
+
+- `inputs` identifies the recorded geometry, layers and `stack_revision`.
+  `board` identifies the project and physical board. The report does not infer
+  a topology or dielectric properties from the imported value.
+- `method.name` and `method.sources` identify the external method and source.
+  `assumptions` and `not_checked` describe its limits. The method block adds
+  the original `provenance` and `uncertainty_milliohm` (null if unstated).
+- `estimate` gives `width_nm` and either `z0_ohms` for a single trace or
+  `zdiff_ohms` and `gap_nm` for a pair. Optional `effective_dk` and
+  `delay_ps_per_mm` appear only when supplied.
 
 ### Stackup invalidation and authority
 
@@ -195,9 +207,9 @@ declared minimum board thickness and copper routing are not fingerprint inputs.
 - `pcb.import_external_impedance` rejects a stale `stack_revision` before
   mutating the board.
 - A fingerprint change applies board-wide. Each record whose saved fingerprint
-  differs from the current one reports `status: "stale"`. Missing setup or a
+  differs from the current one reports `stale: true`. Missing setup or a
   missing signal or reference copper layer also makes a record stale.
-  Inspection lists `stale_reasons` while preserving the
+  Inspection lists `reasons` while preserving the
   historical values and provenance. Pass `replace_id` with the new
   `stack_revision` to refresh a record in place.
 - Importing and removing are single-step undoable and support `dry_run: true`.
@@ -206,13 +218,16 @@ declared minimum board thickness and copper routing are not fingerprint inputs.
 
 Pass `target` (and optionally `error_bound_millionths`) to
 `pcb.inspect_external_impedance` to compare each record against a target band
-using the same `keep` / `change` / `too_close_to_call` interval rule:
+using the same `keep` / `change` / `too_close_to_call` interval rule.
+`interval_ohms` is `[low, high]` or null. `band` is null without a target;
+otherwise it contains `target` (the original milliohm bounds), `decision` and
+`reason` (null for a decision):
 
 - A `stale` record always returns `band.decision: null` with a reason.
-- A current `imported` record with neither `uncertainty_milliohm` nor
+- A current imported record with neither `uncertainty_milliohm` nor
   `error_bound_millionths` is an unqualified point value and returns
   `band.decision: null` with a reason.
-- A current `imported` record with `uncertainty_milliohm` (and/or
+- A current imported record with `uncertainty_milliohm` (and/or
   `error_bound_millionths`) evaluates its interval against `target`.
 
 ```json

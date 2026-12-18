@@ -664,10 +664,11 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 external field solver or controlled document. Every import records required
 provenance (`source`, `source_id`, `source_revision`, `method`, `date`, optional
 `notes`) and binds to the board's current `stack_revision`; stale
-`stack_revision` authority is refused. Stored records report `status: "imported"`
-distinct from PCBCraft-calculated estimates. A board-wide fingerprint mismatch,
-missing setup or missing referenced copper layer yields `status: "stale"` without
-losing provenance. Inspection is allowed in `read_only` scope. With a `target`,
+`stack_revision` authority is refused. Results use `status: "external"`, with
+`inputs`, `method.provenance`, `estimate` and `interval_ohms` distinct from
+any PCBCraft calculation. A board-wide fingerprint mismatch,
+missing setup or missing referenced copper layer sets `stale: true` and lists
+`reasons` without losing provenance. Inspection is allowed in `read_only` scope. With a `target`,
 inspection succeeds for stale records and unqualified point values but returns
 `band.decision: null` and a reason. All three commands work headless and live and are kept with
 `inspect: false`; see

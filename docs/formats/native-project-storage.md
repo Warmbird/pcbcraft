@@ -827,7 +827,7 @@ layer/mode/width/gap/reference layers, imported impedance and optional
 uncertainty/effective Dk/delay, required provenance (`source`, `source_id`,
 `source_revision`, `method`, `date`, optional `notes`) and import-time
 `stack_revision` fingerprint. Historical records whose stackup has since changed
-remain readable and report `status: "stale"` on reopen. Builds whose newest
+remain readable and report `status: "external"` with `stale: true` on reopen. Builds whose newest
 board format is 94 or lower report such a board as saved by a newer release.
 Boards without external impedance results keep their earlier format and bytes,
 and removing the last imported result returns the board to the format its other

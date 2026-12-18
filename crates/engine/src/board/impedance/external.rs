@@ -2,10 +2,8 @@
 //!
 //! An imported result records a value produced outside PCBCraft together with its provenance
 //! (`source`, `source_id`, `source_revision`, `method`, `date`, optional `notes`) and the exact
-//! electrical stackup fingerprint (`stack_revision`) active at import time. While the board's
-//! physical stackup matches that fingerprint and all referenced copper layers remain present, the
-//! record reports `status: "imported"`. A change to the board-wide [`stack_revision`] marks
-//! all historical records with a different fingerprint `status: "stale"`. The fingerprint covers
+//! electrical stackup fingerprint (`stack_revision`) active at import time. Imported values always carry
+//! `status: "external"`; a different fingerprint or missing setup or copper layer sets `stale: true`. The fingerprint covers
 //! strata, masks and referenced dielectric reports, not overall board thickness or layer groups.
 //!
 //! Importing requires a current `stack_revision` matching the board's setup so stale authority is
@@ -20,9 +18,9 @@ use std::{collections::BTreeSet, fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
 use super::{
-    BandDecision, ImpedanceInterval,
-    command::{parse_error_bound, parse_target},
-    compare_to_band,
+    BoardTarget, CalculationStatus, ImpedanceEstimate, ImpedanceInterval, REPORT_VERSION,
+    command::{decision_name, parse_error_bound, parse_target},
+    compare_to_band, microstrip,
 };
 use crate::{
     CommandError, Project, Session,
@@ -41,9 +39,6 @@ pub const IMPORT_EXTERNAL_IMPEDANCE: &str = "pcb.import_external_impedance";
 pub const INSPECT_EXTERNAL_IMPEDANCE: &str = "pcb.inspect_external_impedance";
 /// Remove one imported external impedance result from a board.
 pub const REMOVE_EXTERNAL_IMPEDANCE: &str = "pcb.remove_external_impedance";
-
-/// Version of the external impedance inspection contract.
-pub(crate) const REPORT_VERSION: u8 = 1;
 
 /// Maximum imported results stored on one board.
 pub const MAX_EXTERNAL_RESULTS: usize = 256;
@@ -71,16 +66,6 @@ const STACK_REVISION_PREFIX: &str = "v1:";
 pub enum CouplingMode {
     SingleEnded,
     Differential,
-}
-
-impl CouplingMode {
-    /// Stable serialized mode string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SingleEnded => "single_ended",
-            Self::Differential => "differential",
-        }
-    }
 }
 
 /// Offline provenance of an external solver or document result.
@@ -138,26 +123,6 @@ pub struct ExternalImpedanceResult {
     pub provenance: ExternalProvenance,
     /// Electrical stackup fingerprint active when this result was imported.
     pub stack_revision: String,
-}
-
-/// Currency status of an imported external impedance result against the board's current stackup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalImpedanceStatus {
-    /// Current against the board's active stackup and referenced copper layers.
-    Imported,
-    /// Historical record invalidated by a subsequent stackup, material, mask or layer edit.
-    Stale,
-}
-
-impl ExternalImpedanceStatus {
-    /// Stable serialized status string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Imported => "imported",
-            Self::Stale => "stale",
-        }
-    }
 }
 
 /// Compute the canonical electrical-stackup fingerprint (`v1:<64 hex>`) of `setup`.
@@ -406,11 +371,11 @@ where
     Ok(Some(items))
 }
 
-/// Evaluate one stored result's status and staleness reasons against the board's current setup.
+/// Return the current fingerprint and any reasons the imported value is historical.
 #[must_use]
-pub fn evaluate_status(record: &ExternalImpedanceResult, setup: Option<&BoardSetup>) -> (ExternalImpedanceStatus, Option<String>, Vec<String>) {
+fn currency(record: &ExternalImpedanceResult, setup: Option<&BoardSetup>) -> (Option<String>, Vec<String>) {
     let Some(setup) = setup else {
-        return (ExternalImpedanceStatus::Stale, None, vec!["board has no stackup setup".into()]);
+        return (None, vec!["board has no stackup setup".into()]);
     };
     let current = stack_revision(setup);
     let mut reasons = Vec::new();
@@ -426,126 +391,80 @@ pub fn evaluate_status(record: &ExternalImpedanceResult, setup: Option<&BoardSet
             reasons.push(format!("reference copper layer {reference} is no longer present in the stackup"));
         }
     }
-    let status = if reasons.is_empty() { ExternalImpedanceStatus::Imported } else { ExternalImpedanceStatus::Stale };
-    (status, Some(current), reasons)
+    (Some(current), reasons)
 }
 
-/// Convert a [`BandDecision`] to its stable JSON string.
-const fn decision_name(decision: BandDecision) -> &'static str {
-    match decision {
-        BandDecision::Keep => "keep",
-        BandDecision::Change => "change",
-        BandDecision::TooCloseToCall => "too_close_to_call",
+/// Only a current value with a stated uncertainty or caller-supplied bound has an interval.
+fn external_interval(record: &ExternalImpedanceResult, reasons: &[String], bound: Option<u32>) -> Result<ImpedanceInterval, String> {
+    if !reasons.is_empty() {
+        return Err(format!("imported result is stale: {}", reasons.join("; ")));
     }
-}
-
-/// Build the optional band-comparison block for one inspected external impedance record.
-fn band_report(record: &ExternalImpedanceResult, stale_reasons: &[String], target: ImpedanceInterval, error_bound_millionths: Option<u32>) -> Value {
-    let (target_low, target_high) = target.endpoints();
-    let target_json = json!({"min_ohms": target_low, "max_ohms": target_high});
-    if !stale_reasons.is_empty() {
-        return json!({
-            "target_ohms": target_json,
-            "interval_ohms": Value::Null,
-            "decision": Value::Null,
-            "reason": format!("imported result is stale: {}", stale_reasons.join("; ")),
-        });
+    let uncertainty = record.uncertainty_milliohm.unwrap_or(0);
+    let low = (record.impedance_milliohm - uncertainty) as f64 / 1e3;
+    let high = (record.impedance_milliohm + uncertainty) as f64 / 1e3;
+    match bound {
+        Some(bound) => microstrip::qualified_interval(low, high, bound),
+        None if uncertainty > 0 => ImpedanceInterval::new(low, high),
+        None => return Err("no stated uncertainty or error bound: an unqualified point value is not compared".into()),
     }
-    let z_ohms = record.impedance_milliohm as f64 / 1e3;
-    let base_interval = match record.uncertainty_milliohm {
-        Some(uncertainty) => {
-            let low = (record.impedance_milliohm - uncertainty) as f64 / 1e3;
-            let high = (record.impedance_milliohm + uncertainty) as f64 / 1e3;
-            Some((low, high))
-        }
-        None => None,
-    };
-    let qualified = match (base_interval, error_bound_millionths) {
-        (None, None) => {
-            return json!({
-                "target_ohms": target_json,
-                "interval_ohms": Value::Null,
-                "decision": Value::Null,
-                "reason": "no stated uncertainty or error bound: record uncertainty_milliohm or pass error_bound_millionths; an unqualified point value is not compared",
-            });
-        }
-        (Some((low, high)), None) => ImpedanceInterval::new(low, high),
-        (None, Some(bound)) => {
-            let rel = f64::from(bound) / 1_000_000.0;
-            ImpedanceInterval::new(z_ohms / (1.0 + rel), z_ohms / (1.0 - rel))
-        }
-        (Some((low, high)), Some(bound)) => {
-            let rel = f64::from(bound) / 1_000_000.0;
-            ImpedanceInterval::new(low / (1.0 + rel), high / (1.0 - rel))
-        }
-    };
-    let Some(interval) = qualified else {
-        return json!({
-            "target_ohms": target_json,
-            "interval_ohms": Value::Null,
-            "decision": Value::Null,
-            "reason": "qualified impedance interval is invalid",
-        });
-    };
-    let (low, high) = interval.endpoints();
-    let decision = compare_to_band(interval, target);
-    json!({
-        "target_ohms": target_json,
-        "interval_ohms": {"low": low, "high": high},
-        "decision": decision_name(decision),
-    })
+    .ok_or_else(|| "qualified impedance interval is invalid".into())
 }
 
-/// Format one external impedance result for inspection, commands and `inspect_project`.
+/// Share the result envelope without inventing a solver topology or a resolved dielectric stack.
 fn format_result(
     record: &ExternalImpedanceResult,
+    board: Option<BoardTarget>,
     setup: Option<&BoardSetup>,
-    target: Option<ImpedanceInterval>,
+    target: Option<(ImpedanceInterval, &Value)>,
     error_bound_millionths: Option<u32>,
 ) -> Value {
-    let (status, current_stack_revision, stale_reasons) = evaluate_status(record, setup);
-    let layer_name = setup.and_then(|setup| setup.layers().iter().find(|layer| layer.id == record.layer).map(|layer| layer.name.clone()));
-    let label = match status {
-        ExternalImpedanceStatus::Imported => "imported external value for this cross-section; not computed by PCBCraft",
-        ExternalImpedanceStatus::Stale => "stale imported external value; see stale_reasons",
+    let (current_stack_revision, reasons) = currency(record, setup);
+    let layer_name = setup.and_then(|setup| setup.layers().iter().find(|layer| layer.id == record.layer).map(|layer| &layer.name));
+    let status = CalculationStatus::External;
+    let (unverified, label) = status.label();
+    let ohms = record.impedance_milliohm as f64 / 1e3;
+    let estimate = ImpedanceEstimate {
+        z0_ohms: (record.mode == CouplingMode::SingleEnded).then_some(ohms),
+        zdiff_ohms: (record.mode == CouplingMode::Differential).then_some(ohms),
+        effective_dk: record.effective_dk_millionths.map(|dk| f64::from(dk) / 1e6),
+        delay_ps_per_mm: record.delay_fs_per_mm.map(|delay| delay as f64 / 1e3),
+        width_nm: Some(record.width_nm),
+        gap_nm: record.gap_nm,
     };
-    let mut value = json!({
+    let interval = external_interval(record, &reasons, error_bound_millionths);
+    let band = target.map(|(target, raw)| match &interval {
+        Ok(interval) => json!({"target": raw, "decision": decision_name(compare_to_band(*interval, target)), "reason": null}),
+        Err(reason) => json!({"target": raw, "decision": null, "reason": reason}),
+    });
+    json!({
+        "version": REPORT_VERSION,
+        "board": board,
         "id": record.id,
         "name": record.name,
-        "status": status.as_str(),
+        "status": status,
         "label": label,
-        "stale": status == ExternalImpedanceStatus::Stale,
-        "stale_reasons": stale_reasons,
-        "layer": record.layer,
-        "layer_name": layer_name,
-        "mode": record.mode.as_str(),
-        "width_nm": record.width_nm,
-        "reference_layers": record.reference_layers,
-        "impedance_milliohm": record.impedance_milliohm,
-        "impedance_ohms": record.impedance_milliohm as f64 / 1e3,
-        "provenance": record.provenance,
-        "stack_revision": record.stack_revision,
+        "unverified": unverified,
+        "stale": !reasons.is_empty(),
+        "reasons": reasons,
+        "inputs": {
+            "layer": record.layer, "layer_name": layer_name, "mode": record.mode,
+            "width_nm": record.width_nm, "gap_nm": record.gap_nm, "reference_layers": record.reference_layers,
+            "stack_revision": record.stack_revision,
+        },
+        "method": {
+            "name": record.provenance.method,
+            "sources": [record.provenance.source],
+            "provenance": record.provenance,
+            "uncertainty_milliohm": record.uncertainty_milliohm,
+            "assumptions": ["The external source describes the recorded cross-section and stack revision."],
+            "not_checked": ["source accuracy", "reference plane connectivity", "routed geometry"],
+        },
+        "estimate": estimate,
         "current_stack_revision": current_stack_revision,
-    });
-    if let Some(gap_nm) = record.gap_nm {
-        value["gap_nm"] = json!(gap_nm);
-    }
-    if let Some(uncertainty_milliohm) = record.uncertainty_milliohm {
-        value["uncertainty_milliohm"] = json!(uncertainty_milliohm);
-        value["uncertainty_ohms"] = json!(uncertainty_milliohm as f64 / 1e3);
-    }
-    if let Some(dk) = record.effective_dk_millionths {
-        value["effective_dk_millionths"] = json!(dk);
-        value["effective_dk"] = json!(f64::from(dk) / 1_000_000.0);
-    }
-    if let Some(delay) = record.delay_fs_per_mm {
-        value["delay_fs_per_mm"] = json!(delay);
-        value["delay_ps_per_mm"] = json!(delay as f64 / 1_000.0);
-    }
-    if let Some(target) = target {
-        value["band"] = band_report(record, &stale_reasons, target, error_bound_millionths);
-    }
-    value
+        "error_bound_millionths": error_bound_millionths,
+        "interval_ohms": interval.ok().map(ImpedanceInterval::endpoints),
+        "band": band,
+    })
 }
 
 impl crate::board::view::BoardView<'_> {
@@ -553,7 +472,7 @@ impl crate::board::view::BoardView<'_> {
     pub fn inspect_external_impedance(self) -> Vec<Value> {
         let project = self.project();
         let setup = project.board.setup.as_ref();
-        project.board.external_impedance_results.iter().map(|record| format_result(record, setup, None, None)).collect()
+        project.board.external_impedance_results.iter().map(|record| format_result(record, project.board_target(), setup, None, None)).collect()
     }
 }
 
@@ -849,7 +768,7 @@ impl Session {
                 self.adopt_change(Arc::new(candidate), 0);
             }
         }
-        let entry = format_result(&record, Some(setup), None, None);
+        let entry = format_result(&record, Some(target), Some(setup), None, None);
         Ok(json!({
             "revision": self.revision(),
             "board": target.board,
@@ -880,7 +799,7 @@ impl Session {
             self.adopt_change(Arc::new(candidate), 0);
         }
         let setup = snapshot.board.setup.as_ref();
-        let entry = format_result(&removed, setup, None, None);
+        let entry = format_result(&removed, Some(target), setup, None, None);
         Ok(json!({
             "revision": self.revision(),
             "board": target.board,
@@ -921,14 +840,11 @@ impl Session {
         } else {
             records.iter().collect()
         };
-        let mut imported_count = 0usize;
         let mut stale_count = 0usize;
         let mut formatted = Vec::with_capacity(selected.len());
         for record in selected {
-            let entry = format_result(record, setup, target_band, error_bound);
-            if entry["status"] == "imported" {
-                imported_count += 1;
-            } else {
+            let entry = format_result(record, Some(target_board), setup, target_band.map(|band| (band, &params["target"])), error_bound);
+            if entry["stale"] == true {
                 stale_count += 1;
             }
             formatted.push(entry);
@@ -941,7 +857,7 @@ impl Session {
                 "current_stack_revision": current_stack_revision,
                 "counts": {
                     "total": formatted.len(),
-                    "imported": imported_count,
+                    "current": formatted.len() - stale_count,
                     "stale": stale_count,
                 },
                 "results": formatted,

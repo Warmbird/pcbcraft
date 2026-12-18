@@ -340,7 +340,7 @@ fn figures(estimate: Estimate) -> Value {
 const OUT_OF_SCOPE: &str = "no estimate: the section is outside the method's scope";
 
 /// Name a band decision in the report vocabulary.
-fn decision_name(decision: BandDecision) -> &'static str {
+pub(super) fn decision_name(decision: BandDecision) -> &'static str {
     match decision {
         BandDecision::Keep => "keep",
         BandDecision::Change => "change",
