@@ -10145,7 +10145,7 @@ fn interactive_route_follows_bound_impedance_profile_widths_across_layers_and_re
                 "target": {"mode": "single_ended", "nominal_milliohm": 50_000, "tolerance_milliohm": 2_500},
                 "layers": [
                     {"signal": copper[0], "dimensions": {"width_nm": 400_000}},
-                    {"signal": copper[2], "dimensions": {"width_nm": 110_000}},
+                    {"signal": copper[2], "dimensions": {"width_nm": 160_000}},
                     {"signal": copper[3], "dimensions": {"width_nm": 180_000}}
                 ],
                 "classes": [class]
@@ -10205,7 +10205,7 @@ fn interactive_route_follows_bound_impedance_profile_widths_across_layers_and_re
     click(&mut h, &format!("Activate layer {l3_name}"));
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(l3.as_str()));
     click_route(&mut h, via_pos);
-    assert_eq!(h.state().views.active.board.tracks.width_nm, 110_000);
+    assert_eq!(h.state().views.active.board.tracks.width_nm, 160_000);
     click_route(&mut h, l3_end);
     h.key_press(Key::Enter);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -10215,7 +10215,7 @@ fn interactive_route_follows_bound_impedance_profile_widths_across_layers_and_re
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(h.state().message, None);
-    assert!(tracks(&h).iter().any(|t| t.layer == copper[2] && t.width_nm == 110_000), "L3 track width: {:?}", tracks(&h));
+    assert!(tracks(&h).iter().any(|t| t.layer == copper[2] && t.width_nm == 160_000), "L3 track width: {:?}", tracks(&h));
 
     // Undo both routes and confirm an explicit ribbon width equal to L1's width overrides Bottom too.
     h.key_press(Key::Escape);

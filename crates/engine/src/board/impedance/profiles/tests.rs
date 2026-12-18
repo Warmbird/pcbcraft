@@ -711,8 +711,8 @@ mod bindings {
     /// One differential profile with declared widths on L1 and L3 only.
     fn profile(copper: &[Uuid], classes: Option<Vec<Uuid>>) -> Value {
         let mut record = json!({"id":Uuid::from_u128(5),"name":"Pair 90","target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
-            "layers":[{"signal":copper[0],"dimensions":{"width_nm":150000,"gap_nm":160000}},
-                      {"signal":copper[2],"dimensions":{"width_nm":110000,"gap_nm":180000}}]});
+            "layers":[{"signal":copper[0],"dimensions":{"width_nm":190000,"gap_nm":160000}},
+                      {"signal":copper[2],"dimensions":{"width_nm":160000,"gap_nm":180000}}]});
         if let Some(classes) = classes {
             record["classes"] = json!(classes);
         }
@@ -776,7 +776,7 @@ mod bindings {
         assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (0, 0));
         let policy = board.route_rules_at(start(&session), Some(copper[0])).unwrap().unwrap();
         assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (1, 1));
-        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150_000);
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 190_000);
         assert_eq!(policy.impedance_dimensions(copper[0]).unwrap().unwrap().gap_nm, Some(160_000));
     }
 
@@ -809,7 +809,7 @@ mod bindings {
         let (mut s, copper, class) = routed();
         set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
         let policy = view(&s).route_rules_at(start(&s), Some(copper[0])).unwrap().unwrap();
-        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150000);
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 190000);
         assert_eq!(policy.track_width(None, Some(copper[1])).unwrap(), PREFERRED);
         assert_eq!(policy.track_width(None, None).unwrap(), PREFERRED);
         assert!(policy.track_width(Some(90000), Some(copper[0])).is_err(), "the class minimum still applies");
@@ -817,10 +817,10 @@ mod bindings {
             s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
         let bound = &query["route_rules"]["applied"]["impedance"][0];
         assert_eq!(bound["profile"], json!(Uuid::from_u128(5)));
-        assert_eq!(bound["layers"][copper[2].to_string()], json!({"width_nm":110000,"gap_nm":180000}));
+        assert_eq!(bound["layers"][copper[2].to_string()], json!({"width_nm":160000,"gap_nm":180000}));
         let tracks = view(&s).tracks().len();
         let widths = route(&mut s, &copper, None).unwrap();
-        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], PREFERRED)]);
+        assert_eq!(widths, vec![(copper[0], 190000), (copper[2], 160000), (copper[3], PREFERRED)]);
         s.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(view(&s).tracks().len(), tracks);
         let widths = route(&mut s, &copper, Some(250000)).unwrap();
@@ -830,11 +830,11 @@ mod bindings {
     #[test]
     fn bound_profile_respects_class_minimum_empty_class_rules_and_target_only_fallback() {
         let (mut s, copper, class) = routed();
-        // Profile L3 width (110k) below class minimum (120k) refuses cleanly without mutating state.
+        // Profile L3 width (160k) below class minimum (170k) refuses cleanly without mutating state.
         apply(
             &mut s,
             crate::net_classes::UPDATE,
-            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":120000,"preferred_track_width_nm":PREFERRED}}),
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":170000,"preferred_track_width_nm":PREFERRED}}),
         )
         .unwrap();
         set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
@@ -862,10 +862,10 @@ mod bindings {
         let l1_plan = s
             .execute(crate::board::route::PLAN_ROUTE, &json!({"from":at,"to":{"x_nm":at.x_nm,"y_nm":at.y_nm + 2_000_000},"layer":copper[0]}))
             .unwrap();
-        assert_eq!(l1_plan["route_plan"]["width_nm"], json!(150000));
+        assert_eq!(l1_plan["route_plan"]["width_nm"], json!(190000));
         let board_default = view(&s).effective_rules().values.preferred_track_width_nm;
         let widths = route(&mut s, &copper, None).unwrap();
-        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], board_default)]);
+        assert_eq!(widths, vec![(copper[0], 190000), (copper[2], 160000), (copper[3], board_default)]);
         // From the via on L3, route planning picks the bound L3 profile width directly.
         let via_at = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
         let l3_plan = s
@@ -874,7 +874,7 @@ mod bindings {
                 &json!({"from":via_at,"to":{"x_nm":via_at.x_nm - 2_000_000,"y_nm":via_at.y_nm},"layer":copper[2]}),
             )
             .unwrap();
-        assert_eq!(l3_plan["route_plan"]["width_nm"], json!(110000));
+        assert_eq!(l3_plan["route_plan"]["width_nm"], json!(160000));
     }
 
     #[test]
@@ -987,7 +987,7 @@ mod bindings {
         assert_eq!(encode_documents(loaded.clone()).unwrap(), saved);
         let mut reopened = Session::default();
         reopened.open_snapshot(loaded);
-        assert_eq!(route(&mut reopened, &copper, None).unwrap()[1], (copper[2], 110000));
+        assert_eq!(route(&mut reopened, &copper, None).unwrap()[1], (copper[2], 160000));
         set(&mut s, &json!([profile(&copper, None)])).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unbound);
         let check = |mutate: &dyn Fn(&mut Value), expected: &str| {
