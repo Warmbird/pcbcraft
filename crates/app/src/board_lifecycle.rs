@@ -120,6 +120,11 @@ impl Capture {
         Some(self.report.board) == board && self.opening == session.history_root_revision()
     }
 
+    /// Empty captures need no extra card space above electrical findings.
+    pub(super) fn has_findings(&self) -> bool {
+        !self.report.warnings.is_empty()
+    }
+
     /// Summarize the actual capture rather than implying a later edit was checked.
     pub(super) fn summary(&self, session: &Session) -> String {
         let count = self.report.warnings.len() - self.info;

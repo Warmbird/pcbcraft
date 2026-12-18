@@ -458,7 +458,7 @@ impl Drc {
             // Keep the first electrical finding reachable in short cards. The card body
             // scrolls, so the lifecycle section can follow the list when space is tight.
             let lifecycle = |ui: &mut Ui| {
-                if ran.lifecycle.belongs_to(session, board) {
+                if ran.lifecycle.has_findings() && ran.lifecycle.belongs_to(session, board) {
                     ui.collapsing(format!("Library lifecycle · {}", ran.lifecycle.summary(session)), |ui| ran.lifecycle.show(ui));
                     ui.separator();
                 }
