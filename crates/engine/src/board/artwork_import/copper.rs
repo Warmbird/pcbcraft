@@ -43,7 +43,7 @@ pub(super) fn plan(
     let mut tracks = Vec::new();
     let mut pours = Vec::new();
     let mut track_ids = Vec::new();
-    let mut zone_ids = BTreeSet::new();
+    let mut zone_ids = Vec::new();
     for ring in open {
         let width_nm = options.stroke_nm.ok_or_else(|| invalid("`stroke_nm` is required for open copper tracks."))?;
         if board.tracks.len() + ring.points.len() - 1 > track::MAX_TRACKS {
@@ -74,7 +74,7 @@ pub(super) fn plan(
             options: zones::Options { connection: zones::Connection::Solid, ..Default::default() },
         };
         pours.push(json!({"points":zone.points,"holes":zone.holes}));
-        zone_ids.insert(id);
+        zone_ids.push(id);
         board.zones.push(zone);
     }
     board.zones.sort_by_key(|zone| zone.id);
@@ -84,6 +84,8 @@ pub(super) fn plan(
     baseline.board_fill = Arc::default();
     let before = baseline.board_view(view.target).ok_or_else(|| invalid("Board unavailable"))?;
     let conflicts = conflicts(before, candidate, &zone_ids, points[0])?;
+    // Keep the session's explicit Pour/Unfill authority; the scratch cache was only for safety checks.
+    next.board_fill = project.board_fill.clone();
     if !options.dry_run
         && let Some(issue) = conflicts.first()
     {
@@ -108,7 +110,7 @@ pub(super) fn plan(
 /// Compare with the original to tolerate unrelated existing findings. A truncated DRC
 /// cannot establish safety. Also reject a pour that the fill engine would silently clip
 /// around foreign copper, a keepout or a board edge instead of reproducing the logo.
-fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &BTreeSet<Uuid>, at: Point) -> Result<Vec<Value>, CommandError> {
+fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &[Uuid], at: Point) -> Result<Vec<Value>, CommandError> {
     let mut conflicts = Vec::new();
     let old = before.check_design(before.effective_rules().values);
     let new = after.check_design(after.effective_rules().values);

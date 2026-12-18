@@ -346,7 +346,8 @@ impl NetRules {
         let project = view.project();
         let terminals = project.classified_terminals()?;
         let mut assigned = assigned.peekable();
-        if terminals.is_empty() && assigned.peek().is_none() {
+        let tracks = project.board.local_nets.track_assignments();
+        if terminals.is_empty() && assigned.peek().is_none() && tracks.is_empty() {
             return Ok(None);
         }
         let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
@@ -363,6 +364,11 @@ impl NetRules {
             }
         }
         let intent = project.board_intent_memberships();
+        for net in tracks.values() {
+            if let Some(&member) = intent.ids.get(net) {
+                by_membership.entry(member).or_default().insert(*net);
+            }
+        }
         for address in assigned {
             #[cfg(test)]
             VIA_TARGETS.set(VIA_TARGETS.get() + 1);

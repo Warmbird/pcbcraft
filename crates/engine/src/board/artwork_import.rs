@@ -2,15 +2,17 @@
 //!
 //! `pcb.import_artwork` reads SVG or DXF text ([`svg`], [`dxf`]) into contours, places them with
 //! an explicit unit, scale, anchor, origin and mirror, and adds them to the board as ordinary
-//! layer drawings in one undo step. Curves become straight pieces within a chord tolerance,
-//! because board drawings don't store arcs yet. The import is exact or refused:
+//! layer drawings, tracks or pours in one undo step. Curves become straight pieces within a
+//! chord tolerance. The import reports approximations and omissions:
 //!
 //! - Anything the file draws that the import can't represent refuses the import with its
 //!   location, unless the caller asks to skip it; the reply then lists what was left out.
 //! - On a Board Outline layer every contour must be closed, must not cross or touch itself or
 //!   another contour, and must not cross or touch the outline drawings that stay, on any
 //!   outline layer. Existing arcs are checked as arcs.
-//! - Solid fill (silkscreen only) follows each SVG element's fill rule, or even-odd for DXF, and
+//! - DXF copper uses open chains as tracks and closed regions as zones. On mask only
+//!   closed regions make openings. Check the complete copper candidate before committing.
+//! - Solid drawing fill follows each SVG element's fill rule, or even-odd for DXF, and
 //!   keeps holes by splitting each filled region into simple polygons. Filled drawings carry no
 //!   stroke, so the artwork keeps its exact size and `stroke_nm` isn't needed.
 //! - Point and drawing counts stay within the board drawing limits; the refusal says by how much
@@ -1248,8 +1250,8 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
 impl Session {
     /// Preview (`dry_run: true`) or apply an artwork import on the addressed board as one undo
     /// step; see the module documentation for what is refused. The reply's `artwork_import`
-    /// describes the placement, the drawings' geometry, what was skipped and what was noted;
-    /// an applied import also lists `drawing_ids` in creation order. A refusal changes nothing.
+    /// describes the placement, geometry, skipped inputs and notes. An applied import also
+    /// lists `drawing_ids` or `track_ids` and `zone_ids` in creation order. A refusal changes nothing.
     pub(crate) fn import_artwork(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let options = Options::parse(params)?;
