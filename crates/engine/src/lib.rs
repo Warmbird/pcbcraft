@@ -11246,9 +11246,6 @@ impl Session {
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
-        if source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board)) {
-            project.board.validate_placement_surfaces().map_err(CommandError::InvalidParams)?;
-        }
         Ok((project, highest))
     }
 
@@ -11432,6 +11429,9 @@ impl Session {
         }
         if !defer_net_reconciliation {
             phase_timing::timed("reconcile", || reconcile(&mut project, source))?;
+        }
+        if source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board)) {
+            project.board.validate_placement_surfaces().map_err(CommandError::InvalidParams)?;
         }
         Ok((project, highest))
     }
