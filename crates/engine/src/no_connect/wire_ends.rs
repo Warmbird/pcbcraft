@@ -205,8 +205,12 @@ impl Project {
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
     pub(super) async fn check_wire_no_connects(&self, report: &mut Report, batch: &mut crate::erc::Batch) {
-        for sheet in self.sheets() {
-            let Some(view) = self.for_sheet(sheet.target) else { continue };
+        for (index, sheet_doc) in self.sheets.iter().enumerate() {
+            if sheet_doc.junctions.is_empty() {
+                continue;
+            }
+            let sheet = SheetTarget { project: self.id(), sheet: sheet_doc.sheet_id };
+            let view = Self { sheet_index: index, ..self.clone() };
             batch.pause().await;
             let named = view.wire_named_contacts();
             let mut owners = BTreeMap::new();
@@ -230,7 +234,7 @@ impl Project {
                 }
                 let Some(wire) = owners.get(&id) else { continue };
                 let target = WireTarget { junction: format!("junction-{id}") };
-                let appearance = WireAppearance { sheet: sheet.target, wire: wire.clone(), at };
+                let appearance = WireAppearance { sheet, wire: wire.clone(), at };
                 // A bus entry connects the end it touches, so a mark there conflicts.
                 let rule = if marked { (!free || view.on_bus_entry(at)).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
                 if marked {

@@ -228,10 +228,12 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 [bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
 without a parent placement. It also reports duplicate and unannotated references, listing
-each affected part and its placed symbols. Multi-unit checks flag conflicting values,
-footprints and shared-pin nets. The symmetric default
-[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
-Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
+each affected part and its placed symbols. Multi-unit checks flag conflicting values, footprints and shared-pin nets. ERC also warns once per wired or named net with input pins but no
+[driving pin](../automation/board-commands.md#electrical-rules-check). It checks pairs of physical driver types
+against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
+one warning or error per conflicting net. Use **Show** to navigate to a receiver
+or a conflicting driver. Independent parent sheet-pin mismatch checks, other
+pin-type conflicts, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).
 

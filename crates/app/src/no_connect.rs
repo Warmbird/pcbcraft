@@ -697,6 +697,8 @@ impl PcbApp {
         let references = ReferenceRows::new(ref_report);
         let multi_unit = MultiUnitRows::new(multi_unit_report);
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        let undriven = current_report.and_then(|r| r.undriven_input()).map_or(&[][..], |r| r.findings.as_slice());
+        let driven = current_report.and_then(|r| r.multiply_driven()).map_or(&[][..], |r| r.findings.as_slice());
         let labels = pairing.map_or(&[][..], |report| report.findings.as_slice());
         match current_arc {
             Some(arc) => {
@@ -757,10 +759,12 @@ impl PcbApp {
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + labels.len()
                     + ref_report.map_or(0, |report| report.findings.len())
-                    + multi_unit_report.map_or(0, |report| report.findings.len());
+                    + multi_unit_report.map_or(0, |report| report.findings.len())
+                    + undriven.len()
+                    + driven.len();
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = references.len() + multi_unit.len() + rows.len() + labels.len();
+            let count = references.len() + multi_unit.len() + rows.len() + labels.len() + undriven.len() + driven.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
@@ -791,6 +795,31 @@ impl PcbApp {
                         continue;
                     }
                     let row_index = offset - multi_unit.len();
+                    if row_index >= rows.len() + labels.len() {
+                        let offset = row_index - rows.len() - labels.len();
+                        let (label, summary, at) = if let Some(f) = undriven.get(offset) {
+                            (
+                                &f.net_name,
+                                format!("No driver for {} input pin(s) (warning)", f.total_receivers),
+                                f.receivers.iter().flat_map(|p| &p.appearances).next(),
+                            )
+                        } else {
+                            let f = &driven[offset - undriven.len()];
+                            (
+                                &f.net_name,
+                                format!("{} conflicting drivers ({})", f.total_drivers, f.severity.as_str()),
+                                f.drivers.iter().flat_map(|p| &p.appearances).next(),
+                            )
+                        };
+                        report_label(ui, format!("{label} · {summary}"));
+                        let handle = format!("erc_report:report:{revision}:row:{index}:show");
+                        if let Some(at) = at
+                            && controls::named_button(ui, input.is_some(), format!("Show {label}"), handle).clicked()
+                        {
+                            navigate = Some(Navigation::from(at));
+                        }
+                        continue;
+                    }
                     if row_index >= rows.len() {
                         let finding = &labels[row_index - rows.len()];
                         let label = format!("{} ({})", finding.name, finding.child.sheet.path);

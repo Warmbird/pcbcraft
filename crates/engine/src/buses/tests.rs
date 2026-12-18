@@ -237,7 +237,7 @@ fn unnamed_bus_is_one_warning() {
     assert_eq!(erc.bus().unwrap().total_findings, 1);
     assert_eq!(
         erc.rules.iter().map(|run| run.rule).collect::<Vec<_>>(),
-        ["no_connect", "bus", "hierarchy_pairing", "reference_designators", "multi_unit_consistency"]
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "reference_designators", "multi_unit_consistency"]
     );
 }
 
