@@ -444,8 +444,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (supports_setup_flag(&header.format) && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (supports_setup_flag(&header.format) && header.simulation_setup == Some(true))
     })
 }
 
