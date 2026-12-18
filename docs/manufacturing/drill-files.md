@@ -35,6 +35,16 @@ from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
 comments.
 
+### Castellated holes
+
+Bind the footprint's marked round plated holes to a straight exterior edge before export.
+The package keeps full `CastellatedPad` copper flashes and mask openings, with
+`CastellatedDrill` tools in the plated Gerber and XNC files. **Plate before profiling**
+through those holes. Inspect the drill centres against the profile in the same frame.
+A tangent, corner, lost binding, failed material intersection or press-fit hole cannot
+be exported as a castellation. Include copper, mask, profile and drill together;
+IPC-2581 output is not supported for these contacts.
+
 ### Hole tolerance and press-fit
 
 Holes of one size with different
@@ -132,7 +142,9 @@ values 1–3 uppercase ASCII alphanumerics starting with a letter). Use the writ
 XNC tool diameter in nanometres: a 1,000,400 nm via and a 1,000,000 nm plated
 pad drill share `pth:1000000`, but retain distinct Gerber aperture functions.
 Exporting with
-`drill_maps: true` refuses if two active tools map to the same symbol, if two
+Ordinary and castellated rows with the same plating and diameter share an explicit
+symbol override; the chart method distinguishes the rows.
+`drill_maps: true` refuses if two distinct active tool keys map to the same symbol, if two
 hits share exact coordinates, if adjacent hits are too close to separate their
 symbols cleanly, or if a saved recipe disables drill output. Default exports
 without `drill_maps: true` are unaffected.

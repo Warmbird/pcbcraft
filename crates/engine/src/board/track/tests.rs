@@ -21,6 +21,8 @@ fn pad_contours_test_contact_with_round_track_ends() {
             plated_slot: None,
             group: 0,
             round_drill: None,
+            castellated: false,
+            contact: None,
             center: Point { x_nm: 0, y_nm: 0 },
             shape: shape.clone(),
             analytic: None,

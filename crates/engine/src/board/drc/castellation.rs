@@ -48,6 +48,7 @@ impl Outline {
         Some((Binding { drawing: edge.drawing, segment }, index))
     }
 
+    /// Revalidate both the drawing identity and the addressed segment against the live hole.
     pub(in crate::board) fn bound_edge(&self, bindings: &Bindings, key: &str, pad: &PadView) -> Option<usize> {
         let saved = bindings.get(key)?;
         let (actual, index) = self.candidate(pad)?;
@@ -56,10 +57,12 @@ impl Outline {
 }
 
 impl BoardView<'_> {
+    /// Skip contact preflight when no definition can supply a castellated pad.
     pub(in crate::board) fn has_castellations(self) -> bool {
         self.project().board.definitions.values().any(|definition| definition.has_castellated_pads())
     }
 
+    /// Require a resolved edge and finished material for each placement before plotting.
     pub(in crate::board) fn check_castellations(self) -> Result<bool, String> {
         if !self.has_castellations() {
             return Ok(false);
@@ -67,7 +70,7 @@ impl BoardView<'_> {
         let mut any = false;
         for placement in self.footprints() {
             for pad in placement.pads.iter().filter(|pad| pad.castellated) {
-                if pad.bound_edge.is_none() || pad.finished_stock.is_none() {
+                if pad.contact.is_none() {
                     return Err(format!(
                         "Unresolved castellated pad {}:{}: bind a circular plated hole to one straight exterior edge.",
                         placement.id, pad.number
@@ -90,7 +93,7 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params["board"].as_str())?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let outline = view.profile_edges();
+        let outline = view.outline_edges();
         let mut bindings = Bindings::new();
         for placement in view.footprints() {
             for pad in placement.pads.iter().filter(|pad| pad.castellated) {

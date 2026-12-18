@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     BIND_CASTELLATIONS,
     board::{
-        definition::tests::{castellated_module_item, place_castellated_board},
-        drc::Kind,
+        definition::tests::{castellated_module_item, module_with_pads, place_castellated_board},
+        drc::{Kind, Rules},
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
         track,
     },
     persistence::{decode_documents, encode_documents},
@@ -93,12 +94,58 @@ fn castellated_binding_does_not_waive_track_clearance_or_allow_partial_output() 
     assert_eq!(report.counts.get(&Kind::EdgeClearance), Some(&1), "{report:?}");
 }
 
+/// Step one item at a time so separate layer groups straddle the job boundary.
+fn check_in_steps(s: &Session) {
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    assert!((0..10_000).any(|_| job.step(1)));
+    assert_eq!(json!(job.take_report().unwrap()), s.check_design(&json!({})).unwrap());
+}
+
+#[test]
+fn castellated_layer_groups_report_once_and_share_the_plated_size_override() {
+    let item = module_with_pads(true, |pad| match pad.number.as_str() {
+        "1" => {
+            let geometry = LandGeometry { width_nm: 1_400_000, height_nm: 1_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+            let land = OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
+            let copper = vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } }];
+            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
+        }
+        "10" => {
+            pad.castellated = false;
+            pad.center.x_nm = 5_000_000;
+        }
+        _ => {}
+    });
+    let mut s = place_castellated_board(&item, 0);
+    assert_eq!(track::lands(view(&s)).len(), 11);
+    let report = view(&s).check_design(Default::default());
+    assert_eq!(report.violations.iter().filter(|v| v.message.contains("Unresolved castellated pad")).count(), 9);
+    check_in_steps(&s);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board,"symbols":{"pth:800000":"Z"},"expected_revision":s.revision()})).unwrap();
+    let output = view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, ..Default::default() }).unwrap();
+    let rows = output.drill_map_chart.unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.symbol == "Z" && row.tool_key == "pth:800000"));
+    assert_eq!(rows[0].method, None);
+    assert_eq!(rows[1].method.as_deref(), Some("castellated"));
+    move_edge(&mut s, 0, 700_000);
+    let report = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Default::default() });
+    assert_eq!(report.violations.iter().filter(|v| v.message.contains("another board edge")).count(), 1);
+    check_in_steps(&s);
+}
+
 #[test]
 fn castellated_clearance_is_local_and_electrical_contact_ends_at_the_profile() {
     let mut s = bound();
     let report = |s: &Session| view(s).check_design(Default::default());
     let initial = report(&s);
     assert!(!initial.counts.contains_key(&Kind::EdgeClearance), "{initial:?}");
+    assert!(!initial.counts.contains_key(&Kind::AnnularRing), "{initial:?}");
+    check_in_steps(&s);
+    let strict = view(&s).check_design(Rules { min_annular_ring_nm: 350_001, ..Default::default() });
+    assert_eq!(strict.counts.get(&Kind::AnnularRing), Some(&10));
     let lands = track::lands(view(&s));
     let land = &lands[0];
     let probe = |x_nm| track::Track {

@@ -1837,11 +1837,16 @@ fn reference_preview_warns_without_trimming_the_ink() {
 /// Build a 10-hole module footprint through shared authoring commands: ten 0.8 mm circular
 /// plated through-hole pads on a 1.27 mm pitch along `x = 0`.
 pub(crate) fn castellated_module_item(castellated: bool) -> crate::authoring::Item {
+    module_with_pads(castellated, |_| {})
+}
+
+/// Customize individual module pads before the editor validates and inserts them.
+pub(crate) fn module_with_pads(castellated: bool, customize: impl Fn(&mut RectPad)) -> crate::authoring::Item {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
     for index in 0..10_i64 {
-        let pad = RectPad {
+        let mut pad = RectPad {
             number: (index + 1).to_string(),
             center: Point { x_nm: 0, y_nm: (index + 1) * 1_270_000 },
             width_nm: 1_500_000,
@@ -1859,6 +1864,7 @@ pub(crate) fn castellated_module_item(castellated: bool) -> crate::authoring::It
             castellated,
             finished_hole: None,
         };
+        customize(&mut pad);
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
     }
     editor.snapshot().as_ref().clone()

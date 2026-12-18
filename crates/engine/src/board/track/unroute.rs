@@ -286,10 +286,9 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     for footprint in project.board.footprints() {
         yield_unit().await;
         if !footprint.pad_overrides.is_empty()
-            || project
-                .board
-                .definition_for(footprint)
-                .is_some_and(|definition| definition.has_padstacks() || super::super::pad_groups::has_pad_copper(definition))
+            || project.board.definition_for(footprint).is_some_and(|definition| {
+                definition.has_castellated_pads() || definition.has_padstacks() || super::super::pad_groups::has_pad_copper(definition)
+            })
         {
             projection_ids.insert(format!("footprint-{}", footprint.id));
         }
@@ -347,6 +346,8 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 role_membership: None,
                 group: 0,
                 round_drill: None,
+                castellated: false,
+                contact: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                 center,
                 shape: pad.land().place_on(pad.center, footprint).shape,

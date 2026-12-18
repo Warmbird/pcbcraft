@@ -1196,8 +1196,12 @@ without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. A board with
 board-local [drill-map symbol overrides](../manufacturing/drill-files.md#optional-gerber-drill-maps-and-drill-drawing)
-uses `pcbcraft-board/95`, which accepts every format 94 record (each optional)
-and requires a nonempty `drill_map_symbols` object mapping `pth:<diameter_nm>` /
+or castellated pad bindings uses `pcbcraft-board/95`, which accepts every format 94 record
+(each optional) and requires at least one of two nonempty objects. `castellations` maps
+`footprint-<id>:<pad>` to `{drawing, segment}` (outline drawing UUID and zero-based
+segment index). The reader retains a stale binding for diagnosis rather than finding a new edge.
+Earlier headers refuse this field; legacy single-file output refuses bindings. An absent map
+means no bindings. `drill_map_symbols` maps `pth:<diameter_nm>` /
 `npth:<diameter_nm>` keys to 1–3 uppercase ASCII alphanumeric symbols starting
 with a letter. Format 95 also accepts an optional `"pad_override_format": true`
 marker so clearing the last drill-map symbol restores `pcbcraft-board/60` on a
@@ -1205,7 +1209,7 @@ board that had previously retained format 60 after clearing its last pad
 override; `pad_override_format` is never written as `false` or `null`, and is
 refused on earlier headers. Earlier board headers refuse `drill_map_symbols`,
 and format 95 refuses an empty `drill_map_symbols` object. The writer picks by
-feature precedence: drill-map overrides first, then readable text, then a [matching-group pair member or skew limit](#matching-group-pair-members), then a
+feature precedence: drill-map overrides or castellation bindings first, then readable text, then a [matching-group pair member or skew limit](#matching-group-pair-members), then a
 [parallel run limit](#parallel-run-limits), then the
 [Keep layout setting](#dimension-follow-setting), then a
 [matching-group path member](#matching-group-path-members), then a [solder mask rule](#solder-mask-rules),

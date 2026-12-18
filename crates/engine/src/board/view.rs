@@ -111,12 +111,18 @@ pub struct PadView {
     pub through_hole: bool,
     /// Circular plated through-hole pad marked castellated (half-cut at board outline).
     pub castellated: bool,
-    pub(super) bound_edge: Option<usize>,
-    pub(super) finished_stock: Option<AnalyticLand>,
+    /// Publish the binding only with a complete set of finished electrical layer groups.
+    pub(super) contact: Option<Box<Castellation>>,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
     pub net_membership: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Castellation {
+    pub edge: usize,
+    pub groups: BTreeMap<usize, AnalyticLand>,
 }
 
 /// The geometry of one copper land in board coordinates, independent of the hole and terminal.
@@ -904,8 +910,7 @@ impl<'a> BoardView<'a> {
                         let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                         let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
                         let mut placed_pad = PadView {
-                            bound_edge: None,
-                            finished_stock: None,
+                            contact: None,
                             number: pad.as_str().to_owned(),
                             center,
                             copper,
@@ -930,7 +935,7 @@ impl<'a> BoardView<'a> {
                         };
                         if placed_pad.castellated && !self.project.board.castellations.is_empty() {
                             let (outline, stock) = profile.get_or_insert_with(|| {
-                                let outline = self.profile_edges();
+                                let outline = self.outline_edges();
                                 let stock = outline.closed_material().ok().map(|(stock, _)| AnalyticLand::new(stock));
                                 (outline, stock)
                             });
@@ -938,8 +943,7 @@ impl<'a> BoardView<'a> {
                             if let Some(stock) = stock
                                 && let Some(index) = outline.bound_edge(&self.project.board.castellations, &key, &placed_pad)
                             {
-                                placed_pad.bound_edge = Some(index);
-                                placed_pad.finished_stock = Some(stock.clone());
+                                placed_pad.contact = super::track::clip_contact(&placed_pad, stock, index);
                             }
                         }
                         placed_pad

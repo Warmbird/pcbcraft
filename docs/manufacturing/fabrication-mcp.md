@@ -1,5 +1,12 @@
 # Fabrication through MCP
 
+## Bind castellated pads
+
+Run `pcb.bind_castellations` with `board` and the current `expected_revision` to bind
+all marked circular plated holes in one edit. Each must cross exactly one straight
+exterior edge. After a profile edit, check `pcb.check_design` for unresolved pads;
+correct the layout before rebinding. Export the [complete Gerber and plated drill package](drill-files.md#castellated-holes), not a layer subset or IPC-2581.
+
 ## Generate fabrication files
 
 `pcb.export_fabrication` generates the addressed board's fabrication files without

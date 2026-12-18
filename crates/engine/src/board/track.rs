@@ -461,6 +461,8 @@ pub(crate) struct Land {
     pub(super) group: usize,
     /// Centre and diameter of the plated round hole through this land.
     pub(super) round_drill: Option<(Point, i64)>,
+    pub(super) castellated: bool,
+    pub(super) contact: Option<(usize, super::view::AnalyticLand)>,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -478,12 +480,19 @@ impl Land {
 
     /// Smallest ring of copper around the plated round hole on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
-        self.round_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
+        self.round_drill.map(|(center, drill)| self.plated_contour().boundary_margin_nm(center) - drill as f64 / 2.)
     }
 
-    /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
-    /// Routing clearance treats the entire land as occupied, including the enclosed opening.
+    /// Connectivity and routing see only the copper left by the finished profile.
     pub(super) fn contour(&self) -> PadContour {
+        if let Some((_, material)) = &self.contact {
+            return PadContour::from_regions(material.regions.clone(), self.center);
+        }
+        self.plated_contour()
+    }
+
+    /// Ring and unrelated-edge checks measure the whole land before profiling.
+    pub(super) fn plated_contour(&self) -> PadContour {
         if let Some(super::view::AnalyticLand { regions, .. }) = &self.analytic {
             return PadContour::from_regions(regions.clone(), self.center);
         }
@@ -780,8 +789,22 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
         .collect()
 }
 
-/// Keep one node for ordinary pads and one for each changed layer group. The physical
-/// barrel remains a member of the island on layers where the copper land is omitted.
+/// Clip every physical group before accepting a binding. Any conversion or Boolean failure
+/// leaves the entire pad unresolved, with ordinary DRC and no fabrication exemption.
+pub(super) fn clip_contact(pad: &super::view::PadView, stock: &super::view::AnalyticLand, edge: usize) -> Option<Box<super::view::Castellation>> {
+    let mut groups = BTreeMap::new();
+    for land in split_lands("", pad.clone()) {
+        land.validate_material().ok()?;
+        let contour = land.plated_contour();
+        let material = contour.resolved_regions().cloned().map_or_else(|| contour.planar_region(|point| [point.x_nm, point.y_nm], 0), Ok).ok()?;
+        let clipped = material.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection).ok()?;
+        groups.insert(land.group, super::view::AnalyticLand::new(clipped));
+    }
+    (!groups.is_empty()).then(|| Box::new(super::view::Castellation { edge, groups }))
+}
+
+/// Keep one node for ordinary pads and one for each changed layer group. Keep the plated
+/// geometry alongside the clipped electrical material, including barrel-only groups.
 pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
     let base = pad.default_copper_land();
     let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
@@ -798,18 +821,11 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, mut land: super::view::PadLand, layers, round_drill| {
-        if let Some(stock) = &pad.finished_stock {
-            // Clip electrical material only. Plotters retain the full pre-profile land and drill.
-            let contour = land.contour();
-            let clipped = contour
-                .resolved_regions()
-                .cloned()
-                .map_or_else(|| contour.planar_region(|point| [point.x_nm, point.y_nm], 0), Ok)
-                .and_then(|material| material.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection));
-            land.analytic = Some(super::view::AnalyticLand::new(clipped.unwrap_or_default()));
-        }
+    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| {
+        let contact = pad.contact.as_ref().and_then(|c| c.groups.get(&group).map(|material| (c.edge, material.clone())));
         Land {
+            castellated: pad.castellated,
+            contact,
             key,
             corners: land.corners,
             layers,

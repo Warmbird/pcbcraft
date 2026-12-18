@@ -360,7 +360,7 @@ impl BoardView<'_> {
             Self::add_zone_problems(super::super::fill::diagnostics_with_fill(self, &geometry, rules).1, &mut found);
         }
         if edge {
-            Self::check_outline(&self.outline_edges(), &geometry.items, rules, None, &mut found);
+            Self::check_outline(&self.outline_edges(), &geometry.items, &geometry.lands, rules, None, &mut found);
         }
         if let Some(clearance) = get(Limit::SilkscreenClearance) {
             let mut silk = silkscreen::Capture::new(self);

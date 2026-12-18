@@ -374,6 +374,9 @@ struct Findings {
     listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
+    // Layer groups of a pad are consecutive, but may straddle job steps.
+    last_unresolved: Option<String>,
+    last_crossing: Option<String>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
@@ -885,7 +888,7 @@ impl BoardView<'_> {
             Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
-        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
+        Self::check_outline(&self.outline_edges(), items, &geometry.lands, rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
@@ -1186,13 +1189,22 @@ impl BoardView<'_> {
         }
     }
 
-    /// Require a closed Board Outline, every copper item on the board, and copper at least the
-    /// edge clearance from every outline segment. Closed contours whose boundaries meet are
+    /// Require a closed Board Outline and ordinary edge clearance, reporting unbound contacts.
+    /// A resolved castellation exempts only its bound edge. Measure the original land against
+    /// all other edges. The lands slice corresponds to the pad prefix of this item batch.
+    /// Closed contours whose boundaries meet are
     /// grouped into one union component and reported as `ambiguous_outline`, while disjoint
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_outline(
+        outline: &Outline,
+        items: &[Item],
+        lands: &[Land],
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
         let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
@@ -1203,8 +1215,9 @@ impl BoardView<'_> {
                 nets: Vec::new(),
             });
         }
-        for item in items {
-            if outline.contacts.get(&item.name) == Some(&None) {
+        for (item, land) in items.iter().zip(lands) {
+            if land.castellated && land.contact.is_none() && found.last_unresolved.as_ref() != Some(&item.name) {
+                found.last_unresolved = Some(item.name.clone());
                 found.push(Violation {
                     kind: Kind::EdgeClearance,
                     message: format!("Unresolved castellated pad {}: bind one straight exterior edge", item.name),
@@ -1235,17 +1248,23 @@ impl BoardView<'_> {
                 nets: Vec::new(),
             });
         }
-        for item in items {
+        for (i, item) in items.iter().enumerate() {
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
-            if let Some(&Some(bound)) = outline.contacts.get(&item.name) {
-                if edges.iter().enumerate().any(|(index, edge)| {
-                    if index == bound {
-                        return false;
-                    }
-                    let (gap, crosses) = edge.measure(&item.contour);
-                    crosses || gap < rules.edge_clearance_nm as f64
-                }) {
+            if let Some(land) = lands.get(i)
+                && let Some((bound, _)) = &land.contact
+            {
+                let plated = land.plated_contour();
+                if found.last_crossing.as_ref() != Some(&item.name)
+                    && edges.iter().enumerate().any(|(index, edge)| {
+                        if index == *bound {
+                            return false;
+                        }
+                        let (gap, crosses) = edge.measure(&plated);
+                        crosses || gap < rules.edge_clearance_nm as f64
+                    })
+                {
+                    found.last_crossing = Some(item.name.clone());
                     found.push(Violation {
                         kind: Kind::EdgeClearance,
                         message: "Castellated pad violates clearance to another board edge".into(),
@@ -1491,7 +1510,6 @@ pub(super) struct Outline {
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
     cutout_error: Option<(Point, Vec<Uuid>, String)>,
-    contacts: BTreeMap<String, Option<usize>>,
 }
 
 pub(super) struct OutlineEdge {
@@ -1799,18 +1817,6 @@ impl BoardView<'_> {
     /// edges only; closed drawings contribute a contour and their closing edge, preserving
     /// true circular-arc edges without chord approximation.
     pub(super) fn outline_edges(self) -> Outline {
-        let mut outline = self.profile_edges();
-        if self.has_castellations() {
-            for placement in self.footprints_for_copper() {
-                for pad in placement.pads.iter().filter(|pad| pad.castellated) {
-                    outline.contacts.insert(format!("{}:{}", placement.id, pad.number), pad.bound_edge);
-                }
-            }
-        }
-        outline
-    }
-
-    pub(super) fn profile_edges(self) -> Outline {
         let mut outline = self.authored_outline();
         let owned: Vec<_> = self.footprint_outline().collect();
         let cutout_error = self
@@ -1879,17 +1885,7 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline {
-            drawn: !outline.is_empty(),
-            polygons,
-            drawings,
-            component,
-            component_count,
-            ambiguous,
-            edges,
-            cutout_error,
-            contacts: BTreeMap::new(),
-        }
+        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
     }
 }
 

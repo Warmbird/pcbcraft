@@ -345,9 +345,8 @@ pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
 /// Format 93 vocabulary, all optional, plus required non-default reference readability.
 /// Earlier formats omit the field entirely and keep their previous bytes.
 pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
-/// Format 94 vocabulary with every record optional plus board-local drill-map symbol overrides
-/// (`drill_map_symbols`). Written whenever `drill_map_symbols` is non-empty, and requires it, so
-/// boards without overrides keep their existing format.
+/// Format 94 vocabulary with every record optional, plus board-local drill-map symbol overrides
+/// and castellation bindings. Written for either nonempty map and requires at least one.
 pub(crate) const DRILL_MAP_FORMAT: &str = "pcbcraft-board/95";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";

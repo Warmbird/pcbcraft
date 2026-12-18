@@ -120,6 +120,7 @@ impl MapChart {
             let kind = key(tool.plating, tool.diameter_nm);
             if let Some(symbol) = overrides.get(&kind)
                 && let Some(other) = used.insert(symbol.clone(), kind.clone())
+                && other != kind
             {
                 return Err(format!("Drill map symbol {symbol} is shared by {other} and {kind} in span 1–{span_end}."));
             }

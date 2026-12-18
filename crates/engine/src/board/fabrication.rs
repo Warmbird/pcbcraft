@@ -1739,8 +1739,8 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
 /// Coordinates are exact nanometres (six decimals) and tool diameters are 0.001 mm, so the
 /// written hole centres do not depend on where the output origin is.
-/// Tools are sorted by diameter, then by tolerance and press-fit, and hits in board coordinates,
-/// independent of the output origin.
+/// Sort tools by diameter, castellation, then tolerance and press-fit; sort hits in board
+/// coordinates independent of the output origin. CastellatedDrill tools carry a plating note.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
