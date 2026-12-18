@@ -40,6 +40,14 @@ fn prefix_starts(text: &str) -> Result<Map<String, Value>, String> {
     Ok(starts)
 }
 
+/// Which parts the review previews.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scope {
+    Project,
+    Sheet,
+    Selection,
+}
+
 #[derive(Debug)]
 struct SheetOptions {
     id: Uuid,
@@ -105,6 +113,45 @@ fn authored_ranges(rows: &[RangeDraft]) -> Result<Vec<Range>, String> {
         .collect()
 }
 
+/// Cached duplicate-reference notice text for the open project, invalidated when the project
+/// ID or session revision changes so idle repaints do not scan the component map.
+#[derive(Debug, Default)]
+pub(super) struct DuplicateNotice {
+    cached: Option<(Uuid, u64, Option<String>)>,
+}
+
+impl DuplicateNotice {
+    /// Return the cached duplicate-reference notice for the open project, recomputing it when
+    /// the project ID or session revision changes and clearing the cache when no project is open.
+    /// Returns `None` when no project is open or the project has no duplicate references.
+    fn text(&mut self, session: &pcbcraft_engine::Session) -> Option<&str> {
+        let Some(project) = session.project() else {
+            self.cached = None;
+            return None;
+        };
+        let key = (project.id(), session.revision());
+        if self.cached.as_ref().is_none_or(|(id, revision, _)| (*id, *revision) != key) {
+            let duplicates = project.duplicate_references();
+            let text = (!duplicates.is_empty()).then(|| format_duplicate_notice(&duplicates));
+            self.cached = Some((key.0, key.1, text));
+        }
+        self.cached.as_ref().and_then(|(_, _, text)| text.as_deref())
+    }
+}
+
+/// Format a concise notice listing duplicated references and pointing to Reset duplicates only.
+fn format_duplicate_notice(duplicates: &[annotation::DuplicateReference]) -> String {
+    const MAX_LISTED: usize = 8;
+    let listed = duplicates
+        .iter()
+        .take(MAX_LISTED)
+        .map(|group| format!("{} ({} parts)", group.reference, group.part_instances.len()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let summary = if duplicates.len() > MAX_LISTED { format!("{listed}, and {} more", duplicates.len() - MAX_LISTED) } else { listed };
+    format!("Duplicate references: {summary}. Open Analyze → Annotate and enable Reset duplicates only to repair them.")
+}
+
 /// One opened review. The engine owns the proposal and its token; this keeps only the
 /// opening, the chosen scope/options and the frozen report, so a reopened project revives nothing.
 #[derive(Debug)]
@@ -114,12 +161,15 @@ pub(super) struct Edit {
     board: bool,
     /// The sheet shown when the review opened, offered as the narrower scope.
     sheet: Option<(SheetTarget, String)>,
-    sheet_scope: bool,
+    /// Part instances of the symbols selected when the review opened, offered as a scope.
+    selected: BTreeSet<String>,
+    scope: Scope,
     order: usize,
     origin: usize,
     side: usize,
     prefix_starts: String,
     renumber: bool,
+    reset_duplicates: bool,
     sheets: Vec<SheetOptions>,
     ranges: Vec<RangeDraft>,
     saved_ranges: Vec<RangeDraft>,
@@ -180,7 +230,7 @@ impl Edit {
 
     /// Convert form entries into `annotate.preview` parameters; blank starts stay automatic.
     fn query(&self, revision: u64) -> Result<Value, String> {
-        let scope_sheet = self.sheet.as_ref().filter(|_| self.sheet_scope).map(|(target, _)| target.id());
+        let scope_sheet = self.sheet.as_ref().filter(|_| self.scope == Scope::Sheet).map(|(target, _)| target.id());
         let mut sheets = Map::new();
         for sheet in self.sheets.iter().filter(|sheet| scope_sheet.is_none_or(|id| id == sheet.id)) {
             let mut numbering = Map::new();
@@ -204,6 +254,7 @@ impl Edit {
         let mut options = Map::from_iter([
             ("order".into(), json!(order)),
             ("renumber_unlocked".into(), json!(self.renumber)),
+            ("reset_duplicates".into(), json!(self.reset_duplicates)),
             ("sheets".into(), Value::Object(sheets)),
         ]);
         if self.board {
@@ -221,6 +272,8 @@ impl Edit {
         });
         if let Some(id) = scope_sheet {
             params["sheet"] = json!(id);
+        } else if self.scope == Scope::Selection {
+            params["part_instances"] = json!(self.selected);
         }
         Ok(params)
     }
@@ -257,15 +310,31 @@ impl PcbApp {
     /// Open the review from `view` and preview the whole project at once. Previewing is
     /// read-only: opening changes no revision, history, file or selection.
     pub(super) fn begin_annotation(&mut self, view: ViewId) -> Result<(), String> {
+        self.begin_annotation_mode(view, false)
+    }
+
+    /// Open the review from `view` with Reset duplicates only already enabled for the whole project.
+    pub(super) fn begin_annotation_reset_duplicates(&mut self, view: ViewId) -> Result<(), String> {
+        self.begin_annotation_mode(view, true)
+    }
+
+    /// Open the Annotate dialog from `view` for the whole project, with `reset_duplicates`
+    /// pre-selected when requested. Refuses while on Home, while a file or project operation is
+    /// pending, while another dialog is open, or when no project is open; otherwise captures the
+    /// current sheet and selected part instances for scope choices, runs an initial read-only
+    /// preview, and sets `self.dialog` to `Dialog::Annotate`.
+    fn begin_annotation_mode(&mut self, view: ViewId, reset_duplicates: bool) -> Result<(), String> {
         if self.home || self.files.busy() || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current dialog or project operation before annotating.".into());
         }
         let project = self.session.project().ok_or("No project is open.")?;
-        let (sheet, board) = match self.views.view(view).and_then(|view| view.target()) {
+        let view = self.views.view(view);
+        let (sheet, board) = match view.and_then(|view| view.target()) {
             Some(DocumentTarget::Sheet(target)) => {
                 (project.sheets().find(|sheet| sheet.target == target).map(|sheet| (target, sheet.name.to_owned())), false)
             }
-            Some(DocumentTarget::Board(target)) => {
+            // Duplicate repair is a schematic-order review, even when asked from a PCB pane.
+            Some(DocumentTarget::Board(target)) if !reset_duplicates => {
                 if project.board_target() != Some(target) {
                     return Err("No physical board is available for annotation.".into());
                 }
@@ -273,17 +342,27 @@ impl PcbApp {
             }
             _ => (None, false),
         };
+        // Any selected unit stands for its whole part, so the units of one part stay together.
+        let selected = view
+            .filter(|_| sheet.is_some())
+            .map(|view| {
+                let symbols = &view.schematic.selection.symbols;
+                project.all_symbols().filter(|unit| symbols.contains(&unit.id())).map(|unit| unit.component_id()).collect()
+            })
+            .unwrap_or_default();
         let mut edit = Edit {
             project: project.id(),
             opening: self.session.history_root_revision(),
             board,
             sheet,
-            sheet_scope: false,
+            selected,
+            scope: Scope::Project,
             order: 0,
             origin: 0,
             side: 0,
             prefix_starts: String::new(),
             renumber: board,
+            reset_duplicates,
             sheets: Vec::new(),
             ranges: Vec::new(),
             saved_ranges: Vec::new(),
@@ -300,6 +379,44 @@ impl PcbApp {
         self.preview_annotation(&mut edit);
         self.dialog = Dialog::Annotate(Box::new(edit));
         Ok(())
+    }
+
+    /// Persistent notice strip shown while the open project contains duplicate displayed
+    /// references. Stays visible across saves and ordinary edits until all duplicates are gone.
+    pub(super) fn duplicate_references_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(text) = self.duplicate_notice.text(&self.session).map(str::to_owned) else {
+            return;
+        };
+        let can_open = !self.files.busy() && !self.project_action_pending() && matches!(self.dialog, Dialog::None);
+        let t = pcbcraft_chrome::Tokens::get();
+        let height = t.control_height + t.space_8;
+        let mut open_repair = false;
+        egui::Panel::top("duplicate_references_notice")
+            .exact_size(height)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, 0)))
+            .show(ui, |ui| {
+                let bar = ui.max_rect();
+                let layout = |layout: egui::Layout, rect: egui::Rect| egui::UiBuilder::new().max_rect(rect).layout(layout);
+                let used = ui
+                    .scope_builder(layout(egui::Layout::right_to_left(egui::Align::Center), bar), |ui| {
+                        open_repair = controls::named_button(ui, can_open, "Repair duplicates…", "duplicate_references_notice:repair").clicked();
+                    })
+                    .response
+                    .rect;
+                let mut room = bar;
+                if used.width() > 0.0 {
+                    room.max.x = (used.min.x - t.space_8).max(bar.min.x);
+                }
+                ui.scope_builder(layout(egui::Layout::left_to_right(egui::Align::Center), room), |ui| {
+                    ui.set_clip_rect(room.intersect(ui.clip_rect()));
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    controls::warning(ui, "duplicate_references_notice", &text).on_hover_text(&text);
+                });
+            });
+        if open_repair && let Err(error) = self.begin_annotation_reset_duplicates(self.views.active.id()) {
+            self.message = Some(error);
+        }
     }
 
     /// Whether the review still addresses the project opening it was started for.
@@ -330,7 +447,7 @@ impl PcbApp {
                 .map_err(|error| error.to_string())
                 .and_then(|request| {
                     let project = self.session.snapshot().ok_or("No project is open.")?;
-                    edit.pending = Some(Pending::start(request, project, edit.renumber)?);
+                    edit.pending = Some(Pending::start(request, project, edit.renumber, edit.reset_duplicates)?);
                     Ok(())
                 })
                 .err();
@@ -339,7 +456,7 @@ impl PcbApp {
         let result = self.session.execute(annotation::PREVIEW, &params);
         edit.error = match (result, self.session.project()) {
             (Ok(reply), Some(project)) => {
-                edit.review = review(project, &reply, edit.renumber);
+                edit.review = review(project, &reply, edit.renumber, edit.reset_duplicates);
                 edit.review.is_none().then(|| "The annotation preview could not be read. Preview again.".into())
             }
             (Ok(_), None) => Some("No project is open.".into()),
@@ -397,11 +514,12 @@ impl PcbApp {
             // An edit made outside the dialog changes the status; show it before the next click.
             self.repaint_editors(ctx);
         }
-        let mut sheet_scope = edit.sheet_scope;
+        let mut scope = edit.scope;
         let mut order = edit.order;
         let mut origin = edit.origin;
         let mut side = edit.side;
         let mut renumber = edit.renumber;
+        let mut reset_duplicates = edit.reset_duplicates;
         let mut text_changed = false;
         let mut ranges_changed = false;
         let mut save_ranges = false;
@@ -431,11 +549,17 @@ impl PcbApp {
             if !edit.board {
                 ui.strong("Scope");
                 let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
-                let mut options = vec![(false, "project", "Entire project")];
+                let count = edit.selected.len();
+                let selection_label = format!("Selection: {count} {}", if count == 1 { "part" } else { "parts" });
+                let mut options = vec![(Scope::Project, "project", "Entire project")];
                 if let Some(label) = &sheet_label {
-                    options.push((true, "sheet", label.as_str()));
+                    options.push((Scope::Sheet, "sheet", label.as_str()));
                 }
-                properties::named_tabs(ui, &mut sheet_scope, &options, "annotation_review:scope");
+                // Offered only when the canvas had parts selected as the review opened.
+                if count > 0 {
+                    options.push((Scope::Selection, "selection", selection_label.as_str()));
+                }
+                properties::named_tabs(ui, &mut scope, &options, "annotation_review:scope");
                 ui.add_space(space);
             }
             choose(ui, "Order", &mut order, ORDERS);
@@ -446,8 +570,13 @@ impl PcbApp {
             } else {
                 choose(ui, "Reference point", &mut origin, ORIGINS);
             }
-            controls::checkbox(ui, &mut renumber, "Renumber all unlocked part instances");
-            let scope_sheet = edit.sheet.as_ref().filter(|_| sheet_scope).map(|(target, _)| target.id());
+            if controls::checkbox(ui, &mut renumber, "Renumber all unlocked part instances").changed() && renumber {
+                reset_duplicates = false;
+            }
+            if controls::checkbox(ui, &mut reset_duplicates, "Reset duplicates only").changed() && reset_duplicates {
+                renumber = false;
+            }
+            let scope_sheet = edit.sheet.as_ref().filter(|_| scope == Scope::Sheet).map(|(target, _)| target.id());
             text_changed |= controls::collapsing(ui, "annotation_sheet_options", "Sheet numbering", false, None, |ui| {
                 let mut changed = false;
                 for sheet in edit.sheets.iter_mut().filter(|sheet| scope_sheet.is_none_or(|id| id == sheet.id)) {
@@ -551,12 +680,19 @@ impl PcbApp {
             self.dialog = Dialog::Annotate(edit);
             return;
         }
-        if sheet_scope != edit.sheet_scope || order != edit.order || origin != edit.origin || side != edit.side || renumber != edit.renumber {
-            edit.sheet_scope = sheet_scope;
+        let changed = scope != edit.scope
+            || order != edit.order
+            || origin != edit.origin
+            || side != edit.side
+            || renumber != edit.renumber
+            || reset_duplicates != edit.reset_duplicates;
+        if changed {
+            edit.scope = scope;
             edit.order = order;
             edit.origin = origin;
             edit.side = side;
             edit.renumber = renumber;
+            edit.reset_duplicates = reset_duplicates;
             edit.confirm_discard = false;
             if edit.ranges_saved() {
                 again = true;
@@ -614,10 +750,11 @@ fn refusal(error: &CommandError) -> String {
 }
 
 /// Turn a preview reply into report rows: errors, each proposed rename, and placeholders that
-/// stay unnumbered because they are locked. Unchanged numbered parts are not listed. Returns
-/// `None` when the reply lacks its token or revision.
-fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
-    let mut task = std::pin::pin!(review_rows(project, reply, renumber));
+/// stay unnumbered because they are locked. Direct users to project-wide repair for duplicates
+/// entirely outside the preview rows. Unchanged numbered parts are not listed. Returns `None`
+/// when the reply lacks its token or revision.
+fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bool) -> Option<Review> {
+    let mut task = std::pin::pin!(review_rows(project, reply, renumber, reset_duplicates));
     loop {
         if let std::task::Poll::Ready(report) =
             std::future::Future::poll(task.as_mut(), &mut std::task::Context::from_waker(std::task::Waker::noop()))
@@ -628,7 +765,7 @@ fn review(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
 }
 
 /// Break report formatting into groups for cooperative browser scheduling.
-async fn review_rows(project: &Project, reply: &Value, renumber: bool) -> Option<Review> {
+async fn review_rows(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bool) -> Option<Review> {
     let mut count = 0usize;
     let mut tick = async || {
         count = (count + 1) % 128;
@@ -672,6 +809,21 @@ async fn review_rows(project: &Project, reply: &Value, renumber: bool) -> Option
         #[cfg(test)]
         tests::count_lookup();
         rows_by_part.get(id).copied()
+    };
+    let claimant_sheets = |ids: &[Value]| -> (Vec<&str>, bool) {
+        let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();
+        let outside_scope = matched.is_empty();
+        matched.sort_unstable_by_key(|&(index, _)| index);
+        let mut seen = BTreeSet::new();
+        let mut sheets: Vec<&str> = Vec::new();
+        for (_, row) in matched {
+            for name in sheet_names(row) {
+                if seen.insert(name) {
+                    sheets.push(name);
+                }
+            }
+        }
+        (sheets, outside_scope)
     };
     let mut has_overlap = false;
     for error in errors {
@@ -719,18 +871,33 @@ async fn review_rows(project: &Project, reply: &Value, renumber: bool) -> Option
                 ),
                 Some("duplicate_reference") => {
                     let ids = error["part_instances"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();
-                    matched.sort_unstable_by_key(|&(index, _)| index);
-                    let mut seen = BTreeSet::new();
-                    let mut sheets: Vec<&str> = Vec::new();
-                    for (_, row) in matched {
-                        for name in sheet_names(row) {
-                            if seen.insert(name) {
-                                sheets.push(name);
-                            }
-                        }
+                    let (sheets, outside_scope) = claimant_sheets(ids);
+                    if reset_duplicates {
+                        format!(
+                            "{} is used by {} parts{}. Switch scope to Entire project or unlock the duplicate before repairing.",
+                            text(error, "reference"),
+                            ids.len(),
+                            listed(sheets)
+                        )
+                    } else if outside_scope {
+                        format!(
+                            "{} is used by {} parts outside this scope. Choose Entire project and Reset duplicates only.",
+                            text(error, "reference"),
+                            ids.len()
+                        )
+                    } else {
+                        format!("{} is used by {} parts{}. Rename all but one by hand.", text(error, "reference"), ids.len(), listed(sheets))
                     }
-                    format!("{} is used by {} parts{}. Rename all but one by hand.", text(error, "reference"), ids.len(), listed(sheets))
+                }
+                Some("duplicate_locked_reference") => {
+                    let ids = error["part_instances"].as_array().map(Vec::as_slice).unwrap_or_default();
+                    let (sheets, _) = claimant_sheets(ids);
+                    format!(
+                        "{} is locked on more than one of {} parts{}. Unlock all but one before repairing duplicates.",
+                        text(error, "reference"),
+                        ids.len(),
+                        listed(sheets)
+                    )
                 }
                 Some("start_collision") => {
                     let sheet = error["sheet"].as_str().and_then(|id| names.get(id).copied()).unwrap_or("This sheet");
@@ -772,6 +939,8 @@ async fn review_rows(project: &Project, reply: &Value, renumber: bool) -> Option
         // A locked placeholder still lacks a number, so the design is not complete.
         let text = if held > 0 {
             "No unlocked placeholder can be annotated."
+        } else if reset_duplicates {
+            "No duplicate designators in this scope."
         } else if renumber {
             "No unlocked designators need to change."
         } else {
@@ -811,7 +980,7 @@ mod tests {
         (output, lookups)
     }
 
-    /// Native files and the editor refuse duplicates, so the report is checked from a reply:
+    /// Editor commands refuse duplicates, so the report is checked from a reply:
     /// every claimant's sheet is named and every error kind counts against Apply.
     #[test]
     fn duplicate_start_collision_and_exhausted_rows_are_reported_as_errors() {
@@ -829,7 +998,7 @@ mod tests {
                 {"code":"duplicate_reference","reference":"R1","part_instances":["component-1","component-2"]},
                 {"code":"start_collision","reference":"R100","sheet":sheet.target.id(),"part_instance":"component-3"},
                 {"code":"no_available_reference","part_instance":"component-3"}]}});
-        let review = review(project, &reply, false).unwrap();
+        let review = review(project, &reply, false, false).unwrap();
         let texts: Vec<_> = review.report.iter().map(|message| (message.kind, message.text.as_str())).collect();
         let name = sheet.name;
         assert_eq!(
@@ -843,7 +1012,7 @@ mod tests {
         );
         assert_eq!((review.renames, review.errors), (0, 3));
         assert_eq!(status(&review, None, false, false), "Fix the errors listed below before annotating.");
-        assert!(super::review(project, &json!({"annotation_preview":{}}), false).is_none());
+        assert!(super::review(project, &json!({"annotation_preview":{}}), false, false).is_none());
     }
 
     /// Projecting 4,096-part error replies indexes rows once instead of scanning rows per error,
@@ -877,7 +1046,7 @@ mod tests {
             .collect();
         let errors: Vec<Value> = (2..=total).map(|n| json!({"code": "no_available_reference", "part_instance": format!("component-{n}")})).collect();
         let exhausted_reply = json!({"revision": 1, "token": "exhausted", "annotation_preview": {"rows": rows, "errors": errors}});
-        let (exhausted, exhausted_lookups) = measure_lookups(|| review(project, &exhausted_reply, true).unwrap());
+        let (exhausted, exhausted_lookups) = measure_lookups(|| review(project, &exhausted_reply, true, false).unwrap());
         assert_eq!((exhausted.renames, exhausted.errors, exhausted.report.len()), (0, total - 1, total - 1));
         assert_eq!(exhausted.report[0].text, format!("No free number for R2 · {first_name}."));
         assert_eq!(exhausted.report[total - 2].text, format!("No free number for R{total} · {first_name}."));
@@ -897,7 +1066,7 @@ mod tests {
             dup_errors.push(json!({"code": "duplicate_reference", "reference": reference, "part_instances": [on_second, on_first]}));
         }
         let duplicate_reply = json!({"revision": 2, "token": "dups", "annotation_preview": {"rows": dup_rows, "errors": dup_errors}});
-        let (duplicates, duplicate_lookups) = measure_lookups(|| review(project, &duplicate_reply, false).unwrap());
+        let (duplicates, duplicate_lookups) = measure_lookups(|| review(project, &duplicate_reply, false, false).unwrap());
         assert_eq!((duplicates.renames, duplicates.errors, duplicates.report.len()), (0, pairs, pairs));
         assert_eq!(duplicates.report[0].text, format!("R1 is used by 2 parts · {first_name}, {second_name}. Rename all but one by hand."));
         assert_eq!(
@@ -905,5 +1074,27 @@ mod tests {
             format!("R{pairs} is used by 2 parts · {first_name}, {second_name}. Rename all but one by hand.")
         );
         assert_eq!(duplicate_lookups, total);
+
+        // `duplicate_locked_reference` uses the same indexed lookup path and explains unlocking.
+        let locked_reply = json!({"revision": 3, "token": "locked", "annotation_preview": {
+            "rows": [
+                {"part_instance": "component-1", "sheets": [first_id], "locked": true, "current": "R5", "proposed": "R5"},
+                {"part_instance": "component-2", "sheets": [second_id], "locked": true, "current": "R5", "proposed": "R5"}
+            ],
+            "errors": [{"code": "duplicate_locked_reference", "reference": "R5", "part_instances": ["component-2", "component-1"]}]
+        }});
+        let (locked, locked_lookups) = measure_lookups(|| review(project, &locked_reply, false, true).unwrap());
+        assert_eq!((locked.renames, locked.errors, locked_lookups), (0, 1, 2));
+        assert_eq!(
+            locked.report[0].text,
+            format!("R5 is locked on more than one of 2 parts · {first_name}, {second_name}. Unlock all but one before repairing duplicates.")
+        );
+
+        let clean_reply = json!({"revision": 4, "token": "clean", "annotation_preview": {
+            "rows": [{"part_instance": "component-1", "sheets": [first_id], "locked": false, "current": "R1", "proposed": "R1"}],
+            "errors": []
+        }});
+        let clean = review(project, &clean_reply, false, true).unwrap();
+        assert_eq!(clean.report[0].text, "No duplicate designators in this scope.");
     }
 }

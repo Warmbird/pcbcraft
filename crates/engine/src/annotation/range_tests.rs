@@ -519,22 +519,22 @@ fn range_exhaustion_and_current_sheet_format_are_atomic() {
     set(&mut session, a, json!([{"start":1_000_000,"end":1_000_000}]));
     let ranged = documents(&session);
     let raw: Value = serde_json::from_slice(&ranged[&path]).unwrap();
-    assert_eq!(raw["format"], "pcbcraft-sheet/18");
+    assert_eq!(raw["format"], "pcbcraft-sheet/21");
     let mut invalid = raw.clone();
     invalid.as_object_mut().unwrap().remove("annotation_ranges");
     let mut missing = ranged.clone();
     missing.insert(path.clone(), serde_json::to_vec(&invalid).unwrap());
-    assert!(matches!(decode_documents(&missing), Err(message) if message.contains("sheet format 18 requires annotation_ranges")));
-    let mut empty_v18 = raw.clone();
-    empty_v18["annotation_ranges"] = json!([]);
+    assert!(matches!(decode_documents(&missing), Err(message) if message.contains("sheet format 21 requires annotation_ranges")));
+    let mut empty_v21 = raw.clone();
+    empty_v21["annotation_ranges"] = json!([]);
     let mut empty_docs = ranged.clone();
-    empty_docs.insert(path.clone(), serde_json::to_vec(&empty_v18).unwrap());
-    assert!(matches!(decode_documents(&empty_docs), Err(message) if message.contains("sheet format 18 requires a nonempty annotation_ranges list")));
+    empty_docs.insert(path.clone(), serde_json::to_vec(&empty_v21).unwrap());
+    assert!(matches!(decode_documents(&empty_docs), Err(message) if message.contains("sheet format 21 requires a nonempty annotation_ranges list")));
     let mut downgraded = raw;
     downgraded["format"] = json!("pcbcraft-sheet/10");
     let mut downgraded_docs = ranged.clone();
     downgraded_docs.insert(path, serde_json::to_vec(&downgraded).unwrap());
-    assert!(matches!(decode_documents(&downgraded_docs), Err(message) if message.contains("annotation_ranges requires sheet format 18")));
+    assert!(matches!(decode_documents(&downgraded_docs), Err(message) if message.contains("annotation_ranges requires sheet format 21")));
     set(&mut session, a, json!([]));
     assert_eq!(documents(&session), original);
     session.apply("edit.undo", &json!({})).unwrap();
@@ -749,7 +749,7 @@ fn range_preview_2000_parts_skips_reserved_interval_in_one_probe_each() {
     assert_eq!((work.references, work.units, work.rows, work.probes), (PARTS, PARTS, PARTS, PARTS));
 }
 
-/// Both live command input and saved `pcbcraft-sheet/18` documents reject positional range
+/// Both live command input and saved `pcbcraft-sheet/21` documents reject positional range
 /// arrays, unknown fields, duplicate keys, null prefixes, and `annotation_ranges: null`.
 #[test]
 fn range_json_rejects_positional_arrays_unknown_fields_duplicates_and_null() {
@@ -862,9 +862,9 @@ fn invalid_explicit_start_with_multiple_parts_does_not_emit_range_full() {
     assert!(proposed.contains(&"R150") && proposed.contains(&"R151"), "child sheet should still number: {proposed:?}");
 }
 
-/// Empty `texts: []` on a `pcbcraft-sheet/18` document reports format 10, 11 or 18 accurately.
+/// Empty `texts: []` on a `pcbcraft-sheet/21` document is rejected.
 #[test]
-fn sheet_18_empty_texts_error_names_format_18() {
+fn sheet_21_rejects_empty_texts() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     let sheet = session.project().unwrap().sheet_target().id();
@@ -872,9 +872,9 @@ fn sheet_18_empty_texts_error_names_format_18() {
     let mut encoded = encode_documents(session.snapshot().unwrap()).unwrap();
     let sheet_path = format!("sheets/{sheet}.json");
     let mut value: Value = serde_json::from_slice(&encoded[&sheet_path]).unwrap();
-    assert_eq!(value["format"], "pcbcraft-sheet/18");
+    assert_eq!(value["format"], "pcbcraft-sheet/21");
     value["texts"] = json!([]);
     encoded.insert(sheet_path.clone(), serde_json::to_vec(&value).unwrap());
     let err = decode_documents(&encoded).unwrap_err();
-    assert_eq!(err, format!("{sheet_path}: text notes require sheet format 10, 11 or 18 and at least one note"));
+    assert_eq!(err, format!("{sheet_path}: text notes require sheet format 10 or a later sheet format and at least one note"));
 }

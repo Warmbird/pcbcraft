@@ -303,11 +303,15 @@ fn annotate_options_renumber_and_sheet_numbering_apply_as_one_undo_step() {
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.other);
     let suffix_label = format!("Designator suffix for {}", sheets.other);
-    replace_text_field(&mut h, &start_label, "300");
+    click(&mut h, &start_label);
+    h.get_by_label(&start_label).type_text("300");
+    h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     h.get_by_label("Settings changed. Preview again before annotating.");
 
-    replace_text_field(&mut h, &suffix_label, "B");
+    click(&mut h, &suffix_label);
+    h.get_by_label(&suffix_label).type_text("B");
+    h.run();
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     click(&mut h, "Preview again");
@@ -333,13 +337,19 @@ fn annotate_invalid_start_and_start_collision_block_apply() {
     open(&mut h);
     click(&mut h, "Sheet numbering");
     let start_label = format!("Start number for {}", sheets.shown);
-    replace_text_field(&mut h, &start_label, "0");
+    click(&mut h, &start_label);
+    h.get_by_label(&start_label).type_text("0");
+    h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("Enter a positive whole-number start for {}.", sheets.shown));
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
 
     // Replacing 0 with 1 collides with kept R1 on the shown sheet while renumber is off.
-    replace_text_field(&mut h, &start_label, "1");
+    click(&mut h, &start_label);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.get_by_label(&start_label).type_text("1");
+    h.run();
     click(&mut h, "Preview again");
     h.get_by_label(&format!("{}: the requested start would use R1, which is already reserved.", sheets.shown));
     h.get_by_label("Fix the errors listed below before annotating.");
@@ -381,7 +391,12 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
     click(&mut h, "Close");
     click(&mut h, "Keep editing");
     for (label, value) in [("First number", "100"), ("Last number", "199")] {
-        replace_text_field(&mut h, label, value);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(value);
+        h.run();
     }
     click(&mut h, "Save sheet ranges");
     assert_eq!(h.state().session.revision(), revision + 1);
@@ -396,10 +411,8 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
 fn annotation_dialog_displays_each_overlapping_prefix_and_its_bounds() {
     let (mut h, _) = fixture();
     let session = &mut h.state_mut().session;
-    let (root, peer) = {
-        let mut sheet_ids = session.project().unwrap().sheets().map(|s| s.target.id());
-        (sheet_ids.next().unwrap(), sheet_ids.next().unwrap())
-    };
+    let sheet_ids: Vec<_> = session.project().unwrap().sheets().map(|s| s.target.id()).collect();
+    let (root, peer) = (sheet_ids[0], sheet_ids[1]);
     session.apply("sheet.rename", &json!({"sheet":root,"name":"First","expected_revision":session.revision()})).unwrap();
     session.apply("sheet.rename", &json!({"sheet":peer,"name":"Second","expected_revision":session.revision()})).unwrap();
     for (sheet, c, r) in [(root, 100, 200), (peer, 105, 205)] {
@@ -452,6 +465,171 @@ fn annotation_dialog_closes_unsaved_range_draft_after_project_change() {
         assert_eq!(h.state().session.revision(), revision);
         assert!(Arc::ptr_eq(&after_change, &h.state().session.snapshot().unwrap()));
     }
+}
+
+/// With parts selected on the canvas, the Selection scope previews and applies only those parts
+/// in one undo step; without a selection the scope is not offered.
+#[test]
+fn annotate_selection_scope_renames_only_the_selected_parts() {
+    let (mut h, sheets) = fixture();
+    open(&mut h);
+    assert!(h.query_by_label_contains("Selection:").is_none());
+    click(&mut h, "Close");
+
+    let project = h.state().session.project().unwrap();
+    let placeholder = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "C?").unwrap().id();
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(placeholder);
+    h.run();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Selection: 1 part");
+    h.get_by_label(&format!("C? → C1 · {}", sheets.shown));
+    assert!(h.query_by_label(&format!("R? → R2 · {}", sheets.shown)).is_none());
+    assert!(h.query_by_label(&format!("D? → D1 · {}", sheets.other)).is_none());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, "Annotate");
+    assert_eq!(references(&h), ["C1", "D?", "R1", "R?"]);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.get_by_label("Annotated 1 part. Undo restores the previous designators.");
+    click(&mut h, "Close");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(references(&h), ["C?", "D?", "R1", "R?"]);
+}
+
+/// Build a two-branch merge fixture where two resistors share `R5`, plus an untouched `R1`
+/// and `R?`, decoded through the native split-document reader.
+fn duplicate_merge_harness(first_locked: bool, second_locked: bool) -> (Harness<'static, PcbApp>, String) {
+    let mut base = pcbcraft_engine::Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    let sheet_name = base.project().unwrap().sheets().next().unwrap().name.to_owned();
+    for (x_mm, reference, locked) in [(0, "R1", false), (10, "R?", false), (20, "R5", first_locked), (40, "R6", second_locked)] {
+        let rev = base.revision();
+        base.apply(PLACE_SYMBOL, &json!({"sheet":sheet,"definition":"resistor","x_nm":x_mm * 1_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(
+            SET_SYMBOL_FIELDS,
+            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"designator_locked":locked,"value":"fixture","expected_revision":rev}),
+        )
+        .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][3]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    let app = h.state_mut();
+    app.home = false;
+    app.session.open_snapshot(loaded);
+    app.views.sync(&app.session);
+    h.run();
+    (h, sheet_name)
+}
+
+/// A proposed rename cannot enable Annotate while other parts outside the selection share
+/// a designator. Both ordinary and renumber previews point to a project-wide repair.
+#[test]
+fn annotate_selection_blocks_renames_for_outside_duplicates() {
+    let (mut h, sheet_name) = duplicate_merge_harness(false, false);
+    let project = h.state().session.project().unwrap();
+    let placeholder = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "R?").unwrap().id();
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(placeholder);
+    h.run();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Selection: 1 part");
+    for renumber in [false, true] {
+        if renumber {
+            click(&mut h, "Renumber all unlocked part instances");
+        }
+        h.get_by_label(&format!("R? → R2 · {sheet_name}"));
+        h.get_by_label("R5 is used by 2 parts outside this scope. Choose Entire project and Reset duplicates only.");
+        assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    click(&mut h, "Entire project");
+    click(&mut h, "Reset duplicates only");
+    h.get_by_label(&format!("R5 → R2 · {sheet_name}"));
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// Opening a merged project with duplicate `R5` shows a persistent notice that survives saving,
+/// opens Annotate in Reset duplicates only mode, repairs only the duplicate in one undo step,
+/// clears the notice, and restores both bytes and notice on Undo.
+#[test]
+fn annotate_duplicate_notice_persists_across_save_and_repairs_via_reset_duplicates_only() {
+    let (mut h, sheet_name) = duplicate_merge_harness(false, false);
+    let expected_notice = "Duplicate references: R5 (2 parts). Open Analyze → Annotate and enable Reset duplicates only to repair them.";
+    assert!(h.query_all_by_label(expected_notice).next().is_some());
+    h.get_by_label("Repair duplicates…");
+
+    // Saving a project while duplicates remain is allowed and never hides the notice.
+    let saved_with_dup = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened_with_dup = pcbcraft_engine::persistence::decode_documents(&saved_with_dup).unwrap();
+    assert_eq!(reopened_with_dup.duplicate_references().len(), 1);
+    h.state_mut().file_notice = Some("Project saved".into());
+    h.run();
+    assert!(h.query_all_by_label(expected_notice).next().is_some());
+
+    // Clicking Repair duplicates… opens Annotate with Reset duplicates only already enabled.
+    let before_bytes = pcbcraft_engine::persistence::encode_packed(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Repair duplicates…");
+    h.get_by_label("Annotate Schematic");
+    assert_eq!(h.get_by_label("Reset duplicates only").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Renumber all unlocked part instances").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    h.get_by_label(&format!("R5 → R2 · {sheet_name}"));
+    assert!(h.query_by_label(&format!("R? → R2 · {sheet_name}")).is_none());
+    assert!(h.query_by_label(&format!("R? → R3 · {sheet_name}")).is_none());
+
+    // Renumber all unlocked and Reset duplicates only are mutually exclusive in the UI.
+    click(&mut h, "Renumber all unlocked part instances");
+    assert_eq!(h.get_by_label("Renumber all unlocked part instances").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Reset duplicates only").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, "Reset duplicates only");
+    assert_eq!(h.get_by_label("Reset duplicates only").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Renumber all unlocked part instances").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    h.get_by_label(&format!("R5 → R2 · {sheet_name}"));
+
+    // Apply commits in one undo step and clears the persistent notice.
+    click(&mut h, "Annotate");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(references(&h), ["R1", "R2", "R5", "R?"]);
+    h.get_by_label("Annotated 1 part. Undo restores the previous designators.");
+    click(&mut h, "Close");
+    assert!(h.query_all_by_label(expected_notice).next().is_none());
+    assert!(h.query_by_label("Repair duplicates…").is_none());
+
+    // Saving and reopening the repaired project keeps no duplicates and no notice.
+    let saved_clean = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened_clean = pcbcraft_engine::persistence::decode_documents(&saved_clean).unwrap();
+    assert!(reopened_clean.duplicate_references().is_empty());
+
+    // One undo restores exact pre-repair bytes and brings the notice back.
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(pcbcraft_engine::persistence::encode_packed(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+    assert!(h.query_all_by_label(expected_notice).next().is_some());
+}
+
+/// Two locked parts sharing `R5` show a conflict error in Reset duplicates only mode and keep
+/// Annotate disabled until one is unlocked.
+#[test]
+fn annotate_reset_duplicates_flags_two_locked_parts_as_conflict() {
+    let (mut h, sheet_name) = duplicate_merge_harness(true, true);
+    let revision = h.state().session.revision();
+    click(&mut h, "Repair duplicates…");
+    h.get_by_label(&format!("R5 is locked on more than one of 2 parts · {sheet_name}. Unlock all but one before repairing duplicates."));
+    h.get_by_label("Fix the errors listed below before annotating.");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// Open PCB Analyze, focus the annotation action and activate it with Enter.

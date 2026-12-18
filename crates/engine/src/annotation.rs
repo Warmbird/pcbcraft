@@ -27,11 +27,52 @@ use options::{Options, Side, Source};
 #[cfg(test)]
 mod board_tests;
 #[cfg(test)]
+mod duplicates_tests;
+#[cfg(test)]
 mod order_tests;
 #[cfg(test)]
 mod range_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The parts a preview may rename. Every other part keeps and reserves its displayed reference.
+#[derive(Clone, Debug)]
+pub(crate) enum Scope {
+    /// Every part in the project.
+    Project,
+    /// Parts with a unit on this sheet.
+    Sheet(SheetTarget),
+    /// These part instances, wherever their units are placed.
+    Parts(BTreeSet<u64>),
+}
+
+impl Scope {
+    /// The one sheet a sheet scope covers; the other scopes walk every page.
+    fn sheet(&self) -> Option<SheetTarget> {
+        match self {
+            Self::Sheet(sheet) => Some(*sheet),
+            Self::Project | Self::Parts(_) => None,
+        }
+    }
+
+    /// Whether `part` may be renamed: a part scope admits only its listed parts.
+    fn includes(&self, part: u64) -> bool {
+        match self {
+            Self::Parts(parts) => parts.contains(&part),
+            Self::Project | Self::Sheet(_) => true,
+        }
+    }
+}
+
+/// Resolve a validated part-instance list. A part that is not in the project is refused, not
+/// ignored, so a stale selection cannot silently shrink the scope.
+fn part_scope(project: &Project, value: &Value) -> Result<Scope, CommandError> {
+    let ids = crate::board::assignment::component_ids(value).ok_or_else(|| CommandError::InvalidParams("invalid part instance IDs".into()))?;
+    match ids.iter().find(|id| !project.components.contains_key(id)) {
+        Some(id) => Err(CommandError::NotFound(format!("unknown part instance component-{id}"))),
+        None => Ok(Scope::Parts(ids.into_iter().collect())),
+    }
+}
 
 /// One representative unit for the shared designator of a part instance.
 struct Target<'a> {
@@ -70,11 +111,19 @@ struct Row<'a> {
     proposed: String,
 }
 
+/// A displayed reference shared by more than one physical part instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DuplicateReference {
+    pub reference: String,
+    pub part_instances: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 enum Finding<'a> {
     DuplicateReference { reference: &'a str, part_instances: Vec<String> },
     RangedSlotCollision { prefix: &'a str, number: usize },
+    DuplicateLockedReference { reference: &'a str, part_instances: Vec<String> },
     NoAvailableReference { part_instance: String },
     StartCollision { part_instance: String, reference: String, sheet: Uuid },
     RangeOverlap { sheets: [Uuid; 2], prefixes: [Option<String>; 2], bounds: [[usize; 2]; 2], relation: &'static str },
@@ -131,7 +180,8 @@ fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
 
 /// Choose the lowest-ID unit in scope, then order by Browser page and schematic position
 /// or by board side and footprint origin. Break spatial ties by stable part ID.
-async fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options, batch: &mut Batch) -> Vec<Target<'a>> {
+/// A part scope keeps every unit of a listed part, so its units stay together.
+async fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options, batch: &mut Batch) -> Vec<Target<'a>> {
     let occurrences: BTreeMap<_, _> =
         project.occurrence_instances().sheet_occurrences.into_iter().map(|occurrence| (occurrence.definition, occurrence.id)).collect();
     #[cfg(test)]
@@ -139,13 +189,16 @@ async fn targets<'a>(project: &'a Project, scope: Option<SheetTarget>, options: 
     let sheets: BTreeMap<_, _> = project.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
     let board = if options.source == Source::Board { board_positions(project, batch).await } else { BTreeMap::new() };
     let mut representatives: BTreeMap<u64, Target<'_>> = BTreeMap::new();
-    for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.is_none_or(|scope| scope == *address)) {
+    for (page, address) in project.page_order().into_iter().enumerate().filter(|(_, address)| scope.sheet().is_none_or(|scope| scope == *address)) {
         let (Some(sheet), Some(&occurrence)) = (sheets.get(&address.sheet), occurrences.get(&address.sheet)) else { continue };
         for unit in sheet.symbols.iter() {
             batch.tick().await;
             #[cfg(test)]
             tests::count_work(|work| work.units += 1);
-            if representatives.get(&unit.component).is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
+            if scope.includes(unit.component)
+                && representatives
+                    .get(&unit.component)
+                    .is_none_or(|target| (unit.unit_id(), unit.ordinal) < (target.unit.unit_id(), target.unit.ordinal))
                 && let Some(part) = project.components.get(&unit.component)
             {
                 let board = board.get(&unit.component).copied();
@@ -209,8 +262,18 @@ fn selected(target: &Target<'_>, options: &Options) -> bool {
         })
 }
 
-/// Reserve all visible names that won't be edited. Duplicate originals involving the scope
-/// produce a diagnostic and cannot be renamed by either mode. Proposals only change display names.
+/// Reserve all visible names that won't be edited. With `reset_duplicates`, each duplicate group
+/// treats locked claimants and out-of-scope claimants as fixed, even when the whole group is
+/// outside the scope (Apply checks the entire project). A board preview's scope is the
+/// placed parts on the requested side. Groups with
+/// two or more locked claimants report `duplicate_locked_reference` and stay unchanged; groups
+/// with two or more fixed claimants (for example one locked plus one out-of-scope, or two
+/// out-of-scope claimants) report `duplicate_reference` and stay unchanged; when exactly one
+/// claimant is fixed (locked or out-of-scope), that claimant keeps the reference rather than the
+/// first claimant in annotation order; otherwise the first claimant in annotation order keeps it,
+/// and only the remaining claimants in the group are renamed. Without `reset_duplicates`,
+/// duplicates stay unchanged. Report any that involve the scope, plus all others if a proposed
+/// rename would trigger Apply's project-wide uniqueness check. Proposals only change display names.
 async fn plan<'a>(
     project: &Project,
     targets: &[Target<'a>],
@@ -225,26 +288,54 @@ async fn plan<'a>(
         tests::count_work(|work| work.references += 1);
         occupied.entry(part.reference()).or_default().push(part);
     }
-    let mut scoped = BTreeSet::new();
+    let mut target_rank = BTreeMap::new();
     for target in targets {
         batch.tick().await;
         if selected(target, options) {
-            scoped.insert(target.part.ordinal);
+            target_rank.insert(target.part.ordinal, target_rank.len());
         }
     }
     let mut errors = Vec::new();
+    let mut to_rename = BTreeSet::new();
+    if options.reset_duplicates {
+        for (&reference, parts) in &occupied {
+            batch.tick().await;
+            if parts.len() <= 1 {
+                continue;
+            }
+            let locked_count = parts.iter().filter(|part| !part.can_annotate_designator()).count();
+            let fixed_count = parts.iter().filter(|part| !part.can_annotate_designator() || !target_rank.contains_key(&part.ordinal)).count();
+            if locked_count >= 2 {
+                errors.push(Finding::DuplicateLockedReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            } else if fixed_count >= 2 {
+                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            } else {
+                let keeper = parts
+                    .iter()
+                    .find(|part| !part.can_annotate_designator() || !target_rank.contains_key(&part.ordinal))
+                    .or_else(|| parts.iter().min_by_key(|part| target_rank.get(&part.ordinal).copied().unwrap_or(usize::MAX)))
+                    .map(|part| part.ordinal);
+                for part in parts {
+                    if Some(part.ordinal) != keeper {
+                        to_rename.insert(part.ordinal);
+                    }
+                }
+            }
+        }
+    }
     let eligible = |part: &PartInstance| {
-        part.can_annotate_designator()
-            && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
-            && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
+        if options.reset_duplicates {
+            to_rename.contains(&part.ordinal)
+        } else {
+            part.can_annotate_designator()
+                && occupied.get(part.reference()).is_some_and(|parts| parts.len() == 1)
+                && (options.renumber_unlocked || part.reference().strip_prefix(part.definition.reference_prefix()) == Some("?"))
+        }
     };
     let mut reserved = BTreeSet::new();
     for (&reference, parts) in &occupied {
         batch.tick().await;
-        if parts.len() > 1 && parts.iter().any(|part| scoped.contains(&part.ordinal)) {
-            errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
-        }
-        if !matches!(parts.as_slice(), [only] if scoped.contains(&only.ordinal) && eligible(only)) {
+        if options.reset_duplicates || !matches!(parts.as_slice(), [only] if target_rank.contains_key(&only.ordinal) && eligible(only)) {
             reserved.insert(reference.to_owned());
         }
     }
@@ -270,10 +361,12 @@ async fn plan<'a>(
                 continue;
             }
             let Some((prefix, number)) = ranges::displayed_slot(reference) else { continue };
-            let ranged = owners.iter().any(|part| ranges::claims_range(part, prefix, policies.get(&part.ordinal).copied()));
+            // Duplicate repair reserves the literal, but only its remaining owners claim the slot.
+            let mut retained = owners.iter().filter(|part| !to_rename.contains(&part.ordinal));
+            let ranged = retained.clone().any(|part| ranges::claims_range(part, prefix, policies.get(&part.ordinal).copied()));
             let (collision, in_scope) = kept.entry((prefix, number)).or_insert((false, false));
             *collision |= !numeric.allows(prefix, number, ranged);
-            *in_scope |= owners.iter().any(|part| scoped.contains(&part.ordinal));
+            *in_scope |= retained.any(|part| target_rank.contains_key(&part.ordinal));
             numeric.record(prefix, number, ranged);
         }
         errors.extend(kept.into_iter().filter_map(|((prefix, number), (collision, in_scope))| {
@@ -334,7 +427,8 @@ async fn plan<'a>(
             }
         }
     }
-    let mut rows = Vec::with_capacity(scoped.len());
+    let mut rows = Vec::with_capacity(target_rank.len());
+    let mut numbering_errors = Vec::new();
     for target in targets {
         batch.tick().await;
         if !selected(target, options) {
@@ -376,10 +470,10 @@ async fn plan<'a>(
                 match result {
                     Ok(Some((_, reference))) => proposed = reference,
                     Ok(None) if rule.is_some() => {
-                        errors.push(Finding::RangeFull { part_instance: part.id(), sheet: target.sheet, start: min, end: max })
+                        numbering_errors.push(Finding::RangeFull { part_instance: part.id(), sheet: target.sheet, start: min, end: max })
                     }
-                    Ok(None) => errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
-                    Err(reference) => errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
+                    Ok(None) => numbering_errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
+                    Err(reference) => numbering_errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
                 }
             }
         } else if let Some((_, range)) = rule
@@ -407,6 +501,17 @@ async fn plan<'a>(
             proposed,
         });
     }
+    if !options.reset_duplicates {
+        // Even an eligible part can get its current number back. Apply skips validation for a no-op.
+        let has_renames = rows.iter().any(|row| row.current != row.proposed);
+        for (&reference, parts) in &occupied {
+            batch.tick().await;
+            if parts.len() > 1 && (has_renames || parts.iter().any(|part| target_rank.contains_key(&part.ordinal))) {
+                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            }
+        }
+    }
+    errors.extend(numbering_errors);
     let mut not_on_board = (options.source == Source::Board).then(Vec::new);
     if let Some(unplaced) = &mut not_on_board {
         for target in targets {
@@ -463,7 +568,7 @@ fn reserve_reference(
 }
 
 /// Produce the same proposal from a resolved scope and settings for review and publication.
-async fn draft<'a>(project: &'a Project, scope: Option<SheetTarget>, options: &Options) -> Preview<'a> {
+async fn draft<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Preview<'a> {
     let mut batch = Batch::default();
     let targets = targets(project, scope, options, &mut batch).await;
     plan(project, &targets, project.components.values(), options, &mut batch).await
@@ -475,10 +580,8 @@ impl Session {
         Ok(finish(self.capture_annotation(params)?.prepare()))
     }
 
-    /// Resolve the catalog-validated sheet scope and options at the current revision.
-    /// Omitted scope means the whole project, regardless of the active sheet. The returned
-    /// revision is preview-only and grants no Apply authority. Only the separate session-local
-    /// token authorizes Apply; replacing it does not touch the authored snapshot or history.
+    /// Check authority, freshness and the catalog contract, then capture the request for a
+    /// caller that prepares the reply off the session (the editor keeps drawing meanwhile).
     pub fn annotation_request(&mut self, params: &Value) -> Result<AnnotationRequest, CommandError> {
         self.authorize_command(PREVIEW)?;
         self.refuse_stale(PREVIEW, params)?;
@@ -486,11 +589,21 @@ impl Session {
         self.capture_annotation(params)
     }
 
+    /// Resolve the catalog-validated sheet or part-instance scope and options at the current
+    /// revision. The two scopes exclude each other. Omitted scope means the whole project,
+    /// regardless of the active sheet. The returned revision is preview-only and grants no
+    /// Apply authority. Only the separate session-local token authorizes Apply; replacing it
+    /// does not touch the authored snapshot or history.
     fn capture_annotation(&mut self, params: &Value) -> Result<AnnotationRequest, CommandError> {
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-        let scope = params.get("sheet").and_then(Value::as_str).map(|sheet| project.resolve_sheet(Some(sheet))).transpose()?;
+        let scope = match (params.get("sheet").and_then(Value::as_str), params.get("part_instances")) {
+            (Some(_), Some(_)) => return Err(CommandError::InvalidParams("annotation scope takes `sheet` or `part_instances`, not both".into())),
+            (Some(sheet), None) => Scope::Sheet(project.resolve_sheet(Some(sheet))?),
+            (None, Some(parts)) => part_scope(&project, parts)?,
+            (None, None) => Scope::Project,
+        };
         let options = params.get("options").map(options::parse).transpose().map_err(CommandError::InvalidParams)?.unwrap_or_default();
-        options.check_scope(&project, scope)?;
+        options.check_scope(&project, scope.sheet())?;
         let revision = self.revision();
         let token = crate::fresh_id()?;
         let proposal = ReviewedPreview { token, revision, scope, options, project };

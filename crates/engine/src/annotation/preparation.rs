@@ -21,7 +21,7 @@ impl AnnotationRequest {
     /// Prepare the command reply against the captured snapshot, without access to a live session.
     pub async fn prepare(&self) -> Value {
         let proposal = &self.0;
-        let preview = draft(&proposal.project, proposal.scope, &proposal.options).await;
+        let preview = draft(&proposal.project, &proposal.scope, &proposal.options).await;
         let mut batch = Batch::default();
         let mut body = json!({});
         macro_rules! rows {
