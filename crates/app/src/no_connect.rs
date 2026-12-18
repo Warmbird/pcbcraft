@@ -894,9 +894,7 @@ impl PcbApp {
                 }
                 if let (Some(erc_report), Some(report)) = (current_report, report)
                     && (report.truncated
-                        || erc_report.rules.iter().any(|rule| {
-                            !matches!(rule.rule, "net_names" | "label_names" | "bus") && rule.truncated
-                        }))
+                        || erc_report.rules.iter().any(|rule| !matches!(rule.rule, "net_names" | "label_names" | "bus") && rule.truncated))
                 {
                     let shown_findings = report.findings.len()
                         + report.wire_findings.len()

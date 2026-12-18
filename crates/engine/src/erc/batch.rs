@@ -295,9 +295,7 @@ impl<'a> Contacts<'a> {
             let target = crate::SheetTarget { project: project.id(), sheet: sheet.sheet_id };
             for label in sheet.labels.iter() {
                 meter.visit().await;
-                self.has_global_label |= label.style.global();
-                    self.has_local_label |= !label.style.global();
-                    self.named.insert(position(si, label.at));
+                self.named.insert(position(si, label.at));
             }
             for block in sheet.subsheets.iter() {
                 meter.visit().await;

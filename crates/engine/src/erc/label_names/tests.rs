@@ -49,6 +49,21 @@ fn assert_batched_parity(s: &Session, budget: usize) {
     assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
 }
 
+/// Both runners compare resolved spellings, including parameters shared across sheets.
+#[test]
+fn label_conflicts_use_resolved_parameter_values() {
+    let (mut s, main, second) = session();
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"CLOCK","value":"CLK"}));
+    label(&mut s, main, "${CLOCK}", "local", 0);
+    label(&mut s, second, "CLK", "global", 0);
+    label(&mut s, second, "clk", "local", 10 * G);
+    let report = s.project().unwrap().check_label_names();
+    assert_eq!(report.total_findings, 2);
+    assert_eq!(names(&report.findings[0]), ["CLK", "clk"]);
+    assert_eq!(names(&report.findings[1]), ["CLK"]);
+    assert_batched_parity(&s, 1);
+}
+
 /// The done test: labels CLK and clk give one case-only warning; a local EN and a global EN
 /// on different sheets give one local/global warning. Each lists both labels and their sheets,
 /// and batched `ErcJob` matches `erc::run` byte-for-byte (including single-name local/global).
@@ -286,7 +301,7 @@ fn batched_label_names_honors_one_record_steps_cold_snapshot_and_mid_run_discard
 
     // Mid-run discard inside label_names retires partial indexes incrementally in bounded steps.
     let mut partial = ErcJob::new(source);
-    while partial.progress().completed < 5 {
+    while partial.progress().stage != erc::LABEL_NAMES.title {
         assert!(!partial.step(1));
     }
     assert_eq!(partial.progress().stage, erc::LABEL_NAMES.title);
