@@ -135,7 +135,7 @@ fn choices(project: &Project, sheet: pcbcraft_engine::SheetTarget, id: &str) -> 
     let owner = symbol.component_id();
     for info in project.sheets() {
         let Some(candidate) = project.for_sheet(info.target) else { continue };
-        for other in candidate.symbols().iter().filter(|s| s.definition == symbol.definition && s.component_id() != owner) {
+        for other in candidate.symbols().iter().filter(|s| s.component_id() == owner && s.unit_id() != symbol.unit_id()) {
             choices.push((
                 info.target != source_sheet,
                 Slot::new(other, format!("{} — {}", other.display_reference(&candidate.reference(other)), info.name)),
@@ -232,7 +232,7 @@ impl PcbApp {
             } else if let Some(choices) = &edit.choices {
                 ui.label(format!("Exchange {} with another placed unit.", choices.a.label));
                 if choices.choices.is_empty() {
-                    ui.label("No other placed unit uses the same pinned multi-unit definition.");
+                    ui.label("Place another unit of this component before swapping.");
                 } else {
                     ui.label("Use Up or Down to choose, Enter to swap, or Esc to cancel.");
                     let last = choices.choices.len() - 1;
@@ -313,6 +313,9 @@ impl PcbApp {
 fn show_preview(ui: &mut egui::Ui, changes: &[Value]) {
     egui::ScrollArea::vertical().id_salt("pin_changes").max_height(120.).show(ui, |ui| {
         for change in changes {
+            for pair in change["pad_changes"].as_array().into_iter().flatten() {
+                ui.label(format!("Pin {} → {}: pads {} → {}", pair["from_pin"].as_str().unwrap_or_default(), pair["to_pin"].as_str().unwrap_or_default(), pair["from_pads"], pair["to_pads"]));
+            }
             let remaps: Vec<_> = change["remapped_terminals"]
                 .as_object()
                 .into_iter()

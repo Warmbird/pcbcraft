@@ -161,6 +161,13 @@ impl Session {
                 erc: None,
                 defer_net_reconciliation: self.defer_net_reconciliation,
                 observer: None,
+                plane_review_identity: Default::default(),
+                relocated_net_anchors: Default::default(),
+                wire_lineage: None,
+                net_names_lost: Vec::new(),
+                model_refusals: Default::default(),
+                model_notices: Default::default(),
+                model_reads: Default::default(),
             },
             params: params.clone(),
         })
@@ -197,11 +204,15 @@ impl Session {
         let (a_sheet, a) = placed_unit(before, &params["a"])?;
         let (b_sheet, b) = placed_unit(before, &params["b"])?;
         let invalid = |text: &str| CommandError::InvalidParams(text.into());
-        if a.component == b.component {
-            return Err(invalid("Select units from two different part instances."));
+        if a.component != b.component || a.unit_index == b.unit_index {
+            return Err(invalid("Select two different units of the same part instance."));
         }
         if a.definition.units().len() < 2 || a.definition != b.definition {
             return Err(invalid("Both units must use the same pinned multi-unit symbol definition and revision."));
+        }
+        let group = &a.unit_definition().swap_group;
+        if group.is_none() || group != &b.unit_definition().swap_group {
+            return Err(invalid("The selected units must explicitly declare the same swap group."));
         }
         let a_pins = pin_map(a, b.unit_index).ok_or_else(|| invalid("The selected units do not have equivalent pin roles and geometry."))?;
         let b_pins = pin_map(b, a.unit_index).ok_or_else(|| invalid("The selected units do not have equivalent pin roles and geometry."))?;
@@ -234,7 +245,15 @@ impl Session {
             Move { symbol: a, sheet: a_sheet, target: b.component, slot: b.unit_index, pins: a_pins },
             Move { symbol: b, sheet: b_sheet, target: a.component, slot: a.unit_index, pins: b_pins },
         ];
-        let changes: Vec<_> = moves.iter().map(Move::report).collect();
+        let assignment = before.package_assignments().get(&a.component);
+        let pads = |number: &str| assignment.and_then(|package| package.mapping.get(number)).map(|ids| ids.pads()).unwrap_or_default();
+        let changes = moves.iter().map(|change| {
+            let mut report = change.report();
+            report["pad_changes"] = Value::Array(change.pins.iter().filter(|(from, to)| from != to).map(|(from, to)| {
+                json!({"from_pin":from.number(),"to_pin":to.number(),"from_pads":pads(from.number()),"to_pads":pads(to.number())})
+            }).collect());
+            report
+        }).collect();
         let (candidate, terminals) = transfer_drawings(before, &moves);
         let (candidate, highest) = Session::prepare_change_from_snapshot(
             self.project.as_ref(),
