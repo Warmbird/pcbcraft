@@ -449,9 +449,8 @@ impl Coverage {
 }
 
 fn project_library_case(coverage: &mut Coverage) {
-    use engine::library::sources::inventory::Inventory;
+    use engine::library::sources::{SAVE_PROJECT_ITEM as SAVE, inventory::Inventory};
 
-    const SAVE: &str = "library.save_project_item";
     let project = engine::kicad_import::import(
         r#"(kicad_sch (version 20231120)
         (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
@@ -482,6 +481,7 @@ fn project_library_case(coverage: &mut Coverage) {
             assert_eq!(items.item(&expected).map(|item| item.name.as_str()), name);
         }
     };
+    check_saved(&pair, None);
     let reply = pair.same_reply("engine.execute", json!({"command":SAVE,"params":params,"inspect":false}));
     let after = pair.inspect();
     assert_eq!(reply, json!({"revision":after["revision"],"key":expected}));
