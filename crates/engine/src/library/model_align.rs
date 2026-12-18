@@ -456,7 +456,7 @@ fn parse_face_selector(value: &Value) -> Result<FaceSelector, CommandError> {
     Err(CommandError::InvalidParams("`face` must be `model_min_z`, `model_max_z`, or `{pick: [nx, ny, nz]}`.".into()))
 }
 
-/// Dispatch one of the three `model.align_*` commands on a mutable [`Session`].
+/// Dispatch one of the three `model.align_*` commands without mutating the [`Session`].
 /// Only the caller owns the resulting draft. Publishing and adoption are separate operations.
 pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Value, CommandError> {
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
