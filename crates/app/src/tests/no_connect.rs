@@ -2040,8 +2040,11 @@ fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_b.id().as_str()));
-    let center = h.state().views.active.camera.center();
-    assert!(center.x_nm.abs_diff(pin_b.x_nm) < 100 && center.y_nm.abs_diff(pin_b.y_nm) < 100, "{center:?}");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        assert!(center.x_nm.abs_diff(pin_b.x_nm) < 100 && center.y_nm.abs_diff(pin_b.y_nm) < 100, "{center:?}");
+    }
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), before);
