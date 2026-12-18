@@ -13,6 +13,9 @@ pub(crate) struct ErcCheck {
     /// The revision of the run being waited for.
     waiting: Option<u64>,
     notice: Option<String>,
+    /// Defer polling while the ERC modal runs its invisible first-frame sizing pass so a fast
+    /// incremental run cannot advance before the dialog is painted.
+    sizing_pass: bool,
 }
 
 impl ErcCheck {
@@ -40,6 +43,12 @@ impl ErcCheck {
         self.notice = None;
     }
 
+    /// Record whether the ERC dialog is on its invisible first-frame sizing pass so `poll` waits
+    /// for the painted frame before advancing incremental work.
+    pub(crate) fn set_sizing_pass(&mut self, sizing: bool) {
+        self.sizing_pass = sizing;
+    }
+
     /// The revision being checked, while a run is in flight.
     pub(crate) fn pending(&self) -> Option<u64> {
         self.waiting
@@ -58,6 +67,9 @@ impl ErcCheck {
     /// Poll without blocking. Publishes only a finished run of the snapshot the session still
     /// holds; returns whether the host should keep repainting.
     pub(crate) fn poll(&mut self, session: &mut Session) -> bool {
+        if std::mem::take(&mut self.sizing_pass) {
+            return self.queue.busy();
+        }
         let mut changed = false;
         if self.waiting.is_some() && !self.queue.current(session, None) {
             self.cancel();
@@ -72,7 +84,7 @@ impl ErcCheck {
         {
             self.waiting = None;
             self.notice = match completion.report {
-                Ok(Some(report)) => (!session.accept_erc(&completion.source, report)).then(|| "Schematic changed; check discarded".into()),
+                Ok(Some(report)) => (!session.accept_erc(report)).then(|| "Schematic changed; check discarded".into()),
                 Ok(None) => Some("Check canceled".into()),
                 Err(error) => Some(error),
             };

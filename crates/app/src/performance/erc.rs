@@ -9,7 +9,7 @@ use std::sync::Arc;
 const MAX_PARTS: usize = 4000;
 
 /// Build the measured schematic through shared commands: `parts` resistors on a grid, each with
-/// one pin wired to an open end, so every rule has findings to order (two per part).
+/// one pin wired to an open end, so the no-connect rule has findings to order (two per part).
 pub fn fixture(parts: usize) -> Result<Session> {
     if !(1..=MAX_PARTS).contains(&parts) {
         return Err(format!("ERC fixture parts must be between 1 and {MAX_PARTS}"));
@@ -39,8 +39,9 @@ pub fn fixture(parts: usize) -> Result<Session> {
 }
 
 /// Measure job capture, each rule step, queue polls and cancellation acknowledgement on one
-/// generated schematic. Each iteration first checks, outside the timings, that the job's report
-/// is byte-identical to `schematic.run_erc` on the same revision and that nothing was edited.
+/// generated schematic. Prepare the `schematic.run_erc` reference before timing. After each
+/// timed step loop, compare report bytes and check the revision and snapshot identity before
+/// measuring cancellation. Compare saved documents after all iterations.
 pub fn run(parts: usize, environment: Environment, iterations: usize) -> Result<serde_json::Value> {
     environment.validate()?;
     if !(1..=1000).contains(&iterations) {
@@ -162,6 +163,8 @@ mod tests {
             "erc.cancel_acknowledgement",
             "erc.step.Finishing report",
             "erc.step.No-connect and unconnected pins",
+            "erc.step.Bus names and entries",
+            "erc.step.Unmatched hierarchical labels",
         ] {
             assert!(ids.contains(id), "missing metric {id} in {ids:?}");
         }

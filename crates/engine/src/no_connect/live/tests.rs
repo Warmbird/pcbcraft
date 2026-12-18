@@ -34,6 +34,24 @@ fn both(live: &mut Live, s: &Session) -> (Vec<u8>, Vec<u8>) {
     (serde_json::to_vec(&live.check(p, s.revision())).unwrap(), serde_json::to_vec(&p.check_no_connects(s.revision())).unwrap())
 }
 
+/// Bus entries change dangling contacts without changing any wire or junction.
+#[test]
+fn bus_entry_and_undo_refresh_cached_wire_ends() {
+    let mut s = resistors(0);
+    let g = GRID_NM;
+    let from = json!({"x_nm":6 * g,"y_nm":-2 * g});
+    let to = json!({"x_nm":6 * g,"y_nm":-8 * g});
+    s.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":s.revision()})).unwrap();
+    let mut live = Live::default();
+    assert_eq!(live.check(s.project().unwrap(), s.revision()).wire_findings.len(), 2);
+    s.apply(crate::buses::PLACE_ENTRY, &json!({"x_nm":4 * g,"y_nm":0,"direction":"up_right","expected_revision":s.revision()})).unwrap();
+    let report = live.check(s.project().unwrap(), s.revision());
+    assert_eq!((report.wire_findings.len(), report.total_errors), (1, 0));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(live.check(s.project().unwrap(), s.revision()).wire_findings.len(), 2);
+    assert_eq!(live.runs(), Runs { full: 1, incremental: 2 });
+}
+
 /// Wire one resistor's first pin to an open end.
 fn stub(s: &mut Session, symbol: usize) {
     let pin = s.project().unwrap().symbols()[symbol].terminals()[0];

@@ -181,6 +181,7 @@ pub(super) fn assemble<'a>(
         total_markers: 0,
         findings: Vec::new(),
         total_findings: 0,
+        total_errors: 0,
         truncated: false,
         wire_markers: Vec::new(),
         wire_findings: Vec::new(),
@@ -221,6 +222,7 @@ pub(super) fn assemble<'a>(
         }
         if let Some(finding) = &entry.finding {
             report.total_findings += 1;
+            report.total_errors += usize::from(finding.severity == "error");
             if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
                 report.wire_findings.push(finding.clone());
             }
@@ -284,7 +286,10 @@ impl Cache {
             let target = *targets.get(i)?;
             let symbols_changed = !Arc::ptr_eq(&a.symbols, &b.symbols);
             let wires_changed = !Arc::ptr_eq(&a.wires, &b.wires);
-            let wire_ends_changed = wires_changed || !Arc::ptr_eq(&a.junctions, &b.junctions) || !Arc::ptr_eq(&a.no_connect_ends, &b.no_connect_ends);
+            let wire_ends_changed = wires_changed
+                || !Arc::ptr_eq(&a.junctions, &b.junctions)
+                || !Arc::ptr_eq(&a.no_connect_ends, &b.no_connect_ends)
+                || !Arc::ptr_eq(&a.bus_entries, &b.bus_entries);
 
             let mut topology_changed = false;
             if symbols_changed {
@@ -484,6 +489,7 @@ fn same_sheet(a: &SchematicSheet, b: &SchematicSheet) -> bool {
         && Arc::ptr_eq(&a.net_labels, &b.net_labels)
         && Arc::ptr_eq(&a.subsheets, &b.subsheets)
         && Arc::ptr_eq(&a.no_connect_ends, &b.no_connect_ends)
+        && Arc::ptr_eq(&a.bus_entries, &b.bus_entries)
 }
 
 /// The no-connect check kept current across edits. Each call returns exactly the report of

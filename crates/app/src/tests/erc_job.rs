@@ -4,7 +4,7 @@
 use super::*;
 use pcbcraft_engine::erc;
 
-/// Click a screen position in one frame, as a native click arrives, so an in-flight two-step
+/// Click a screen position in one frame, as a native click arrives, so an in-flight
 /// incremental ERC job cannot finish during the harness's separate hover frame before press.
 fn step_click_at(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -13,14 +13,14 @@ fn step_click_at(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
 }
 
 /// Press Escape in one frame, as a native key press arrives, so kittest's queued key-up frame
-/// does not advance the two-step incremental ERC job after the press frame.
+/// does not advance the incremental ERC job after the press frame.
 fn step_escape(h: &mut Harness<'_, PcbApp>) {
     let key = |pressed| egui::Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
     h.input_mut().events.extend([key(true), key(false)]);
     h.step();
 }
 
-/// Click a visible button in one frame, as a native click arrives, so an in-flight two-step
+/// Click a visible button in one frame, as a native click arrives, so an in-flight
 /// incremental ERC job cannot finish during the harness's separate hover frame before press.
 fn step_click(h: &mut Harness<'_, PcbApp>, label: &str) {
     step_click_at(h, h.get_by_label(label).rect().center());
@@ -64,8 +64,8 @@ fn erc_job_cancels_on_escape_discards_on_edit_and_matches_the_command() {
     h.state_mut().run_erc();
     assert_eq!(h.state().erc.pending(), Some(revision), "the run is captured, not evaluated, on the input path");
     assert!(h.state().session.erc_report().is_none());
-    // Step frame by frame: tests run one batch of snapshot work per frame.
-    h.step();
+    // The first frame sizes the modal; the second paints it.
+    h.run_steps(2);
     assert_eq!(h.state().erc.pending(), Some(revision), "one frame does one bounded step");
     h.get_by_label_contains(&format!("Checking revision {revision}"));
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled(), "one run at a time");
@@ -159,7 +159,7 @@ fn escape_without_a_run_closes_and_keeps_the_report() {
     assert!(Arc::ptr_eq(&kept, &h.state().session.erc_report().unwrap().0));
 }
 
-/// The dialog's opening sizing pass discards without double-polling the incremental ERC job or
+/// The dialog's opening sizing pass defers polling the incremental ERC job or
 /// letting an opening-frame Escape dismiss the dialog, and the first painted Escape cancels the
 /// run without closing the dialog or clearing "Check canceled".
 #[test]
@@ -169,7 +169,7 @@ fn opening_sizing_pass_and_first_escape_keep_dialog_and_cancel_once() {
     h.state_mut().run_erc();
     step_escape(&mut h);
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "opening sizing pass keeps the dialog open");
-    assert_eq!(h.state().erc.pending(), Some(revision), "sizing pass discard does not double-poll the job");
+    assert_eq!(h.state().erc.pending(), Some(revision), "sizing pass does not poll the job");
 
     step_escape(&mut h);
     assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Escape cancels without closing");

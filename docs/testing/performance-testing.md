@@ -177,8 +177,8 @@ Geometry follows fixed integer patterns with recipe seed `237240`. Production
 commands allocate UUIDs, so regenerating a recipe does **not** recreate identical
 native bytes. Retain and reuse the exact artifact across revisions and runtimes;
 reports hash the entire envelope, including the trace. The separately regenerated
-`bga.*` diagnostics do not use that envelope and are excluded from exact-input
-comparisons. Changing recipes, seeds,
+`bga.*` and `erc_jobs` diagnostics do not use that envelope and are excluded
+from exact-input comparisons. Changing recipes, seeds,
 trace semantics or measurements requires a version change and a new baseline.
 Fixtures are synthetic workloads, not manufacturable reference designs. The
 extended recipes below add branching/channel, current hierarchy-limit and
@@ -337,6 +337,54 @@ through a busy build queue records elapsed synchronous service time, not isolate
 CPU cost or a machine latency baseline. Outputs are exclusively created, never
 replaced; a failed write may leave a partial new artifact or report. Live MCP transport, UI frames and rendering remain
 explicitly unmeasured by this runner.
+
+## Schematic wire commit phase diagnostic
+
+`wire_commit_perf` in `pcbcraft-engine` breaks down one successful, unobstructed
+`schematic.connect_pins` commit on a large single sheet ([#646](https://github.com/tangency-labs/pcbcraft/issues/646)).
+Build it with the opt-in `command-phase-timing` feature to record nested engine
+phases; without the feature the same runner reports only whole-command totals,
+and ordinary builds compile the phase timers to plain calls. Generate the
+artifact once and reuse its exact bytes:
+
+```sh
+cargo build --locked --release -p pcbcraft-engine --features command-phase-timing --example wire_commit_perf
+target/release/examples/wire_commit_perf generate large-sheet-v1 /tmp/large-sheet-v1.pc
+target/release/examples/wire_commit_perf run /tmp/large-sheet-v1.pc 30 /tmp/wire-commit.json
+```
+
+`large-sheet-v1` holds 64 chains of 63 vertical resistors on one sheet: 4,032
+symbols, 8,064 pins and 4,000 straight wires, every net with two pins. The
+generator places and chains one column, copies it once, pastes the other columns
+and then joins top pins in column pairs, all through shared commands and the
+production `.pc` encoder. `smoke-v1` is a 4 × 4 grid for correctness tests.
+
+`run` measures two cases, each under three conditions, in a single process:
+
+| Case | Connection |
+| --- | --- |
+| `new_net` | Two bare bottom pins of the last row in columns 0 and 1: a new two-pin net |
+| `merge` | Two wired top pins of the last row in columns 0 and 1: two nets merge |
+
+| Condition | Starting snapshot |
+| --- | --- |
+| `warm` | Sheet connectivity and project graph built first; eight warmup calls, each sample undone |
+| `after_edit` | The snapshot published by an untimed similar commit in columns 2 and 3; eight warmup calls |
+| `first_edit` | A freshly decoded project in a new session, as the first edit after opening |
+
+The timed boundary is `Session::apply`. Outside it, each sample checks a newer
+revision, exactly one more straight wire between the requested pins and that Undo
+restores the source's content, apart from the highest ID ever used, which Undo
+keeps; the warm conditions then build connectivity again. The first sample of each condition also checks
+that both pins share one net. The report keeps raw total samples and, per phase
+path such as `command/adopt/core/reconcile/registry/graph_after`, raw
+inclusive samples, nearest-rank p50/p95/p99/max and calls per command. A
+`<parent>/~other` entry is the parent's time outside its direct children; the
+top-level `~other` is time outside every recorded phase. Phases on other threads
+are not recorded. Each phase adds one clock pair and a path string; compare a
+build without the feature if that overhead matters. The run also prints each
+phase's p50 and its share of the total p50. Live MCP transport, the recovery
+journal observer, UI frames and rendering are not measured.
 
 ## Oversized schematic connectivity diagnostic
 
@@ -669,12 +717,15 @@ service cost only; route-tool preview and commit latency need the tool integrati
 
 The schematic ERC run adds `board_perf erc_jobs PARTS ENVIRONMENT ITERATIONS REPORT`.
 It builds its fixture through shared commands (PARTS resistors, 1 to 4000, each
-with one pin wired to an open end, two findings per part) and records the saved
-documents' SHA-256 so runs on different revisions compare the same schematic.
-The `pcbcraft-erc-performance/1` report times job capture, each rule step,
-the whole engine run, queue polls and cancellation acknowledgement. Before any
-timing it requires the job's report to equal `schematic.run_erc` byte for byte
-and the session's revision, snapshot and saved documents to stay unchanged.
+with one pin wired to an open end, two findings per part). Each invocation
+allocates fresh UUIDs, even for the same PARTS. The saved documents' SHA-256
+identifies this run's input, not a reusable fixture for cross-revision comparisons.
+The `pcbcraft-erc-performance/1` diagnostic prepares a `schematic.run_erc`
+reference before timing. Each iteration times job capture, individual steps
+and the full step loop, then checks the report byte for byte against the
+reference and verifies that the revision and snapshot identity are unchanged.
+It then times queue polls and cancellation acknowledgement. After all iterations,
+it compares the saved documents with the original bytes before returning results.
 A step evaluates one whole rule; a rule is not divided further, so a rule's
 step time is the longest the worker holds a stop request. Capture and queue
 polls are what the input path pays. The editor runs the job through the
@@ -735,6 +786,18 @@ new joint fixture, run `board_perf shove_joint_fixture SHOVE_FIXTURE GENERATOR_R
 once and retain the resulting native project bytes for later comparisons.
 The [#248 evidence](../../tools/performance/baselines/issue248/README.md) includes
 both saved inputs, raw reports, build hashes and the geometry and history checks.
+
+For routing over filled copper (#612), `board_perf shove_pour_fixture JOINT_FIXTURE GENERATOR_REV OUTPUT`
+derives a `shove-pour-v1` board from the joint fixture. It closes a Board Outline
+around all copper and adds a front-layer zone of the first registered net over the
+via route. On a board with a second registered net, the via takes that net and a
+second zone of it sits beside the route; the one-net channels board keeps its via
+without a net inside the first pour, as a foreign via.
+`board_perf shove` pours each via session before planning, outside the timings, and
+expects the same via move as the joint case. Its first iteration also runs the design
+check at the moved via. Builds before #612 do not recognize the recipe, so compare the
+saved #248 fixtures across revisions and this fixture with the joint fixture
+within one build.
 
 `board_perf held_drag_fixture JOINT_FIXTURE OUTPUT` reuses the #248 joint board
 with the versioned `held-track-drag-preview-cancel-commit-v1` trace. Run it with
