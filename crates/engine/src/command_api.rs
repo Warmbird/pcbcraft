@@ -774,7 +774,9 @@ fn distinct_object_shapes(arms: &[Value]) -> bool {
             && b.get("patternProperties").is_none()
             && a["required"].as_array().is_some_and(|names| names.iter().filter_map(Value::as_str).any(|name| b["properties"].get(name).is_none()))
     }
-    arms.iter().all(|arm| arm["type"] == "object") && arms.iter().enumerate().all(|(i, a)| arms[..i].iter().all(|b| excludes(a, b) || excludes(b, a)))
+    arms.len() >= 2
+        && arms.iter().all(|arm| arm["type"] == "object")
+        && arms.iter().enumerate().all(|(i, a)| arms[..i].iter().all(|b| excludes(a, b) || excludes(b, a)))
 }
 
 /// An appended form guarded by `not: {anyOf: [all original required forms]}` cannot
