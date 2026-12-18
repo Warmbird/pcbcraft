@@ -1949,7 +1949,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("parallel_runs").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
-                for field in ["recipe", "drill_maps", "drill_chart_offset_mm"] {
+                for field in ["recipe", "drill_maps", "drill_chart_offset_mm", "variant"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.

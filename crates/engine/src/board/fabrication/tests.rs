@@ -5046,7 +5046,7 @@ fn drill_map_handoff_matches_snapshot_and_bottom_placement() {
     let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Back)).unwrap().id;
     s.apply(
         crate::ADD_DRAWING,
-        &json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0}],"closed":false,"expected_revision":s.revision()}),
+        &json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0}],"closed":false,"stroke_nm":250_000,"expected_revision":s.revision()}),
     )
     .unwrap();
     let params = json!({"drill_maps":true,"drill_chart_offset_mm":-0.5});
