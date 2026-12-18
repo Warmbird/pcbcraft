@@ -1568,7 +1568,7 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
         view.filters_open = false;
     }
 
-    // Give one rail a persistent identity; the other must use its addressed power input.
+    // Ensure +3V3 has a persistent identity even if the wiring did not already promote it.
     let project = app.session.project().unwrap();
     let anchor = project.symbols()[1].terminals().into_iter().find(|t| t.number() == "1").unwrap().inspect();
     let rev = app.session.revision();
@@ -1587,7 +1587,7 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
         let before = h.state().session.erc_report().unwrap().0;
         let findings = &before.power_nets().unwrap().findings;
         let index = findings.iter().position(|finding| finding.net == rail).unwrap();
-        assert_eq!(findings[index].net_id.is_some(), rail == "+3V3");
+        let net = findings[index].net_id.expect("wired fixture rails have persistent identities");
         h.query_all_by_label("Mark externally supplied").nth(index).unwrap().click();
         h.run();
         h.get_by_role_and_label(egui::Role::TextInput, "Supply reason").click();
@@ -1603,6 +1603,7 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
         let power = shown.power_nets().unwrap();
         assert_eq!(power.total_findings, 1);
         assert_ne!(power.findings[0].net, rail);
+        assert_eq!(power.external_sources[0].target, erc::power_nets::ExternalSourceTarget::Net { net });
         assert_eq!(power.external_sources[0].net.as_deref(), Some(rail));
         assert_eq!(power.external_sources[0].reason, "bench supply");
         let ctx = h.ctx.clone();
