@@ -601,7 +601,7 @@ impl PcbApp {
                             ErcRow::DifferentialPair {
                                 heading: format!("Differential pair {} · Error", pair_names.join(", ")),
                                 message: finding.message.clone(),
-                             }
+                            }
                         }));
                     }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
