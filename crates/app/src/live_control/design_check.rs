@@ -60,14 +60,15 @@ impl PcbApp {
                 if self.remote_check.queue.busy() || self.remote_check.ticketed.is_some() {
                     return Err(jobs::busy());
                 }
-                if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
-                    return Err(Failure::new(pcbcraft_engine::error_codes::ErrorCode::Unavailable, reason));
+                if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+                    return Err(failure);
                 }
                 let job = self.session.design_check_job(params)?;
                 let ticket = jobs::Ticket::new()?;
                 let progress = job.progress();
                 let response = ticket.progress(progress);
                 self.remote_check.ticketed = Some(TicketedCheck { ticket, owner, source: job.source().clone(), progress, result: None });
+                let job = super::RemoteCheckJob::Design(Box::new(job));
                 self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
                 ctx.request_repaint();
                 return Ok(response);
@@ -99,7 +100,7 @@ impl PcbApp {
 
     /// Revocation wins over publication and immediately releases the ticket. A canceled worker
     /// retains its capacity only until it acknowledges cancellation at its next batch boundary.
-    fn retire_check_ticket(&mut self) {
+    pub(super) fn retire_check_ticket(&mut self) {
         if self.remote_check.ticketed.as_ref().is_some_and(|check| {
             check.ticket.remaining().is_zero()
                 || check.owner.stopped.load(Ordering::Acquire)
@@ -128,11 +129,11 @@ impl PcbApp {
         if let Some(done) = queue.poll()
             && check.result.is_none()
         {
-            check.result = Some(
-                done.report
-                    .map_err(|message| snapshot_worker_failure(done.schedule_failure, message))
-                    .and_then(|report| report.map(|report| jobs::completed(&done.source, report)).ok_or_else(jobs::cancelled)),
-            );
+            check.result = Some(match done.report {
+                Ok(Some(super::RemoteCheckReport::Design(report))) => Ok(jobs::completed(&done.source, *report)),
+                Ok(_) => Err(jobs::cancelled()),
+                Err(message) => Err(snapshot_worker_failure(done.schedule_failure, message)),
+            });
         }
         ctx.request_repaint_after(if queue.busy() { Duration::from_millis(8) } else { check.ticket.remaining() });
         true
@@ -186,6 +187,8 @@ mod tests {
                 session_id: 42,
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: Arc::new(RequestAuthority::default()),
+                timing: None,
+                warnings: Vec::new(),
             };
             (request, receive)
         };
@@ -246,7 +249,7 @@ mod tests {
         app.start_remote_check(&ctx, second, false);
         let queued = second_reply.try_recv().unwrap();
         assert_eq!(queued["code"], "busy");
-        assert_eq!(queued["error"], "A design check is already running; retry after it completes");
+        assert_eq!(queued["error"], "A board check is already running; retry after it completes");
         let ticketed = live(&mut app, json!({"action":"start"}));
         assert_eq!(ticketed["code"], "busy");
         assert_eq!(ticketed["error"], neutral_busy);
@@ -260,5 +263,74 @@ mod tests {
         assert_eq!(live(&mut app, json!({"action":"poll","job":revoked["result"]["job"]}))["code"], "not_found");
         app.poll_remote_check(&ctx);
         assert!(!app.remote_check.queue.busy());
+    }
+
+    /// Ticketed `design_check_job` calls answer in one frame (`Waits::command`, not deferred),
+    /// while blocking `pcb.check_design` keeps PR #818's deferred wait, and the loopback socket
+    /// serves start/poll/cancel end to end without mutating the project.
+    #[test]
+    fn design_check_job_uses_command_wait_and_runs_over_loopback() {
+        use crate::live_control::{Waits, is_deferred_job};
+        use pcbcraft_mcp::live::Remote;
+
+        let waits = Waits { command: Duration::from_secs(2), deferred: Duration::from_secs(600) };
+        let ticket = "0".repeat(64);
+        for params in [json!({"action":"start"}), json!({"action":"poll","job":ticket}), json!({"action":"cancel","job":ticket})] {
+            let body = json!({"method":jobs::METHOD,"params":params});
+            assert!(!is_deferred_job(&body), "ticketed lifecycle must not use deferred wait: {body}");
+            assert_eq!(waits.for_request(&body), waits.command);
+        }
+        let blocking = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::CHECK_DESIGN,"params":{}}});
+        assert!(is_deferred_job(&blocking));
+        assert_eq!(waits.for_request(&blocking), waits.deferred);
+
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let revision = app.session.revision();
+        app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+        let revision = app.session.revision();
+        let before = app.session.inspect();
+        let live = LiveControl::start(&ctx).unwrap();
+        let port = live.port();
+        let token = live.token.secret().to_owned();
+        app.live_control = Some(live);
+
+        let call_remote = |app: &mut PcbApp, args: Value| {
+            let token = token.clone();
+            let handle = std::thread::spawn(move || Remote::new(port, &token).unwrap().call(jobs::METHOD, args));
+            while !handle.is_finished() {
+                app.poll_live_control(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            handle.join().unwrap()
+        };
+
+        let started = call_remote(&mut app, json!({"action":"start"})).unwrap();
+        assert_eq!(started["state"], "running");
+        let job = started["job"].as_str().unwrap().to_owned();
+        app.poll_remote_check(&ctx);
+        app.poll_remote_check(&ctx);
+        let polled = call_remote(&mut app, json!({"action":"poll","job":job})).unwrap();
+        assert_eq!(polled["state"], "running");
+        assert_ne!(polled["progress"]["stage"], started["progress"]["stage"]);
+        let cancelled = call_remote(&mut app, json!({"action":"cancel","job":job})).unwrap_err();
+        assert_eq!(cancelled.code(), "cancelled");
+        app.poll_remote_check(&ctx);
+        assert!(!app.remote_check.queue.busy());
+        assert_eq!(call_remote(&mut app, json!({"action":"poll","job":job})).unwrap_err().code(), "not_found");
+
+        let started = call_remote(&mut app, json!({"action":"start"})).unwrap();
+        let job = started["job"].as_str().unwrap().to_owned();
+        for _ in 0..32 {
+            app.poll_remote_check(&ctx);
+        }
+        assert!(!app.remote_check.queue.busy());
+        let completed = call_remote(&mut app, json!({"action":"poll","job":job})).unwrap();
+        assert_eq!(completed["state"], "completed");
+        assert_eq!(completed["revision"], revision);
+        assert!(completed["design_check"].is_object());
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.inspect(), before);
     }
 }

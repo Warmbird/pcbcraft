@@ -1,4 +1,4 @@
-use super::{Cases, FreshIds, Session, Value, json, new_objects, project, seed};
+use super::{Cases, FreshIds, Session, Value, exact, json, project, seed};
 
 /// Command-generated geometry is on the schematic grid.
 fn at(x: i64, y: i64) -> Value {
@@ -10,7 +10,7 @@ fn at(x: i64, y: i64) -> Value {
 fn wires(cases: &mut Cases) {
     let mut s = project(false);
     let draw = json!({"from":at(0,0),"to":at(10,10),"bends":[at(10,0)],"expected_revision":null});
-    cases.edit(&s, "schematic.draw_wire", draw.clone(), new_objects);
+    cases.edit(&s, "schematic.draw_wire", draw.clone(), exact);
     let state = seed(&mut s, "schematic.draw_wire", draw);
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
     let junction = s.project().unwrap().wires()[0].endpoints()[1].inspect()["junction"].clone();
@@ -22,18 +22,18 @@ fn wires(cases: &mut Cases) {
         ("schematic.move_wire_corner", json!({"wire":wire,"at":at(10,0),"to":at(6,4),"expected_revision":null})),
         ("schematic.move_junction", json!({"junction":junction,"to":at(12,13),"expected_revision":null})),
     ] {
-        cases.edit(&s, id, params, new_objects);
+        cases.edit(&s, id, params, exact);
     }
     seed(&mut s, "schematic.draw_wire", json!({"from":at(20,14),"to":at(20,22),"bends":[]}));
     let target = s.project().unwrap().wires()[1].endpoints()[0].inspect();
-    cases.edit(&s, "schematic.attach_junction", json!({"junction":junction,"to":target,"expected_revision":null}), new_objects);
+    cases.edit(&s, "schematic.attach_junction", json!({"junction":junction,"to":target,"expected_revision":null}), exact);
 
     let mut s = project(false);
     let state = seed(&mut s, "schematic.draw_wire", json!({"from":at(16,0),"to":at(12,18),"bends":[at(16,6),at(0,6),at(0,10),at(12,10)]}));
     seed(&mut s, "schematic.slice_wire", json!({"wire":state["project"]["schematic"]["wires"][0]["id"],"at":at(0,6)}));
     let wire = s.project().unwrap().wires()[1].id();
     seed(&mut s, "schematic.move_wire_segment", json!({"wire":wire,"at":at(0,8),"to":at(16,8),"auto_heal":false}));
-    let after = cases.edit(&s, "schematic.heal_wires", json!({"items":{"symbols":[],"wires":[wire]},"expected_revision":null}), new_objects);
+    let after = cases.edit(&s, "schematic.heal_wires", json!({"items":{"symbols":[],"wires":[wire]},"expected_revision":null}), exact);
     assert_eq!(after["project"]["schematic"]["wires"].as_array().unwrap().len(), 1);
 }
 
@@ -46,7 +46,6 @@ fn new_sheet(before: &Value, after: &Value) -> Value {
     let mut ids = FreshIds::new(before);
     ids.bind(sheet);
     ids.bind(&occurrence["id"]);
-    ids.bind_new_object_uuids(before, after);
     let mut result = ids.canonical(after);
     result["project"]["sheet_instances"]["sheet_occurrences"]
         .as_array_mut()
@@ -67,7 +66,6 @@ fn hierarchy(cases: &mut Cases) {
         |before, after| {
             let mut ids = FreshIds::new(before);
             ids.bind(&after["project"]["net_registry"]["records"][0]["id"]);
-            ids.bind_new_object_uuids(before, after);
             ids.canonical(after)
         },
     );
@@ -75,7 +73,7 @@ fn hierarchy(cases: &mut Cases) {
     let parent = &state["project"]["sheets"][0]["id"];
     let child = &state["project"]["sheets"][1]["id"];
     let placement = json!({"sheet":parent,"child":child,"x_nm":0,"y_nm":0,"expected_revision":null});
-    cases.edit(&s, "schematic.place_sheet", placement.clone(), new_objects);
+    cases.edit(&s, "schematic.place_sheet", placement.clone(), exact);
     seed(&mut s, "schematic.place_sheet", placement);
     cases.edit(
         &s,
@@ -84,7 +82,6 @@ fn hierarchy(cases: &mut Cases) {
         |before, after| {
             let mut ids = FreshIds::new(before);
             ids.bind(&after["project"]["net_registry"]["records"][0]["id"]);
-            ids.bind_new_object_uuids(before, after);
             ids.canonical(after)
         },
     );
@@ -96,7 +93,7 @@ fn paste(cases: &mut Cases) {
     let placed = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
     let symbol = &placed["project"]["schematic"]["symbols"][0]["id"];
     let clipboard = seed(&mut s, "schematic.copy", json!({"items":{"symbols":[symbol],"wires":[]}}));
-    cases.edit(&s, "schematic.paste", json!({"text":clipboard["clipboard"],"x_nm":25_400_000,"y_nm":0,"expected_revision":null}), new_objects);
+    cases.edit(&s, "schematic.paste", json!({"text":clipboard["clipboard"],"x_nm":25_400_000,"y_nm":0,"expected_revision":null}), exact);
 }
 
 /// Promote a real pre-numbering circuit, then resolve a branched modern net independently.
@@ -109,7 +106,6 @@ fn nets(cases: &mut Cases) {
     let normalize_single_net = |before: &Value, after: &Value| {
         let mut ids = FreshIds::new(before);
         ids.bind(&after["project"]["net_registry"]["records"][0]["id"]);
-        ids.bind_new_object_uuids(before, after);
         ids.canonical(after)
     };
     cases.edit(&s, "schematic.connect_pins", connection(2, 3), normalize_single_net);

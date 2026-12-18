@@ -589,7 +589,7 @@ fn profile_format_round_trips_and_undo_restores_authored_content() {
     assert_eq!(saved["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert!(saved["rules"].is_object() && saved["placement_origin"].is_object());
     let project: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
-    assert_eq!(project["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(project["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     assert_eq!(project["assembly_profiles"]["revisions"][0]["content"]["corrections"][0]["centroid"], json!({"x_nm":1,"y_nm":-2}));
     assert!(project["assembly_profiles"]["revisions"][1]["content"].get("corrections").is_none());
     let text = String::from_utf8(docs["project.json"].clone()).unwrap();
@@ -599,7 +599,7 @@ fn profile_format_round_trips_and_undo_restores_authored_content() {
         altered.insert("project.json".into(), text.replacen(from, to, 1).into_bytes());
         refused_because(decode_documents(&altered), reason);
     };
-    refused(crate::persistence::CURRENT_PROJECT_FORMAT, "pcbcraft-project/23", "assembly_profiles not allowed in pcbcraft-project/23.");
+    refused(crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT, "pcbcraft-project/23", "assembly_profiles not allowed in pcbcraft-project/23.");
     refused("pcbcraft-assembly-profile/1", "pcbcraft-assembly-profile/2", "Unsupported assembly profile");
     refused("\"rotation\":270", "\"rotation\":360", "rotation correction");
     refused("\"rotation\":270", "\"rotation\":0", "zero rotation");
@@ -1028,7 +1028,7 @@ fn legacy_pin_only_round_trips_flat_split_and_packed_projects() {
     assert!(!flat.has_sheet_occurrences());
     legacy_pin_round_trip(flat.clone());
     let split = encode_documents(flat.clone()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&split["project.json"]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(serde_json::from_slice::<Value>(&split["project.json"]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     legacy_pin_round_trip(decode_documents(&split).unwrap());
     let foldered = flat.with_board_folders("manufacturing").unwrap().with_board_folder("existing-board").unwrap();
     legacy_pin_round_trip(Arc::new(foldered));
@@ -1274,7 +1274,7 @@ fn saved_catalog_and_adoption_edges_are_refused() {
     let docs = encode_documents(s.project().unwrap().without_held_ids()).unwrap();
     let path = test_board_path(&docs);
     let project: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
-    assert_eq!(project["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(project["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     let board: Value = serde_json::from_slice(&docs[&path]).unwrap();
     let check = |key: &str, value: Value, reason: &str| {
         let mut altered = docs.clone();

@@ -115,17 +115,27 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 }
 
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
-fn check_edit(pair: &mut Pair, before: &Value, command: &str, [a, b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
+fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
     let (headless, live) = pair.call("project.inspect", json!({}));
-    let inspected_reply = |value: &Value| {
-        let mut value = value.clone();
-        if command == "pcb.create_board" {
-            value.as_object_mut().unwrap().remove("next");
-        }
-        value
+    let report = match command {
+        "pcb.create_board" => Some("next"),
+        "schematic.draw_wire" => Some("wire_changes"),
+        "schematic.place_part" => Some("placed_part"),
+        "pcb.add_zone" => Some("zone_id"),
+        _ => None,
     };
-    assert_eq!(inspected_reply(&a), headless.unwrap(), "headless reply after {command}");
-    assert_eq!(inspected_reply(&b), live.unwrap(), "live reply after {command}");
+    if let Some(field) = report {
+        assert!(!a[field].is_null(), "headless {command} omitted {field}");
+        assert_eq!(normalize(before, &a), normalize(before, &b), "reply after {command}");
+        for reply in [&mut a, &mut b] {
+            if field == "zone_id" {
+                assert_eq!(reply[field], reply["project"]["boards"][0]["zones"][0]["id"]);
+            }
+            reply.as_object_mut().unwrap().remove(field);
+        }
+    }
+    assert_eq!(a, headless.unwrap(), "headless reply after {command}");
+    assert_eq!(b, live.unwrap(), "live reply after {command}");
     assert_eq!(normalize(before, &a), normalize(before, &b), "committed state after {command}");
     assert!(a["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap(), "revision after {command}");
     assert_ne!(a["project"], before["project"], "{command} did not edit the project");
@@ -140,13 +150,6 @@ fn check_edit(pair: &mut Pair, before: &Value, command: &str, [a, b]: [Value; 2]
 /// Compare without relaxing any field of the reply.
 fn exact(_: &Value, after: &Value) -> Value {
     after.clone()
-}
-
-/// Compare while canonicalizing only UUIDs allocated for newly created components or schematic objects.
-fn new_objects(before: &Value, after: &Value) -> Value {
-    let mut ids = FreshIds::new(before);
-    ids.bind_new_object_uuids(before, after);
-    ids.canonical(after)
 }
 
 /// A per-side bijection for selected fresh UUIDs. Replace aliases of a selected identity
@@ -182,51 +185,6 @@ impl FreshIds {
         assert!(!self.bindings.iter().any(|known| known == id), "duplicate allocation: {id}");
         assert!(!self.bindings.iter().any(|known| short_form(known) == short_form(id)), "ambiguous folder prefix: {id}");
         self.bindings.push(id.to_owned());
-    }
-
-    /// Bind fresh object UUIDs allocated for newly created or newly identified components and
-    /// schematic objects. Objects that already had a UUID in `before` are never bound.
-    fn bind_new_object_uuids(&mut self, before: &Value, after: &Value) {
-        let before_components: BTreeSet<&str> = before["project"]["components"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| item["uuid"].is_string())
-            .filter_map(|item| item["id"].as_str())
-            .collect();
-        for component in after["project"]["components"].as_array().into_iter().flatten() {
-            if component["id"].as_str().is_some_and(|id| !before_components.contains(id)) && component["uuid"].is_string() {
-                self.bind(&component["uuid"]);
-            }
-        }
-        let collections = ["symbols", "wires", "junctions", "net_labels", "sheet_symbols", "hierarchical_labels"];
-        let mut before_objects = BTreeSet::new();
-        for sheet in before["project"]["sheets"].as_array().into_iter().flatten() {
-            if let Some(sheet_id) = sheet["id"].as_str() {
-                for collection in collections {
-                    for item in sheet["schematic"][collection].as_array().into_iter().flatten() {
-                        if item["uuid"].is_string()
-                            && let Some(id) = item["id"].as_str()
-                        {
-                            before_objects.insert((sheet_id, collection, id));
-                        }
-                    }
-                }
-            }
-        }
-        for sheet in after["project"]["sheets"].as_array().into_iter().flatten() {
-            let sheet_id = sheet["id"].as_str();
-            for collection in collections {
-                for item in sheet["schematic"][collection].as_array().into_iter().flatten() {
-                    if let (Some(sheet_id), Some(id)) = (sheet_id, item["id"].as_str())
-                        && item["uuid"].is_string()
-                        && !before_objects.contains(&(sheet_id, collection, id))
-                    {
-                        self.bind(&item["uuid"]);
-                    }
-                }
-            }
-        }
     }
 
     /// Compare all remaining fields after substituting the same names for the selected IDs.

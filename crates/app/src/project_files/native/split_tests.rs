@@ -158,7 +158,7 @@ fn unchanged_native_save_migrates_pre_intent_envelopes() {
     canonical.get_mut(&board).unwrap().extend_from_slice(b"\n  ");
     let mut original = canonical.clone();
     for (path, current, previous) in
-        [(ENTRY_POINT, "pcbcraft-project/68", "pcbcraft-project/63"), (instance.as_str(), "pcbcraft-instances/12", "pcbcraft-instances/10")]
+        [(ENTRY_POINT, CURRENT_PROJECT_FORMAT, "pcbcraft-project/63"), (instance.as_str(), "pcbcraft-instances/12", "pcbcraft-instances/10")]
     {
         let bytes = String::from_utf8(canonical[path].clone()).unwrap();
         assert!(bytes.contains(current));
@@ -227,6 +227,8 @@ fn native_object_ids(documents: &Documents) -> Vec<(pcbcraft_engine::identity::K
 
 /// A previous split folder opens through desktop/preview and upgrades on an unchanged Save.
 /// Save writes paper and permanent IDs without changing revision or unrelated payload bytes.
+/// Local history keeps the normalized pre-save documents, with the legacy entry emitted as
+/// project.json.
 #[test]
 fn previous_split_folder_opens_previews_and_saves_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -253,8 +255,23 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     assert!(!ids.is_empty());
     assert!(!files.dirty(&s), "opening a legacy project does not invent electrical edits");
     assert!(files.open_notice().contains("add paper to older sheets"), "{}", files.open_notice());
-    assert!(files.open_notice().contains("record permanent object IDs"), "{}", files.open_notice());
-    let result = save(s.snapshot().unwrap(), Some(previous), None);
+    assert!(files.open_notice().contains("upgrade the project format to record permanent object IDs"), "{}", files.open_notice());
+    assert!(files.open_notice().contains("require a newer build"), "{}", files.open_notice());
+    let normalized = previous.1.documents().unwrap().clone();
+    let result = save(s.snapshot().unwrap(), Some(&previous), None);
+    let recovery = dir.path().join("recovery");
+    history::record_for_test(previous, &result, &recovery).unwrap();
+    let store =
+        pcbcraft_storage::history::Store::new(&recovery, &original.id().to_string(), pcbcraft_storage::history::Retention::new(20, 30).unwrap())
+            .unwrap();
+    let version = store.list().unwrap().remove(0);
+    let restored = dir.path().join("restored");
+    store.restore(&version.id, &restored).unwrap();
+    assert!(!restored.join("project.pc").exists());
+    for (name, bytes) in normalized {
+        assert_eq!(fs::read(restored.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(pcbcraft_storage::open(&restored).unwrap().id(), original.id());
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert_eq!(s.revision(), revision);
     assert!(!files.dirty(&s));
@@ -280,17 +297,15 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
 }
 
 /// Derive the expected registered layout, then use the current encodings for the board,
-/// entry point, sheets and migrated bundled libraries, including IDs allocated by this open.
+/// entry point, sheets and any migrated library copies, including IDs allocated by this open.
 fn expected_saved_layout(documents: Documents, opened: &Arc<pcbcraft_engine::Project>) -> Documents {
     let mut migrated = pcbcraft_engine::persistence::migrate_board_layout(documents, ".").unwrap();
     let snapshot = Arc::new(opened.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     let path = snapshot.board_document_path().unwrap();
-    let instances = snapshot.instances_document_path();
     let encoded = encode_documents(snapshot).unwrap();
     migrated.retain(|name, _| encoded.contains_key(name));
     for (name, bytes) in encoded {
-        let migrated_or_new = name == ENTRY_POINT || name == path || name.starts_with("sheets/") || !migrated.contains_key(&name);
-        if migrated_or_new || instances.as_deref() == Some(name.as_str()) {
+        if name == ENTRY_POINT || name == path || name.starts_with("sheets/") || !migrated.contains_key(&name) {
             migrated.insert(name, bytes);
         }
     }
@@ -623,6 +638,41 @@ fn failed_folder_opens_and_stale_saves_preserve_the_session() {
         "Project folder changed on disk. Use Save As to keep your edits in a separate folder."
     );
     assert_eq!(fs::read(root.join(&board)).unwrap(), b"broken");
+}
+
+/// A Save that fails after publishing its journal reports the error and keeps the edits dirty.
+/// The next Save recovers that journal, accepts the session's own recovered write and publishes
+/// newer edits, instead of refusing the folder as changed on disk (#1046). The first save also
+/// migrates the folder layout, so the retry must plan against the committed layout.
+#[test]
+fn save_after_a_failure_past_the_journal_writes_newer_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let d = encode_documents(session().snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &d, &mut |_| Ok(())).unwrap();
+    let mut s = Session::default();
+    let mut files = ProjectFiles::default();
+    complete(&mut files, &mut s, load(&root).map(Outcome::Opened));
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0}));
+    let saved = files.saved.as_ref().unwrap();
+    let failed = save_target(s.snapshot().unwrap(), Some(&saved.snapshot), saved.target.clone(), &mut |phase| {
+        if phase == "journal" { Err("crash".to_owned()) } else { Ok(()) }
+    });
+    assert!(matches!(&failed, Ok(Outcome::SaveFailed { error, .. }) if error == "crash"));
+    let revision = s.revision();
+    assert!(matches!(complete(&mut files, &mut s, failed), Some(Update::Error(error)) if error == "crash"));
+    assert_eq!(s.revision(), revision);
+    assert!(files.dirty(&s));
+    assert!(root.join(".pcbcraft-save").is_dir());
+
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-3","x_nm":1270000,"y_nm":0}));
+    let saved = files.saved.as_ref().unwrap();
+    let result = save_target(s.snapshot().unwrap(), Some(&saved.snapshot), saved.target.clone(), &mut |_| Ok(()));
+    assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
+    assert!(!files.dirty(&s));
+    assert!(!root.join(".pcbcraft-save").exists());
+    let positions = |project: &Project| project.symbols().iter().map(|symbol| symbol.position).collect::<Vec<_>>();
+    assert_eq!(positions(load(&root).unwrap().snapshot.as_ref()), positions(s.project().unwrap()));
 }
 
 /// Overlapping writers use a nonblocking lock and only one publishes from the same baseline.
@@ -1054,7 +1104,7 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
             if edit {
                 apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
             }
-            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
+            save(editor.snapshot().unwrap(), Some(&(opened.snapshot, opened.target)), None).unwrap();
             let reopened = load(&path).unwrap();
             let written = reopened.target.documents().unwrap();
             assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}");
@@ -1126,6 +1176,70 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
     apply(&mut s, SET_BOARD_SETUP, json!({"setup":cleared_setup}));
     let cleared_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&cleared_docs[&path]).unwrap()["format"], CURRENT_BOARD_FORMAT);
+}
+
+/// Desktop folder and ZIP reopen/save keep current board bytes, while /42 and /43 upgrade once.
+#[test]
+fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
+    let dir = tempfile::tempdir().unwrap();
+    for version in ["42", "43", "59", "85"] {
+        let legacy = matches!(version, "42" | "43");
+        let mut s = session();
+        if version == "85" {
+            use pcbcraft_engine::{ADD_DRAWING, board::setup::LayerPurpose};
+            let layer =
+                s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap();
+            let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+            apply(
+                &mut s,
+                ADD_DRAWING,
+                json!({"layer":layer.id,"points":[p(5_000_000,0),p(0,5_000_000)],"closed":false,
+                "arcs":[{"edge":0,"center":p(0,0),"direction":"clockwise"}]}),
+            );
+        }
+        let snapshot = s.snapshot().unwrap();
+        let snapshot = Arc::new(snapshot.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+        let path = snapshot.board_document_path().unwrap();
+        let canonical = encode_documents(snapshot).unwrap();
+        let mut source = canonical.clone();
+        let board = std::str::from_utf8(&source[&path]).unwrap();
+        assert!(board.contains(if version == "85" { "pcbcraft-board/85" } else { CURRENT_BOARD_FORMAT }));
+        let board = if legacy { board.replacen(CURRENT_BOARD_FORMAT, &format!("pcbcraft-board/{version}"), 1) } else { board.to_owned() };
+        source.insert(path.clone(), format!("{board}\n \t").into_bytes());
+        let expected = if legacy { &canonical[&path] } else { &source[&path] };
+        let root = dir.path().join(format!("board-{version}"));
+        let archive = dir.path().join(format!("board-{version}.pc"));
+        let packed = encode_packed_documents(source.clone()).unwrap();
+        folder::save(&root, None, &source, &mut |_| Ok(())).unwrap();
+        fs::write(&archive, &packed).unwrap();
+        for target in [&root, &archive] {
+            let opened = load(target).unwrap();
+            assert_eq!(opened.target.needs_upgrade(), legacy, "{target:?}");
+            assert_eq!(opened.target.documents().unwrap()[&path], source[&path]);
+            save_target(opened.snapshot.clone(), Some(&opened.snapshot), opened.target, &mut |_| Ok(())).unwrap();
+            if !legacy && target == &archive {
+                assert_eq!(fs::read(target).unwrap(), packed, "no-op ZIP save reuses the original archive");
+            }
+            let reopened = load(target).unwrap();
+            assert!(!reopened.target.needs_upgrade(), "{target:?}");
+            assert_eq!(&reopened.target.documents().unwrap()[&path], expected);
+
+            // Restore the original input so the unrelated-edit path also sees the legacy header.
+            if target == &archive {
+                fs::write(target, &packed).unwrap();
+            } else {
+                folder::save(target, reopened.target.documents(), &source, &mut |_| Ok(())).unwrap();
+            }
+            let baseline = load(target).unwrap();
+            s.open_snapshot(baseline.snapshot.clone());
+            apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1_270_000,"y_nm":0}));
+            save_target(s.snapshot().unwrap(), Some(&baseline.snapshot), baseline.target, &mut |_| Ok(())).unwrap();
+            let edited = load(target).unwrap();
+            let documents = edited.target.documents().unwrap();
+            assert_eq!(&documents[&path], expected);
+            assert!(documents.iter().any(|(name, bytes)| name.starts_with("sheets/") && source.get(name) != Some(bytes)));
+        }
+    }
 }
 
 /// The shared headless reader accepts the same folder, entry point and archive as desktop.
@@ -1496,7 +1610,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     let revision = s.revision();
 
     let previous = files.previous(&captured);
-    let result = save(captured.clone(), previous, None);
+    let result = save(captured.clone(), previous.as_ref(), None);
     assert!(matches!(&result, Ok(Outcome::Saved(saved, _)) if Arc::ptr_eq(&saved.snapshot, &captured)));
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
@@ -1513,7 +1627,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     assert!(files.dirty(&s));
 
     let previous = files.previous(&unlocked);
-    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous, None)), Some(Update::Message(_))));
+    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous.as_ref(), None)), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
     assert!(!root.join("board.json").exists());
     assert_eq!(fs::read(root.join(&board_path)).unwrap(), board_bytes);

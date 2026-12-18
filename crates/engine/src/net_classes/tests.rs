@@ -285,7 +285,7 @@ fn native_format_boundary_rejects_invalid_catalogs_and_preserves_other_documents
         }
     }
     let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     for format in ["pcbcraft-project/16", "pcbcraft-project/17", "pcbcraft-project/19"] {
         let mut value = entry.clone();
         value["format"] = json!(format);
