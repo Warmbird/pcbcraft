@@ -294,7 +294,7 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
 }
 
 /// Lazy versioned persistence: projects without insulation requirements stay at project/68 with
-/// identical bytes; adding a requirement writes project/73; folder and packed archive round-trip
+/// identical bytes; adding a requirement writes project/79; folder and packed archive round-trip
 /// identically; corrupted/mismatched headers and unknown/non-canonical fields are rejected.
 #[test]
 fn lazy_native_storage_round_trip_and_strict_validation() {
@@ -358,13 +358,13 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     let old_header = edit_doc(&saved_docs, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&old_header).is_err());
 
-    let empty_under_73 = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
-    assert!(decode_documents(&empty_under_73).is_err());
+    let empty = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
+    assert!(decode_documents(&empty).is_err());
 
-    let missing_under_73 = edit_doc(&saved_docs, ENTRY_POINT, |v| {
+    let missing = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("insulation_requirements");
     });
-    assert!(decode_documents(&missing_under_73).is_err());
+    assert!(decode_documents(&missing).is_err());
 
     let unknown_field = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v["insulation_requirements"][0]["derived_creepage_nm"] = json!(1_000_000);
@@ -412,4 +412,27 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": l1, "class_b": selv, "requirement": null}));
     let cleared_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(cleared_docs, baseline_docs);
+}
+
+#[test]
+fn insulation_retains_optional_page_references_and_simulation_setup() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let a = create_class(&mut session, "Primary");
+    let b = create_class(&mut session, "Secondary");
+    let sheet = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    apply(&mut session, crate::page_references::SET, json!({"show":true,"limit":3}));
+    let baseline = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/78");
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], INSULATION_PROJECT_FORMAT);
+    assert!(crate::persistence::project_owns_simulation_setup(&saved[ENTRY_POINT]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.simulation_setup().is_some());
+    assert_eq!(reopened.page_reference_settings().unwrap().limit, 3);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
 }
