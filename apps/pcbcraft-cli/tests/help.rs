@@ -114,7 +114,7 @@ fn diff_reports_saved_versions_and_writes_nothing() {
     ] {
         let output = diff_command(&args).output().unwrap();
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[]}\n");
+        assert_eq!(text(&output.stdout), "{\"format\":\"pcbcraft-schematic-diff/1\",\"parts\":[],\"ambiguous\":[],\"possible_divergence\":false}\n");
     }
     assert_eq!(listing(&folder), before);
 
@@ -203,22 +203,66 @@ fn diff_reports_part_edits_and_divergent_same_id_ambiguity() {
     let mut right = Session::default();
     right.open_snapshot(pcbcraft_storage::preview(&old_dir).unwrap());
     apply_edit(&mut right, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":5_080_000,"y_nm":0}));
+    apply_edit(&mut right, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":resistor.reference(),"value":"47k"}));
     save_project(right.snapshot().unwrap(), &right_dir);
 
     let amb_text = diff_command(&[left_dir.as_os_str(), right_dir.as_os_str()]).output().unwrap();
     assert!(amb_text.status.success(), "{}", text(&amb_text.stderr));
     let amb_report = text(&amb_text.stdout);
-    assert!(amb_report.starts_with("Ambiguous"), "{amb_report}");
+    assert!(amb_report.starts_with("Changed") && amb_report.contains("\nAmbiguous matches:\nAmbiguous"), "{amb_report}");
     assert!(amb_report.contains("same component ID, but both reference and symbol differ"), "{amb_report}");
 
     let amb_json = diff_command(&[left_dir.as_os_str(), right_dir.as_os_str(), OsStr::new("--json")]).output().unwrap();
     assert!(amb_json.status.success(), "{}", text(&amb_json.stderr));
     let amb_parsed: Value = serde_json::from_str(text(&amb_json.stdout)).unwrap();
     assert_eq!(amb_parsed["parts"].as_array().unwrap().len(), 1);
-    assert_eq!(amb_parsed["parts"][0]["kind"], "ambiguous");
-    assert_eq!(amb_parsed["parts"][0]["reason"], "same component ID, but both reference and symbol differ");
-    assert!(amb_parsed["parts"][0]["old"]["symbol"].as_str().unwrap().contains("/resistor@"));
-    assert!(amb_parsed["parts"][0]["new"]["symbol"].as_str().unwrap().contains("/capacitor@"));
+    assert_eq!(amb_parsed["parts"][0]["kind"], "changed");
+    assert_eq!(amb_parsed["ambiguous"].as_array().unwrap().len(), 1);
+    let pair = &amb_parsed["ambiguous"][0];
+    assert_eq!(pair["kind"], "ambiguous");
+    assert_eq!(pair["reason"], "same component ID, but both reference and symbol differ");
+    assert!(pair["old"]["symbol"].as_str().unwrap().contains("/resistor@"));
+    assert!(pair["new"]["symbol"].as_str().unwrap().contains("/capacitor@"));
+}
+
+/// 257 components gaining 64 optional fields each exceed the shared 16,384-row limit.
+#[test]
+fn diff_refuses_oversized_reports_without_partial_output() {
+    use pcbcraft_engine::{PLACE_SYMBOL, Session};
+    use serde_json::{Value, json};
+
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"LargeDiff","create_board":false})).unwrap();
+    for i in 0..257 {
+        apply_edit(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":(i%20)*5_080_000,"y_nm":(i/20)*5_080_000}));
+    }
+    save_project(session.snapshot().unwrap(), &old);
+    save_project(session.snapshot().unwrap(), &new);
+    let path = new.join("project.json");
+    let mut entry: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut fields = json!({});
+    for i in 1..=64 {
+        fields[format!("00000000-0000-4000-8000-{i:012}")] = json!({"name":format!("Field {i}"),"value":"x"});
+    }
+    let metadata = json!({"fields":fields,"attributes":{"do_not_populate":false,"exclude_from_bom":false,
+        "exclude_from_board":false,"exclude_from_simulation":false,"exclude_from_position_files":false}});
+    for component in entry["components"].as_array_mut().unwrap() {
+        component["metadata"] = metadata.clone();
+    }
+    std::fs::write(path, serde_json::to_vec(&entry).unwrap()).unwrap();
+    for json in [false, true] {
+        let mut command = diff_command(&[old.as_os_str(), new.as_os_str()]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(text(&output.stderr).contains("16,384 entries"), "{}", text(&output.stderr));
+    }
 }
 
 /// The help text an alias prints is the same usage an error reports.

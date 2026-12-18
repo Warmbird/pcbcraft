@@ -17,8 +17,9 @@ goes to stdout as text, or as one JSON object with `--json`.
 
 - **0:** The report was printed, whether or not anything differs.
 - **1:** An input could not be opened (the message names `OLD` or `NEW` and no
-  report is printed), the project IDs differ, or netlist export or report output
-  failed.
+  report is printed), the project IDs differ, the report exceeds 16,384 rows
+  or 16 MiB, or netlist export or report output failed. The limits apply across
+  both sections. An oversized report is refused, not truncated.
 - **2:** The arguments are invalid.
 
 ```text
@@ -41,12 +42,20 @@ same ID to different parts. The report doesn't merge such cases:
 - A same-ID pair whose reference and symbol both differ is listed as
   `ambiguous`, with both identities and the reason the match is uncertain,
   instead of as edits.
+- If both versions save an ID allocation watermark, the comparison looks in
+  each version for a part, symbol or wire missing from the other version with
+  an ID at or below the other version's watermark. A gap in both directions
+  sets `possible_divergence` and prints a warning in text. Then a change to
+  **either** the reference or the symbol makes a same-ID match ambiguous.
+  This is a signal, not proof: Undo past a save can also cause gaps, and
+  independently edited copies can reuse IDs without leaving gaps.
 - A removed part and an added part with the same reference and symbol stay
   separate rows, and each names the other as a `possible_match`.
 
 ## Rows
 
-Rows appear in component ID order. Each has a `kind`:
+Ordinary rows appear first, followed by a separate **Ambiguous matches**
+section when needed. Each section is in component ID order. Each row has a `kind`:
 
 | Kind | Fields | Meaning |
 | --- | --- | --- |
@@ -69,8 +78,8 @@ A `changed` row's `property` is one of:
 | `attribute:<attribute>` | `true` or `false` for `do_not_populate`, `exclude_from_bom`, `exclude_from_board`, `exclude_from_simulation` or `exclude_from_position_files`. |
 
 The JSON object is
-`{"format":"pcbcraft-schematic-diff/1","parts":[...]}`. The `format` tag names
+`{"format":"pcbcraft-schematic-diff/1","parts":[...],"ambiguous":[...],"possible_divergence":false}`. The `format` tag names
 this report, not a saved document format. With no differences, the text form is
-`No part differences.` and `parts` is empty.
+`No part differences.` and both arrays are empty.
 
 Pin and net changes, and boards and layout, are not part of this report.

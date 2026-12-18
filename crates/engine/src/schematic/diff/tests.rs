@@ -65,7 +65,7 @@ fn one_value_change_and_one_added_part_are_the_only_rows() {
     let diff = compare(&reopen(&before), &reopen(&after)).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&diff.to_json().unwrap()).unwrap(),
-        json!({"format":"pcbcraft-schematic-diff/1","parts":[
+        json!({"format":"pcbcraft-schematic-diff/1","ambiguous":[],"possible_divergence":false,"parts":[
             {"kind":"changed","component":resistor.id(),"reference":resistor.reference(),"property":"value","label":"Value",
                 "old":resistor.value(),"new":"22k"},
             {"kind":"added","component":added.id(),"reference":added.reference(),"value":added.value()}
@@ -92,7 +92,7 @@ fn identical_versions_report_nothing() {
     let project = fixture().snapshot().unwrap();
     let diff = compare(&project, &reopen(&project)).unwrap();
     assert!(diff.parts.is_empty());
-    assert_eq!(diff.to_json().unwrap(), r#"{"format":"pcbcraft-schematic-diff/1","parts":[]}"#);
+    assert_eq!(diff.to_json().unwrap(), r#"{"format":"pcbcraft-schematic-diff/1","parts":[],"ambiguous":[],"possible_divergence":false}"#);
     assert_eq!(diff.to_text(), "No part differences.\n");
 }
 
@@ -161,14 +161,15 @@ fn same_id_with_new_reference_and_symbol_is_ambiguous() {
     assert_ne!(a.reference(), b.reference());
 
     let diff = compare(&old, &new).unwrap();
-    let [PartRow::Ambiguous { component, reason, old: was, new: now }] = &diff.parts[..] else { panic!("{diff:?}") };
+    let [PartRow::Ambiguous { component, reason, old: was, new: now }] = &diff.ambiguous[..] else { panic!("{diff:?}") };
+    assert!(diff.parts.is_empty());
     assert_eq!(*component, a.id());
     assert_eq!(reason, AMBIGUOUS_REASON);
     assert_eq!((was.reference.as_str(), now.reference.as_str()), (a.reference(), b.reference()));
     assert!(was.symbol.contains("/resistor@") && now.symbol.contains("/capacitor@"), "{diff:?}");
     let json = serde_json::from_str::<Value>(&diff.to_json().unwrap()).unwrap();
-    assert_eq!(json["parts"][0]["kind"], "ambiguous");
-    assert_eq!(json["parts"][0]["reason"], AMBIGUOUS_REASON);
+    assert_eq!(json["ambiguous"][0]["kind"], "ambiguous");
+    assert_eq!(json["ambiguous"][0]["reason"], AMBIGUOUS_REASON);
     let text = diff.to_text();
     assert!(text.starts_with("Ambiguous") && text.contains(AMBIGUOUS_REASON), "{text}");
 }
@@ -193,6 +194,41 @@ fn same_id_with_same_reference_and_different_symbol_is_a_change() {
             if reference == "X1" && property == "symbol" && old.contains("/resistor@") && new.contains("/capacitor@")),
         "{diff:?}"
     );
+}
+
+/// Opposite deletions create reciprocal gaps. The first shared part changes only its
+/// reference, the second only its symbol. Neither should be presented as an edit.
+#[test]
+fn reciprocal_gaps_make_either_identity_change_ambiguous() {
+    let root = fixture().snapshot().unwrap();
+    let mut left = branch(&root);
+    let mut right = branch(&root);
+    for (session, definition) in [(&mut left, "resistor"), (&mut right, "capacitor")] {
+        apply(session, PLACE_SYMBOL, json!({"definition":definition,"x_nm":5_080_000,"y_nm":0}));
+        let symbol = session.project().unwrap().symbols()[1].id();
+        set_fields(session, &symbol, "X1", "10k", None);
+        for x in [10_160_000, 15_240_000] {
+            apply(session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        }
+    }
+    let saved = left.snapshot().unwrap();
+    let symbols = saved.symbols();
+    set_fields(&mut right, &symbols[0].id(), "R99", saved.components().next().unwrap().value(), None);
+    apply(&mut left, DELETE_SYMBOL, json!({"symbol":symbols[2].id()}));
+    assert!(!possible_divergence(left.project().unwrap(), right.project().unwrap()));
+    apply(&mut right, DELETE_SYMBOL, json!({"symbol":symbols[3].id()}));
+    let old = reopen(&left.snapshot().unwrap());
+    let new = reopen(&right.snapshot().unwrap());
+    let diff = compare(&old, &new).unwrap();
+    assert!(diff.possible_divergence);
+    assert_eq!(diff.ambiguous.len(), 2);
+    assert!(diff.ambiguous.iter().all(|row| matches!(row, PartRow::Ambiguous { reason, .. } if reason == DIVERGENCE_REASON)));
+    assert!(matches!(diff.parts[..], [PartRow::Added { .. }, PartRow::Removed { .. }]));
+    assert!(diff.to_text().contains("possible divergence"));
+    let mut legacy = old;
+    Arc::make_mut(&mut legacy).numeric_id_high_water = None;
+    assert!(!possible_divergence(&legacy, &new));
+    assert!(!possible_divergence(&new, &legacy));
 }
 
 /// An optional field with an explicitly empty value is distinct from an absent field.
@@ -294,7 +330,7 @@ fn large_removed_and_added_diff_uses_indexed_matching() {
     let old_side = Side { parts: old_parts, sheets: BTreeMap::new() };
     let new_side = Side { parts: new_parts, sheets: BTreeMap::new() };
 
-    let diff = diff_sides(&old_side, &new_side);
+    let diff = diff_sides(&old_side, &new_side, false).unwrap();
     assert_eq!(diff.parts.len(), (COUNT * 2) as usize);
     // Duplicate references both resolve to the first counterpart in component ID order.
     assert!(matches!(&diff.parts[0], PartRow::Removed { component, possible_match: Some(m), .. }
@@ -307,6 +343,13 @@ fn large_removed_and_added_diff_uses_indexed_matching() {
         if component == "component-5001" && m == "component-1"));
     assert!(matches!(&diff.parts[(COUNT * 2 - 1) as usize], PartRow::Added { component, possible_match: Some(m), .. }
         if component == "component-10000" && m == "component-5000"));
+
+    // Still only 10,000 rows, but JSON escaping doubles every backslash.
+    let mut large = new_side;
+    for part in large.parts.values_mut() {
+        part.netlist.value = "\\".repeat(1800);
+    }
+    assert_eq!(diff_sides(&old_side, &large, false).unwrap_err(), LIMIT_ERROR);
 }
 
 /// A removed part and an added part with the same reference and symbol stay separate rows and

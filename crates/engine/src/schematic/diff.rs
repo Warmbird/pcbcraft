@@ -3,14 +3,21 @@
 //! Parts are matched by component ID (`component-N`). The comparison reads two decoded
 //! projects, writes nothing and stores nothing new.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
     Project,
-    netlist::{Component, ComponentKind},
+    identity::Kind,
+    netlist::{
+        Component, ComponentKind,
+        compare::{ByteBudget, MAX_REPORT_BYTES, MAX_REPORT_ROWS},
+    },
     schematic::fields::{Metadata, STANDARD},
 };
 
@@ -20,11 +27,16 @@ pub const FORMAT: &str = "pcbcraft-schematic-diff/1";
 /// Explanation attached to an ambiguous same-ID match.
 const AMBIGUOUS_REASON: &str = "same component ID, but both reference and symbol differ";
 
-/// Every part difference between an old and a new version, in component ID order.
+const DIVERGENCE_REASON: &str = "same component ID, but reference or symbol differs and allocation watermarks suggest divergence";
+const LIMIT_ERROR: &str = "Schematic diff report exceeds its size limit (16 MiB or 16,384 entries).";
+
+/// Each section is in component ID order.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Diff {
     format: &'static str,
     pub parts: Vec<PartRow>,
+    pub ambiguous: Vec<PartRow>,
+    pub possible_divergence: bool,
 }
 
 /// One part added or removed, one property changed on a matched part, or a matched pair that
@@ -61,8 +73,7 @@ pub enum PartRow {
         old: Option<String>,
         new: Option<String>,
     },
-    /// Same component ID, but both the reference and the symbol differ: the two versions may
-    /// have given the same ID to different parts, so the pair is listed and not merged.
+    /// The two versions may have given the same ID to different parts.
     Ambiguous {
         component: String,
         /// Why the two same-ID parts were not merged as edits.
@@ -88,11 +99,17 @@ impl Diff {
 
     /// Render one line per row, or a single line saying that nothing differs.
     pub fn to_text(&self) -> String {
-        if self.parts.is_empty() {
-            return "No part differences.\n".into();
-        }
         let mut text = String::new();
-        for row in &self.parts {
+        if self.possible_divergence {
+            text.push_str("Allocation watermarks suggest possible divergence.\n");
+        }
+        if self.parts.is_empty() && self.ambiguous.is_empty() {
+            text.push_str("No part differences.\n");
+        }
+        for (index, row) in self.parts.iter().chain(&self.ambiguous).enumerate() {
+            if index == self.parts.len() {
+                text.push_str("Ambiguous matches:\n");
+            }
             let (kind, reference, component, detail) = match row {
                 PartRow::Added { component, reference, value, possible_match } => {
                     ("Added", reference.as_str(), component, with_match(value, possible_match.as_deref()))
@@ -150,19 +167,54 @@ pub fn compare(old: &Project, new: &Project) -> Result<Diff, String> {
     }
     let old_side = Side::read(old)?;
     let new_side = Side::read(new)?;
-    Ok(diff_sides(&old_side, &new_side))
+    diff_sides(&old_side, &new_side, possible_divergence(old, new))
+}
+
+/// Only reciprocal gaps in already allocated ID ranges suggest separate histories.
+fn possible_divergence(old: &Project, new: &Project) -> bool {
+    let (Some(old_mark), Some(new_mark)) = (old.numeric_id_high_water, new.numeric_id_high_water) else { return false };
+    let keys = |project: &Project| {
+        project.object_keys().filter(|(kind, _)| matches!(kind, Kind::PartInstance | Kind::Symbol | Kind::Wire)).collect::<BTreeSet<_>>()
+    };
+    let (a, b) = (keys(old), keys(new));
+    a.difference(&b).any(|&(_, id)| id <= new_mark) && b.difference(&a).any(|&(_, id)| id <= old_mark)
 }
 
 /// Compare two already-read project sides. Kept separate from [`Side::read`] so the matching
 /// and indexing logic can be exercised directly at large part counts.
-fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
+fn diff_sides(old_side: &Side, new_side: &Side, possible_divergence: bool) -> Result<Diff, String> {
+    let mut diff = Diff { format: FORMAT, parts: Vec::new(), ambiguous: Vec::new(), possible_divergence };
+    // Charge the JSON envelope and CLI newline, then each escaped row and its separator.
+    let mut bytes = ByteBudget(MAX_REPORT_BYTES - 1);
+    serde_json::to_writer(&mut bytes, &diff).map_err(|_| LIMIT_ERROR)?;
     let mut rows = Vec::<(u64, PartRow)>::new();
+    let mut push = |ordinal, row| -> Result<(), String> {
+        if rows.len() + diff.ambiguous.len() >= MAX_REPORT_ROWS {
+            return Err(LIMIT_ERROR.into());
+        }
+        let ambiguous = matches!(row, PartRow::Ambiguous { .. });
+        let separator = if ambiguous { !diff.ambiguous.is_empty() } else { !rows.is_empty() };
+        bytes.0 = bytes.0.checked_sub(usize::from(separator)).ok_or(LIMIT_ERROR)?;
+        serde_json::to_writer(&mut bytes, &row).map_err(|_| LIMIT_ERROR)?;
+        if ambiguous {
+            diff.ambiguous.push(row);
+        } else {
+            rows.push((ordinal, row));
+        }
+        Ok(())
+    };
+    let mut changes = Vec::new();
     let mut removed = Vec::new();
     let mut added = Vec::new();
     for (ordinal, before) in &old_side.parts {
         match new_side.parts.get(ordinal) {
             None => removed.push(*ordinal),
-            Some(after) => compare_part(old_side, before, new_side, after, &mut |row: PartRow| rows.push((*ordinal, row))),
+            Some(after) => {
+                compare_part(old_side, before, new_side, after, possible_divergence, &mut |row| changes.push(row));
+                for row in changes.drain(..) {
+                    push(*ordinal, row)?;
+                }
+            }
         }
     }
     added.extend(new_side.parts.keys().filter(|ordinal| !old_side.parts.contains_key(*ordinal)).copied());
@@ -173,7 +225,7 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
     for ordinal in &removed {
         let part = &old_side.parts[ordinal];
         let possible_match = added_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
-        rows.push((
+        push(
             *ordinal,
             PartRow::Removed {
                 component: part.netlist.id.clone(),
@@ -181,12 +233,12 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
                 value: part.netlist.value.clone(),
                 possible_match,
             },
-        ));
+        )?;
     }
     for ordinal in &added {
         let part = &new_side.parts[ordinal];
         let possible_match = removed_by_identity.get(&identity_key(&part.netlist)).map(|&id| id.to_owned());
-        rows.push((
+        push(
             *ordinal,
             PartRow::Added {
                 component: part.netlist.id.clone(),
@@ -194,11 +246,15 @@ fn diff_sides(old_side: &Side, new_side: &Side) -> Diff {
                 value: part.netlist.value.clone(),
                 possible_match,
             },
-        ));
+        )?;
     }
     // Rows of one component keep their property order; components appear in ID order.
     rows.sort_by_key(|(ordinal, _)| *ordinal);
-    Diff { format: FORMAT, parts: rows.into_iter().map(|(_, row)| row).collect() }
+    diff.parts = rows.into_iter().map(|(_, row)| row).collect();
+    if diff.to_text().len() > MAX_REPORT_BYTES {
+        return Err(LIMIT_ERROR.into());
+    }
+    Ok(diff)
 }
 
 /// One version's parts, with the sheet names that unit rows display.
@@ -249,15 +305,16 @@ fn unit_placement<'a>(part: &'a Component, unit: &str) -> Option<(Uuid, &'a str)
     part.units.iter().find(|entry| entry.unit == unit).map(|entry| (entry.sheet, entry.symbol.as_str()))
 }
 
-/// Report each changed property of a matched pair, or the pair as ambiguous when both its
-/// reference and its symbol differ.
-fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, push: &mut dyn FnMut(PartRow)) {
+/// Report changes only if the identity match is sufficiently certain.
+fn compare_part(old_side: &Side, old: &Part, new_side: &Side, new: &Part, diverged: bool, push: &mut dyn FnMut(PartRow)) {
     let component = &new.netlist.id;
     let (a, b) = (&old.netlist, &new.netlist);
-    if a.reference != b.reference && a.definition != b.definition {
+    let reference_changed = a.reference != b.reference;
+    let symbol_changed = a.definition != b.definition;
+    if (reference_changed && symbol_changed) || (diverged && (reference_changed || symbol_changed)) {
         push(PartRow::Ambiguous {
             component: component.clone(),
-            reason: AMBIGUOUS_REASON.into(),
+            reason: if diverged { DIVERGENCE_REASON } else { AMBIGUOUS_REASON }.into(),
             old: Identity { reference: a.reference.clone(), symbol: old.symbol() },
             new: Identity { reference: b.reference.clone(), symbol: new.symbol() },
         });

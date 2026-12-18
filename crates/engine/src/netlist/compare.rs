@@ -21,8 +21,8 @@ use uuid::Uuid;
 pub const COMPARE_NETLIST: &str = "project.compare_netlist";
 /// The largest netlist text the command reads, checked before parsing.
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
-const MAX_REPORT_BYTES: usize = 16 << 20;
-const MAX_REPORT_ROWS: usize = 16_384;
+pub(crate) const MAX_REPORT_BYTES: usize = 16 << 20;
+pub(crate) const MAX_REPORT_ROWS: usize = 16_384;
 // The fixed header includes the two count tuples, booleans and field/list delimiters.
 const REPORT_HEADER_BYTES: usize = 512;
 
@@ -233,7 +233,7 @@ impl<'a> Difference<'a> {
 }
 
 /// Charge escaped JSON bytes without buffering them. A rejected row is never stored.
-struct ByteBudget(usize);
+pub(crate) struct ByteBudget(pub(crate) usize);
 
 impl io::Write for ByteBudget {
     /// Count a serialized fragment without storing it.
