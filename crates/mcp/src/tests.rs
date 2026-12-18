@@ -1233,7 +1233,8 @@ fn hierarchy_tools_share_engine_transactions_and_endpoint_schemas() {
     assert_eq!(state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["at"]["x_nm"], 30_480_000);
     let pin = state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["endpoint"]["sheet_pin"].clone();
     let schema = body(&call(&mut s, "describe_command", json!({"command":pcbcraft_engine::hierarchy::MOVE_SHEET_PIN})));
-    assert_eq!(schema["params"]["properties"]["pin"]["format"], "uuid");
+    assert_eq!(schema["params"]["properties"]["pin"]["anyOf"][0]["pattern"], "^label-[1-9][0-9]*$");
+    assert_eq!(schema["params"]["properties"]["pin"]["anyOf"][1]["format"], "uuid");
     let state = body(&call(
         &mut s,
         "execute",
