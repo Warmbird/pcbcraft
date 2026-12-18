@@ -209,9 +209,10 @@ fn one_connected_unspecified_pin_with_multiple_peers_yields_one_warning_per_pin(
     let op_out = pin_of(&session, sheet, op, "OUT");
     let op_in = pin_of(&session, sheet, op, "+");
     let r1_p1 = pin_of(&session, sheet, r1, "1");
-    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(u1_sig), WireEndpoint::Terminal(op_out));
-    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(op_out), WireEndpoint::Terminal(op_in));
-    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(op_in), WireEndpoint::Terminal(r1_p1));
+    // Visit pins from left to right so no wire retraces a segment with auto-heal disabled.
+    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(u1_sig), WireEndpoint::Terminal(op_in));
+    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(op_in), WireEndpoint::Terminal(op_out));
+    wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(op_out), WireEndpoint::Terminal(r1_p1));
 
     let erc_one = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(erc_one.pin_conflict().unwrap().total_findings, 0, "no pairwise unspecified warnings");
