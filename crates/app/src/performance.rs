@@ -1002,12 +1002,19 @@ mod tests {
         assert_eq!(report["schema"], "pcbcraft-erc-performance/1");
         assert_eq!(report["geometry"]["symbols"], 280);
         assert_eq!(report["geometry"]["components"], 280);
-        assert_eq!(report["erc_summary"]["total_findings"], 280);
-        assert_eq!(report["erc_summary"]["error_count"], 0);
+        // Each paste copies six catalog assignments, but the two legacy board placements
+        // have no schematic assignment to copy. The original eight remain placed.
+        let missing = 34 * 2;
+        assert_eq!(report["erc_summary"]["total_findings"], 280 + missing);
+        assert_eq!(report["erc_summary"]["error_count"], missing);
         assert_eq!(report["erc_summary"]["truncated"], true);
         let rules = report["erc_summary"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), pcbcraft_engine::erc::rules().len());
         assert_eq!(rules[0]["rule"], "no_connect");
+        let footprints = rules.iter().find(|rule| rule["rule"] == "footprint").unwrap();
+        assert_eq!(footprints["total_findings"], missing);
+        assert_eq!(footprints["error_count"], missing);
+        assert_eq!(footprints["truncated"], false);
         assert_eq!(rules[0]["total_findings"], 280);
         assert_eq!(rules[0]["detailed_findings"], 256);
         assert_eq!(rules[0]["truncated"], true);

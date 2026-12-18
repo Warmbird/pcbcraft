@@ -730,8 +730,8 @@ fn erc_report_command_summary_names_library_staleness() {
     assert!(summary.contains(RUN), "{summary}");
 }
 
-/// Without bus entries, [`RunJob`] keeps a cold `named_graph` cache cold while deriving identical connectivity
-/// across local/global labels, wire-path contacts, hierarchy pins, and dangling wire ends.
+/// [`RunJob`] keeps `named_graph` cold until driver finalization while deriving identical
+/// connectivity across local/global labels, wire-path contacts, hierarchy pins and dangling ends.
 #[test]
 fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
     let mut s = Session::default();
@@ -789,39 +789,33 @@ fn run_job_cold_named_connectivity_and_hierarchy_matches_sync_run() {
     let wire_target = s.project().unwrap().for_sheet(child).unwrap().wire_end_targets().next().unwrap().0;
     s.apply(no_connect::SET, &json!({"target":wire_target,"marked":true,"expected_revision":s.revision()})).unwrap();
 
-    // Clone into a fresh snapshot with a guaranteed-cold named_graph cache.
-    let mut cold_project = (*s.snapshot().unwrap()).clone();
-    cold_project.named_graph = Arc::default();
-    s.open_snapshot(Arc::new(cold_project));
-    assert!(s.project().unwrap().cached_electrical_connectivity().is_none(), "named_graph must start cold");
-
-    let mut expected_snapshot = (*s.snapshot().unwrap()).clone();
-    expected_snapshot.named_graph = Arc::default();
-    let expected = run(&expected_snapshot, s.libraries(), s.revision());
-    let expected_bytes = serde_json::to_vec(&expected).unwrap();
-
+    let snapshot = s.snapshot().unwrap();
     for budget in [1usize, 7, 256] {
+        let mut cold_project = (*snapshot).clone();
+        cold_project.named_graph = Arc::default();
+        s.open_snapshot(Arc::new(cold_project));
+        assert!(s.project().unwrap().cached_electrical_connectivity().is_none(), "named_graph must start cold");
+        let expected = run(&snapshot, s.libraries(), s.revision());
+        let expected_bytes = serde_json::to_vec(&expected).unwrap();
         let mut job = s.erc_run_job().unwrap();
         let mut steps = 0usize;
         while !job.step(budget) {
             steps += 1;
             assert!(
                 s.project().unwrap().cached_electrical_connectivity().is_none(),
-                "budget={budget} step={steps}: RunJob must never trigger a cold OnceLock build"
+                "budget={budget} step={steps}: no shared graph build before finalization"
             );
             assert!(steps < 5000, "budget={budget}: cold RunJob must finish in bounded steps");
         }
-        assert!(s.project().unwrap().cached_electrical_connectivity().is_none());
+        // Both driver rules use the shared graph in the final, synchronous step.
+        assert!(s.project().unwrap().cached_electrical_connectivity().is_some());
         let stepped = job.take_report().unwrap();
         assert_eq!(serde_json::to_vec(&stepped).unwrap(), expected_bytes, "cold budget={budget} must match sync run");
-    }
 
-    // Warming named_graph and stepping again must still emit identical bytes.
-    let _ = s.project().unwrap().borrowed_electrical_connectivity();
-    assert!(s.project().unwrap().cached_electrical_connectivity().is_some());
-    let mut warm_job = s.erc_run_job().unwrap();
-    while !warm_job.step(7) {}
-    assert_eq!(serde_json::to_vec(&warm_job.take_report().unwrap()).unwrap(), expected_bytes);
+        let mut warm_job = s.erc_run_job().unwrap();
+        while !warm_job.step(budget) {}
+        assert_eq!(serde_json::to_vec(&warm_job.take_report().unwrap()).unwrap(), expected_bytes);
+    }
 }
 
 /// Bus entries need the shared named graph, unlike the private incremental no-connect analysis.
