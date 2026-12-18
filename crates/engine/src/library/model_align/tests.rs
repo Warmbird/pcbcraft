@@ -723,8 +723,21 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
     session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
 
     let rev = session.revision();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    let rev = session.revision();
     session
-        .apply(crate::PLACE_FOOTPRINT, &json!({"package": "resistor-0603", "x_nm": 10_000_000, "y_nm": 20_000_000, "expected_revision": rev}))
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "1", "2": "2"},
+                "x_nm": 10_000_000,
+                "y_nm": 20_000_000,
+                "expected_revision": rev
+            }),
+        )
         .unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
 
@@ -1098,7 +1111,22 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     let rev = session.revision();
     session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
     let rev = session.revision();
-    session.apply(crate::PLACE_FOOTPRINT, &json!({"package": "resistor-0603", "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "1", "2": "2"},
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
 
     // Replace the placed footprint's pads with a single 4×1 mm rectangular pad rotated 60°.
