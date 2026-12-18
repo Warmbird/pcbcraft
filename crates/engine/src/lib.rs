@@ -588,6 +588,8 @@ enum ParamKind {
     DesignRuleDraft,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    DirectiveProject,
+    SchematicDirectives,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1031,6 +1033,8 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DirectiveProject => non_nil_uuid_schema(),
+            Self::SchematicDirectives => directives::schema(),
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
@@ -1783,6 +1787,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DirectiveProject => serde_json::from_value::<uuid::Uuid>(value.clone()).ok().filter(|id| !id.is_nil()).map(|_| ()).ok_or("must identify the project by non-nil UUID"),
+            Self::SchematicDirectives => serde_json::from_value::<Vec<directives::Directive>>(value.clone()).ok().filter(|list| list.len() <= directives::MAX_DIRECTIVES).map(|_| ()).ok_or("must list schematic directives"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
@@ -5963,6 +5969,21 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: directives::SET,
+        title: "Set Schematic Directives",
+        summary: "Replace schematic routing requests. Pass the complete list, or an empty list to clear it. Requests are not verified board rules.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "project", kind: ParamKind::DirectiveProject, required: true, summary: "Project UUID from inspection" },
+            Param {
+                name: "directives",
+                kind: ParamKind::SchematicDirectives,
+                required: true,
+                summary: "Requests with stable UUIDs; retain topology_changed until reviewed",
+            },
+        ],
+    },
+    Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
         summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
@@ -8590,6 +8611,7 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | directives::SET
             | design_rules::CREATE
             | design_rules::UPDATE
             | design_rules::REMOVE
@@ -8881,7 +8903,7 @@ impl Session {
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
                 "schematic_directives":p.schematic_directives(),
-                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.has_inactive_target(p)).map(|d| d.id).collect::<Vec<_>>(),
+                "directives_needing_review":p.schematic_directives().iter().filter(|d| d.needs_review(p)).map(|d| d.id).collect::<Vec<_>>(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -10211,6 +10233,7 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | directives::SET
                 | design_rules::CREATE
                 | design_rules::UPDATE
                 | design_rules::REMOVE
@@ -10640,6 +10663,7 @@ impl Session {
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            directives::SET => self.edit_directives(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
             design_rules::INSPECT => {
                 self.design_rule_query()?;

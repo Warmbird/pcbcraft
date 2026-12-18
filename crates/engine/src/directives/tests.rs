@@ -23,6 +23,7 @@ fn fixture() -> (Session, Directive, Uuid) {
     let directive = Directive {
         id: Uuid::from_u128(42),
         net: net(0),
+        topology_changed: false,
         entries: vec![
             Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 5 },
             Entry::Class { class },
@@ -95,6 +96,36 @@ fn invalid_or_stale_edits_are_atomic_and_read_only_cannot_write() {
     }
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(rev, s.revision());
+}
+
+#[test]
+fn command_checks_authority_and_reports_registry_disagreements_after_reopen() {
+    let (mut s, d, class) = fixture();
+    let project = s.project().unwrap().id();
+    let scope = s.project().unwrap().net_scope();
+    let params = json!({"expected_revision":s.revision(),"project":project,"directives":[d]});
+    let mut read = Session::with_scope(crate::SessionScope::ReadOnly);
+    read.open_snapshot(s.snapshot().unwrap());
+    assert!(matches!(read.apply(SET, &params), Err(CommandError::OutOfScope { .. })));
+    s.execute(SET, &params).unwrap();
+    assert!(matches!(s.apply(SET, &params), Err(CommandError::StaleRevision { .. })));
+    assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([]));
+    let negative = &params["directives"][0]["entries"][2]["negative"];
+    let pair = crate::nets::new_pair_id().unwrap();
+    edit(&mut s, crate::nets::CREATE_PAIR, json!({"pair":pair,"positive":d.net,"negative":negative,"name":"Other"}));
+    assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([d.id]));
+    let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    assert!(reopened.schematic_directives()[0].needs_review(&reopened));
+    edit(&mut s, crate::nets::UPDATE_PAIR, json!({"pair":pair,"positive":d.net,"negative":negative,"name":"D"}));
+    assert!(!d.needs_review(s.project().unwrap()));
+    edit(&mut s, net_classes::CREATE, json!({"name":"Slow","rules":{}}));
+    let other = s.project().unwrap().net_classes().definitions.iter().find(|c| c.id != class).unwrap().id;
+    let target = json!({"kind":"persistent","project":project,"scope":scope,"net":d.net});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[other]}));
+    assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([d.id]));
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    assert!(!d.needs_review(s.project().unwrap()));
+    round_trip(&s, &d);
 }
 
 #[test]

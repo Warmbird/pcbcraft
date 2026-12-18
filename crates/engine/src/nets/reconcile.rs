@@ -87,6 +87,9 @@ fn is_named_network(network: &Network) -> bool {
 /// during merge reconciliation.
 fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
     let mut ids = BTreeSet::new();
+    for directive in before.schematic_directives() {
+        ids.extend(directive.targets());
+    }
     for pair in registry.pairs.iter() {
         ids.insert(pair.positive);
         ids.insert(pair.negative);
@@ -623,6 +626,24 @@ impl Project {
                     State::Ambiguous { snapshot: snapshot.clone(), branches }
                 };
                 result.insert(record.id, next);
+            }
+        }
+        // A primary anchor may keep the old UUID through a split or merge. Retain the
+        // request once, on its original identities, but require explicit review.
+        if !self.schematic_directives.is_empty() {
+            let changed: BTreeSet<_> = by_source
+                .iter()
+                .filter_map(|(&index, record)| {
+                    let branches = &targets[index];
+                    (branches.len() > 1 || branches.iter().any(|&branch| sources[branch].len() > 1)).then_some(record.id)
+                })
+                .collect();
+            if !changed.is_empty() {
+                for directive in Arc::make_mut(&mut self.schematic_directives) {
+                    if directive.targets().any(|id| changed.contains(&id)) {
+                        directive.topology_changed = true;
+                    }
+                }
             }
         }
         let pairs = reconcile_pairs(registry.pairs, &result, &by_source, &assigned, &old, &after, &targets);

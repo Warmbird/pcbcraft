@@ -366,8 +366,8 @@ fn scope_set_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_SCOPE_IDS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
 }
 
-/// The command-catalog schema of a draft, with the same bounds as native validation.
-pub(crate) fn draft_schema() -> Value {
+/// Shared property, dimension and conditional per-property bounds for rule commands.
+pub(crate) fn dimension_schema(field: &str) -> (Value, Value, Vec<Value>) {
     let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
     let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
     let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
@@ -376,18 +376,24 @@ pub(crate) fn draft_schema() -> Value {
         .map(|property| {
             let (min, max) = property.range();
             json!({
-                "if":{"required":["kind"],"properties":{"kind":{"const":property.as_str()}}},
+                "if":{"required":[field],"properties":{(field):{"const":property.as_str()}}},
                 "then":{"properties":{"value_nm":{"minimum":min,"maximum":max}}}
             })
         })
         .collect();
+    (json!({"type":"string","enum":kinds}), json!({"type":"integer","minimum":min_value,"maximum":max_value}), kind_ranges)
+}
+
+/// The command-catalog schema of a draft, with the same bounds as native validation.
+pub(crate) fn draft_schema() -> Value {
+    let (kind, dimension, kind_ranges) = dimension_schema("kind");
     json!({
         "type":"object",
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
-            "kind":{"type":"string","enum":kinds},
+            "kind":kind,
             "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema()},"additionalProperties":false},
-            "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
+            "value_nm":dimension,
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
         },

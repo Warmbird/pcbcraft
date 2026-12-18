@@ -3,8 +3,12 @@
 
 use crate::{CommandError, Project, Session, design_rules, net_classes::Property, nets::State};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
+
+/// Replace all schematic requests in the inspected project.
+pub const SET: &str = "schematic.set_directives";
 
 /// Maximum number of declarations in a project.
 pub const MAX_DIRECTIVES: usize = 1024;
@@ -36,6 +40,9 @@ pub struct Directive {
     pub id: Uuid,
     pub net: Uuid,
     pub entries: Vec<Entry>,
+    /// An authored target split or merged since review, even if its UUID survived.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub topology_changed: bool,
 }
 
 impl<'de> Deserialize<'de> for Directive {
@@ -49,14 +56,16 @@ impl<'de> Deserialize<'de> for Directive {
             id: Uuid,
             net: Uuid,
             entries: Vec<NamedEntry>,
+            #[serde(default)]
+            topology_changed: bool,
         }
-        let Raw { id, net, entries } = design_rules::object(deserializer)?;
-        Ok(Self { id, net, entries: entries.into_iter().map(|entry| entry.0).collect() })
+        let Raw { id, net, entries, topology_changed } = design_rules::object(deserializer)?;
+        Ok(Self { id, net, entries: entries.into_iter().map(|entry| entry.0).collect(), topology_changed })
     }
 }
 
 impl Directive {
-    fn targets(&self) -> impl Iterator<Item = Uuid> + '_ {
+    pub(crate) fn targets(&self) -> impl Iterator<Item = Uuid> + '_ {
         std::iter::once(self.net).chain(self.entries.iter().filter_map(|entry| match entry {
             Entry::Pair { negative, .. } => Some(*negative),
             Entry::Reference { net } => Some(*net),
@@ -68,6 +77,29 @@ impl Directive {
     /// the requirement has been applied or electrically verified.
     pub fn has_inactive_target(&self, project: &Project) -> bool {
         self.targets().any(|net| !project.net_registry.canonical_record(net).is_some_and(|r| matches!(r.state, State::Active {})))
+    }
+
+    /// Existing relationships remain authoritative. A request can precede assignment, but
+    /// cannot silently override different membership, polarity, name or pending pair review.
+    pub fn needs_review(&self, project: &Project) -> bool {
+        if self.topology_changed || self.has_inactive_target(project) {
+            return true;
+        }
+        self.entries.iter().any(|entry| match entry {
+            Entry::Class { class } => project
+                .net_registry
+                .canonical_record(self.net)
+                .is_some_and(|record| !record.class_bindings.is_empty() && !record.class_bindings.iter().any(|binding| binding.class == *class)),
+            Entry::Pair { negative, name, .. } => project.differential_pairs().iter().any(|pair| {
+                let members = [pair.positive, pair.negative];
+                (members.contains(&self.net) || members.contains(negative))
+                    && (pair.positive != self.net
+                        || pair.negative != *negative
+                        || pair.name != *name
+                        || !matches!(pair.state, crate::nets::PairState::Active {}))
+            }),
+            Entry::Reference { .. } | Entry::Rule { .. } => false,
+        })
     }
 
     fn validate(&self, project: &Project) -> Result<(), String> {
@@ -131,7 +163,35 @@ impl Project {
     }
 }
 
+/// Authoring schema shares the design-rule ranges and the native record's closed variants.
+pub(crate) fn schema() -> Value {
+    let id = crate::non_nil_uuid_schema();
+    let (property, dimension, ranges) = design_rules::dimension_schema("property");
+    let rule = json!({"type":"object","additionalProperties":false,"required":["kind","property","value_nm","priority"],
+        "properties":{"kind":{"const":"rule"},"property":property,"value_nm":dimension,"priority":{"type":"integer","minimum":0,"maximum":u32::MAX}},
+        "allOf":ranges});
+    json!({"type":"array","maxItems":MAX_DIRECTIVES,"items":{
+        "type":"object","additionalProperties":false,"required":["id","net","entries"],
+        "properties":{"id":id,"net":id,"topology_changed":{"type":"boolean"},
+        "entries":{"type":"array","minItems":1,"maxItems":MAX_ENTRIES,"items":{"oneOf":[rule,
+            {"type":"object","additionalProperties":false,"required":["kind","class"],"properties":{"kind":{"const":"class"},"class":id}},
+            {"type":"object","additionalProperties":false,"required":["kind","negative","name","gap_nm"],"properties":{
+                "kind":{"const":"pair"},"negative":id,"name":{"type":"string","minLength":1,"maxLength":crate::nets::MAX_PAIR_NAME_CHARS},
+                "gap_nm":{"type":"integer","minimum":1,"maximum":Property::ClearanceNm.range().1}}},
+            {"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{"kind":{"const":"reference"},"net":id}}
+        ]}}}
+    }})
+}
+
 impl Session {
+    /// Decode the command through the same record codec used for reopening projects.
+    pub(crate) fn edit_directives(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = serde_json::from_value(params["project"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let list = serde_json::from_value(params["directives"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        self.set_schematic_directives(project, self.revision(), list)
+    }
+
     /// Replace the project's schematic declarations in one undo step. Keep unchanged historical
     /// declarations during other edits, but don't author new intent against inactive nets.
     ///
@@ -139,7 +199,7 @@ impl Session {
     /// Reject stale project snapshots, invalid records and unresolved new targets.
     pub fn set_schematic_directives(&mut self, project_id: Uuid, expected_revision: u64, mut directives: Vec<Directive>) -> Result<(), CommandError> {
         if self.scope() == crate::SessionScope::ReadOnly {
-            return Err(CommandError::OutOfScope { command: "set_schematic_directives" });
+            return Err(CommandError::OutOfScope { command: SET });
         }
         let project = self.open_project()?;
         if project.id() != project_id || self.revision() != expected_revision {
@@ -159,7 +219,10 @@ impl Session {
         let mut candidate = project.clone();
         candidate.prepare_storage_metadata().map_err(CommandError::InvalidParams)?;
         candidate.schematic_directives = Arc::new(directives);
-        self.change(candidate)
+        let prepared = self.prepare_change(candidate)?;
+        crate::persistence::check_documents_size(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
+        self.publish(prepared);
+        Ok(())
     }
 }
 
