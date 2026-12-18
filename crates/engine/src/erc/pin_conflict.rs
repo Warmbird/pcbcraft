@@ -7,11 +7,13 @@
 //! table lookups (`passive:passive` and `passive:output`), never enumerating pin pairs.
 //!
 //! Whole-project nets evaluate all `pin x pin` cells across sheets (deduplicating logical
-//! terminals drawn across multiple units of one part). Hierarchical interface cells
-//! (`pin x interface` and `interface x interface`) are evaluated on each sheet's side of the
-//! boundary using [`ConnectionKind::from_sheet_pin`] on parent sheets and
-//! [`ConnectionKind::from_hierarchical_label`] on child sheets, so a valid parent-to-child
-//! connection never false-positives against its own inverted child-side label.
+//! terminals drawn across multiple units of one part). Power-behavior terminals
+//! (`symbol.definition.power_terminal()`, such as bundled `GND` and `+3V3` symbols) act as net
+//! labels rather than component `power_in` pins and are skipped from pin buckets. Hierarchical
+//! interface cells (`pin x interface` and `interface x interface`) use sheet-local electrical
+//! membership and [`ConnectionKind::from_sheet_pin`] on parent sheets or
+//! [`ConnectionKind::from_hierarchical_label`] on child sheets. A connection made only through
+//! another sheet cannot join local groups.
 
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
 use crate::no_connect::Appearance;
@@ -93,7 +95,7 @@ pub struct Finding {
     pub second_count: usize,
     /// Exact total number of participating endpoints across the conflicting kind(s).
     pub total_members: usize,
-    /// Whether `members` is a bounded prefix of the participating endpoints.
+    /// Whether `members` is a bounded sample of the participating endpoints.
     pub members_truncated: bool,
     /// Participating pins/interfaces, ordered deterministically and capped at
     /// [`MAX_FINDING_MEMBERS`].
@@ -124,8 +126,7 @@ pub struct Report {
     pub nets_checked: usize,
     /// Number of conflict-table cell evaluations performed across all nets.
     pub cell_checks: usize,
-    /// Whether `findings` omits findings counted in `total_findings`, or any finding truncated
-    /// its `members` list.
+    /// Whether any findings, members or additional pin appearances were omitted.
     pub truncated: bool,
 }
 
@@ -136,6 +137,7 @@ struct KindBucket {
 }
 
 impl KindBucket {
+    /// Count every member while retaining only the first members that fit the report limit.
     fn push(&mut self, member: Member) {
         self.count += 1;
         if self.members.len() < MAX_FINDING_MEMBERS {
@@ -153,6 +155,12 @@ struct InterfaceOrder {
 }
 
 impl InterfaceOrder {
+    /// Recover the graph endpoint for this sheet-side interface.
+    fn endpoint(self) -> WireEndpoint {
+        if self.is_label { WireEndpoint::Label(self.label_id) } else { WireEndpoint::SheetPin(self.label_id) }
+    }
+
+    /// Give label and sheet-pin ids separate namespaces in finding keys.
     fn key_token(self) -> String {
         if self.is_label { format!("label-{}", self.label_id) } else { format!("sheet-symbol-{}/label-{}", self.owner_id, self.label_id) }
     }
@@ -193,29 +201,39 @@ impl Project {
         // Sheet-local pins and hierarchical interfaces, populated only for sheets with hierarchy.
         let mut sheet_nets: BTreeMap<(Uuid, usize), SheetNetData> = BTreeMap::new();
 
+        let mut pin_indices: BTreeMap<u64, BTreeMap<&str, usize>> = BTreeMap::new();
         for sheet in self.sheets() {
             let sheet_target = sheet.target;
             let Some(view) = self.for_sheet(sheet_target) else {
                 continue;
             };
             let has_hierarchy = !view.sheet_symbols().is_empty() || !view.hierarchical_labels().is_empty();
+            let local = has_hierarchy.then(|| view.sheet_local_named_connectivity());
 
             for symbol in view.symbols() {
                 let Some(part) = self.components.get(&symbol.component) else {
                     continue;
                 };
+                // Ordinary power symbols (`GND`, `+3V3`, ...) act as net labels, not `power_in` component pins.
+                let power_terminal = symbol.definition.power_terminal();
                 for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                    if power_terminal == Some(terminal.number()) {
+                        continue;
+                    }
                     let Some(net_index) = electrical.net_index_for(terminal) else {
                         continue;
                     };
-                    let Some(pin_index) = part.definition.pin_index(terminal.number()) else {
+                    let indices = pin_indices
+                        .entry(symbol.component)
+                        .or_insert_with(|| part.definition.pins().iter().enumerate().map(|(index, pin)| (pin.number.as_str(), index)).collect());
+                    let Some(&pin_index) = indices.get(terminal.number()) else {
                         continue;
                     };
                     let appearance = Appearance { sheet: sheet_target, symbol: symbol.id(), at };
                     net_pins.entry(net_index).or_default().entry((symbol.component, pin_index)).or_default().push(appearance.clone());
 
-                    if has_hierarchy {
-                        let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                    if let Some(local_index) = local.as_ref().and_then(|graph| graph.net_index_for(terminal)) {
+                        let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                             target: sheet_target,
                             pins: BTreeMap::new(),
                             interfaces: BTreeMap::new(),
@@ -225,13 +243,17 @@ impl Project {
                 }
             }
 
-            if !has_hierarchy {
+            let Some(local) = local else {
                 continue;
-            }
+            };
+            let interface_nets: BTreeMap<_, _> = (0..local.nets.len())
+                .flat_map(|index| local.endpoints(index).map(move |endpoint| (endpoint, index)))
+                .filter(|(endpoint, _)| matches!(endpoint, WireEndpoint::SheetPin(_) | WireEndpoint::Label(_)))
+                .collect();
 
             for block in view.sheet_symbols() {
                 for pin in view.sheet_pins(block) {
-                    let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::SheetPin(pin.label.id)) else {
+                    let Some(&local_index) = interface_nets.get(&WireEndpoint::SheetPin(pin.label.id)) else {
                         continue;
                     };
                     let kind = ConnectionKind::from_sheet_pin(pin.label.direction);
@@ -246,7 +268,7 @@ impl Project {
                             at: pin.at,
                         },
                     };
-                    let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                    let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                         target: sheet_target,
                         pins: BTreeMap::new(),
                         interfaces: BTreeMap::new(),
@@ -256,7 +278,7 @@ impl Project {
             }
 
             for label in view.hierarchical_labels() {
-                let Some(net_index) = electrical.net_index_for_endpoint(WireEndpoint::Label(label.id)) else {
+                let Some(&local_index) = interface_nets.get(&WireEndpoint::Label(label.id)) else {
                     continue;
                 };
                 let kind = ConnectionKind::from_hierarchical_label(label.direction);
@@ -270,7 +292,7 @@ impl Project {
                         at: label.at,
                     },
                 };
-                let entry = sheet_nets.entry((sheet_target.id(), net_index)).or_insert_with(|| SheetNetData {
+                let entry = sheet_nets.entry((sheet_target.id(), local_index)).or_insert_with(|| SheetNetData {
                     target: sheet_target,
                     pins: BTreeMap::new(),
                     interfaces: BTreeMap::new(),
@@ -330,19 +352,23 @@ impl Project {
         }
 
         // Pass 2: sheet-local pin x interface and interface x interface conflicts.
-        let mut ordered_sheet_nets: Vec<((Uuid, InterfaceOrder), usize, SheetNetData)> = sheet_nets
+        let mut ordered_sheet_nets: Vec<_> = sheet_nets
             .into_iter()
-            .filter_map(|((sheet_id, net_index), data)| {
+            .filter_map(|((sheet_id, _local_index), data)| {
                 let first_iface = *data.interfaces.keys().next()?;
-                Some(((sheet_id, first_iface), net_index, data))
+                Some(((sheet_id, first_iface), data))
             })
             .collect();
-        ordered_sheet_nets.sort_by_key(|(sort_key, _, _)| *sort_key);
+        ordered_sheet_nets.sort_by_key(|(sort_key, _)| *sort_key);
 
-        for ((sheet_id, first_iface), net_index, data) in ordered_sheet_nets {
+        for ((sheet_id, first_iface), data) in ordered_sheet_nets {
             if data.pins.len() + data.interfaces.len() < 2 {
                 continue;
             }
+            // Use the global identity for display and totals, not as the local bucket key.
+            let Some(net_index) = electrical.overview_net_index(first_iface.endpoint()) else {
+                continue;
+            };
             checked_nets.insert(net_index);
 
             let mut buckets: [KindBucket; ConnectionKind::COUNT] = std::array::from_fn(|_| KindBucket::default());
@@ -361,10 +387,8 @@ impl Project {
 
             let net_id = net_ids.get(net_index).copied().flatten();
             let net_name = electrical.net_name(net_index);
-            let scope_key = match net_id {
-                Some(id) => format!("sheet/{sheet_id}/net/{id}"),
-                None => format!("sheet/{sheet_id}/interface/{}", first_iface.key_token()),
-            };
+            // Distinct local groups can share the same global net ID.
+            let scope_key = format!("sheet/{sheet_id}/interface/{}", first_iface.key_token());
             let context = NetContext { net_id, net_name: &net_name, sheet: Some(data.target), scope_key: &scope_key };
             evaluate_buckets(&mut report, table, &buckets, 0..ConnectionKind::COUNT, PIN_KIND_COUNT..ConnectionKind::COUNT, &context);
         }
@@ -378,13 +402,14 @@ impl Project {
     fn pin_member(&self, part_ordinal: u64, pin_index: usize, appearances: Vec<Appearance>) -> Option<Member> {
         let part = self.components.get(&part_ordinal)?;
         let pin = part.definition.pins().get(pin_index)?;
+        let (name, electrical_type) = self.effective_pin(part, pin);
         Some(Member {
-            kind: ConnectionKind::Pin(pin.electrical_type),
+            kind: ConnectionKind::Pin(electrical_type),
             endpoint: Endpoint::Pin {
                 part: part.id(),
                 reference: part.reference().to_owned(),
                 terminal: pin.number.clone(),
-                name: pin.name.clone(),
+                name: name.map(str::to_owned),
                 appearances,
             },
         })

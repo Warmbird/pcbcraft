@@ -6,16 +6,25 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The pin-conflict rule checks per-net pin-type and hierarchical-interface conflicts ([`Project::check_pin_conflicts`]).
+//! The power rule checks power and ground nets ([`Project::check_power_nets`]).
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod budget;
 pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
 pub mod pin_conflict;
 pub mod power_nets;
+pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -41,14 +50,28 @@ impl Rule {
 
 /// The no-connect rule. `schematic.check_no_connects` evaluates it alone through the registry.
 pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unconnected pins", evaluate: no_connect_rule };
+
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate: bus_rule };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
+
 /// The per-net pin-type and hierarchical-interface conflict rule.
 pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
 
-/// The power and ground net checks, starting with power inputs that nothing drives.
+/// The power and ground nets rule: checks that nets with `power_in` pins are supplied.
 pub const POWER_NETS: Rule = Rule { id: power_nets::RULE_ID, title: "Power and ground nets", evaluate: power_nets_rule };
 
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, PIN_CONFLICT, POWER_NETS];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, POWER_NETS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -60,12 +83,30 @@ fn no_connect_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::NoConnectCheck(project.check_no_connects(revision))
 }
 
+/// Evaluate every sheet's buses and entries; the revision is stamped by the report.
+fn bus_rule(project: &Project, _revision: u64) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses())
+}
+
+/// Report hierarchical labels on sheets without a parent placement across the project.
+fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+}
+
+fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+}
+
+fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+}
+
 /// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
 fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
 }
 
-/// Evaluate the power and ground net checks.
+/// Check every net carrying a `power_in` pin for a declared supply.
 fn power_nets_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::PowerNetsCheck(project.check_power_nets(revision))
 }
@@ -76,9 +117,17 @@ fn power_nets_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
     /// The per-net pin-type and hierarchical-interface conflict report.
     PinConflictCheck(pin_conflict::Report),
-    /// The power and ground net report.
+    /// Undriven power-input net findings, keyed by net identity or first logical pin.
     PowerNetsCheck(power_nets::Report),
 }
 
@@ -87,8 +136,26 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
             Self::PowerNetsCheck(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
+            Self::PowerNetsCheck(report) => report.error_count,
         }
     }
 
@@ -96,6 +163,10 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
             Self::PowerNetsCheck(report) => report.truncated,
         }
@@ -105,23 +176,55 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::PinConflictCheck(_) | Self::PowerNetsCheck(_) => None,
+            _ => None,
         }
     }
 
-    /// This result as the pin-conflict report, when it is the pin-conflict rule's result.
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the pin-conflict report for this rule only.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         match self {
             Self::PinConflictCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PowerNetsCheck(_) => None,
+            _ => None,
         }
     }
 
-    /// This result as the power-net report, when it is the power-net rule's result.
+    /// This result as the power-nets report, when it is the power-nets rule's result.
     pub fn power_nets(&self) -> Option<&power_nets::Report> {
         match self {
             Self::PowerNetsCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::PinConflictCheck(_) => None,
+            _ => None,
         }
     }
 }
@@ -163,9 +266,34 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
+    }
+
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
     /// The pin-conflict rule's report.
@@ -173,7 +301,7 @@ impl Report {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
     }
 
-    /// The power-net rule's report.
+    /// The power-nets rule's report, when present in this run.
     pub fn power_nets(&self) -> Option<&power_nets::Report> {
         self.rules.iter().find_map(|run| run.result.power_nets())
     }
@@ -189,7 +317,9 @@ pub fn run(project: &Project, revision: u64) -> Report {
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let mut report = Report { project: project.id(), revision, rules, total_findings };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 impl Session {
@@ -223,7 +353,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => json!(budget::current(&report)),
         })
     }
 }
