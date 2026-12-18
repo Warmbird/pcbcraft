@@ -18,8 +18,11 @@ pub fn catalogue() -> Value {
             "unit":"nm", "minimum":1, "maximum":maximum, "authoring_command":matching_groups::CREATE
         }));
     }
+    kinds.push(json!({
+        "kind":"allowed_layers", "owner":"routing_policy", "targets":["net","net_class","region"],
+        "unit":null, "authoring_command":super::layers::SET
+    }));
     for (kind, owner, target, unit) in [
-        ("allowed_layers", "routing_policy", "net", None),
         ("allowed_vias", "routing_policy", "net", None),
         ("reference_net", "routing_policy", "net", None),
         ("impedance_target", "electrical_intent", "net", Some("ohm")),

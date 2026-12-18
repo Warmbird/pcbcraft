@@ -341,6 +341,64 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
+#[test]
+fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
+    let mut s = routed_fixture();
+    let board = board_id(&s);
+    let project = s.project().unwrap().id();
+    let copper = crate::board::track::tests::copper_layers(&s);
+    let class = class(&mut s, "Layer policy");
+    let area = Uuid::from_u128(42);
+    let region = json!({"id":area,"name":"Isolation","layers":copper,"containment":"center",
+        "outline":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":2000000,"y_nm":2000000}},"clearance_nm":300000});
+    edit(&mut s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[region]})).unwrap();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let net = registry["nets"][0]["id"].clone();
+    let target = json!({"kind":"persistent","project":project,"scope":registry["scope"],"net":net});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let policy = |kind: &str, owner: Value, layers: Value| json!({"project":project,"board":board,"kind":kind,"owner":owner,"layers":layers});
+    let query = json!({"project":project,"board":board,"net":net,"regions":[area]});
+    let set_net = policy("net", net.clone(), json!([copper[1], copper[0]]));
+    edit(&mut s, layers::SET, set_net.clone()).unwrap();
+    edit(&mut s, layers::SET, policy("net_class", json!(class), json!([copper[0]]))).unwrap();
+    let reply = s.execute(layers::INSPECT, &query).unwrap();
+    assert_eq!(reply["allowed_layers"], json!([copper[0]]));
+    assert_eq!(reply["evaluation"], "not_evaluated");
+    edit(&mut s, layers::SET, policy("region", json!(area), json!([copper[1]]))).unwrap();
+    let conflict = s.execute(layers::INSPECT, &query).unwrap();
+    assert_eq!(conflict["conflict"], true);
+    assert_eq!(conflict["allowed_layers"], json!([]));
+    assert_eq!(conflict["sources"].as_array().unwrap().len(), 3);
+    let before = s.snapshot().unwrap();
+    for bad in [json!([class]), json!([copper[0], copper[0]]), json!([Uuid::nil()]), json!(null)] {
+        assert!(edit(&mut s, layers::SET, policy("region", json!(area), bad)).is_err());
+    }
+    let mut stale = set_net.clone();
+    stale["expected_revision"] = json!(0);
+    assert!(s.apply(layers::SET, &stale).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["allowed_layers"], json!([copper[0]]));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(docs, encode_documents(reopened.clone()).unwrap());
+    assert_eq!(reopened.routing_layers, before.routing_layers);
+    // Simulate the persisted fingerprint of an earlier endpoint set under the same net ID.
+    let mut historical = docs;
+    let mut entry: Value = serde_json::from_slice(&historical[ENTRY_POINT]).unwrap();
+    entry["routing_layers_v1"][0]["endpoints"] = json!(vec![0_u8; 32]);
+    historical.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(decode_documents(&historical).unwrap());
+    let review = s.execute(layers::INSPECT, &query).unwrap();
+    assert_eq!(review["requires_review"], true);
+    assert!(review["allowed_layers"].is_null());
+    edit(&mut s, layers::SET, set_net).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["conflict"], true);
+    edit(&mut s, layers::SET, policy("region", json!(area), json!([]))).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["allowed_layers"], json!([copper[0]]));
+}
+
 /// One owner per kind; specialist targets must not become scalar design-rule fields.
 #[test]
 fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
@@ -362,6 +420,7 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
             "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "routing_policy" if kind == "allowed_layers" => json!(layers::SET),
             "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
             _ => panic!("unknown owner for {kind}"),
         };

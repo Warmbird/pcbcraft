@@ -33,13 +33,36 @@ cannot be authored through the catalogue or passed to `rules.create`.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
-- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
-  via and reference-net requirements. A logical reference requirement is
+- `pair_class` reserves pair targets. `routing_policy` owns allowed layers
+  and reserves via and reference-net requirements. A logical reference requirement is
   distinct from [board reference planes](reference-planes.md).
 
 Discovery does not inspect assignments, resolve conflicts or verify physical
 support. Neither a width nor a layer name establishes impedance, delay or
 reference coverage. Use the owner's inspection command for actual records.
+
+## Allowed routing layers
+
+With a board stack configured, call `rules.set_layers` from the shared engine
+or MCP with `expected_revision`, `project` and `board` UUIDs, `kind` (`net`,
+`net_class` or `region`), `owner` (a persistent net, class or board rule-area
+UUID) and `layers` (distinct copper layer UUIDs from that board). A call replaces
+one owner's set in one undo step. Send `[]` to remove it. Region identity comes
+from `pcb.set_rules`; its clearance layer filter does not specify routing intent.
+
+`rules.inspect_layers` takes `project` and `board` to list saved `sources`. Add
+`net` to include that net and its assigned classes, and/or `regions` to supply
+applicable area UUIDs. The query does not infer geometry. For example, a net
+allowing front and back copper and a class allowing only front resolve to front;
+adding a back-only region returns `conflict: true` and `allowed_layers: []`.
+Without a selection the command lists records, not a resolved set.
+
+Check `requires_review` on individual sources. An inactive net, changed logical
+endpoints, inherited classification from another net, missing owner or missing
+layer is not silently retargeted. If an applicable source needs review, the
+result has `allowed_layers: null`. Reapply the intended assignment to confirm
+it, or clear the old policy. These are authoring targets (`not_evaluated`),
+not router or DRC enforcement or proof of electrical performance.
 
 ## The rule record
 

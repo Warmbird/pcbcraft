@@ -587,6 +587,8 @@ enum ParamKind {
     DesignRuleDraft,
     /// A design rule UUID from inspection.
     DesignRuleId,
+    LayerPolicyKind,
+    PolicyIds,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1032,6 +1034,8 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::LayerPolicyKind => json!({"enum":["net","net_class","region"]}),
+            Self::PolicyIds => json!({"type":"array","items":{"type":"string","format":"uuid"},"maxItems":64,"uniqueItems":true}),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
@@ -1783,6 +1787,11 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::LayerPolicyKind => match value.as_str() {
+                Some("net" | "net_class" | "region") => Ok(()),
+                _ => Err("must be net, net_class or region"),
+            },
+            Self::PolicyIds => design_rules::layers::parse_layers(value).map(|_| ()).ok_or("must list up to 64 distinct non-nil UUIDs"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -5978,6 +5987,30 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::layers::SET,
+        title: "Set Allowed Routing Layers",
+        summary: "Set allowed routing layers. An empty list clears the owner's policy.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
+            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param { name: "kind", kind: ParamKind::LayerPolicyKind, required: true, summary: "Policy owner type" },
+            Param { name: "owner", kind: ParamKind::DesignRuleId, required: true, summary: "Net, class or rule area UUID" },
+            Param { name: "layers", kind: ParamKind::PolicyIds, required: true, summary: "Allowed copper layer UUIDs; [] clears" },
+        ],
+    },
+    Command {
+        id: design_rules::layers::INSPECT,
+        title: "Inspect Allowed Routing Layers",
+        summary: "Inspect routing layer policies. Intersect net, class and selected region sets.",
+        params: &[
+            Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
+            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param { name: "net", kind: ParamKind::DesignRuleId, required: false, summary: "Current persistent net UUID" },
+            Param { name: "regions", kind: ParamKind::PolicyIds, required: false, summary: "Applicable rule area UUIDs" },
+        ],
+    },
+    Command {
         id: design_rules::KINDS,
         title: "List Rule Kinds",
         summary: "List rule kinds and their owners. Describes authoring support without evaluating a design.",
@@ -7746,6 +7779,7 @@ pub struct Project {
     net_classes: Arc<net_classes::Catalog>,
     /// Scoped design rules in ascending identity order, owned by the project beside its classes.
     design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
+    routing_layers: Arc<Vec<design_rules::layers::Policy>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -8581,6 +8615,8 @@ impl Session {
             | design_rules::REMOVE
             | design_rules::INSPECT
             | design_rules::KINDS
+            | design_rules::layers::SET
+            | design_rules::layers::INSPECT
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -8867,6 +8903,7 @@ impl Session {
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
                 "design_rules":p.design_rules(),
+                "routing_layers_v1":p.routing_layers,
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -9324,6 +9361,10 @@ impl Session {
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
+        }
+        if id == design_rules::layers::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_layers(params);
         }
         if id == design_rules::KINDS {
             self.validate_project_command(id, params)?;
@@ -10208,6 +10249,8 @@ impl Session {
                 | design_rules::REMOVE
                 | design_rules::INSPECT
                 | design_rules::KINDS
+                | design_rules::layers::SET
+                | design_rules::layers::INSPECT
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -10367,6 +10410,7 @@ impl Session {
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     design_rules: Arc::default(),
+                    routing_layers: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -10633,6 +10677,10 @@ impl Session {
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::layers::SET => self.set_layers(params)?,
+            design_rules::layers::INSPECT => {
+                self.inspect_layers(params)?;
+            }
             design_rules::KINDS => {
                 self.open_project()?;
             }

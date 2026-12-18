@@ -94,6 +94,33 @@ enum Group {
 }
 
 impl Project {
+    /// Compare the complete logical membership, not just the retained registry anchors.
+    /// Project and board are already qualified by the policy key and can change on template copy.
+    pub(crate) fn routing_endpoints(&self, ids: impl IntoIterator<Item = uuid::Uuid>) -> Result<BTreeMap<uuid::Uuid, [u8; 32]>, CommandError> {
+        use sha2::{Digest, Sha256};
+        let mut result = BTreeMap::new();
+        let mut ids = ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return Ok(result);
+        }
+        let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
+        for id in ids {
+            if let Some(record) = self.net_registry.record(id)
+                && matches!(record.state, State::Active {})
+                && let Some(index) = graph.network(&record.primary)
+            {
+                let mut digest = Sha256::new();
+                for a in &graph.networks[index].anchors {
+                    let key =
+                        serde_json::to_vec(&(a.kind, a.occurrence, a.object, &a.terminal)).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                    digest.update(key);
+                }
+                result.insert(id, digest.finalize().into());
+            }
+        }
+        Ok(result)
+    }
+
     /// Return the sole current electrical owner without allocating a fake schematic board.
     pub fn net_scope(&self) -> Scope {
         match self.board_target() {

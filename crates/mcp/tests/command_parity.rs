@@ -794,6 +794,20 @@ fn board_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
     let copper_stack: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
+    let project = &state["project"]["id"];
+    let class =
+        seed(&mut s, "net_classes.create", json!({"name":"Outer layers","rules":{}}))["project"]["net_classes"]["definitions"][0]["id"].clone();
+    coverage.run(
+        &s,
+        &[
+            (
+                "rules.set_layers",
+                Edit,
+                json!({"project":project,"board":board,"kind":"net_class","owner":class,"layers":copper_stack,"expected_revision":null}),
+            ),
+            ("rules.inspect_layers", Payload("sources"), json!({"project":project,"board":board})),
+        ],
+    );
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(
         &s,

@@ -1498,6 +1498,18 @@ Project/61 and /62 accept either field independently, subject to the same valida
 Readable project/60 stores pin functions with or without a lock, alongside output
 recipes; project/47 and /57 refuse pin functions.
 
+### Allowed routing layers
+
+The current project header accepts `routing_layers_v1` in `project.json`.
+Omit it when empty. The list has at most 1024 entries ordered by board UUID,
+owner kind (`net`, `net_class`, `region` in that order) and owner UUID. Each
+key appears once with 1–64 distinct ascending copper UUIDs in `layers`.
+Net entries also store `endpoints`: the 32 SHA-256 bytes of the concatenated
+compact JSON tuples `[kind,occurrence,object,terminal]` in anchor order.
+This detects changes even when a net UUID survives, without saving a second
+connectivity graph. Missing or changed references stay inspectable for review;
+see [allowed routing layers](../pcb/design-rules.md#allowed-routing-layers).
+
 ### Design rule records
 
 `pcbcraft-project/68` may carry an optional `design_rules` record in

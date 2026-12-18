@@ -593,6 +593,8 @@ struct ProjectDocument {
     #[serde(default, deserialize_with = "present")]
     design_rules: Option<crate::design_rules::Record>,
     #[serde(default, deserialize_with = "present")]
+    routing_layers_v1: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
     footprint_choices: Option<Vec<crate::board::assignment::Assignment>>,
@@ -1146,6 +1148,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
     // Design rules are an optional record of the current envelope; earlier headers refuse them.
+    if !current_format && project.routing_layers_v1.is_some() {
+        return Err(format!("{ENTRY_POINT}: routing_layers_v1 requires {CURRENT_PROJECT_FORMAT}"));
+    }
+    let routing_layers = project.routing_layers_v1.take().map(crate::design_rules::layers::decode).transpose()?.unwrap_or_default();
     if !current_format && project.design_rules.is_some() {
         return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
     }
@@ -1814,6 +1820,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        routing_layers: routing_layers.into(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
@@ -3916,6 +3923,10 @@ impl DocumentsEncoder {
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
+                    }
+                    if !p.routing_layers.is_empty() {
+                        writeln!(self.bytes, "  \"routing_layers_v1\": {},", serde_json::to_string(&p.routing_layers).map_err(|e| e.to_string())?)
+                            .map_err(|e| e.to_string())?;
                     }
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.

@@ -26,6 +26,7 @@ pub const INSPECT: &str = "rules.inspect";
 pub const KINDS: &str = "rules.kinds";
 
 mod kinds;
+pub mod layers;
 pub use kinds::catalogue;
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
