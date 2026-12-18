@@ -216,18 +216,22 @@ impl Project {
                 }
             }
         }
-        self.sheets()
-            .map(|sheet| {
-                let Some(view) = self.for_sheet(sheet.target) else { return live::Sheet::default() };
+        self.sheets
+            .iter()
+            .enumerate()
+            .map(|(sheet_index, sheet)| {
                 let mut share = live::Sheet::default();
                 if !wired_by_symbol.is_empty() {
-                    for symbol in view.symbols() {
+                    for symbol in sheet.symbols.iter() {
                         if let Some(terminals) = wired_by_symbol.get(&symbol.ordinal) {
                             share.wired.extend(terminals.iter().copied());
                         }
                     }
                 }
-                share.wires = view.wire_entries(sheet.target);
+                if !sheet.junctions.is_empty() {
+                    let view = Self { sheet_index, ..self.clone() };
+                    share.wires = view.wire_entries(SheetTarget { project: self.id(), sheet: sheet.sheet_id });
+                }
                 share
             })
             .collect()

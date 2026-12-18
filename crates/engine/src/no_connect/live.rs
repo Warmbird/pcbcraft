@@ -77,11 +77,10 @@ impl Index {
     /// Index every sheet in order; a later sheet's unit wins, as in a full check.
     pub(super) fn new(project: &Project, sheets: &[Sheet]) -> Self {
         let mut index = Self::default();
-        for (info, sheet) in project.sheets().zip(sheets) {
-            if let Some(view) = project.for_sheet(info.target) {
-                for symbol in view.symbols() {
-                    index.locations.insert(symbol.ordinal, (info.target, symbol.clone()));
-                }
+        for (doc, sheet) in project.sheets.iter().zip(sheets) {
+            let target = SheetTarget { project: project.id(), sheet: doc.sheet_id };
+            for symbol in doc.symbols.iter() {
+                index.locations.insert(symbol.ordinal, (target, symbol.clone()));
             }
             for &terminal in &sheet.wired {
                 index.add_wired(terminal);
