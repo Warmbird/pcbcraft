@@ -165,6 +165,23 @@ fn table_is_stored_as_sorted_lines_and_round_trips() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
 }
 
+/// The table envelope must carry earlier optional project data and step down on reset.
+#[test]
+fn custom_table_preserves_page_references() {
+    let mut session = driven_net();
+    session.apply(crate::page_references::SET, &json!({"show":true,"limit":2,"expected_revision":session.revision()})).unwrap();
+    let shown = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(entry(&shown).contains("pcbcraft-project/78"));
+    set(&mut session, "output:output", "warning");
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(entry(&saved).contains("pcbcraft-project/79"));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.page_reference_settings(), session.project().unwrap().page_reference_settings());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), shown);
+}
+
 /// Stored tables are read back exactly as a save writes them: anything else is refused
 /// rather than silently normalized or dropped.
 #[test]

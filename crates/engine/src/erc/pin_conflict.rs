@@ -190,9 +190,9 @@ struct NetContext<'a> {
 
 impl Project {
     /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net using the
-    /// documented default [`ConflictTable`]. Read-only: changes no project data or revision.
+    /// project's [`ConflictTable`]. Read-only: changes no project data or revision.
     pub fn check_pin_conflicts(&self, revision: u64) -> Report {
-        self.check_pin_conflicts_with_table(revision, &ConflictTable::defaults())
+        self.check_pin_conflicts_with_table(revision, self.erc_pin_conflicts())
     }
 
     /// Evaluate pin-type and hierarchical-interface conflicts on every electrical net against

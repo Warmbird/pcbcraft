@@ -3889,7 +3889,12 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if format != SIMULATION_SETUP_PROJECT_FORMAT && !p.simulation_setups.is_empty() {
+                    if !p.simulation_setups.is_empty()
+                        && (p.net_classes.has_thermal()
+                            || self.header.has_alternates
+                            || p.page_reference_settings.is_some()
+                            || !p.erc_pin_conflicts.is_default())
+                    {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;

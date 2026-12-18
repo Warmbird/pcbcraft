@@ -79,7 +79,7 @@ fn hierarchy_pairing_rule(project: &Project, revision: u64) -> RuleResult {
 
 /// Evaluate per-net pin-type and hierarchical-interface conflicts against the project's table.
 fn pin_conflict_rule(project: &Project, revision: u64) -> RuleResult {
-    RuleResult::PinConflictCheck(project.check_pin_conflicts_with_table(revision, project.erc_pin_conflicts()))
+    RuleResult::PinConflictCheck(project.check_pin_conflicts(revision))
 }
 
 /// The output of one rule, in that rule's existing result shape.
