@@ -28,7 +28,7 @@ pub(super) struct IpcPreview {
     pub(super) staged_setup: serde_json::Value,
     pub(super) warnings: Vec<String>,
     pub(super) reported_properties: Vec<String>,
-    pub(super) pruned_group_count: usize,
+    pub(super) pruned_membership_count: usize,
     pub(super) can_apply: bool,
     pub(super) refusal: Option<String>,
     pub(super) affected_object_count: usize,
@@ -211,9 +211,10 @@ impl Edit {
                         ui.label(format!("{} {noun} affected by this stackup change.", preview.affected_object_count));
                     });
                 }
-                if preview.pruned_group_count > 0 {
+                if preview.pruned_membership_count > 0 {
                     form::field(ui, "Group updates", |ui| {
-                        ui.label(format!("{} layer-group membership(s) will be pruned on Apply.", preview.pruned_group_count));
+                        let noun = if preview.pruned_membership_count == 1 { "layer-group membership" } else { "layer-group memberships" };
+                        ui.label(format!("{} {noun} will be pruned on Apply.", preview.pruned_membership_count));
                     });
                 }
                 if !preview.warnings.is_empty() {
@@ -294,16 +295,19 @@ impl Edit {
     }
 }
 
-fn parse_board_setup_preview(board_preview: Option<&serde_json::Value>) -> (usize, usize, bool, Option<String>) {
+pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value>) -> (usize, usize, bool, Option<String>) {
     let changes = board_preview.and_then(|p| p.get("changes"));
-    let pruned_group_count = changes.and_then(|c| c.get("pruned_group_memberships")).and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+    let pruned_membership_count = changes
+        .and_then(|c| c.get("pruned_group_memberships"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |groups| groups.iter().filter_map(|group| group.get("layers").and_then(serde_json::Value::as_array)).map(Vec::len).sum());
     let affected_object_count = changes.and_then(|c| c.get("affected_objects")).and_then(serde_json::Value::as_array).map_or(0, Vec::len);
     let parsed_refusal =
         board_preview.and_then(|p| p.get("refusal")).and_then(|r| r.get("message")).and_then(serde_json::Value::as_str).map(str::to_owned);
     let can_apply = board_preview.and_then(|p| p.get("can_apply")).and_then(serde_json::Value::as_bool).unwrap_or(parsed_refusal.is_none());
     let refusal =
         if can_apply { parsed_refusal } else { parsed_refusal.or_else(|| Some("This IPC-2581 stackup cannot be applied as staged.".into())) };
-    (pruned_group_count, affected_object_count, can_apply, refusal)
+    (pruned_membership_count, affected_object_count, can_apply, refusal)
 }
 
 fn ipc_preview_notice(can_apply: bool) -> &'static str {
@@ -346,15 +350,15 @@ impl PcbApp {
             Ok(reply) => {
                 let board_preview = reply.get("board_setup_preview");
                 if let Some(plan_token) = board_preview.and_then(|p| p.get("plan_token")).and_then(serde_json::Value::as_str).map(str::to_owned) {
-                    let (pruned_group_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
-                    let pruned_group_count = previous.pruned_group_count.max(pruned_group_count);
+                    let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
+                    let pruned_membership_count = previous.pruned_membership_count.max(pruned_membership_count);
                     edit.ipc_notice = Some(ipc_preview_notice(can_apply).into());
                     edit.ipc_preview = Some(IpcPreview {
                         plan_token,
                         staged_setup: previous.staged_setup,
                         warnings: previous.warnings,
                         reported_properties: previous.reported_properties,
-                        pruned_group_count,
+                        pruned_membership_count,
                         can_apply,
                         refusal,
                         affected_object_count,
@@ -441,7 +445,7 @@ impl PcbApp {
                                     .and_then(serde_json::Value::as_array)
                                     .map(|items| items.iter().map(format_reported_property).collect())
                                     .unwrap_or_default();
-                                let (pruned_group_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
+                                let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
                                 edit.candidate = Candidate::new(setup, edit.unit);
                                 edit.error = if can_apply { None } else { refusal.clone() };
                                 edit.ipc_notice = Some(ipc_preview_notice(can_apply).into());
@@ -450,7 +454,7 @@ impl PcbApp {
                                     staged_setup: setup_value,
                                     warnings,
                                     reported_properties,
-                                    pruned_group_count,
+                                    pruned_membership_count,
                                     can_apply,
                                     refusal,
                                     affected_object_count,

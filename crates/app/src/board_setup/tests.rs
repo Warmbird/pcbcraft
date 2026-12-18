@@ -1205,12 +1205,22 @@ fn ipc2581_export_disables_until_draft_changes_are_applied_or_discarded() {
 }
 
 /// An unapplicable IPC-2581 preview (removing an occupied copper layer) surfaces the preview
-/// refusal and affected object count immediately, disables Apply while unchanged, and never
-/// tells the user to click Apply to adopt.
+/// refusal, affected object count and pruned layer-group membership count immediately, disables
+/// Apply while unchanged, and never tells the user to click Apply to adopt.
 #[test]
 fn ipc2581_preview_surfaces_refusal_and_affected_objects_before_apply() {
     let (mut h, mut xml) = exportable_ipc_harness(1200.);
-    let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let (top, inner, second_inner) = {
+        let setup = h.state().session.project().unwrap().board_setup().unwrap();
+        let mut copper = setup.copper_stack();
+        (copper.next().unwrap().layer, copper.next().unwrap().layer, copper.next().unwrap().layer)
+    };
+    let mut grouped = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let group_id = UserLayerGroup::new().unwrap().id;
+    grouped["stackup"]["layer_groups"] = json!([{"id": group_id, "name": "Inner pair", "layers": [top, inner, second_inner]}]);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup": grouped, "expected_revision": rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
@@ -1251,6 +1261,7 @@ fn ipc2581_preview_surfaces_refusal_and_affected_objects_before_apply() {
         let preview = edit.ipc_preview.as_ref().expect("preview");
         assert!(!preview.can_apply);
         assert_eq!(preview.affected_object_count, 1);
+        assert_eq!(preview.pruned_membership_count, 2);
         let refusal = preview.refusal.as_deref().expect("refusal").to_owned();
         assert_eq!(edit.error.as_deref(), Some(refusal.as_str()));
         assert!(edit.ipc_notice.as_deref().is_some_and(|n| !n.contains("Click Apply board setup to adopt")));
@@ -1260,6 +1271,8 @@ fn ipc2581_preview_surfaces_refusal_and_affected_objects_before_apply() {
     h.get_by_label(&format!("Cannot apply as staged: {refusal}"));
     h.get_by_label("Affected objects");
     h.get_by_label("1 board object is affected by this stackup change.");
+    h.get_by_label("Group updates");
+    h.get_by_label("2 layer-group memberships will be pruned on Apply.");
     assert!(h.query_by_label("IPC-2581 stackup staged for review. Click Apply board setup to adopt.").is_none());
     assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply board setup").accesskit_node().is_disabled());
     click(&mut h, "Discard IPC-2581 preview");
@@ -1407,10 +1420,20 @@ fn ipc2581_preview_refreshes_across_owned_rule_saves() {
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
 
-    // An unapplicable IPC-2581 preview stays blocked after an owned Board defaults save and
-    // revokes its refreshed token on Discard.
+    // An unapplicable IPC-2581 preview stays blocked after an owned Board defaults save, keeps its
+    // pruned membership count, and revokes its refreshed token on Discard.
     let (mut h, mut xml) = exportable_ipc_harness(1200.);
-    let inner = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().nth(1).unwrap().layer;
+    let (top, inner, second_inner) = {
+        let setup = h.state().session.project().unwrap().board_setup().unwrap();
+        let mut copper = setup.copper_stack();
+        (copper.next().unwrap().layer, copper.next().unwrap().layer, copper.next().unwrap().layer)
+    };
+    let mut grouped = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let group_id = UserLayerGroup::new().unwrap().id;
+    grouped["stackup"]["layer_groups"] = json!([{"id": group_id, "name": "Inner pair", "layers": [top, inner, second_inner]}]);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup": grouped, "expected_revision": rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
@@ -1457,15 +1480,43 @@ fn ipc2581_preview_refreshes_across_owned_rule_saves() {
         let preview = edit.ipc_preview.as_ref().expect("refreshed blocked preview");
         assert!(!preview.can_apply);
         assert_eq!(preview.affected_object_count, 1);
+        assert_eq!(preview.pruned_membership_count, 2);
         assert!(preview.refusal.is_some());
         assert_ne!(preview.plan_token, token_before);
         preview.plan_token.clone()
     };
+    h.get_by_label("Group updates");
+    h.get_by_label("2 layer-group memberships will be pruned on Apply.");
     assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), token_after);
     assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Apply board setup").accesskit_node().is_disabled());
     click(&mut h, "Discard IPC-2581 preview");
     assert!(h.state().session.board_setup_preview().is_none());
     click(&mut h, "Cancel");
+}
+
+/// Preview parsing sums pruned copper layer memberships across all groups instead of counting
+/// affected group records.
+#[test]
+fn ipc2581_preview_counts_pruned_group_memberships_across_groups() {
+    let none = json!({"can_apply": true, "changes": {"pruned_group_memberships": []}});
+    assert_eq!(profiles::parse_board_setup_preview(Some(&none)).0, 0);
+
+    let one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": "g1", "layers": ["l1"]}]}});
+    assert_eq!(profiles::parse_board_setup_preview(Some(&one)).0, 1);
+
+    let two_in_one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": "g1", "layers": ["l1", "l2"]}]}});
+    assert_eq!(profiles::parse_board_setup_preview(Some(&two_in_one)).0, 2);
+
+    let multi_group = json!({
+        "can_apply": true,
+        "changes": {
+            "pruned_group_memberships": [
+                {"group": "g1", "layers": ["l1", "l2"]},
+                {"group": "g2", "layers": ["l2"]}
+            ]
+        }
+    });
+    assert_eq!(profiles::parse_board_setup_preview(Some(&multi_group)).0, 3);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
