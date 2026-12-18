@@ -1785,3 +1785,274 @@ fn align_face_oblique_pick_uses_real_geometry_or_requires_point_nm() {
         assert!((sf_opposite[2] - 707_107).abs() <= 2, "source-framed opposite edge: {sf_opposite:?}");
     }
 }
+
+/// Review 11a F1 regression: when the project model storage default is `embed`, geometry-based
+/// `model.align_face` (`model_min_z`) and `model.align_auto` (without `model_bounds`) must still
+/// read verified library bytes for a linked footprint `default_step` (no part pin for that model)
+/// and for unpinned catalog-only `model` preview references, while continuing to require verified
+/// embedded payloads for actual embedded bindings and performing zero STEP reads on ordinary
+/// inspection.
+#[test]
+fn linked_default_and_unpinned_preview_align_under_embed_default() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Use three distinct STEP payloads so the linked default and unpinned catalog preview
+    // hashes are never present in `project.asset_payloads`.
+    const LINKED_STEP: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/mapped_offset_origin.step");
+    const EMBEDDED_STEP: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
+    const CATALOG_STEP: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/cylinder.step");
+    let linked_sha = format!("{:x}", Sha256::digest(LINKED_STEP));
+    let embedded_sha = format!("{:x}", Sha256::digest(EMBEDDED_STEP));
+    let catalog_sha = format!("{:x}", Sha256::digest(CATALOG_STEP));
+    assert_ne!(linked_sha, embedded_sha);
+    assert_ne!(catalog_sha, embedded_sha);
+    assert_ne!(linked_sha, catalog_sha);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut pinned_part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    pinned_part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    pinned_part["id"] = json!("resistor-pinned");
+    pinned_part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-embedded", "revision": 1}
+    });
+    docs.insert("parts/resistor-pinned.json".into(), pinned_part.to_string());
+
+    for (id, name, bytes, sha, source_frame) in [
+        (
+            "resistor-yup",
+            "Resistor Y-up Linked Default",
+            LINKED_STEP,
+            &linked_sha,
+            Some(json!({"up_axis": "y", "origin_offset": {"x_nm": 100_000, "y_nm": -200_000, "z_nm": -350_000}})),
+        ),
+        ("resistor-embedded", "Resistor Embedded Pin", EMBEDDED_STEP, &embedded_sha, None),
+        ("resistor-catalog-only", "Resistor Unpinned Catalog Preview", CATALOG_STEP, &catalog_sha, None),
+    ] {
+        let mut model_doc = json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": id,
+            "revision": 1,
+            "name": name,
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": bytes.len()}
+        });
+        if let Some(sf) = source_frame {
+            model_doc["source_frame"] = sf;
+        }
+        docs.insert(format!("models/{id}.json"), model_doc.to_string());
+    }
+    let linked_sha_reader = linked_sha.clone();
+    let embedded_sha_reader = embedded_sha.clone();
+    let catalog_sha_reader = catalog_sha.clone();
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |record| {
+        reads_clone.fetch_add(1, Ordering::SeqCst);
+        if record.geometry.sha256 == linked_sha_reader {
+            Ok(LINKED_STEP.to_vec())
+        } else if record.geometry.sha256 == embedded_sha_reader {
+            Ok(EMBEDDED_STEP.to_vec())
+        } else if record.geometry.sha256 == catalog_sha_reader {
+            Ok(CATALOG_STEP.to_vec())
+        } else {
+            Err("unexpected model digest".into())
+        }
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    // Place unpinned `resistor` (no part model pin) and `resistor-pinned` (embedded part pin).
+    let mut place_and_footprint = |part_id: &str, x_nm: i64| -> String {
+        let reference = Reference { library: "parts-demo".into(), id: part_id.into(), revision: 1 };
+        let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::PLACE_PART,
+                &json!({
+                    "library": "parts-demo",
+                    "definition": part_id,
+                    "definition_revision": 1,
+                    "package": "0603",
+                    "definition_digest": digest,
+                    "x_nm": x_nm,
+                    "y_nm": 0,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let comp = session
+            .project()
+            .unwrap()
+            .components
+            .values()
+            .find(|c| c.part.as_ref().is_some_and(|p| p.resolved.definition.id == part_id))
+            .unwrap()
+            .id();
+        let rev = session.revision();
+        session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": x_nm, "y_nm": 0, "expected_revision": rev})).unwrap();
+        format!("footprint-{}", session.project().unwrap().board.footprints().last().unwrap().id)
+    };
+    let fp_linked = place_and_footprint("resistor", 0);
+    let fp_embedded = place_and_footprint("resistor-pinned", 10_000_000);
+
+    // Attach a linked `default_step` for `resistor-yup` (not pinned by any part).
+    let linked_key = crate::library::sources::Key {
+        library: "parts-demo".into(),
+        kind: crate::library::sources::Kind::Model,
+        id: "resistor-yup".into(),
+        revision: 1,
+    };
+    let linked_record = session.libraries.item(&linked_key).unwrap().model().unwrap();
+    let initial_alignment = Alignment {
+        offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 500_000 }),
+        rotation_mdeg: Some(RotationMdeg { x: 0, y: 0, z: 90_000 }),
+    };
+    let mut candidate = session.project().unwrap().clone();
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    default_step::replace(&mut fp_def.assets, &mut fp_def.imported_body_models, Some((&linked_record, Some(initial_alignment)))).unwrap();
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    // Switch project default model storage to Embed: only pinned part models embed.
+    let rev = session.revision();
+    session.apply(crate::part_instances::model_storage::SET_MODEL_STORAGE, &json!({"default": "embed", "expected_revision": rev})).unwrap();
+    assert_eq!(session.project().unwrap().model_storage().default, crate::part_instances::model_storage::ModelMode::Embed);
+    reads.store(0, Ordering::SeqCst);
+
+    // Ordinary inspection must perform zero STEP reads and report Link for default_step, Embed for pinned part.
+    let inspect = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "ordinary inspection must never read STEP bytes");
+    let footprints = inspect["project"]["board"]["footprints"].as_array().unwrap();
+    let linked_model = &footprints.iter().find(|f| f["id"] == fp_linked).unwrap()["model"];
+    let embedded_model = &footprints.iter().find(|f| f["id"] == fp_embedded).unwrap()["model"];
+    assert_eq!(linked_model["state"], "bound");
+    assert_eq!(linked_model["storage"], "link");
+    assert_eq!(embedded_model["state"], "bound");
+    assert_eq!(embedded_model["storage"], "embed");
+
+    let rev = session.revision();
+    // 1. Linked footprint default: inferred-bounds align_face (model_min_z) preview & draft under Embed default.
+    reads.store(0, Ordering::SeqCst);
+    let face_preview = session.execute(ALIGN_FACE, &json!({"footprint": fp_linked, "face": "model_min_z", "dry_run": true})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "linked default align_face preview must read verified library STEP");
+    assert_eq!(face_preview["applied"], false);
+    assert_eq!(face_preview["seated_z_nm"], 0);
+
+    reads.store(0, Ordering::SeqCst);
+    let face_draft = session.execute(ALIGN_FACE, &json!({"footprint": fp_linked, "face": "model_min_z", "expected_revision": rev})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "linked default align_face draft must read verified library STEP");
+    assert_eq!(face_draft["applied"], true);
+    assert_eq!(face_draft["alignment"], face_preview["alignment"]);
+    assert_eq!(face_draft["draft"]["kind"], "footprint");
+    let face_item: crate::authoring::Item = serde_json::from_value(face_draft["draft"]["item"].clone()).unwrap();
+    let face_link = default_step::read(&face_item.assets, &face_item.imported_body_models).unwrap();
+    assert_eq!(face_link.model, linked_record.reference());
+    assert_eq!(face_link.alignment, parse_alignment(&face_draft));
+
+    // 2. Linked footprint default: inferred-bounds align_auto (no model_bounds) preview, draft & deferred job.
+    reads.store(0, Ordering::SeqCst);
+    let auto_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_linked, "dry_run": true})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "linked default align_auto preview must read verified library STEP");
+    assert_eq!(auto_preview["applied"], false);
+    assert_eq!(auto_preview["seated_z_nm"], 0);
+
+    reads.store(0, Ordering::SeqCst);
+    let auto_draft = session.execute(ALIGN_AUTO, &json!({"footprint": fp_linked, "expected_revision": rev})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "linked default align_auto draft must read verified library STEP");
+    assert_eq!(auto_draft["applied"], true);
+    assert_eq!(auto_draft["alignment"], auto_preview["alignment"]);
+    assert_eq!(auto_draft["draft"]["kind"], "footprint");
+    let auto_item: crate::authoring::Item = serde_json::from_value(auto_draft["draft"]["item"].clone()).unwrap();
+    let auto_link = default_step::read(&auto_item.assets, &auto_item.imported_body_models).unwrap();
+    assert_eq!(auto_link.model, linked_record.reference());
+    assert_eq!(auto_link.alignment, parse_alignment(&auto_draft));
+
+    reads.store(0, Ordering::SeqCst);
+    let mut job = session.prepare_model_align(ALIGN_AUTO, &json!({"footprint": fp_linked, "expected_revision": rev})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "prepare_model_align must not read STEP bytes");
+    assert!(job.step());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(job.take_result().unwrap().unwrap(), auto_draft);
+
+    // 3. Unpinned catalog-only preview reference under Embed default uses verified library bytes.
+    let catalog_only_ref = json!({"library": "parts-demo", "id": "resistor-catalog-only", "revision": 1});
+    let fp_bounds = json!({"min_x_nm": -1_000_000, "max_x_nm": 1_000_000, "min_y_nm": -500_000, "max_y_nm": 500_000});
+    reads.store(0, Ordering::SeqCst);
+    let catalog_preview = session.execute(ALIGN_AUTO, &json!({"model": catalog_only_ref, "footprint_bounds": fp_bounds, "dry_run": true})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1, "unpinned catalog preview must read verified library STEP");
+    assert_eq!(catalog_preview["applied"], false);
+    assert_eq!(catalog_preview["seated_z_nm"], 0);
+
+    // 4. Actual embedded binding uses verified embedded payload without reading the library.
+    reads.store(0, Ordering::SeqCst);
+    let emb_face = session.execute(ALIGN_FACE, &json!({"footprint": fp_embedded, "face": "model_min_z", "expected_revision": rev})).unwrap();
+    let emb_auto = session.execute(ALIGN_AUTO, &json!({"footprint": fp_embedded, "expected_revision": rev})).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "embedded binding alignment must read embedded payload, not library");
+    assert_eq!(emb_face["draft"]["kind"], "part");
+    assert_eq!(emb_auto["draft"]["kind"], "part");
+    assert_eq!(session.revision(), rev);
+
+    // 5. Corrupt embedded payload must be refused without falling back to installed library bytes.
+    assert!(session.project().unwrap().asset_payload(&assets::model_asset_path(&linked_sha)).is_none());
+    assert!(session.project().unwrap().asset_payload(&assets::model_asset_path(&catalog_sha)).is_none());
+    let asset_path = assets::model_asset_path(&embedded_sha);
+    let embedded_ref = json!({"library": "parts-demo", "id": "resistor-embedded", "revision": 1});
+    let mut corrupt = session.project().unwrap().clone();
+    Arc::make_mut(&mut corrupt.asset_payloads).insert(asset_path.clone(), Arc::from(b"corrupt-step-bytes".as_slice()));
+    session.change(corrupt).unwrap();
+    let rev = session.revision();
+    reads.store(0, Ordering::SeqCst);
+    for (cmd, params) in [
+        (ALIGN_FACE, json!({"footprint": fp_embedded, "face": "model_min_z", "dry_run": true})),
+        (ALIGN_FACE, json!({"footprint": fp_embedded, "face": "model_min_z", "expected_revision": rev})),
+        (ALIGN_AUTO, json!({"footprint": fp_embedded, "dry_run": true})),
+        (ALIGN_AUTO, json!({"footprint": fp_embedded, "expected_revision": rev})),
+        (ALIGN_AUTO, json!({"model": embedded_ref, "footprint_bounds": fp_bounds, "dry_run": true})),
+    ] {
+        let err = session.execute(cmd, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable, "corrupt embedded payload must refuse {cmd}: {params}");
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "corrupt embedded payload must never fall back to library");
+
+    // 6. Missing embedded payload must also be refused without falling back to installed library bytes,
+    // while ordinary inspection still performs zero STEP reads.
+    let mut missing = session.project().unwrap().clone();
+    Arc::make_mut(&mut missing.asset_payloads).remove(&asset_path);
+    session.change(missing).unwrap();
+    let rev = session.revision();
+    reads.store(0, Ordering::SeqCst);
+    for (cmd, params) in [
+        (ALIGN_FACE, json!({"footprint": fp_embedded, "face": "model_min_z", "dry_run": true})),
+        (ALIGN_FACE, json!({"footprint": fp_embedded, "face": "model_min_z", "expected_revision": rev})),
+        (ALIGN_AUTO, json!({"footprint": fp_embedded, "dry_run": true})),
+        (ALIGN_AUTO, json!({"footprint": fp_embedded, "expected_revision": rev})),
+        (ALIGN_AUTO, json!({"model": embedded_ref, "footprint_bounds": fp_bounds, "dry_run": true})),
+    ] {
+        let err = session.execute(cmd, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable, "missing embedded payload must refuse {cmd}: {params}");
+    }
+    let _ = session.inspect();
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "missing embedded payload and inspection must never read library");
+}

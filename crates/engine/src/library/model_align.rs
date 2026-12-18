@@ -24,7 +24,7 @@ use crate::{
         model_pose::{model_to_footprint_transform, source_frame_transform, transform_to_json},
     },
     library::{
-        parts::{Alignment, FULL_TURN_MDEG, MAX_ORIGIN_OFFSET_NM, ModelBinding, PointNm, Reference, RotationMdeg, SourceFrame},
+        parts::{Alignment, FULL_TURN_MDEG, MAX_ORIGIN_OFFSET_NM, ModelBinding, PointNm, Redistribution, Reference, RotationMdeg, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -591,14 +591,14 @@ fn validate_apply_target<'a>(source: &'a Source, params: &'a Value) -> Result<Op
     let project = source.project.as_deref().ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
     let board_id = params.get("board").and_then(Value::as_str);
     // The draft changes only alignment. Reject hypothetical inputs before reading geometry.
-    let (definition, frame) = resolve_alignment_target(project, board_id, fp_id, &source.libraries)?;
+    let target = resolve_alignment_target(project, board_id, fp_id, &source.libraries)?;
     if let Some(model) = parse_optional::<Reference>(params, "model")?
-        && model != definition
+        && model != target.definition
     {
         return Err(CommandError::InvalidParams("`model` must match the footprint's bound model".into()));
     }
     if let Some(requested) = parse_optional::<SourceFrame>(params, "source_frame")?
-        && Some(requested) != frame
+        && Some(requested) != target.record.source_frame
     {
         return Err(CommandError::InvalidParams("`source_frame` must match the bound model's source frame".into()));
     }
@@ -1142,8 +1142,8 @@ fn infer_source_frame(
         return Some(sf);
     }
     if let Some(reference) = model_ref {
-        if let Some(sf) = project.and_then(|p| p.pinned_models().get(reference).and_then(|record| record.source_frame)) {
-            return Some(sf);
+        if let Some(record) = project.and_then(|p| p.pinned_models().get(reference)) {
+            return record.source_frame;
         }
         let key = crate::library::sources::Key {
             library: reference.library.clone(),
@@ -1158,14 +1158,20 @@ fn infer_source_frame(
     None
 }
 
+struct AlignmentTarget {
+    definition: Reference,
+    record: Arc<crate::library::parts::ModelRecord>,
+    storage: ModelMode,
+}
+
 fn resolve_footprint_step_bytes(
     project: &Project,
     board_id: Option<&str>,
     fp_id: &str,
     libraries: &Catalog,
 ) -> Result<(Arc<crate::library::parts::ModelRecord>, Arc<[u8]>), CommandError> {
-    let (reference, _) = resolve_alignment_target(project, board_id, fp_id, libraries)?;
-    resolve_model_bytes(&reference, Some(project), libraries)
+    let target = resolve_alignment_target(project, board_id, fp_id, libraries)?;
+    read_model_record_bytes(target.record, target.storage, Some(project), libraries)
 }
 
 fn resolve_alignment_target(
@@ -1173,7 +1179,7 @@ fn resolve_alignment_target(
     board_id: Option<&str>,
     fp_id: &str,
     libraries: &Catalog,
-) -> Result<(Reference, Option<SourceFrame>), CommandError> {
+) -> Result<AlignmentTarget, CommandError> {
     let _target = project.resolve_board(board_id)?;
     let numeric = fp_id
         .strip_prefix("footprint-")
@@ -1199,8 +1205,10 @@ fn resolve_alignment_target(
     if resolved.bodies.iter().any(|b| b.kicad_rotation) {
         return Err(CommandError::Unavailable(format!("footprint {fp_id} uses imported STEP bodies rather than a native library model binding")));
     }
-    let reference = resolved.definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
-    Ok((reference, resolved.source_frame))
+    let definition = resolved.definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no bound 3D model")))?;
+    let record = resolved.record.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} model record metadata is unavailable")))?;
+    let storage = resolved.storage.unwrap_or(ModelMode::Link);
+    Ok(AlignmentTarget { definition, record, storage })
 }
 
 fn pad_model_center(pad: &crate::board::definition::RectPad) -> Point2dNm {
@@ -1257,31 +1265,16 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, footprint_definition_pad1(def)))
 }
 
-fn resolve_model_bytes(
-    reference: &Reference,
+fn read_model_record_bytes(
+    record: Arc<crate::library::parts::ModelRecord>,
+    storage: ModelMode,
     project: Option<&Project>,
     libraries: &Catalog,
 ) -> Result<(Arc<crate::library::parts::ModelRecord>, Arc<[u8]>), CommandError> {
-    let record = project
-        .and_then(|p| p.pinned_models().get(reference).cloned())
-        .or_else(|| {
-            let key = crate::library::sources::Key {
-                library: reference.library.clone(),
-                kind: crate::library::sources::Kind::Model,
-                id: reference.id.clone(),
-                revision: reference.revision,
-            };
-            libraries.item(&key).ok().and_then(|item| item.model())
-        })
-        .ok_or_else(|| {
-            CommandError::NotFound(format!("model record {}/{} r{} is not loaded or pinned", reference.library, reference.id, reference.revision))
-        })?;
-
-    if let Some(project) = project
-        && project.model_storage.mode(reference) == ModelMode::Embed
-    {
+    if storage == ModelMode::Embed {
         let path = assets::model_asset_path(&record.geometry.sha256);
-        if let Some(bytes) = project.asset_payloads.get(&path)
+        if let Some(project) = project
+            && let Some(bytes) = project.asset_payloads.get(&path)
             && bytes.len() as u64 == record.geometry.size_bytes
             && format!("{:x}", Sha256::digest(bytes)) == record.geometry.sha256
         {
@@ -1294,6 +1287,34 @@ fn resolve_model_bytes(
         Ok(bytes) => Ok((record, bytes)),
         Err(ModelAssetError::Missing(reason) | ModelAssetError::Mismatch(reason)) => Err(CommandError::Unavailable(reason)),
     }
+}
+
+fn resolve_model_bytes(
+    reference: &Reference,
+    project: Option<&Project>,
+    libraries: &Catalog,
+) -> Result<(Arc<crate::library::parts::ModelRecord>, Arc<[u8]>), CommandError> {
+    if let Some(project) = project
+        && let Some(record) = project.pinned_models().get(reference).cloned()
+    {
+        let storage = if project.model_storage.mode(reference) == ModelMode::Embed && record.redistribution == Redistribution::Allowed {
+            ModelMode::Embed
+        } else {
+            ModelMode::Link
+        };
+        return read_model_record_bytes(record, storage, Some(project), libraries);
+    }
+
+    let key = crate::library::sources::Key {
+        library: reference.library.clone(),
+        kind: crate::library::sources::Kind::Model,
+        id: reference.id.clone(),
+        revision: reference.revision,
+    };
+    let record = libraries.item(&key).ok().and_then(|item| item.model()).ok_or_else(|| {
+        CommandError::NotFound(format!("model record {}/{} r{} is not loaded or pinned", reference.library, reference.id, reference.revision))
+    })?;
+    read_model_record_bytes(record, ModelMode::Link, None, libraries)
 }
 
 fn step_bounding_box(bytes: &[u8]) -> Result<([i64; 3], [i64; 3]), CommandError> {
