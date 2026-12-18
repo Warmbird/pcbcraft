@@ -109,8 +109,6 @@ pub struct PadView {
     /// Tolerance and press-fit of the plated drill or slot, from the footprint definition.
     pub finished_hole: Option<super::finished_hole::FinishedHole>,
     pub through_hole: bool,
-    /// Whether the pinned pad definition declares direct contact with a conductive base.
-    pub core_contact: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -914,7 +912,6 @@ impl<'a> BoardView<'a> {
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
-                            core_contact: physical.is_some_and(|p| p.core_contact),
                             net,
                             net_membership,
                         }
