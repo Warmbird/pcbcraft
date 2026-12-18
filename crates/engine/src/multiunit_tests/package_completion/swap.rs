@@ -116,14 +116,14 @@ fn swap_units_keeps_quad_netlist_except_for_ownership() {
 fn refuse(session: &mut Session, mut request: Value, reason: &str) {
     let before = session.snapshot().unwrap();
     let revision = session.revision();
-    let undo = session.undo.len();
+    let history = (session.undo.len(), session.redo.len());
     for dry in [true, false] {
         request["dry_run"] = json!(dry);
         let error = session.execute(SWAP_UNITS, &request).unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(revision, session.revision());
-        assert_eq!(undo, session.undo.len());
+        assert_eq!(history, (session.undo.len(), session.redo.len()));
     }
 }
 
@@ -296,6 +296,29 @@ fn swap_units_refuses_different_pin_roles() {
     let [a, b] = pair(&mut session);
     let request = params(&session, &a, &b);
     refuse(&mut session, request, "equivalent pin roles");
+}
+
+/// A shared physical terminal that would change pin number reports that shared terminal rather than
+/// a role or geometry mismatch, in both directions and whether wired or unwired.
+#[test]
+fn swap_units_refuses_renumbered_shared_terminal_with_pin_number() {
+    let mut doc = quad_document(false);
+    let units = doc["units"].as_array_mut().unwrap();
+    units.truncate(3);
+    units[2]["pins"][0]["terminal"] = json!("5");
+    doc["terminals"].as_array_mut().unwrap().retain(|terminal| matches!(terminal["id"].as_str(), Some("3" | "4" | "5" | "6" | "7" | "8" | "10")));
+    let mut session = session_with_symbol(&doc.to_string());
+    let [a, b] = pair(&mut session);
+    apply(&mut session, PLACE_UNIT, json!({"component":a.component_id(),"unit":"c","x_nm":127_000_000,"y_nm":0}));
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let request = params(&session, first, second);
+        refuse(&mut session, request, "Shared terminal 5");
+    }
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":a.id(),"terminal":"5"},"to":{"symbol":a.id(),"terminal":"6"}}));
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let request = params(&session, first, second);
+        refuse(&mut session, request, "Shared terminal 5");
+    }
 }
 
 /// A newer revision with otherwise identical drawings is not the same pinned definition.

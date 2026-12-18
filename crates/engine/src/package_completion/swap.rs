@@ -1,6 +1,6 @@
 //! Exchange two occupied slots without moving their drawings or editing an accepted PCB.
 
-use super::{Move, pin_map, transfer_drawings};
+use super::{Move, PinMapError, pin_map, transfer_drawings};
 use crate::{CommandError, Project, SWAP_UNITS, Session, SymbolPlacement, part_groups::part_instance_key};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -214,8 +214,14 @@ impl Session {
         if group.is_none() || group != &b.unit_definition().swap_group {
             return Err(invalid("The selected units must explicitly declare the same swap group."));
         }
-        let a_pins = pin_map(a, b.unit_index).ok_or_else(|| invalid("The selected units do not have equivalent pin roles and geometry."))?;
-        let b_pins = pin_map(b, a.unit_index).ok_or_else(|| invalid("The selected units do not have equivalent pin roles and geometry."))?;
+        let map_error = |error| match error {
+            PinMapError::Mismatch => invalid("The selected units do not have equivalent pin roles and geometry."),
+            PinMapError::SharedTerminal(pin) => {
+                CommandError::InvalidParams(format!("Shared terminal {pin} appears on another unit and cannot be renumbered by swapping."))
+            }
+        };
+        let a_pins = pin_map(a, b.unit_index).map_err(map_error)?;
+        let b_pins = pin_map(b, a.unit_index).map_err(map_error)?;
         let graph = before.electrical_connectivity();
         for symbol in [a, b] {
             let part = before.components.get(&symbol.component).ok_or_else(|| CommandError::NotFound("unknown part instance".into()))?;

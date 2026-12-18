@@ -105,7 +105,7 @@ selection action.
 | Q | No-connect | Pointer over a pin lead or open wire end: marks it no-connect. Elsewhere on the canvas: starts the no-connect tool, which then marks the next clicked target. No active tool; pointer on the canvas. |
 | Delete / Backspace | Delete | Removes the selection; on a hovered or selected net label, text note or sheet symbol removes that item instead. With the wire tool active, Backspace removes the last placed vertex (see below). |
 | Esc | Cancel | Cancels the active tool first; with no tool, clears the selection. Panels and popups get it first (order above). |
-| Alt+U | Swap units | With one symbol selected and no active tool, opens Swap Units. A placed multi-unit symbol is required to choose a swap. Up/Down preview, Enter applies a successful preview, and Esc cancels. |
+| Alt+U | Swap units | With one symbol selected and no active tool, opens Swap Units (starts unbound if a saved shortcut already uses Alt+U). A placed multi-unit symbol is required to choose a swap. Up/Down preview, Enter applies a successful preview, and Esc cancels. |
 | Alt+Backspace | Leave sheet | Returns from a subsheet to its parent. |
 
 ## Keys while a schematic tool is running

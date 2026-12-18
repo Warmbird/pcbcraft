@@ -318,16 +318,22 @@ fn offer(slots: &mut Slots, id: u64, owner: &Owner<'_>) {
     }
 }
 
+/// Why one unit drawing cannot take another unit slot's physical terminals.
+enum PinMapError {
+    Mismatch,
+    SharedTerminal(String),
+}
+
 /// Match the selected drawing only when pins have uniquely corresponding roles, positions and
 /// alternate functions. Same-token matches take precedence for shared pins.
-fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Terminal)>> {
+fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Result<Vec<(Terminal, Terminal)>, PinMapError> {
     let from = symbol.unit_definition();
     let to = &symbol.definition.units[slot];
     if slot == symbol.unit_index {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
     if from.drawing != to.drawing || from.pins().len() != to.pins().len() {
-        return None;
+        return Err(PinMapError::Mismatch);
     }
     let mut seen = BTreeSet::new();
     let mut shared = BTreeSet::new();
@@ -337,35 +343,45 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
         }
     }
     let mut used = BTreeSet::new();
-    from.pins()
-        .iter()
-        .map(|pin| {
-            let compatible = |other: &&crate::schematic::PinDefinition| {
-                pin.offset == other.offset
-                    && pin.name == other.name
-                    && pin.electrical_type == other.electrical_type
-                    && pin.alternates == other.alternates
-                    && pin.appearance == other.appearance
-            };
-            let candidate = if let Some(same) = to.pins().iter().filter(compatible).find(|other| other.number == pin.number) {
-                same
-            } else {
-                let mut candidates = to.pins().iter().filter(compatible);
-                let candidate = candidates.next()?;
-                if candidates.next().is_some() {
-                    return None;
-                }
-                candidate
-            };
-            // A shared supply/other aliased terminal is a specific physical pin, not a swappable role.
-            if (pin.number != candidate.number && (shared.contains(&pin.number) || shared.contains(&candidate.number)))
-                || !used.insert(&candidate.number)
-            {
-                return None;
+    let mut shared_renumber = None;
+    let mut mapped = Vec::with_capacity(from.pins().len());
+    for pin in from.pins() {
+        let compatible = |other: &&crate::schematic::PinDefinition| {
+            pin.offset == other.offset
+                && pin.name == other.name
+                && pin.electrical_type == other.electrical_type
+                && pin.alternates == other.alternates
+                && pin.appearance == other.appearance
+        };
+        let candidate = if let Some(same) = to.pins().iter().filter(compatible).find(|other| other.number == pin.number) {
+            same
+        } else {
+            let mut candidates = to.pins().iter().filter(compatible);
+            let candidate = candidates.next().ok_or(PinMapError::Mismatch)?;
+            if candidates.next().is_some() {
+                return Err(PinMapError::Mismatch);
             }
-            Some((Terminal::from_number(symbol.ordinal, from, &pin.number)?, Terminal::from_number(symbol.ordinal, to, &candidate.number)?))
-        })
-        .collect()
+            candidate
+        };
+        if !used.insert(&candidate.number) {
+            return Err(PinMapError::Mismatch);
+        }
+        // A shared supply/other aliased terminal is a specific physical pin, not a swappable role.
+        if pin.number != candidate.number {
+            if shared.contains(&pin.number) {
+                shared_renumber.get_or_insert_with(|| pin.number.clone());
+            } else if shared.contains(&candidate.number) {
+                shared_renumber.get_or_insert_with(|| candidate.number.clone());
+            }
+        }
+        let from_terminal = Terminal::from_number(symbol.ordinal, from, &pin.number).ok_or(PinMapError::Mismatch)?;
+        let to_terminal = Terminal::from_number(symbol.ordinal, to, &candidate.number).ok_or(PinMapError::Mismatch)?;
+        mapped.push((from_terminal, to_terminal));
+    }
+    if let Some(pin) = shared_renumber {
+        return Err(PinMapError::SharedTerminal(pin));
+    }
+    Ok(mapped)
 }
 
 /// Use indexed free slots rather than repeatedly searching all peers. A loose part can join an
@@ -420,7 +436,9 @@ fn plan_moves<'a>(
             })
             .collect();
         choices.sort_unstable();
-        let chosen = choices.into_iter().find_map(|(loose, target, _, slot)| pin_map(source.first, slot).map(|pins| (loose, target, slot, pins)));
+        let chosen = choices
+            .into_iter()
+            .find_map(|(loose, target, _, slot)| pin_map(source.first, slot).ok().map(|pins| (loose, target, slot, pins)));
         if let Some((loose, target, slot, pins)) = chosen {
             slots.entry(slot).or_default().remove(&(loose, target));
             moves.push(Move { symbol: source.first, sheet: source.sheet, target, slot, pins });

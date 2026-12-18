@@ -317,13 +317,14 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 8] = [
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
     (BOARD_RADIUS_UP, Scope::Board),
     (BOARD_RADIUS_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
+    (SCHEMATIC_SWAP_UNITS, Scope::Schematic),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
 ];
 
@@ -1871,6 +1872,20 @@ mod tests {
         assert!(saved.keys(SCHEMATIC_FIND_REPLACE).is_empty());
         assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
         assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+    }
+
+    /// A shortcut saved before Swap units had a default keeps its chord: Schematic or Everywhere
+    /// bindings on Alt+U stay, and Swap units starts unbound; without that clash it gets Alt+U.
+    #[test]
+    fn a_saved_shortcut_keeps_the_swap_units_chord() {
+        let schematic_saved = Keymap::load(&json!({ SCHEMATIC_EDIT: "Alt+U" }));
+        assert_eq!(schematic_saved.keys(SCHEMATIC_EDIT), ["Alt+U"]);
+        assert!(schematic_saved.keys(SCHEMATIC_SWAP_UNITS).is_empty());
+        let global_saved = Keymap::load(&json!({ FILE_SAVE: "Alt+U" }));
+        assert_eq!(global_saved.keys(FILE_SAVE), ["Alt+U"]);
+        assert!(global_saved.keys(SCHEMATIC_SWAP_UNITS).is_empty());
+        assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_SWAP_UNITS), ["Alt+U"]);
+        assert_eq!(Keymap::load(&json!({ BOARD_FLIP: "Alt+U" })).keys(SCHEMATIC_SWAP_UNITS), ["Alt+U"]);
     }
 
     #[test]
