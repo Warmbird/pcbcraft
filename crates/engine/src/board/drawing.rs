@@ -464,9 +464,11 @@ impl Drawing {
         Ok(())
     }
 
-    /// Filled artwork, text and codes are supported on silk only. Ordinary technical drawings require a stroke.
+    /// Text and codes are silk-only. A filled mask polygon is a process opening.
     pub(crate) fn accepts_layer(&self, purpose: LayerPurpose) -> bool {
-        if self.filled || self.is_anchored() {
+        if self.filled && !self.is_anchored() {
+            matches!(purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask)
+        } else if self.is_anchored() {
             purpose == LayerPurpose::Silkscreen
         } else {
             purpose != LayerPurpose::Copper && (purpose == LayerPurpose::Outline || self.stroke_nm.is_some())

@@ -4824,10 +4824,11 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::artwork_import::IMPORT_ARTWORK,
         title: "Import Artwork",
-        summary: "Import SVG or DXF vector artwork onto a non-copper layer as board drawings, or closed contours as the Board Outline, in one undo step. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids.",
+        summary: "Import SVG or DXF drawings or a Board Outline, or DXF tracks, copper pours and mask openings in one undo step. DXF entities report exact, approximated (maximum error bound) or dropped (reason). Copper conflicts are previewed but never applied. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
+            Param { name: "net", required: false, summary: "Active persistent net UUID for DXF copper tracks and pours", kind: ParamKind::NetId },
             Param { name: "format", required: true, summary: "svg or dxf", kind: ParamKind::Artwork(board::artwork_import::Parameter::Format) },
             Param {
                 name: "text",
@@ -4838,7 +4839,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "layer",
                 required: true,
-                summary: "Non-copper layer UUID from inspection; a Board Outline layer imports closed contours as the outline",
+                summary: "Layer UUID from inspection; DXF closed contours become pours on copper or openings on mask",
                 kind: ParamKind::DrawingId,
             },
             Param {
@@ -4874,19 +4875,19 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "fill",
                 required: false,
-                summary: "outline (default) strokes every contour; solid fills closed contours by their fill rule, keeping holes (silkscreen only)",
+                summary: "outline (default) or solid for silkscreen; DXF copper and mask always fill closed regions, keeping holes",
                 kind: ParamKind::Artwork(board::artwork_import::Parameter::Fill),
             },
             Param {
                 name: "stroke_nm",
                 required: false,
-                summary: "Line width in nanometers; required except on Board Outline",
+                summary: "Line width in nanometers for strokes and open copper tracks; not needed for filled regions or Board Outline",
                 kind: ParamKind::TrackWidth,
             },
             Param {
                 name: "tolerance_nm",
                 required: false,
-                summary: "Largest distance between a curve and its straight pieces, default 10000",
+                summary: "Largest distance between a curve and its straight pieces, default 1000",
                 kind: ParamKind::Artwork(board::artwork_import::Parameter::Tolerance),
             },
             Param {

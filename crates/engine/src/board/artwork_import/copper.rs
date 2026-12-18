@@ -1,0 +1,149 @@
+//! Build and check all imported copper together, before publishing a single history entry.
+use super::*;
+use crate::board::{
+    drc::Kind,
+    fill,
+    local_nets::{LocalNets, Row},
+    track, zones,
+};
+use pcbcraft_geometry::planar::Operation;
+use std::sync::Arc;
+
+pub(super) fn plan(
+    project: &Project,
+    view: BoardView<'_>,
+    options: &Options,
+    parsed: &Parsed,
+    rings: &[Ring],
+    notes: &BTreeMap<String, usize>,
+) -> Result<Plan, CommandError> {
+    if let Some(net) = options.net
+        && (project.zone_net_state(net) != "active" || !project.accepted_net_memberships().ids.contains_key(&net))
+    {
+        return Err(invalid("Choose an active persistent board net from inspection."));
+    }
+    let points: Vec<_> = rings.iter().flat_map(|ring| ring.points.iter().copied()).collect();
+    if points.is_empty() {
+        return Err(invalid("No copper geometry remains at board resolution."));
+    }
+    let (min, max) = bounds(&points);
+    let (closed, open): (Vec<_>, Vec<_>) = rings.iter().partition(|ring| ring.closed);
+    let slices: Vec<_> = closed.iter().map(|ring: &&Ring| ring.points.as_slice()).collect();
+    if slices.iter().map(|r| r.len()).sum::<usize>() > zones::MAX_TOTAL_POINTS {
+        return Err(invalid("Too many zone vertices; increase tolerance_nm."));
+    }
+    if let Some(contact) = first_contact(&slices)? {
+        return Err(invalid(contact_reason(&closed, contact)));
+    }
+    let mut next = project.clone();
+    // Candidate checks may populate a fill slot. Never displace the live board's cache in a preview.
+    next.board_fill = Arc::default();
+    let board = Arc::make_mut(&mut next.board);
+    let mut assignments = board.local_nets.rows().to_vec();
+    let mut tracks = Vec::new();
+    let mut pours = Vec::new();
+    let mut track_ids = Vec::new();
+    let mut zone_ids = BTreeSet::new();
+    for ring in open {
+        let width_nm = options.stroke_nm.ok_or_else(|| invalid("`stroke_nm` is required for open copper tracks."))?;
+        if board.tracks.len() + ring.points.len() - 1 > track::MAX_TRACKS {
+            return Err(invalid("Too many imported track segments; increase tolerance_nm."));
+        }
+        tracks.push(json!({"points":ring.points,"width_nm":width_nm}));
+        for pair in ring.points.windows(2) {
+            let id = crate::fresh_id()?;
+            board.tracks.push(track::Track { id, locked: false, layer: options.layer, width_nm, start: pair[0], end: pair[1] });
+            track_ids.push(id);
+            if let Some(net) = options.net {
+                assignments.push(Row::Track { object: id, net });
+            }
+        }
+    }
+    track::validate(project, &mut board.tracks, &mut board.vias).map_err(invalid)?;
+    if options.net.is_some() && !track_ids.is_empty() {
+        board.local_nets = Arc::new(LocalNets::from_rows(assignments, board).map_err(invalid)?);
+    }
+    for (outer, holes) in regions(&slices, FillRule::EvenOdd).0 {
+        let id = crate::fresh_id()?;
+        let zone = zones::Zone {
+            id,
+            layers: vec![options.layer],
+            net: options.net.unwrap_or(id),
+            points: slices[outer].to_vec(),
+            holes: holes.into_iter().map(|i| slices[i].to_vec()).collect(),
+            options: zones::Options { connection: zones::Connection::Solid, ..Default::default() },
+        };
+        pours.push(json!({"points":zone.points,"holes":zone.holes}));
+        zone_ids.insert(id);
+        board.zones.push(zone);
+    }
+    board.zones.sort_by_key(|zone| zone.id);
+    zones::validate(&next).map_err(invalid)?;
+    let candidate = next.board_view(view.target).ok_or_else(|| invalid("Board unavailable"))?;
+    let mut baseline = project.clone();
+    baseline.board_fill = Arc::default();
+    let before = baseline.board_view(view.target).ok_or_else(|| invalid("Board unavailable"))?;
+    let conflicts = conflicts(before, candidate, &zone_ids, points[0])?;
+    if !options.dry_run
+        && let Some(issue) = conflicts.first()
+    {
+        return Err(invalid(format!("Copper import refused: {} at {}. Use dry_run to inspect the preview.", issue["message"], issue["at"])));
+    }
+    let mut report = json!({
+        "format":"dxf", "layer":options.layer,"board_outline":false,"net":options.net,
+        "units":parsed.units,"units_source":parsed.units_source,"mm_per_unit":parsed.mm_per_unit,
+        "scale":options.scale,"mirror":options.mirror,"anchor":options.anchor.key(),"origin":options.origin,
+        "bounds":{"min":min,"max":max},"tolerance_nm":options.tolerance_nm,"entities":parsed.entities,
+        "tracks":tracks,"zones":pours,"conflicts":conflicts,"source_layers":parsed.layers,
+        "skipped":parsed.unsupported.iter().map(|f|json!({"what":f.what,"where":f.location})).collect::<Vec<_>>(),
+        "notes":notes.iter().map(|(what,count)|json!({"what":what,"count":count})).collect::<Vec<_>>()
+    });
+    if !options.dry_run {
+        report["track_ids"] = json!(track_ids);
+        report["zone_ids"] = json!(zone_ids);
+    }
+    Ok(Plan { next, created: Vec::new(), report })
+}
+
+/// Compare with the original to tolerate unrelated existing findings. A truncated DRC
+/// cannot establish safety. Also reject a pour that the fill engine would silently clip
+/// around foreign copper, a keepout or a board edge instead of reproducing the logo.
+fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &BTreeSet<Uuid>, at: Point) -> Result<Vec<Value>, CommandError> {
+    let mut conflicts = Vec::new();
+    let old = before.check_design(before.effective_rules().values);
+    let new = after.check_design(after.effective_rules().values);
+    if new.total > new.violations.len() {
+        conflicts.push(json!({"at":at,"message":"Too many DRC findings to verify imported copper"}));
+    }
+    for issue in new.violations {
+        let incomplete = matches!(
+            issue.kind,
+            Kind::UnsupportedGeometry
+                | Kind::UnsupportedNetClasses
+                | Kind::NetClassConflict
+                | Kind::ZoneFillUnavailable
+                | Kind::ParallelRunUnavailable
+        );
+        if incomplete
+            || (!matches!(issue.kind, Kind::Unconnected | Kind::UnconnectedUnavailable | Kind::NoOutline) && !old.violations.contains(&issue))
+        {
+            conflicts.push(json!(issue));
+        }
+    }
+    if !zones.is_empty() && conflicts.is_empty() {
+        let fill = after.filled_zones().unwrap_or_else(|| fill::compute(after)).map_err(invalid)?;
+        for zone in after.zones().iter().filter(|zone| zones.contains(&zone.id)) {
+            let mut missing = fill::zone_material(zone).map_err(invalid)?;
+            if let Some(pour) = fill.zones.iter().find(|z| z.id == zone.id) {
+                for island in &pour.islands {
+                    missing = missing.boolean(&island.region, Operation::Difference).map_err(|e| invalid(e.to_string()))?;
+                }
+            }
+            if let Some([x, y, _, _]) = missing.bounds_nm() {
+                let at = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+                conflicts.push(json!({"at":at,"message":"Copper clearance or board boundary would clip the filled artwork"}));
+            }
+        }
+    }
+    Ok(conflicts)
+}

@@ -370,7 +370,7 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         return Ok(None);
     };
     let at = placed.at;
-    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| zone.net).collect();
+    let nets: BTreeSet<Uuid> = next.board.zones.iter().filter(|zone| zone.net != zone.id && zone.contains(at)).map(|zone| zone.net).collect();
     if nets.is_empty() {
         return Ok(None);
     }
@@ -506,7 +506,7 @@ pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::
             });
             assigned.or_else(|| jumpers.as_ref()?.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
         })
-        .chain(items.tracks.iter().map(|track| local.copper(track.id)))
+        .chain(items.tracks.iter().map(|track| local.track(track.id, memberships)))
         .chain(items.vias.iter().map(|via| {
             if let Some(address) = via.net_assignment {
                 (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()

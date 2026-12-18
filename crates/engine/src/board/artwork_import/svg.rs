@@ -361,7 +361,7 @@ impl Walk<'_> {
             return Err(format!("it needs more than {} points at this tolerance", self.options.max_points));
         }
         let source = self.location(node);
-        let contours = traced.into_iter().map(|(points, closed)| Contour { points, closed, source: source.clone() }).collect();
+        let contours = traced.into_iter().map(|(points, closed)| Contour { points, closed, source: source.clone(), entities: Vec::new() }).collect();
         self.parsed.shapes.push(Shape { contours, fill_rule: rule });
         Ok(())
     }

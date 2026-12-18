@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+mod copper;
 mod curves;
 mod dxf;
 mod svg;
@@ -38,12 +39,12 @@ mod tests;
 
 use curves::P;
 
-/// Import SVG or DXF artwork onto a non-copper layer, or a board outline, in one undo step.
+/// Import vector drawings, a board outline or DXF copper and mask artwork in one undo step.
 pub const IMPORT_ARTWORK: &str = "pcb.import_artwork";
 /// The largest file text accepted, in bytes.
 pub const MAX_TEXT_BYTES: usize = 4 << 20;
 /// The default chord tolerance for curves, in nanometres on the board.
-pub const DEFAULT_TOLERANCE_NM: i64 = 10_000;
+pub const DEFAULT_TOLERANCE_NM: i64 = 1_000;
 /// The finest chord tolerance accepted, in nanometres.
 pub const MIN_TOLERANCE_NM: i64 = 1_000;
 /// The coarsest chord tolerance accepted, in nanometres.
@@ -235,6 +236,7 @@ pub(crate) enum FillRule {
 pub(crate) struct Contour {
     points: Vec<P>,
     closed: bool,
+    entities: Vec<usize>,
     /// Where it came from in the file, for refusals.
     source: String,
 }
@@ -257,6 +259,7 @@ pub(crate) struct Finding {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Parsed {
     shapes: Vec<Shape>,
+    entities: Vec<Value>,
     unsupported: Vec<Finding>,
     /// Left out or changed without blocking the import, with how often.
     notes: BTreeMap<String, usize>,
@@ -380,6 +383,7 @@ impl Parameter {
 struct Options {
     format: Format,
     layer: Uuid,
+    net: Option<Uuid>,
     units: Option<Unit>,
     scale: f64,
     origin: Point,
@@ -400,7 +404,7 @@ fn invalid(message: impl Into<String>) -> CommandError {
 
 impl Options {
     /// Read the parameters, applying defaults: file units, scale 1, origin (0, 0) at the file's
-    /// origin, outline fill and a 0.01 mm tolerance.
+    /// origin, outline fill and a 0.001 mm tolerance.
     fn parse(params: &Value) -> Result<Self, CommandError> {
         let flag = |name: &str| match params.get(name) {
             None => Ok(false),
@@ -449,6 +453,10 @@ impl Options {
         Ok(Self {
             format,
             layer,
+            net: params
+                .get("net")
+                .map(|v| serde_json::from_value(v.clone()).map_err(|_| invalid("`net` must be a persistent net UUID")))
+                .transpose()?,
             units,
             scale,
             origin,
@@ -490,8 +498,8 @@ fn mm(point: Point) -> String {
 /// Join open contours whose ends meet within [`JOIN_MM`], in file order, reversing pieces as
 /// needed. A chain that returns to its start becomes a closed contour. Closed contours pass
 /// through unchanged.
-fn chain(contours: Vec<Contour>) -> Vec<Contour> {
-    let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) <= JOIN_MM;
+fn chain(contours: Vec<Contour>, join: f64) -> Vec<Contour> {
+    let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) <= join;
     let cell = |p: P| ((p[0] / JOIN_MM).floor() as i64, (p[1] / JOIN_MM).floor() as i64);
     let (mut out, open): (Vec<Contour>, Vec<Contour>) = contours.into_iter().partition(|contour| contour.closed || contour.points.len() < 2);
     let mut index: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
@@ -507,6 +515,7 @@ fn chain(contours: Vec<Contour>) -> Vec<Contour> {
         }
         used[first] = true;
         let mut points = open[first].points.clone();
+        let mut entities = open[first].entities.clone();
         let mut pieces = 1;
         loop {
             let end = points[points.len() - 1];
@@ -523,6 +532,7 @@ fn chain(contours: Vec<Contour>) -> Vec<Contour> {
             let Some(piece) = next else { break };
             used[piece] = true;
             pieces += 1;
+            entities.extend_from_slice(&open[piece].entities);
             let mut extension = open[piece].points.clone();
             if !near(extension[0], end) {
                 extension.reverse();
@@ -535,7 +545,7 @@ fn chain(contours: Vec<Contour>) -> Vec<Contour> {
         }
         let source =
             if pieces > 1 { format!("{} and {} more pieces joined end to end", open[first].source, pieces - 1) } else { open[first].source.clone() };
-        out.push(Contour { points, closed, source });
+        out.push(Contour { points, closed, source, entities });
     }
     out
 }
@@ -546,6 +556,7 @@ struct Ring {
     points: Vec<Point>,
     closed: bool,
     source: String,
+    entities: Vec<usize>,
     /// Index of its shape in [`Parsed::shapes`].
     shape: usize,
 }
@@ -606,7 +617,7 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                     continue;
                 }
             }
-            rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index });
+            rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index, entities: contour.entities.clone() });
         }
     }
     Ok(rings)
@@ -907,7 +918,7 @@ fn too_large(needs: &str) -> CommandError {
 
 /// The drawings an import adds, and what it reports.
 struct Plan {
-    data: Drawings,
+    next: Project,
     created: Vec<Uuid>,
     report: Value,
 }
@@ -915,7 +926,7 @@ struct Plan {
 /// Build the drawings for `options` and the board's complete candidate drawing record.
 ///
 /// # Errors
-/// Refuses, with every reason found, an unknown or copper layer, unreadable text, unsupported
+/// Refuses, with every reason found, an unknown layer, unreadable text, unsupported
 /// elements (unless skipped), open or touching contours where closed simple ones are needed, a
 /// region the kernel can't split, and results beyond the board drawing limits.
 fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -> Result<Plan, CommandError> {
@@ -923,18 +934,23 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         .layers()
         .into_iter()
         .find(|layer| layer.id == options.layer)
-        .ok_or_else(|| CommandError::NotFound("unknown layer; choose a non-copper layer from inspection".into()))?;
-    if record.purpose == LayerPurpose::Copper {
-        return Err(invalid("Choose a non-copper layer. This import doesn't create copper artwork yet."));
+        .ok_or_else(|| CommandError::NotFound("unknown layer; choose a layer from inspection".into()))?;
+    let copper = record.purpose == LayerPurpose::Copper;
+    let mask = record.purpose == LayerPurpose::Mask && options.format == Format::Dxf;
+    if copper && options.format != Format::Dxf {
+        return Err(invalid("Choose a non-copper layer for SVG, or supply DXF copper artwork."));
+    }
+    if !copper && options.net.is_some() {
+        return Err(invalid("`net` applies only to copper."));
     }
     let outline = record.purpose == LayerPurpose::Outline;
-    if options.fill == Fill::Solid && record.purpose != LayerPurpose::Silkscreen {
+    if !copper && !mask && options.fill == Fill::Solid && record.purpose != LayerPurpose::Silkscreen {
         return Err(invalid("Solid fill is available on silkscreen layers only; import outlines on this layer instead."));
     }
     // Solid fill draws exact filled areas: a stroke would grow the artwork by half its width
     // and narrow its holes, so filled drawings carry none and need no width.
-    let solid = options.fill == Fill::Solid;
-    if !outline && !solid && options.stroke_nm.is_none() {
+    let solid = mask || options.fill == Fill::Solid;
+    if !outline && !solid && !copper && options.stroke_nm.is_none() {
         return Err(invalid("`stroke_nm` is required on layers other than Board Outline, unless `fill` is solid."));
     }
     if outline && !project.board.teardrops.is_empty() {
@@ -947,7 +963,8 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     }
     let read_options = ReadOptions {
         units: options.units,
-        tolerance_mm: options.tolerance_nm as f64 / 1e6 / options.scale,
+        // Reserve one nanometre each for endpoint joins and final grid rounding.
+        tolerance_mm: (options.tolerance_nm - 2) as f64 / 1e6 / options.scale,
         layers: &options.layers,
         max_points: MAX_READ_POINTS,
         names_only: false,
@@ -975,11 +992,31 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     }
     if parsed.chain {
         for shape in &mut parsed.shapes {
-            shape.contours = chain(std::mem::take(&mut shape.contours));
+            shape.contours = chain(std::mem::take(&mut shape.contours), JOIN_MM.min(1e-6 / options.scale));
         }
     }
     let mut notes = std::mem::take(&mut parsed.notes);
     let rings = place(&parsed.shapes, options, &mut notes)?;
+    let mut present = vec![false; parsed.entities.len()];
+    for ring in &rings {
+        if !mask || ring.closed {
+            for &index in &ring.entities {
+                present[index] = true;
+            }
+        }
+    }
+    for (row, kept) in parsed.entities.iter_mut().zip(present) {
+        if let Some(error) = row.as_object_mut().and_then(|row| row.remove("error_mm")).and_then(|v| v.as_f64()) {
+            row["max_error_nm"] = json!((error * options.scale * 1e6).ceil() as i64 + 2);
+        }
+        if !kept && row["status"] != "dropped" {
+            row["status"] = json!("dropped");
+            row["reason"] = json!(if mask { "open or collapsed contour cannot form a mask opening" } else { "collapsed at board resolution" });
+        }
+    }
+    if copper {
+        return copper::plan(project, view, options, &parsed, &rings, &notes);
+    }
     let mut note = |what: &str, count: usize| {
         if count > 0 {
             *notes.entry(what.to_owned()).or_default() += count;
@@ -1049,6 +1086,8 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
             for ring in group {
                 if ring.closed {
                     members.push(ring.clone());
+                } else if mask {
+                    continue;
                 } else if parsed.chain {
                     reasons.push(format!(
                         "an open contour from {} to {} can't be filled ({})",
@@ -1180,7 +1219,8 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         "format": options.format.key(),
         "layer": options.layer,
         "board_outline": outline,
-        "fill": options.fill.key(),
+        "fill": if mask { Fill::Solid.key() } else { options.fill.key() },
+        "entities": parsed.entities,
         "units": parsed.units,
         "mm_per_unit": parsed.mm_per_unit,
         "units_source": parsed.units_source,
@@ -1198,7 +1238,11 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         "notes": notes.iter().map(|(what, count)| json!({"what": what, "count": count})).collect::<Vec<_>>(),
         "source_layers": parsed.layers,
     });
-    Ok(Plan { data, created, report })
+    let mut next = project.clone();
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    board.outline = None;
+    board.drawings = Some(data);
+    Ok(Plan { next, created, report })
 }
 
 impl Session {
@@ -1216,15 +1260,12 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        let Plan { data, created, mut report } = plan(project, view, text, &options)?;
+        let Plan { next, created, mut report } = plan(project, view, text, &options)?;
         if !options.dry_run {
-            let mut next = project.clone();
-            let board = std::sync::Arc::make_mut(&mut next.board);
-            board.outline = None;
-            board.drawings = Some(data);
-            // `plan` checked the outline against existing arcs; copper arcs are untouched.
             self.change(next)?;
-            report["drawing_ids"] = json!(created);
+            if !created.is_empty() {
+                report["drawing_ids"] = json!(created);
+            }
         }
         report["dry_run"] = json!(options.dry_run);
         Ok(json!({"revision": self.revision, "artwork_import": report}))

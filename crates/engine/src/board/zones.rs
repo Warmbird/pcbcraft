@@ -240,6 +240,12 @@ impl From<Zone> for ZoneRecord {
 }
 
 impl Zone {
+    /// A floating artwork zone uses its own object ID as a private isolation key.
+    /// It pours without inventing a schematic net or joining other floating artwork.
+    pub(super) fn fillable(&self, project: &Project) -> bool {
+        self.net == self.id || project.zone_net_state(self.net) == "active"
+    }
+
     /// Whether the zone is filled on `layer`.
     pub fn on_layer(&self, layer: Uuid) -> bool {
         self.layers.contains(&layer)
@@ -518,7 +524,7 @@ impl ZoneValidation {
         if self.points > MAX_TOTAL_POINTS {
             return Err("Zone resource limit exceeded.".into());
         }
-        if z.id.is_nil() || !self.ids.insert(z.id) || !project.net_registry.has_canonical_record(z.net) {
+        if z.id.is_nil() || !self.ids.insert(z.id) || (z.net != z.id && !project.net_registry.has_canonical_record(z.net)) {
             return Err("Zone has a duplicate/nil identity or unregistered net.".into());
         }
         self.layers = self.layers.saturating_add(z.layers.len());
@@ -687,7 +693,7 @@ impl Project {
                 .iter()
                 .map(|zone| {
                     let mut value = zone.inspect();
-                    value["net_state"] = json!(self.zone_net_state(zone.net));
+                    value["net_state"] = json!(if zone.net == zone.id { "unassigned" } else { self.zone_net_state(zone.net) });
                     value["effective_thermal"] = self.zone_thermal(zone).map_or(Value::Null, |thermal| json!(thermal));
                     value
                 })

@@ -14,6 +14,7 @@ pub(crate) struct LocalNets {
     names: BTreeMap<u32, String>,
     pads: BTreeMap<u64, BTreeMap<String, u32>>,
     copper: BTreeMap<Uuid, u32>,
+    persistent: BTreeMap<Uuid, Uuid>,
     rows: Vec<Row>,
 }
 
@@ -21,9 +22,24 @@ pub(crate) struct LocalNets {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Row {
-    Net { id: u32, name: String },
-    Pad { footprint: u64, pad: String, net: u32 },
-    Copper { object: Uuid, net: u32 },
+    Net {
+        id: u32,
+        name: String,
+    },
+    Pad {
+        footprint: u64,
+        pad: String,
+        net: u32,
+    },
+    Copper {
+        object: Uuid,
+        net: u32,
+    },
+    /// Unlike imported local numbers, these IDs follow the project's persistent net registry.
+    Track {
+        object: Uuid,
+        net: Uuid,
+    },
 }
 
 impl LocalNets {
@@ -55,6 +71,15 @@ impl LocalNets {
                         return Err("Invalid or duplicate board net pad assignment.".into());
                     }
                 }
+                Row::Track { object, net } => {
+                    if net.is_nil()
+                        || board.tracks.binary_search_by_key(object, |track| track.id).is_err()
+                        || nets.copper.contains_key(object)
+                        || nets.persistent.insert(*object, *net).is_some()
+                    {
+                        return Err("Invalid or duplicate persistent track assignment.".into());
+                    }
+                }
                 Row::Copper { object, net } => {
                     if !copper.contains(object) || nets.copper.insert(*object, *net).is_some() {
                         return Err("Invalid or duplicate board net copper assignment.".into());
@@ -71,7 +96,7 @@ impl LocalNets {
 
     /// Empty tables use the existing board storage formats.
     pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty()
+        self.names.is_empty() && self.persistent.is_empty()
     }
 
     /// Map a local ID into the reserved display membership range.
@@ -96,6 +121,11 @@ impl LocalNets {
         self.copper.get(&object).copied().map(Self::membership)
     }
 
+    /// Resolve a saved track assignment against this snapshot, never a transient net index.
+    pub(super) fn track(&self, object: Uuid, memberships: &super::via_nets::Memberships) -> Option<usize> {
+        self.copper(object).or_else(|| memberships.ids.get(self.persistent.get(&object)?).copied())
+    }
+
     /// Supply display names for the same memberships used by copper contact analysis.
     pub(crate) fn names(&self) -> impl Iterator<Item = (usize, String)> + '_ {
         self.names.iter().map(|(&id, name)| (Self::membership(id), name.clone()))
@@ -104,8 +134,19 @@ impl LocalNets {
     /// Give each fresh replacement fragment the original track's authored net.
     /// Reusing the original ID already preserves its assignment.
     pub(super) fn with_track_fragments(&self, origins: &BTreeMap<Uuid, Uuid>) -> Option<Self> {
-        if self.copper.is_empty() {
-            return None;
+        if !self.persistent.is_empty() && origins.iter().any(|(id, source)| id != source && self.persistent.contains_key(source)) {
+            let mut nets = self.clone();
+            for (&object, source) in origins.iter().filter(|(id, source)| id != source) {
+                if let Some(&net) = self.persistent.get(source) {
+                    nets.persistent.insert(object, net);
+                    nets.rows.push(Row::Track { object, net });
+                } else if let Some(&net) = self.copper.get(source) {
+                    nets.copper.insert(object, net);
+                    nets.rows.push(Row::Copper { object, net });
+                }
+            }
+            nets.rows.sort_unstable();
+            return Some(nets);
         }
         let mut assignments = origins
             .iter()
@@ -125,7 +166,7 @@ impl LocalNets {
     /// Cooperatively give each fresh replacement fragment the original track's authored net,
     /// yielding every `chunk` work steps so budgeted callers stay bounded per poll.
     pub(super) async fn with_track_fragments_async(&self, origins: &BTreeMap<Uuid, Uuid>, chunk: usize) -> Option<Self> {
-        if self.copper.is_empty() {
+        if self.copper.is_empty() && self.persistent.is_empty() {
             return None;
         }
         let chunk = chunk.max(1);
@@ -142,7 +183,21 @@ impl LocalNets {
                 assignments.push((fragment, net));
             }
         }
-        if assignments.is_empty() {
+        let mut assigned_tracks = Vec::new();
+        if !self.persistent.is_empty() {
+            for (&object, source) in origins {
+                steps += 1;
+                if steps.is_multiple_of(chunk) {
+                    super::work::yield_unit().await;
+                }
+                if object != *source
+                    && let Some(&net) = self.persistent.get(source)
+                {
+                    assigned_tracks.push(Row::Track { object, net });
+                }
+            }
+        }
+        if assignments.is_empty() && assigned_tracks.is_empty() {
             return None;
         }
 
@@ -192,7 +247,8 @@ impl LocalNets {
         // so `Row::Copper { object, net }` is already in strictly ascending `Row` order.
         let mut rows = Vec::with_capacity(self.rows.len().saturating_add(assignments.len()));
         let mut existing = self.rows.iter().peekable();
-        let mut added = assignments.into_iter().map(|(object, net)| Row::Copper { object, net }).peekable();
+        let mut added = assignments.into_iter().map(|(object, net)| Row::Copper { object, net }).chain(assigned_tracks).peekable();
+        let mut persistent = BTreeMap::new();
         loop {
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(chunk) {
@@ -221,7 +277,16 @@ impl LocalNets {
                 (None, None) => break,
             }
         }
-        Some(Self { names, pads, copper, rows })
+        for row in &rows {
+            steps += 1;
+            if steps.is_multiple_of(chunk) {
+                super::work::yield_unit().await;
+            }
+            if let Row::Track { object, net } = row {
+                persistent.insert(*object, *net);
+            }
+        }
+        Some(Self { names, pads, copper, persistent, rows })
     }
 
     /// Preserve the existing table unless an edit removed an assigned object.
@@ -232,13 +297,15 @@ impl LocalNets {
                 || board.vias.binary_search_by_key(id, |item| item.id).is_ok()
                 || board.arcs.binary_search_by_key(id, |item| item.id).is_ok()
         };
-        if self.pads.keys().copied().all(has_placement) && self.copper.keys().all(has_copper) {
+        if self.pads.keys().copied().all(has_placement) && self.copper.keys().all(has_copper) && self.persistent.keys().all(has_copper) {
             return None;
         }
         let mut nets = self.clone();
         nets.pads.retain(|&footprint, _| has_placement(footprint));
         nets.copper.retain(|id, _| has_copper(id));
+        nets.persistent.retain(|id, _| has_copper(id));
         nets.rows.retain(|row| match row {
+            Row::Track { object, .. } => nets.persistent.contains_key(object),
             Row::Net { .. } => true,
             Row::Pad { footprint, .. } => nets.pads.contains_key(footprint),
             Row::Copper { object, .. } => nets.copper.contains_key(object),

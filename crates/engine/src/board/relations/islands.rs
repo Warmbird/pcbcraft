@@ -218,7 +218,7 @@ impl<'a> Copper<'a> {
         if index < n_lands {
             self.land_nodes[index].net
         } else if index < n_lands + n_tracks {
-            self.local.copper(self.tracks[index - n_lands].id)
+            self.local.track(self.tracks[index - n_lands].id, &self.memberships)
         } else if index < n_lands + n_tracks + n_vias {
             self.via_nodes[index - n_lands - n_tracks].net
         } else {

@@ -14,6 +14,8 @@ pub(super) type Traced = Vec<(Vec<P>, bool)>;
 pub(super) struct Detail {
     /// The chord tolerance, in the unit the curves are flattened in.
     tolerance: f64,
+    /// Largest certified deviation of a chord emitted for the current entity.
+    pub(super) error: f64,
     left: usize,
     spent: bool,
 }
@@ -21,7 +23,7 @@ pub(super) struct Detail {
 impl Detail {
     /// Flatten within `tolerance`, adding at most `points` points over all curves.
     pub fn new(tolerance: f64, points: usize) -> Self {
-        Self { tolerance, left: points, spent: false }
+        Self { tolerance, error: 0., left: points, spent: false }
     }
 
     /// Whether some curve needed more points than were left. Its result is too coarse, so the
@@ -127,6 +129,8 @@ impl Ellipse {
     /// the output frame.
     pub fn flatten(&self, scale: f64, detail: &mut Detail, map: &dyn Fn(P) -> P, out: &mut Vec<P>) {
         let n = detail.pieces(arc_pieces(self.rx.abs().max(self.ry.abs()) * scale, self.sweep, detail.tolerance));
+        let sine = (self.sweep / (4. * n as f64)).sin();
+        detail.error = detail.error.max(2. * self.rx.abs().max(self.ry.abs()) * scale * sine * sine);
         for i in 1..=n {
             out.push(map(self.at(self.start + self.sweep * i as f64 / n as f64)));
         }
@@ -252,7 +256,9 @@ fn project([x, y, w]: [f64; 3]) -> P {
 fn flatten_bezier(curve: &[[f64; 3]], detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
     let last = curve.len() - 1;
     let (start, end) = (project(curve[0]), project(curve[last]));
-    if curve[1..last].iter().all(|&point| distance_to_chord(project(point), start, end) <= detail.tolerance) {
+    let error = curve[1..last].iter().map(|&point| distance_to_chord(project(point), start, end)).fold(0., f64::max);
+    if error <= detail.tolerance {
+        detail.error = detail.error.max(error);
         out.push(end);
         return;
     }

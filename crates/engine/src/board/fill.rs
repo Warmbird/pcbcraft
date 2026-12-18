@@ -396,7 +396,7 @@ fn zone_fill(
                 && other.on_layer(layer)
                 && other.net != zone.net
                 && other.options.priority == zone.options.priority
-                && view.project().zone_net_state(other.net) == "active"
+                && other.fillable(view.project())
         })
         .collect();
     // Equal-priority foreign outlines already reserve their full clearance below.
@@ -759,7 +759,7 @@ pub(in crate::board) fn compute_cancellable(
         for group in batch::zone_groups(priority) {
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
-                if view.project().zone_net_state(zone.net) != "active" {
+                if !zone.fillable(view.project()) {
                     return Ok(None);
                 }
                 let inset = inset

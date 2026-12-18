@@ -9,6 +9,7 @@ use super::{
     Contour, FillRule, Finding, JOIN_MM, Parsed, ReadOptions, Shape,
     curves::{self, Detail, Ellipse, P, Traced},
 };
+use serde_json::json;
 use std::f64::consts::TAU;
 
 /// The most entities read from one file.
@@ -212,7 +213,14 @@ struct Reader<'a> {
 impl Reader<'_> {
     /// Read one entity; `vertices` are a POLYLINE's VERTEX entities.
     fn entity(&mut self, entity: &Entity<'_>, vertices: &[Entity<'_>]) -> Result<(), String> {
+        let index = self.parsed.entities.len();
+        if !self.options.names_only {
+            self.parsed.entities.push(json!({"kind":entity.kind,"where":entity.location(),"status":"dropped","reason":"degenerate geometry"}));
+        }
         if entity.get(67) == Some("1") {
+            if !self.options.names_only {
+                self.parsed.entities[index]["reason"] = json!("paper space");
+            }
             self.parsed.note("paper-space entities left out");
             return Ok(());
         }
@@ -221,13 +229,16 @@ impl Reader<'_> {
             return Ok(());
         }
         if !self.options.layers.is_empty() && !self.options.layers.contains(entity.layer()) {
+            self.parsed.entities[index]["reason"] = json!("source layer not selected");
             self.parsed.note("entities outside the chosen source layers left out");
             return Ok(());
         }
+        self.detail.error = 0.;
         let traced = match self.trace(entity, vertices) {
             Ok(Some(traced)) => traced,
             Ok(None) => return Ok(()),
             Err(what) => {
+                self.parsed.entities[index]["reason"] = json!(what);
                 self.parsed.unsupported.push(Finding { what, location: entity.location() });
                 return Ok(());
             }
@@ -239,11 +250,20 @@ impl Reader<'_> {
         if self.points > self.options.max_points {
             return Err(format!("it needs more than {} points at this tolerance", self.options.max_points));
         }
+        if traced.is_empty() {
+            return Ok(());
+        }
         let source = entity.location();
         let mm = self.mm;
+        let mut row = json!({"kind":entity.kind,"where":source,"status":"exact"});
+        if self.detail.error > 0. || entity.kind == "SPLINE" {
+            row["status"] = json!("approximated");
+            row["error_mm"] = json!(self.detail.error * mm);
+        }
+        self.parsed.entities[index] = row;
         for (points, closed) in traced {
             let points = points.into_iter().map(|[x, y]| [x * mm, -y * mm]).collect();
-            self.contours.push(Contour { points, closed, source: source.clone() });
+            self.contours.push(Contour { points, closed, source: source.clone(), entities: vec![index] });
         }
         Ok(())
     }
@@ -378,7 +398,7 @@ impl Reader<'_> {
                 curves::nurbs(degree, &entity.reals(40).map_err(malformed)?, &control, &entity.reals(41).map_err(malformed)?, detail, &mut points)
                     .map_err(|error| format!("SPLINE that can't be evaluated: {error}"))?;
                 // The ends meet when they coincide as joined pieces do, whatever the tolerance.
-                let join = JOIN_MM / self.mm;
+                let join = JOIN_MM.min(self.options.tolerance_mm / 1_000_000.) / self.mm;
                 let ends_meet = points.len() > 2 && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= join);
                 let closed = entity.integer(70) & 1 == 1 || ends_meet;
                 if ends_meet {
@@ -388,10 +408,49 @@ impl Reader<'_> {
             }
             "TEXT" | "MTEXT" | "ATTDEF" | "ATTRIB" => return Err("text (explode it to lines in your CAD program)".into()),
             "INSERT" => return Err("block reference (explode it in your CAD program)".into()),
-            "HATCH" => return Err("hatch fill".into()),
+            "HATCH" if entity.integer(70) == 1 => {
+                // Boundary paths begin with 92; polyline loops carry 72, 73, 93 then
+                // vertices and optional bulges. Never interpret pattern/seed points as vertices.
+                let mut loops = Vec::new();
+                for path in entity.pairs.split(|pair| pair.code == 92).skip(1) {
+                    let end = path.iter().position(|p| matches!(p.code, 97 | 75 | 98)).unwrap_or(path.len());
+                    let boundary = Entity { kind: "LWPOLYLINE", pairs: &path[..end], line: entity.line };
+                    if boundary.integer(73) != 1
+                        || boundary.integer(93) < 3
+                        || boundary.integer(93) as usize != boundary.points(10).map_err(malformed)?.len()
+                    {
+                        return Err("hatch requires closed polyline boundaries".into());
+                    }
+                    let mut pairs = boundary.pairs.to_vec();
+                    pairs.push(Pair { code: 70, value: "1", line: entity.line });
+                    let path = Entity { pairs: &pairs, ..boundary };
+                    if let Some(paths) = self.trace(&path, &[])? {
+                        loops.extend(paths.into_iter().map(|(points, closed)| (ocs(points), closed)));
+                    }
+                }
+                if loops.is_empty()
+                    || loops.len() as i64 != entity.integer(91)
+                    || entity.pairs.iter().any(|pair| pair.code == 92 && !pair.value.parse::<i64>().is_ok_and(|flags| flags & 2 != 0))
+                {
+                    return Err("hatch requires closed polyline boundaries".into());
+                }
+                loops
+            }
+            "HATCH" => return Err("patterned hatch fill".into()),
             "DIMENSION" | "LEADER" | "MLEADER" | "TOLERANCE" => return Err("dimension or annotation".into()),
             "POINT" => return Err("point".into()),
-            "SOLID" | "TRACE" | "3DFACE" => return Err("filled solid".into()),
+            "SOLID" | "TRACE" => {
+                let mut points = Vec::new();
+                for code in [10, 11, 13, 12] {
+                    if code == 13 && entity.get(code).is_none() {
+                        continue;
+                    }
+                    points.push([entity.real(code, None).map_err(malformed)?, entity.real(code + 10, None).map_err(malformed)?]);
+                }
+                points.dedup();
+                vec![(ocs(points), true)]
+            }
+            "3DFACE" => return Err("3D face".into()),
             "IMAGE" | "WIPEOUT" => return Err("raster image".into()),
             other => return Err(format!("{other} entity")),
         };

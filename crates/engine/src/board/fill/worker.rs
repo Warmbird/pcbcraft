@@ -240,7 +240,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     for zone in wire.zones {
         if !seen.insert((zone.id, zone.layer))
             || !view.zones().iter().any(|authored| {
-                authored.id == zone.id && authored.net == zone.net && authored.on_layer(zone.layer) && view.zone_net_state(authored.net) == "active"
+                authored.id == zone.id && authored.net == zone.net && authored.on_layer(zone.layer) && authored.fillable(view.project())
             })
         {
             return Err("Invalid fill worker zone identity.".into());
@@ -280,7 +280,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
         });
     }
     // Every layer of every active zone has exactly one entry.
-    if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").map(|zone| zone.layers.len()).sum::<usize>() {
+    if seen.len() != view.zones().iter().filter(|zone| zone.fillable(view.project())).map(|zone| zone.layers.len()).sum::<usize>() {
         return Err("Fill worker omitted an active zone.".into());
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
