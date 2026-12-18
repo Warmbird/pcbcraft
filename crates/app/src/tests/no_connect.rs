@@ -1518,7 +1518,9 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     assert_eq!((power.total_findings, power.warning_count, power.error_count), (2, 2, 0));
 
     assert!(h.query_by_label("No problems found.").is_none(), "power-net warnings must prevent empty-state wording");
-    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    // The inverting input is wired only to a passive resistor, independently of the rails.
+    assert_eq!(shown.undriven_input().unwrap().total_findings, 1);
+    h.get_by_label("No-connect markers: 0 · Findings: 3");
     assert!(h.query_by_label("Remove marker").is_none(), "power-net findings have no no-connect marker to remove");
     for finding in &power.findings {
         h.get_by_label(finding.message.as_str());
@@ -1571,7 +1573,7 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     }
     h.run();
     open_erc(&mut h);
-    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
     assert!(h.query_by_label("Show +3V3").is_none(), "+3V3 is now supplied by power_out");
     h.get_by_label("Show GND");
 }
