@@ -1570,10 +1570,9 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
 
     // Give one rail a persistent identity; the other must use its addressed power input.
     let project = app.session.project().unwrap();
-    let sheet = project.sheets().next().unwrap().target.sheet;
     let anchor = project.symbols()[1].terminals().into_iter().find(|t| t.number() == "1").unwrap().inspect();
     let rev = app.session.revision();
-    app.run(pcbcraft_engine::nets::PROMOTE, &json!({"sheet":sheet,"anchor":anchor,"expected_revision":rev}));
+    app.run(pcbcraft_engine::nets::PROMOTE, &json!({"anchor":anchor,"expected_revision":rev}));
     assert!(app.message.is_none(), "{:?}", app.message);
     let connector_part = app.session.project().unwrap().symbols()[1].component_id();
     let connector_symbol = app.session.project().unwrap().symbols()[1].id();
