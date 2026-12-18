@@ -1,14 +1,17 @@
 //! Stable layer identities and a uniform rigid stackup, independent of editor appearance.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::layer_role::LayerRole;
-use super::materials::{self, Construction, Material};
-use crate::{CommandError, Session, fresh_id};
+use super::{
+    materials::{self, Construction, Material},
+    reference_intent::{ReferenceBinding, ReferenceIntent},
+    silkscreen::Settings,
+};
+use crate::{CommandError, SET_BOARD_SETUP, Session, fresh_id};
 
 #[cfg(test)]
 mod tests;
@@ -17,12 +20,14 @@ pub mod groups;
 mod presets;
 pub mod preview;
 pub mod profile;
+mod solder_mask;
 pub use presets::StackupPreset;
+pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
 const MAX_LAYERS: usize = 128;
-const MAX_COPPER: usize = 64;
-const MAX_NAME: usize = 80;
+pub(crate) const MAX_COPPER: usize = 64;
+pub(super) const MAX_NAME: usize = 80;
 /// Maximum supported laminate thickness, in nanometers (100 mm).
 const MAX_THICKNESS_NM: i64 = 100_000_000;
 /// Largest accepted base copper weight, in thousandths of an ounce per square foot (100 oz).
@@ -47,6 +52,9 @@ pub enum LayerPurpose {
     Adhesive,
     Fabrication,
     Courtyard,
+    Assembly,
+    #[serde(rename = "body_3d")]
+    Body3d,
     Outline,
     Mechanical,
     User,
@@ -54,16 +62,54 @@ pub enum LayerPurpose {
 
 /// One stable layer record. Its order here does not determine physical stack order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SavedLayer", into = "SavedLayer")]
 pub struct Layer {
     pub id: Uuid,
     pub name: String,
     pub purpose: LayerPurpose,
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub side: Option<Side>,
-    /// What a non-copper drawing layer is for; copper and outline layers have none.
+    pub role: Option<super::layer_role::LayerRole>,
+    /// Original purpose of an unrecognized user layer. Never infer manufacturing semantics from it.
+    pub unknown_purpose: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedPurpose {
+    Known(LayerPurpose),
+    Unknown(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedLayer {
+    pub id: Uuid,
+    pub name: String,
+    purpose: SavedPurpose,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    pub role: Option<LayerRole>,
+    side: Option<Side>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    role: Option<super::layer_role::LayerRole>,
+}
+
+impl From<SavedLayer> for Layer {
+    fn from(layer: SavedLayer) -> Self {
+        let (purpose, unknown_purpose) = match layer.purpose {
+            SavedPurpose::Known(purpose) => (purpose, None),
+            SavedPurpose::Unknown(token) => (LayerPurpose::User, Some(token)),
+        };
+        Self { id: layer.id, name: layer.name, purpose, side: layer.side, role: layer.role, unknown_purpose }
+    }
+}
+
+impl From<Layer> for SavedLayer {
+    fn from(layer: Layer) -> Self {
+        let purpose = match (layer.purpose, layer.unknown_purpose) {
+            (LayerPurpose::User, Some(token)) => SavedPurpose::Unknown(token),
+            (purpose, _) => SavedPurpose::Known(purpose),
+        };
+        Self { id: layer.id, name: layer.name, purpose, side: layer.side, role: layer.role }
+    }
 }
 
 /// How a copper layer is used: routed signals, a plane, or both.
@@ -187,7 +233,8 @@ impl Stratum {
     }
 }
 
-/// One rigid stackup profile, ordered from front to back. Surface coatings are not included.
+/// One rigid stackup profile, ordered from front to back. Surface coatings are not strata: the
+/// optional front and back solder mask entries sit outside the alternating copper/dielectric list.
 /// The finished board thickness is declared separately from the strata: it covers plating,
 /// coatings and fabrication variation, so it is never derived from the laminate sum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +254,12 @@ pub struct Stackup {
     /// Lowest finished thickness the board is declared to have, independent of the tolerance.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub declared_minimum_thickness_nm: Option<i64>,
+    /// Solder mask over the front copper; omitted when unknown.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub front_solder_mask: Option<SolderMask>,
+    /// Solder mask over the back copper; omitted when unknown.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub back_solder_mask: Option<SolderMask>,
 }
 
 impl Stackup {
@@ -219,6 +272,8 @@ impl Stackup {
             finished_thickness_nm: None,
             finished_thickness_tolerance_nm: None,
             declared_minimum_thickness_nm: None,
+            front_solder_mask: None,
+            back_solder_mask: None,
         }
     }
 
@@ -305,6 +360,22 @@ impl TryFrom<SetupRecords> for BoardSetup {
             if !names.insert(layer.name.to_lowercase()) {
                 return Err(format!("duplicate layer name: {}", layer.name));
             }
+            use super::layer_role::LayerRole;
+            if let Some(role) = &layer.role {
+                match layer.purpose {
+                    LayerPurpose::Copper | LayerPurpose::Outline => return Err(format!("layer {} cannot have a role", layer.name)),
+                    LayerPurpose::Courtyard if role.is_known() && *role != LayerRole::Courtyard => {
+                        return Err(format!("layer {} can only have the courtyard role", layer.name));
+                    }
+                    LayerPurpose::Assembly if role.is_known() && *role != LayerRole::Assembly => {
+                        return Err(format!("layer {} can only have the assembly role", layer.name));
+                    }
+                    LayerPurpose::Body3d if role.is_known() && *role != LayerRole::Body3d => {
+                        return Err(format!("layer {} can only have the body_3d role", layer.name));
+                    }
+                    _ => {}
+                }
+            }
             match layer.purpose {
                 LayerPurpose::Mask
                 | LayerPurpose::Paste
@@ -312,6 +383,8 @@ impl TryFrom<SetupRecords> for BoardSetup {
                 | LayerPurpose::Adhesive
                 | LayerPurpose::Fabrication
                 | LayerPurpose::Courtyard
+                | LayerPurpose::Assembly
+                | LayerPurpose::Body3d
                     if layer.side.is_none() =>
                 {
                     return Err(format!("layer {} needs an explicit front or back side", layer.name));
@@ -319,7 +392,6 @@ impl TryFrom<SetupRecords> for BoardSetup {
                 LayerPurpose::Outline if layer.side.is_some() => return Err("outline layers cannot have a surface side".to_owned()),
                 _ => {}
             }
-            valid_role(layer)?;
         }
         let mut copper = BTreeSet::new();
         let mut ply_count = 0;
@@ -408,6 +480,11 @@ impl TryFrom<SetupRecords> for BoardSetup {
         {
             return Err("declared minimum board thickness cannot exceed the nominal finished thickness".to_owned());
         }
+        for (side, mask) in [("front", &stackup.front_solder_mask), ("back", &stackup.back_solder_mask)] {
+            if let Some(mask) = mask {
+                mask.validate(side)?;
+            }
+        }
         if ply_count > materials::MAX_TOTAL_PLIES {
             return Err(format!("board setup supports at most {} prepreg plies", materials::MAX_TOTAL_PLIES));
         }
@@ -431,6 +508,11 @@ impl BoardSetup {
     /// be changed with its physical stackup, so this builder refuses copper. The source setup
     /// is unchanged; callers adopt the candidate through revision-checked `pcb.set_board_setup`.
     pub fn with_added_technical_layer(&self, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
+        self.with_technical_layer_id(fresh_id()?, name, purpose, side)
+    }
+
+    /// Adopt a known stable layer identity when importing user artwork.
+    pub(crate) fn with_technical_layer_id(&self, id: Uuid, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
         if purpose == LayerPurpose::Copper {
             return Err(CommandError::InvalidParams("copper layers must be defined with the physical stackup".into()));
         }
@@ -439,14 +521,15 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side, role: None });
+        layers.push(Layer { id, name, purpose, side, role: None, unknown_purpose: None });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 
     /// Resize the physical copper stack while retaining surface IDs, surviving inner-layer IDs,
     /// finished dimensions and dielectric construction. Removing authored strata is refused,
     /// including a copper layer with only a role or base copper; callers can clear their metadata
-    /// deliberately before reduction. The declared board thickness is kept. Adoption validates drawings.
+    /// deliberately before reduction. The declared board thickness and solder mask entries are kept.
+    /// Adoption validates drawings.
     pub fn with_copper_count(&self, count: u64) -> Result<Self, CommandError> {
         let mut preset = Self::preset(count)?;
         let old: Vec<_> = self.stackup.strata.iter().step_by(2).cloned().collect();
@@ -530,15 +613,24 @@ impl BoardSetup {
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
     }
 
+    /// Adopt physical declarations while keeping the already allocated layer catalog.
+    pub(crate) fn with_physical_stackup(&self, stackup: Stackup, materials: Vec<Material>) -> Result<Self, CommandError> {
+        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+    }
+
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
     /// keep their roles/sides and both physical surface IDs survive. Drawing validation separately
     /// rejects removing occupied graphic layers; footprints retain their immutable definitions.
     fn compatible_bindings(&self, other: &Self) -> bool {
-        self.layers
-            .iter()
-            .filter(|l| l.purpose == LayerPurpose::Copper && l.side.is_some())
-            .all(|l| other.layers.iter().any(|n| n.id == l.id && n.purpose == l.purpose && n.side == l.side))
-            && self.layers.iter().all(|l| other.layers.iter().find(|n| n.id == l.id).is_none_or(|n| n.purpose == l.purpose && n.side == l.side))
+        self.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && l.side.is_some()).all(|l| {
+            other.layers.iter().any(|n| n.id == l.id && n.purpose == l.purpose && n.unknown_purpose == l.unknown_purpose && n.side == l.side)
+        }) && self.layers.iter().all(|l| {
+            other
+                .layers
+                .iter()
+                .find(|n| n.id == l.id)
+                .is_none_or(|n| n.purpose == l.purpose && n.unknown_purpose == l.unknown_purpose && n.side == l.side)
+        })
     }
 
     /// Embedded material revisions in canonical ID/revision order, available without a source library.
@@ -546,22 +638,14 @@ impl BoardSetup {
         &self.materials
     }
 
-    /// Whether saving needs the material-aware board format instead of the legacy layer-only format.
-    pub(crate) fn requires_material_format(&self) -> bool {
-        !self.materials.is_empty()
-            || self.stackup.strata.iter().any(|stratum| {
-                matches!(stratum, Stratum::Dielectric { construction: Some(_), .. } | Stratum::Dielectric { thickness_tolerance_nm: Some(_), .. })
-            })
-    }
-
-    /// Whether saving needs the board format that carries thermal conductivity, thermal
-    /// expansion, dielectric strength or tracking reports on a material.
+    /// Whether this setup includes thermal conductivity, thermal expansion, dielectric
+    /// strength or tracking reports on a material.
     pub(crate) fn requires_report_format(&self) -> bool {
         self.materials.iter().any(Material::has_thermal_or_insulation_reports)
     }
 
-    /// Whether saving needs the board format that carries copper roles, base copper, copper
-    /// thickness qualifiers or the declared finished board thickness.
+    /// Whether this setup includes copper roles, base copper, copper thickness qualifiers
+    /// or declared finished board thickness.
     pub(crate) fn requires_stack_format(&self) -> bool {
         let stackup = &self.stackup;
         stackup.finished_thickness_nm.is_some()
@@ -573,14 +657,19 @@ impl BoardSetup {
             })
     }
 
-    /// Whether saving needs the board format that carries declared drawing-layer roles.
-    pub(crate) fn requires_role_format(&self) -> bool {
-        self.layers.iter().any(|layer| layer.role.is_some())
+    /// Whether either surface records a solder mask entry. The board writer then uses board format
+    /// 72; board readers accept the entries under format 59 or later, and setup-profile readers
+    /// only under the current profile header.
+    pub(crate) fn has_solder_mask(&self) -> bool {
+        self.stackup.front_solder_mask.is_some() || self.stackup.back_solder_mask.is_some()
     }
 
-    /// The distinct roles on this setup's layers that this build does not know, sorted.
-    pub fn unknown_layer_roles(&self) -> Vec<String> {
-        super::layer_role::unknown(self.layers.iter().map(|layer| layer.role.as_ref()))
+    /// The solder mask recorded over one surface's copper, or `None` when it is unknown.
+    pub fn solder_mask(&self, side: Side) -> Option<&SolderMask> {
+        match side {
+            Side::Front => self.stackup.front_solder_mask.as_ref(),
+            Side::Back => self.stackup.back_solder_mask.as_ref(),
+        }
     }
 
     /// Stack facts of one copper layer, or `None` when the layer is not copper in this stackup.
@@ -626,6 +715,20 @@ impl BoardSetup {
         &self.layers
     }
 
+    /// Unrecognized names remain in the saved setup and are reported on inspection.
+    pub fn layer_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for layer in &self.layers {
+            if let Some(token) = &layer.unknown_purpose {
+                warnings.push(format!("Layer {}: unknown purpose {token:?}; treated as user", layer.name));
+            }
+            if let Some(super::layer_role::LayerRole::Unknown(token)) = &layer.role {
+                warnings.push(format!("Layer {}: unknown role {token:?}", layer.name));
+            }
+        }
+        warnings
+    }
+
     /// The current uniform rigid construction, with physical order retained.
     pub fn stackup(&self) -> &Stackup {
         &self.stackup
@@ -637,19 +740,20 @@ impl BoardSetup {
         self.stackup.strata.iter().map(Stratum::thickness_nm).sum()
     }
 
-    /// Build an unapplied initial setup, retaining existing technical-layer identities so old
-    /// Board Outline drawings stay attached. The board and its history remain unchanged.
-    pub(super) fn initial(board: &super::Board, copper_layers: u64) -> Result<Self, CommandError> {
-        let mut setup = Self::preset(copper_layers)?;
-        if let Some(data) = &board.drawings
-            && !data.layers.is_empty()
-        {
-            setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
-            setup.layers.extend(data.layers.iter().cloned());
-            setup = Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup })
-                .map_err(CommandError::InvalidParams)?;
+    /// Build an unapplied initial setup for an unconfigured board, retaining the identities of
+    /// every technical layer it already resolves: authored drawing layers and the virtual Board
+    /// Outline whose derived ID a caller may already hold. Outline drawings therefore stay
+    /// attached. A board that already has a setup is refused; use its existing catalog instead.
+    /// The board and its history remain unchanged.
+    pub(super) fn initial(view: super::view::BoardView<'_>, copper_layers: u64) -> Result<Self, CommandError> {
+        if view.setup().is_some() {
+            return Err(CommandError::Unavailable("board setup already exists; edit it with pcb.set_board_setup".to_owned()));
         }
-        Ok(setup)
+        let mut setup = Self::preset(copper_layers)?;
+        // Without a setup the resolved catalog holds only technical layers, and always one outline.
+        setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
+        setup.layers.extend(view.layers());
+        Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup }).map_err(CommandError::InvalidParams)
     }
 
     /// Initialize any supported even copper-layer count without inventing material or thickness.
@@ -669,7 +773,7 @@ impl BoardSetup {
                 (format!("Inner {index}"), None)
             };
             let id = fresh_id()?;
-            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side, role: None });
+            layers.push(Layer { id, name, purpose: LayerPurpose::Copper, side, role: None, unknown_purpose: None });
             strata.push(Stratum::Copper {
                 layer: id,
                 thickness_nm: None,
@@ -696,10 +800,24 @@ impl BoardSetup {
                 (LayerPurpose::Fabrication, "fabrication"),
                 (LayerPurpose::Courtyard, "courtyard"),
             ] {
-                layers.push(Layer { id: fresh_id()?, name: format!("{prefix} {name}"), purpose, side: Some(side), role: None });
+                layers.push(Layer {
+                    id: fresh_id()?,
+                    name: format!("{prefix} {name}"),
+                    purpose,
+                    side: Some(side),
+                    role: None,
+                    unknown_purpose: None,
+                });
             }
         }
-        layers.push(Layer { id: fresh_id()?, name: "Board Outline".to_owned(), purpose: LayerPurpose::Outline, side: None, role: None });
+        layers.push(Layer {
+            id: fresh_id()?,
+            name: "Board Outline".to_owned(),
+            purpose: LayerPurpose::Outline,
+            side: None,
+            role: None,
+            unknown_purpose: None,
+        });
         Self::try_from(SetupRecords { materials: Vec::new(), layers, stackup: Stackup::new(fresh_id()?, strata) })
             .map_err(CommandError::InvalidParams)
     }
@@ -709,8 +827,8 @@ impl BoardSetup {
     pub(crate) fn same_topology(&self, other: &Self) -> bool {
         self.layers
             .iter()
-            .map(|layer| (layer.id, layer.purpose, layer.side))
-            .eq(other.layers.iter().map(|layer| (layer.id, layer.purpose, layer.side)))
+            .map(|layer| (layer.id, layer.purpose, &layer.unknown_purpose, layer.side))
+            .eq(other.layers.iter().map(|layer| (layer.id, layer.purpose, &layer.unknown_purpose, layer.side)))
             && self.stackup.strata.iter().map(Stratum::identity).eq(other.stackup.strata.iter().map(Stratum::identity))
     }
 
@@ -735,14 +853,15 @@ impl BoardSetup {
             "materials":materials::schema::catalog(),
             "layers":{"type":"array", "minItems":2, "maxItems":MAX_LAYERS, "items":{
                 "type":"object", "additionalProperties":false, "required":["id","name","purpose"], "properties":{
-                    "id":id, "name":name, "purpose":{"type":"string", "enum":["copper","mask","paste","silkscreen","adhesive","fabrication","courtyard","outline","mechanical","user"]},
+                    "id":id, "name":name, "purpose":{"type":"string", "enum":["copper","mask","paste","silkscreen","adhesive","fabrication","courtyard","assembly","body_3d","outline","mechanical","user"]},
                     "side":{"type":"string", "enum":["front","back"]},
-                    "role":LayerRole::schema()
+                    "role":super::layer_role::LayerRole::schema()
                 }
             }},
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
                 "layer_groups":groups::schema(),
                 "finished_thickness_nm":stack_thickness, "finished_thickness_tolerance_nm":stack_tolerance, "declared_minimum_thickness_nm":stack_thickness,
+                "front_solder_mask":solder_mask::schema(), "back_solder_mask":solder_mask::schema(),
                 "id":id, "strata":{"type":"array", "minItems":3, "maxItems":2*MAX_COPPER-1, "items":{"oneOf":[
                     copper,
                     {"type":"object", "additionalProperties":false, "required":["kind","id"], "properties":{
@@ -756,11 +875,50 @@ impl BoardSetup {
     }
 }
 
+/// Canonical input shared by review and adoption. Transport addressing and preview metadata
+/// are excluded; explicit replacement remains distinct from omission even if both are a no-op.
+#[derive(Debug, PartialEq, Eq)]
+struct SetupRequest {
+    setup: BoardSetup,
+    resolve_existing_footprints: bool,
+    silkscreen: Option<Settings>,
+    reference_intent: Option<ReferenceIntent>,
+    review_reference_bindings: Vec<ReferenceBinding>,
+}
+
+impl SetupRequest {
+    /// Parse and normalize one candidate, preserving distinctions that affect review authority.
+    fn parse(project: &crate::Project, params: &Value) -> Result<(Self, Vec<groups::PrunedGroupMembership>), CommandError> {
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let (setup, pruned) = groups::candidate(project, &params["setup"])?;
+        let request = Self {
+            setup,
+            resolve_existing_footprints: params["resolve_existing_footprints"].as_bool() == Some(true),
+            silkscreen: parse_optional(params, "silkscreen")?,
+            reference_intent: parse_optional(params, "reference_intent")?,
+            review_reference_bindings: params
+                .get("review_reference_bindings")
+                .map(ReferenceBinding::parse_reviews)
+                .transpose()
+                .map_err(CommandError::InvalidParams)?
+                .unwrap_or_default(),
+        };
+        Ok((request, pruned))
+    }
+}
+
+/// Preserve omission; a supplied field must decode to a complete value, not null.
+fn parse_optional<T: serde::de::DeserializeOwned>(params: &Value, key: &str) -> Result<Option<T>, CommandError> {
+    params.get(key).map(|value| T::deserialize(value).map_err(|e| CommandError::InvalidParams(e.to_string()))).transpose()
+}
+
 impl Session {
     /// Create the initial topology once. Populated boards require explicit opt-in to resolve
     /// existing ComponentSide/AllCopper bindings through the engine's front/all-copper rules;
     /// marker-only pads remain markers. Placements, definitions and mappings are unchanged.
-    /// Existing technical drawing layers are promoted with their original identities. Optional
+    /// Without a supplied `setup`, existing technical drawing layers, including the Board Outline
+    /// layer a board created without a setup reports, are promoted with their original
+    /// identities; a supplied setup is adopted as given, so the caller keeps those IDs. Optional
     /// silkscreen settings and a supplied complete setup draft are validated before publication;
     /// occupied drawing layers must remain valid in the adopted catalog.
     pub(crate) fn initialize_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -782,7 +940,9 @@ impl Session {
             }
             setup
         } else {
-            BoardSetup::initial(&project.board, count)?
+            let target = project.resolve_board(None)?;
+            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            BoardSetup::initial(view, count)?
         };
         let mut project = project.clone();
         let board = std::sync::Arc::make_mut(&mut project.board);
@@ -803,27 +963,47 @@ impl Session {
         Ok(())
     }
 
-    /// Validate the entire candidate before one atomic edit. Renames and thickness/material
-    /// edits preserve identity. Populated topology changes require explicit consent and compatible
-    /// surviving layer roles/surface IDs; occupied drawing-layer and track-layer removals are always rejected.
-    /// Catalog reordering alone is a no-op and does not advance revision or clear redo.
-    /// Existing pinned material revisions cannot be rewritten; use a new revision and explicit references.
-    /// Optional silkscreen settings join the same validated edit, retaining no-op history semantics.
-    pub(crate) fn set_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// Apply `pcb.set_board_setup` as one undoable edit and return the resulting revision.
+    /// The usual scope, revision, command parameters and setup preview token checks apply.
+    /// After validation, the synchronous callback runs immediately before publishing an authored
+    /// change or clearing a cached preview. Refusal preserves the snapshot, revision, history,
+    /// preview and edit observer. An authored no-op does not advance revision and skips the
+    /// callback if there is no preview to clear.
+    pub fn apply_board_setup_with_commit<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<u64, E> {
+        self.authorize_command(SET_BOARD_SETUP)?;
+        self.refuse_stale(SET_BOARD_SETUP, params)?;
+        self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
-        if let Some(project) = self.board_setup_candidate(params)? {
-            self.change(project)?;
+        let live_board = self.snapshot().map(|snapshot| snapshot.board.clone());
+        if let Some((project, reference_only)) = self.board_setup_candidate(params)? {
+            let prepared = self.prepare_change(project)?;
+            authorize()?;
+            self.publish(prepared);
+            // A published reference-only edit re-points the shared fill slot at the new board
+            // allocation so a completed pour stays served; previews never reach this.
+            if reference_only && let (Some(old_board), Some(published)) = (live_board, self.project()) {
+                published.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rekey_reference_only(&old_board, &published.board);
+            }
+            self.report_committed(SET_BOARD_SETUP, params);
+        } else if self.setup_preview.is_some() {
+            authorize()?;
+            self.setup_preview = None;
         }
-        self.setup_preview = None;
-        Ok(())
+        Ok(self.revision())
     }
 
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
-    /// Shared edit preparation checks cross-project invariants before any publication.
-    pub(super) fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
+    /// Preserve the stack identity and published material revisions. Reconcile reference intent
+    /// in the same candidate as physical setup and silk; validate cross-project invariants before publication.
+    fn board_setup_candidate(&self, params: &Value) -> Result<Option<(crate::Project, bool)>, CommandError> {
         let project = self.open_project()?;
-        let (setup, _) = groups::candidate(project, &params["setup"])?;
+        let (request, _) = SetupRequest::parse(project, params)?;
+        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = &request;
         let before = project.board.setup.as_ref().ok_or_else(|| CommandError::Unavailable("initialize board setup first".to_owned()))?;
         if before.stackup.id != setup.stackup.id {
             return Err(CommandError::InvalidParams("editing board setup must retain its stackup profile ID".to_owned()));
@@ -836,32 +1016,51 @@ impl Session {
             }
         }
         if !project.board.footprints().is_empty()
-            && !before.same_topology(&setup)
-            && !(params["resolve_existing_footprints"].as_bool() == Some(true) && before.compatible_bindings(&setup))
+            && !before.same_topology(setup)
+            && !(*resolve_existing_footprints && before.compatible_bindings(setup))
         {
             return Err(CommandError::Unavailable(
                 "populated layer changes require resolve_existing_footprints=true and compatible retained surface identities and layer roles"
                     .to_owned(),
             ));
         }
-        let silkscreen = params
-            .get("silkscreen")
-            .map(|settings| serde_json::from_value(settings.clone()).map_err(|e| CommandError::InvalidParams(e.to_string())))
-            .transpose()?;
-        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
-        if before != &setup || silk_changed {
-            let mut project = project.clone();
-            let board = std::sync::Arc::make_mut(&mut project.board);
-            board.setup = Some(setup);
-            if silk_changed {
-                board.silkscreen = silkscreen;
+        if !before.same_topology(setup) {
+            super::padstack::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
+            super::footprint_rule_area::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
+        }
+        let prior_intent = &project.board.reference_intent;
+        let intent = reference_intent.as_ref().unwrap_or_else(|| prior_intent.intent());
+        let revised_intent = if intent != prior_intent.intent() || !review_reference_bindings.is_empty() {
+            Some(prior_intent.edit(intent, review_reference_bindings, setup, &project.net_registry).map_err(CommandError::InvalidParams)?)
+                .filter(|next| next != prior_intent.as_ref())
+        } else {
+            if before != setup {
+                intent.validate(Some(setup), &project.net_registry, None).map_err(CommandError::InvalidParams)?;
             }
+            None
+        };
+        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
+        let reference_only = revised_intent.is_some() && before == setup && !silk_changed;
+        if before != setup || silk_changed || revised_intent.is_some() {
+            let mut project = project.clone();
+            let board = Arc::make_mut(&mut project.board);
+            board.setup = Some(setup.clone());
+            if silk_changed {
+                board.silkscreen = *silkscreen;
+            }
+            if let Some(intent) = revised_intent {
+                board.reference_intent = Arc::new(intent);
+            }
+            // A reference-only edit changed no pour input; a completed pour stays served by
+            // re-pointing the shared fill slot at the new board allocation. The caller rekeys
+            // only when the change is authorized and published, never for a preview.
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
             crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
                 .map_err(CommandError::InvalidParams)?;
-            return Ok(Some(project));
+            crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
+            return Ok(Some((project, reference_only)));
         }
         Ok(None)
     }
@@ -875,24 +1074,13 @@ fn symmetric_tolerance(tolerance: Option<i64>, thickness: Option<i64>) -> bool {
     })
 }
 
-/// Copper and outline layers take no role, and a courtyard layer takes only the courtyard role.
-/// Mechanical and user layers may take any role, the courtyard role included.
-pub(crate) fn valid_role(layer: &Layer) -> Result<(), String> {
-    let Some(role) = &layer.role else { return Ok(()) };
-    match layer.purpose {
-        LayerPurpose::Copper | LayerPurpose::Outline => Err(format!("layer {} cannot have a role: copper and outline layers have none", layer.name)),
-        LayerPurpose::Courtyard if *role != LayerRole::Courtyard => Err(format!("courtyard layer {} can only have the courtyard role", layer.name)),
-        _ => Ok(()),
-    }
-}
-
 /// Keep IDs unique across layers, dielectrics, prepreg plies and the profile; nil is never authored.
 fn unique_id(ids: &mut BTreeSet<Uuid>, id: Uuid) -> Result<(), String> {
     if id.is_nil() || !ids.insert(id) { Err("board setup IDs must be non-nil and unique".to_owned()) } else { Ok(()) }
 }
 
 /// Bound human labels without accepting blank, padded or control-character names.
-fn valid_text(field: &str, value: &str) -> Result<(), String> {
+pub(super) fn valid_text(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.trim() != value || value.chars().count() > MAX_NAME || value.chars().any(char::is_control) {
         Err(format!("{field} must contain 1 to {MAX_NAME} characters without surrounding whitespace or control characters"))
     } else {
@@ -901,6 +1089,6 @@ fn valid_text(field: &str, value: &str) -> Result<(), String> {
 }
 
 /// An optional field may be absent, but an explicit null is not a valid physical value.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
 }
