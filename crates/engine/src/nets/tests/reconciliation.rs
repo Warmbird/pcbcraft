@@ -388,7 +388,7 @@ fn add_zone_on_net(session: &mut Session, net_id: Uuid) {
     apply(session, crate::board::zones::ADD_ZONE, json!({"layer": layer, "points": points, "target": target}));
 }
 
-/// An unnamed network carrying authored state (appearance, class binding, or a board zone) is not
+/// An unnamed network carrying authored state (appearance, class binding, layer policy or zone) is not
 /// treated as disposable anonymous geometry: joining it into GND still performs a real merge.
 #[test]
 fn unnamed_network_with_authored_state_still_merges_with_named_net() {
@@ -397,10 +397,11 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
         Appearance,
         Class,
         Zone,
+        Layers,
     }
-    for kind in [Authored::Appearance, Authored::Class, Authored::Zone] {
+    for kind in [Authored::Appearance, Authored::Class, Authored::Zone, Authored::Layers] {
         let (mut session, sheet1, sheet2, r1_pin1, gnd_id, _) = two_sheet_gnd_fixture();
-        if matches!(kind, Authored::Zone) {
+        if matches!(kind, Authored::Zone | Authored::Layers) {
             apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
         }
         apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet": sheet2.id(), "x_nm": 0, "y_nm": 0}));
@@ -422,6 +423,12 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
                 apply(&mut session, crate::nets::SET_CLASSES, json!({"target": target, "classes": [class_id]}));
             }
             Authored::Zone => add_zone_on_net(&mut session, anon_id),
+            Authored::Layers => {
+                let project = session.project().unwrap();
+                let layer = crate::board::track::tests::copper_layers(&session)[0];
+                let policy = json!({"project":project.id(),"board":project.net_scope().id,"kind":"net","owner":anon_id,"layers":[layer]});
+                apply(&mut session, crate::design_rules::layers::SET, policy);
+            }
         }
 
         let pin_a_at = session.project().unwrap().for_sheet(sheet2).unwrap().terminal_position(syms[0].terminals()[0]).unwrap();
@@ -432,10 +439,21 @@ fn unnamed_network_with_authored_state_still_merges_with_named_net() {
         assert_ne!(merged, anon_id, "kind={kind:?}: merged net must get a fresh ID");
         let registry = &session.project().unwrap().net_registry;
         for retired in [gnd_id, anon_id] {
+            assert!(registry.record(merged).unwrap().lineage.iter().any(|source| source.net == Some(retired)));
             assert!(matches!(
                 &registry.record(retired).unwrap().state,
                 State::Retired { reason: Retirement::Merged, successors, .. } if successors == &vec![merged]
             ));
+        }
+        if matches!(kind, Authored::Layers) {
+            let project = session.project().unwrap();
+            let query = json!({"project":project.id(),"board":project.net_scope().id,"net":merged});
+            let reply = session.execute(crate::design_rules::layers::INSPECT, &query).unwrap();
+            assert_eq!(reply["sources"].as_array().unwrap().len(), 1);
+            let source = &reply["sources"][0];
+            assert_eq!(source["owner"], json!(anon_id));
+            assert_eq!(source["requires_review"], true);
+            assert_eq!(source["applies"], false);
         }
         round_trip(&session);
     }

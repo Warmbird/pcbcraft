@@ -60,8 +60,11 @@ Without a selection the command lists records, not a resolved set.
 Check `requires_review` on individual sources. An inactive net, changed logical
 endpoints, inherited classification from another net, missing owner or missing
 layer is not silently retargeted. If an applicable source needs review, the
-result has `allowed_layers: null`. Reapply the intended assignment to confirm
-it, or clear the old policy. These are authoring targets (`not_evaluated`),
+result has `allowed_layers: null`. If other current sources already contradict
+each other, `conflict` remains true. A net policy on an unnamed network prevents
+its silent absorption into a named net: the merged net receives a fresh ID and
+the old policy stays on its original owner for review. Reapply the intended
+assignment or clear the old policy. These are authoring targets (`not_evaluated`),
 not router or DRC enforcement or proof of electrical performance.
 
 ## The rule record

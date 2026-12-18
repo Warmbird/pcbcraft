@@ -417,7 +417,11 @@ fn routing_layers_intersect_preserve_intent_and_recheck_endpoints() {
     s.open_snapshot(decode_documents(&historical).unwrap());
     let review = s.execute(layers::INSPECT, &query).unwrap();
     assert_eq!(review["requires_review"], true);
+    assert_eq!(review["conflict"], true);
     assert!(review["allowed_layers"].is_null());
+    let net_only = s.execute(layers::INSPECT, &json!({"project":project,"board":board,"net":net})).unwrap();
+    assert_eq!(net_only["conflict"], false);
+    assert!(net_only["allowed_layers"].is_null());
     edit(&mut s, layers::SET, set_net).unwrap();
     assert_eq!(s.execute(layers::INSPECT, &query).unwrap()["conflict"], true);
     edit(&mut s, layers::SET, policy("region", json!(area), json!([]))).unwrap();

@@ -82,7 +82,7 @@ fn is_named_network(network: &Network) -> bool {
 }
 
 /// Collect persistent net IDs referenced by differential pairs, unresolved ambiguity choices,
-/// authored working-voltage references (on nets or net classes) or board objects in `before`, so
+/// working-voltage references, routing layer policies or board objects in `before`, so
 /// an unnamed network carrying such references is never treated as a disposable anonymous network
 /// during merge reconciliation.
 fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
@@ -104,6 +104,7 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
             ids.insert(net);
         }
     }
+    ids.extend(before.routing_layers.iter().filter_map(|policy| policy.referenced_net(old_scope.id)));
     for zone in &before.board.zones {
         ids.insert(zone.net);
     }
@@ -147,7 +148,7 @@ impl<'a> RetainContext<'a> {
     /// named parent, `chosen` selects `after_index` as its continuation, and every other parent is
     /// a wholly absorbed unnamed network (not split into another result) without authored net
     /// intent, class bindings, appearance overrides or external references (pairs, ambiguity
-    /// branches, working-voltage references, zones, explicit vias or matching groups). Joins
+    /// branches, working-voltage references, routing layer policies, zones, explicit vias or matching groups). Joins
     /// between two named nets, two unnamed nets, any splitting unnamed parent, or any unnamed net with
     /// authored state or external references remain real merges and receive a fresh ID with
     /// lineage to all sources.

@@ -29,6 +29,10 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(crate) fn referenced_net(&self, board: Uuid) -> Option<Uuid> {
+        (self.board == board && self.kind == Kind::Net).then_some(self.owner)
+    }
+
     fn key(&self) -> (Uuid, Kind, Uuid) {
         (self.board, self.kind, self.owner)
     }
@@ -192,7 +196,9 @@ impl Session {
             sources.push(json!({"kind":p.kind,"owner":p.owner,"layers":p.layers,"applies":applies,"requires_review":review}));
         }
         let resolved = !targets.is_empty() && !unresolved;
+        // An unresolved source cannot widen an already empty intersection of current policies.
+        let conflict = !targets.is_empty() && !context.copper.is_empty() && allowed.is_empty();
         Ok(json!({"revision":self.revision(),"project":project.id(),"board":context.board,"evaluation":"not_evaluated",
-            "sources":sources,"allowed_layers":resolved.then_some(&allowed),"conflict":resolved && allowed.is_empty(),"requires_review":unresolved}))
+            "sources":sources,"allowed_layers":resolved.then_some(&allowed),"conflict":conflict,"requires_review":unresolved}))
     }
 }
