@@ -80,10 +80,10 @@ pub fn derive(dataset: Option<&LoadedSpacingTableSet>, input: CreepageInput) -> 
             continue;
         }
         // Validation disallows mixed material-independent and material-specific series.
-        if let Some(group) = row.material_group {
-            if input.material_group.ok_or(CreepageError::MissingMaterialGroup)? != group {
-                continue;
-            }
+        if let Some(group) = row.material_group
+            && input.material_group.ok_or(CreepageError::MissingMaterialGroup)? != group
+        {
+            continue;
         }
         if u64::from(row.rms_v) * 1000 >= input.working_rms_mv {
             upper = Some(row);
