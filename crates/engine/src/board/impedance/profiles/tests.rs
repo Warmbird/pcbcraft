@@ -560,53 +560,21 @@ fn ordinary_graphic_edit_on_profile_board_skips_synchronous_board_size_count() {
 }
 
 #[test]
-fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
+fn profile_edit_still_enforces_the_native_board_document_budget() {
     use crate::{
-        board::track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, MAX_TRACKS, MAX_VIAS, Track, Via},
+        board::track::{capacity_tests::fill_board_to_slack, tests::routed_fixture},
         persistence::MAX_DOCUMENT_BYTES,
-        schematic::Point,
     };
 
-    const MM: i64 = 1_000_000;
-    let (mut s, copper, records) = fixture();
+    let mut s = routed_fixture();
+    let records = json!([{"id":Uuid::from_u128(1),"name":"Single-ended 50","layers":[],
+        "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500}}]);
     let mut project = s.project().unwrap().clone();
-    let board = Arc::make_mut(&mut project.board);
-    let sparse_point = |i: usize, y: i64| Point { x_nm: (-600 + (i % 256) as i64) * MM, y_nm: (y + (i / 256) as i64) * MM };
-    board.tracks.extend((0..MAX_TRACKS - 1).map(|i| {
-        let start = sparse_point(i, -800);
-        Track {
-            id: Uuid::from_u128(i as u128 + 1),
-            locked: false,
-            layer: copper[0],
-            width_nm: 200_000,
-            start,
-            end: Point { x_nm: start.x_nm + 200_000, y_nm: start.y_nm },
-        }
-    }));
-    board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
-        test_points: Default::default(),
-        id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
-        locked: false,
-        at: sparse_point(i, -500),
-        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
-        drill_nm: DEFAULT_VIA_DRILL_NM,
-        net_assignment: None,
-        stitch_group: None,
-        protection: None,
-    }));
-    board.vias.sort_by_key(|via| via.id);
     let path = project.board_document_path().unwrap();
-    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
-    let sample = &project.board.tracks[0];
-    let locked = Track { locked: true, ..sample.clone() };
-    let growth = serde_json::to_vec(&locked).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
-    let locks = (MAX_DOCUMENT_BYTES - bytes - 32) / growth;
-    assert!(locks < MAX_TRACKS - 1);
-    for track in &mut Arc::make_mut(&mut project.board).tracks[..locks] {
-        track.locked = true;
-    }
+    fill_board_to_slack(&mut project, 32);
     let saved = encode_documents(Arc::new(project)).unwrap();
-    assert!((32..32 + growth).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
+    assert_eq!(saved[&path].len(), MAX_DOCUMENT_BYTES - 32);
+    let limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
 
     s.open_snapshot(decode_documents(&saved).unwrap());
     let before = s.inspect();
@@ -614,7 +582,7 @@ fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
     let revision = s.revision();
     for dry_run in [true, false] {
         let error = s.execute(SET, &json!({"profiles":records,"expected_revision":revision,"dry_run":dry_run})).unwrap_err();
-        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("board document exceeds the 16 MiB limit")), "{error:?}");
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains(&limit)), "{error:?}");
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert_eq!(s.inspect(), before);
