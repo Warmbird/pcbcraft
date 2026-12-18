@@ -18,7 +18,7 @@ export function zone_worker_start(payload) {
             try { await init({module_or_path: ${JSON.stringify(wasm.href)}});
                 const report = completed => self.postMessage({completed});
                 const value = event.data.startsWith('erc:')
-                    ? pcbcraft_erc_worker(event.data.slice(4), report)
+                    ? pcbcraft_erc_worker(event.data, report)
                     : pcbcraft_fill_worker(event.data, report);
                 self.postMessage({ok:true, value});
             } catch (error) { self.postMessage({ok:false, value:String(error)}); }

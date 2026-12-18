@@ -86,13 +86,28 @@ fn loading_animation_ms(window: &web_sys::Window) -> f64 {
         .unwrap_or(LOADING_MIN_MS)
 }
 
+/// Only the tagged snapshot protocol is valid on the ERC worker entry point. A fill
+/// request or an empty message must not get through to archive decoding.
+#[cfg(any(target_arch = "wasm32", test))]
+fn erc_payload(request: &str) -> Result<&str, String> {
+    request.strip_prefix("erc:").filter(|body| !body.is_empty()).ok_or_else(|| "Expected an ERC worker request".into())
+}
+
 /// Forward completed-rule counts from a disposable worker, never the UI event loop.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn pcbcraft_erc_worker(request: &str, progress: &js_sys::Function) -> Result<String, String> {
-    pcbcraft_engine::erc::execute_worker(request, &mut |completed| {
+    pcbcraft_engine::erc::execute_worker(erc_payload(request)?, &mut |completed| {
         let _ = progress.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from(completed as u32));
     })
+}
+
+/// The browser removes only the dispatch tag and preserves all archive framing.
+#[test]
+fn erc_worker_rejects_other_protocols_and_preserves_the_run_header() {
+    assert!(erc_payload(r#"{"zones":[]}"#).is_err());
+    assert!(erc_payload("erc:").is_err());
+    assert_eq!(erc_payload("erc:run:123:YWJj").unwrap(), "run:123:YWJj");
 }
 
 /// Forward completed-zone counts while calculation stays in the isolated worker.
