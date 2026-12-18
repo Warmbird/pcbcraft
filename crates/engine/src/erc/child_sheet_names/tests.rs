@@ -47,6 +47,7 @@ fn two_children_named_power_under_one_parent_are_one_error() {
     assert_eq!(crate::persistence::encode_documents(Arc::new(project.clone())).ok(), bytes, "running ERC is read-only");
     let run = report.rules.iter().find(|run| run.rule == erc::CHILD_SHEET_NAMES.id).unwrap();
     assert_eq!((run.total_findings, run.truncated), (1, false));
+    assert_eq!(report.total_errors(), 1);
     let names = report.child_sheet_names().unwrap();
     assert_eq!(names.total_findings, 1, "{names:?}");
     let finding = &names.findings[0];
