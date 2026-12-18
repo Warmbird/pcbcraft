@@ -12,7 +12,7 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(width, 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     h
 }
@@ -121,7 +121,7 @@ fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == Tokens::get().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
                 {
                     Some(*points)
                 }
@@ -947,38 +947,10 @@ fn marked_editor() -> Harness<'static, PcbApp> {
     h
 }
 
-/// Step the harness until the queued ERC trigger has started and finished its bounded background
-/// check, then let the modal settle.
-fn finish_erc(h: &mut Harness<'_, PcbApp>) {
-    let mut started = h.state().erc_pending();
-    for _ in 0..16 {
-        h.step();
-        if h.state().erc_pending() {
-            started = true;
-        } else if started {
-            break;
-        }
-    }
-    assert!(started && !h.state().erc_pending(), "ERC check did not start and finish within bounded test steps");
-    h.run();
-}
-
-/// Deliver a pointer click on a visible control in the very next frame, without advancing extra
-/// hover or press frames while a bounded background job is in flight.
-fn click_now(h: &mut Harness<'_, PcbApp>, label: &str) {
-    let at = h.get_by_label(label).rect().center();
-    h.input_mut().events.extend([
-        egui::Event::PointerMoved(at),
-        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
-        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
-    ]);
-}
-
 /// Run ERC the way a person does: Analyze, then the ERC button.
 fn open_erc(h: &mut Harness<'_, PcbApp>) {
     click(h, "Analyze");
-    queue_click(h, "Run electrical rules check");
-    finish_erc(h);
+    click(h, "Run electrical rules check");
 }
 
 /// The ERC button runs the shared read-only check and lists the session's report: findings
@@ -997,7 +969,9 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins"));
+    h.get_by_label(&format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"
+    ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1059,6 +1033,63 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     h.get_by_label("Run again");
 }
 
+/// Two wired inputs produce a navigable warning even when no-connect is clear.
+#[test]
+fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
+    check_driver_row("input", "No driver for 2 input pin(s) (warning)");
+}
+
+#[test]
+fn erc_dialog_navigates_to_conflicting_outputs() {
+    check_driver_row("output", "2 conflicting drivers (error)");
+}
+
+fn check_driver_row(kind: &str, summary: &str) {
+    use pcbcraft_engine::{CONNECT_PINS, library::sources};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"input-pin","revision":1,"name":"Input pin",
+        "reference_prefix":"U","default_value":"Input",
+        "terminals":[{"id":"1","electrical_type":kind}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    app.run(sources::LOAD, &json!({"source":"custom","documents":{"library.json":library.to_string(),"symbols/input.json":symbol.to_string()}}));
+    let definition = app.session.libraries().latest_symbol("erc-fixture", "input-pin").unwrap();
+    for x_nm in [0, 12_700_000] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let symbols = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.no_connect().unwrap().total_findings, 0);
+    assert_eq!(report.total_findings, 1);
+    let name = if kind == "input" {
+        &report.undriven_input().unwrap().findings[0].net_name
+    } else {
+        &report.multiply_driven().unwrap().findings[0].net_name
+    };
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label(&format!("{name} · {summary}"));
+    assert!(h.query_by_label("No problems found.").is_none());
+    click(&mut h, &format!("Show {name}"));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbols[0].as_str()));
+}
+
 /// A schematic with nothing to report says so plainly instead of showing an empty list.
 #[test]
 fn erc_dialog_empty_state_says_no_problems_found() {
@@ -1066,7 +1097,7 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
@@ -1098,8 +1129,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    h.get_by_label(&format!("Revision {} · {}", read["revision"], erc::NO_CONNECT.title));
-    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], check["total_findings"]));
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 3);
     for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
@@ -1240,342 +1272,6 @@ fn erc_dialog_not_run_state_offers_run_again() {
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
 
-/// The ERC dialog and live MCP report the same missing differential-pair member error for a
-/// declared USB pair when only USB_P remains in the schematic.
-#[test]
-fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
-    use pcbcraft_engine::{
-        erc, net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
-    };
-    let mut app = PcbApp::default();
-    app.parts.open = false;
-    app.properties_open = false;
-    app.run("project.new", &json!({}));
-    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
-        let rev = app.session.revision();
-        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
-    }
-    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
-    let net_id = |name: &str| {
-        inspected["nets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let pos_id = net_id("USB_P");
-    let neg_id = net_id("USB_N");
-    let neg_label = app.session.project().unwrap().net_labels()[1].object_id();
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    entry["format"] = json!("pcbcraft-project/45");
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
-        "id": "00000000-0000-0000-0000-000000009000",
-        "positive": pos_id,
-        "negative": neg_id,
-        "name": "USB"
-    }]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
-    let rev = app.session.revision();
-    app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
-
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
-    open_erc(&mut h);
-    let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
-    h.get_by_label("No-connect markers: 0 · Findings: 1");
-    assert!(h.query_by_label("No problems found.").is_none());
-    h.get_by_label("Differential pair USB · Error");
-    h.get_by_label("Missing negative net for differential pair USB (positive net USB_P).");
-
-    let (shown, _) = h.state().session.erc_report().unwrap();
-    let ctx = egui::Context::default();
-    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
-    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
-    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
-    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
-}
-
-/// Editor ERC runs asynchronously in bounded steps without blocking frame 1; explicit cancel,
-/// dialog Escape/Close, Run again supersession, schematic edits, and snapshot reopen never
-/// publish a cancelled or stale report to `Session::erc_report()`.
-#[test]
-fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_reopened_runs() {
-    use pcbcraft_engine::{net_labels, nets};
-
-    let mut h = marked_editor();
-    // Add one clean differential pair so incremental ERC runs all three bounded phases (no-connect,
-    // net-graph build, differential-pair check) and stays in flight past the modal's sizing pass.
-    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
-        let rev = h.state().session.revision();
-        let params = json!({"name": name, "style": "local", "x_nm": (index as i64 + 2) * 25_400_000, "y_nm": 0, "expected_revision": rev});
-        h.state_mut().run(net_labels::ADD, &params);
-    }
-    let inspected = h.state().session.project().unwrap().inspect_net_registry().unwrap();
-    let net_id = |name: &str| {
-        inspected["nets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let (pos_id, neg_id) = (net_id("USB_P"), net_id("USB_N"));
-    let rev = h.state().session.revision();
-    let pair = json!({
-        "pair": "00000000-0000-0000-0000-000000009010",
-        "name": "USB",
-        "positive": pos_id,
-        "negative": neg_id,
-        "expected_revision": rev,
-    });
-    h.state_mut().session.apply(nets::CREATE_PAIR, &pair).unwrap();
-    h.run();
-
-    // 1. Starting ERC does not publish synchronously on frame 1; Cancel check discards cleanly.
-    h.state_mut().run_erc();
-    h.step();
-    assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded step");
-    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
-    // Frame 1 sizes the new modal; frame 2 exposes Cancel check while phase 1 keeps ERC in flight.
-    h.step();
-    assert!(h.state().erc_pending(), "ERC must remain in flight while the dialog shows Cancel check");
-    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish before completion");
-    click_now(&mut h, "Cancel check");
-    h.run();
-    assert!(!h.state().erc_pending());
-    assert!(h.state().session.erc_report().is_none(), "cancelled ERC must never publish");
-    h.get_by_label("Check canceled.");
-
-    // 2. Closing the dialog via Escape mid-run cancels the active check and never publishes.
-    h.state_mut().run_erc();
-    h.run_steps(2);
-    assert!(h.state().erc_pending());
-    h.key_press(Key::Escape);
-    h.run();
-    assert!(matches!(h.state().dialog, Dialog::None));
-    assert!(!h.state().erc_pending());
-    assert!(h.state().session.erc_report().is_none(), "Escape-cancelled ERC must never publish");
-
-    // 3. Superseding an in-flight run with Run again completes with one current report.
-    h.state_mut().run_erc();
-    h.run_steps(2);
-    assert!(h.state().erc_pending());
-    click_now(&mut h, "Run again");
-    finish_erc(&mut h);
-    assert!(!h.state().erc_pending());
-    let (published, status) = h.state().session.erc_report().unwrap();
-    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
-    let published_rev = published.revision;
-    h.get_by_label("No-connect markers: 1 · Findings: 3");
-
-    // 4. Editing the project while a rerun is in flight discards the stale job instead of publishing.
-    h.state_mut().run_erc();
-    h.step();
-    assert!(h.state().erc_pending());
-    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC"}));
-    h.run();
-    assert!(!h.state().erc_pending());
-    let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();
-    assert_eq!(after_edit_status, pcbcraft_engine::erc::Status::Stale);
-    assert_eq!(after_edit.revision, published_rev, "edit-invalidated ERC must not overwrite session report");
-
-    // 5. Reopening the exact same snapshot mid-run discards the pre-reopen job cleanly.
-    let same_snapshot = h.state().session.snapshot().unwrap();
-    h.state_mut().run_erc();
-    h.step();
-    assert!(h.state().erc_pending());
-    h.state_mut().session.open_snapshot(same_snapshot);
-    h.run();
-    assert!(!h.state().erc_pending());
-    assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
-}
-
-/// The ERC dialog and live MCP report the same differential-pair polarity-swap error for USB_P
-/// wired to D-, and the dialog's Show button navigates to the swapped part.
-#[test]
-fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
-    use pcbcraft_engine::{
-        erc,
-        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
-        net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
-    };
-    let manifest = json!({
-        "format": "pcbcraft-library/1",
-        "id": "usb-parts",
-        "name": "USB Parts",
-        "license": "MIT OR Apache-2.0",
-    });
-    let symbol = json!({
-        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V10,
-        "id": "usb-port",
-        "revision": 1,
-        "name": "USB Port",
-        "reference_prefix": "U",
-        "default_value": "USB",
-        "terminals": [
-            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "differential_polarity": "positive"},
-            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "differential_polarity": "negative"}
-        ],
-        "units": [{
-            "id": "main",
-            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
-            "pins": [
-                {"terminal": "1", "at_nm": [-5_080_000, -1_270_000]},
-                {"terminal": "2", "at_nm": [-5_080_000, 1_270_000]}
-            ]
-        }]
-    });
-    let lib_docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/usb-port.json".into(), symbol.to_string())]);
-
-    let mut app = PcbApp::default();
-    app.parts.open = false;
-    app.properties_open = false;
-    app.run("project.new", &json!({}));
-    app.session.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": lib_docs})).unwrap();
-    let definition = app.session.libraries().symbol("usb-parts", "usb-port", 1).unwrap().clone();
-    let digest = symbol_digest(&definition).unwrap();
-    let rev = app.session.revision();
-    app.run(
-        PLACE_SYMBOL,
-        &json!({
-            "library": "usb-parts",
-            "definition": "usb-port",
-            "definition_revision": 1,
-            "definition_digest": digest,
-            "x_nm": 0,
-            "y_nm": 0,
-            "expected_revision": rev
-        }),
-    );
-    let symbol_id = app.session.project().unwrap().symbols()[0].id();
-    let d_minus = app.session.project().unwrap().symbols()[0].pins()[1];
-    let rev = app.session.revision();
-    app.run(net_labels::ADD, &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": rev}));
-    let rev = app.session.revision();
-    app.run(net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": rev}));
-
-    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
-    let net_id = |name: &str| {
-        inspected["nets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let pos_id = net_id("USB_P");
-    let neg_id = net_id("USB_N");
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    // Keep the current format; legacy project/45 cannot contain modern pinned symbols.
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
-        "id": "00000000-0000-0000-0000-000000009100",
-        "positive": pos_id,
-        "negative": neg_id,
-        "name": "USB"
-    }]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
-
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
-    open_erc(&mut h);
-    let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
-    h.get_by_label("Differential pair USB · Error");
-    h.get_by_label("Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
-
-    let (shown, _) = h.state().session.erc_report().unwrap();
-    let ctx = egui::Context::default();
-    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
-    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
-    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
-    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
-
-    click(&mut h, "Show U1 pin 2");
-    assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
-}
-
-/// The ERC dialog and live MCP report the same shared differential-pair net error when a
-/// schematic edit merges two pairs' members onto one net, and the dialog heading lists each
-/// affected pair once even when one pair contributes both of its members.
-#[test]
-fn erc_dialog_and_live_mcp_show_shared_differential_pair_net() {
-    use pcbcraft_engine::{
-        erc, net_labels,
-        persistence::{ENTRY_POINT, decode_documents, encode_documents},
-    };
-    let mut app = PcbApp::default();
-    app.parts.open = false;
-    app.properties_open = false;
-    app.run("project.new", &json!({}));
-    for (index, name) in ["A_P", "A_N", "B_P", "B_N"].iter().enumerate() {
-        let rev = app.session.revision();
-        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
-    }
-    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
-    let net_id = |name: &str| {
-        inspected["nets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let (a_p, a_n, b_p, b_n) = (net_id("A_P"), net_id("A_N"), net_id("B_P"), net_id("B_N"));
-    let label_id = |name: &str| app.session.project().unwrap().net_labels().iter().find(|label| label.name == name).unwrap().object_id();
-    let a_n_label = label_id("A_N");
-    let b_p_label = label_id("B_P");
-    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
-    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    entry["schematic_instances"]["net_registry"]["pairs"] = json!([
-        {"id": "00000000-0000-0000-0000-000000009001", "positive": a_p, "negative": a_n, "name": "A"},
-        {"id": "00000000-0000-0000-0000-000000009002", "positive": b_p, "negative": b_n, "name": "B"}
-    ]);
-    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
-    app.session.open_snapshot(decode_documents(&docs).unwrap());
-
-    // Merge B_P onto A_P, then also A_N onto A_P so pair A contributes both members.
-    let rev = app.session.revision();
-    app.run(net_labels::SET, &json!({"id":b_p_label,"name":"A_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
-    let rev = app.session.revision();
-    app.run(net_labels::SET, &json!({"id":a_n_label,"name":"A_P","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":rev}));
-
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
-    h.run();
-    open_erc(&mut h);
-    let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
-    h.get_by_label("No-connect markers: 0 · Findings: 4");
-    h.get_by_label("Differential pair A, B · Error");
-    h.get_by_label("Net A_P belongs to more than one differential pair: A (positive), A (negative) and B (positive).");
-
-    let (shown, _) = h.state().session.erc_report().unwrap();
-    let ctx = egui::Context::default();
-    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
-    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
-    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
-    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
-}
-
 /// The ERC dialog resolves component references via a single index pass and caches the built rows
 /// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
 /// and Run again rebuilds it once for the new report.
@@ -1596,7 +1292,7 @@ fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     for view in app.views.all_mut() {
         view.filters_open = false;
     }
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
@@ -1670,4 +1366,250 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     h.hover_at(row_label.center());
     h.run_steps(3);
     assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+}
+
+/// The ERC dialog and live MCP report the same missing differential-pair member error for a
+/// declared USB pair when only USB_P remains in the schematic.
+#[test]
+fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
+    use pcbcraft_engine::{erc, net_labels, nets};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
+    }
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pos_id = net_id("USB_P");
+    let neg_id = net_id("USB_N");
+    let neg_label = app.session.project().unwrap().net_labels()[1].object_id();
+    let pair = nets::new_pair_id().unwrap();
+    app.session
+        .apply(nets::CREATE_PAIR, &json!({"pair":pair,"name":"USB","positive":pos_id,"negative":neg_id,"expected_revision":app.session.revision()}))
+        .unwrap();
+    let rev = app.session.revision();
+    app.run(net_labels::DELETE, &json!({"id":neg_label,"expected_revision":rev}));
+
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let revision = h.state().session.revision();
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    assert!(h.query_by_label("No problems found.").is_none());
+    h.get_by_label("Differential pair USB · Error");
+    h.get_by_label("Missing negative net for differential pair USB (positive net USB_P).");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+}
+
+/// Editor ERC runs asynchronously in bounded steps without blocking frame 1; explicit cancel,
+/// dialog Escape/Close, Run again supersession, schematic edits, and snapshot reopen never
+/// publish a cancelled or stale report to `Session::erc_report()`.
+#[test]
+fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_reopened_runs() {
+    let mut h = marked_editor();
+    {
+        let s = &mut h.state_mut().session;
+        for (index, name) in ["USB_P", "USB_N"].iter().enumerate() {
+            let rev = s.revision();
+            s.apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":name,"style":"local","x_nm":50_800_000 + index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}),
+            )
+            .unwrap();
+        }
+        let inspected = s.project().unwrap().inspect_net_registry().unwrap();
+        let net_id = |name: &str| {
+            inspected["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let rev = s.revision();
+        let pair = pcbcraft_engine::nets::new_pair_id().unwrap().to_string();
+        s.apply(
+            pcbcraft_engine::nets::CREATE_PAIR,
+            &json!({"pair":pair,"name":"USB","positive":net_id("USB_P"),"negative":net_id("USB_N"),"expected_revision":rev}),
+        )
+        .unwrap();
+    }
+    h.run();
+
+    // 1. Starting ERC does not publish synchronously on frame 1; Cancel check discards cleanly.
+    h.state_mut().run_erc();
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending(), "ERC must remain in flight after the first bounded steps");
+    assert!(h.state().session.erc_report().is_none(), "in-flight ERC must not publish early");
+    h.get_by_label("Cancel check").click();
+    h.run();
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "cancelled ERC must never publish");
+    h.get_by_label("Check canceled.");
+
+    // 2. Closing the dialog via Escape mid-run cancels the active check and never publishes.
+    h.state_mut().run_erc();
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "Escape-cancelled ERC must never publish");
+
+    // 3. Superseding an in-flight run with Run again completes with one current report.
+    h.state_mut().run_erc();
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.get_by_label("Run again").click();
+    h.run();
+    assert!(!h.state().erc_pending());
+    let (published, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    let published_rev = published.revision;
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+
+    // 4. Editing the project while a rerun is in flight discards the stale job instead of publishing.
+    h.state_mut().run_erc();
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.state_mut().run("project.rename", &json!({"name":"Edited mid-ERC"}));
+    h.run();
+    assert!(!h.state().erc_pending());
+    let (after_edit, after_edit_status) = h.state().session.erc_report().unwrap();
+    assert_eq!(after_edit_status, pcbcraft_engine::erc::Status::Stale);
+    assert_eq!(after_edit.revision, published_rev, "edit-invalidated ERC must not overwrite session report");
+
+    // 5. Reopening the exact same snapshot mid-run discards the pre-reopen job cleanly.
+    let same_snapshot = h.state().session.snapshot().unwrap();
+    h.state_mut().run_erc();
+    h.step();
+    h.step();
+    assert!(h.state().erc_pending());
+    h.state_mut().session.open_snapshot(same_snapshot);
+    h.run();
+    assert!(!h.state().erc_pending());
+    assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
+}
+
+/// The ERC dialog and live MCP report the same shared differential-pair net error when a
+/// schematic edit merges two pairs' members onto one net, and the dialog heading lists each
+/// affected pair once even when one pair contributes both of its members.
+#[test]
+fn erc_dialog_and_live_mcp_show_shared_differential_pair_net() {
+    use pcbcraft_engine::{erc, net_labels, nets};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for (index, name) in ["A_P", "A_N", "B_P", "B_N"].iter().enumerate() {
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":rev}));
+    }
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (a_p, a_n, b_p, b_n) = (net_id("A_P"), net_id("A_N"), net_id("B_P"), net_id("B_N"));
+    let label_id = |name: &str| app.session.project().unwrap().net_labels().iter().find(|label| label.name == name).unwrap().object_id();
+    let a_n_label = label_id("A_N");
+    let b_p_label = label_id("B_P");
+    for (id, name, positive, negative) in [
+        ("00000000-0000-0000-0000-000000009001", "A", a_p.as_str(), a_n.as_str()),
+        ("00000000-0000-0000-0000-000000009002", "B", b_p.as_str(), b_n.as_str()),
+    ] {
+        let params = json!({"pair":id,"name":name,"positive":positive,"negative":negative,"expected_revision":app.session.revision()});
+        app.session.apply(nets::CREATE_PAIR, &params).unwrap();
+    }
+
+    // Merge B_P onto A_P, then also A_N onto A_P so pair A contributes both members.
+    let rev = app.session.revision();
+    app.run(net_labels::SET, &json!({"id":b_p_label,"name":"A_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":rev}));
+    let rev = app.session.revision();
+    app.run(net_labels::SET, &json!({"id":a_n_label,"name":"A_P","style":"local","x_nm":25_400_000,"y_nm":0,"expected_revision":rev}));
+
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let revision = h.state().session.revision();
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
+    h.get_by_label("No-connect markers: 0 · Findings: 4");
+    h.get_by_label("Differential pair A, B · Error");
+    h.get_by_label("Net A_P belongs to more than one differential pair: A (positive), A (negative) and B (positive).");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
 }

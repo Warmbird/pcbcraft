@@ -308,14 +308,6 @@ impl PairMemberResolver {
         }
     }
 
-    /// Borrow the canonical anchor set of a resolved active network, without cloning.
-    pub(crate) fn network_anchors(&self, network_index: usize) -> Option<&std::collections::BTreeSet<super::Anchor>> {
-        let GraphState::Ready(Some(graph)) = &self.graph else {
-            return None;
-        };
-        graph.networks.get(network_index).map(|network| &network.anchors)
-    }
-
     /// Resolve the display name of an active network only when a detailed finding needs it.
     pub(crate) fn active_name(&self, project: &crate::Project, network_index: usize, generated_number: Option<u32>) -> String {
         let GraphState::Ready(Some(graph)) = &self.graph else {

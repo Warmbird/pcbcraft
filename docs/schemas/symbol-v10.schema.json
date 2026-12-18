@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:symbol:10",
   "title": "PCBcraft published symbol definition, format 10",
-  "description": "Format 10 keeps format 9 and adds optional explicit differential polarity to logical terminals. See symbol-schema.md for semantic checks.",
+  "description": "Format 10 adds an optional simulation primitive and its ordered logical terminal IDs.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -20,64 +20,63 @@
       "const": "pcbcraft-symbol/10"
     },
     "id": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/id"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/id"
     },
     "revision": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/revision"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/revision"
     },
     "name": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/name"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/name"
     },
     "reference_prefix": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/reference_prefix"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/reference_prefix"
     },
     "default_value": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/default_value"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/default_value"
     },
     "terminals": {
-      "type": "array",
-      "minItems": 0,
-      "maxItems": 1024,
-      "items": {
-        "$ref": "#/$defs/terminal"
-      }
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/terminals"
     },
     "units": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/units"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/units"
     },
     "behavior": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/behavior"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/behavior"
     },
     "defaults": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/defaults"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/defaults"
     },
     "category": {
-      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/category"
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/category"
     },
     "source": {
-      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/source"
-    }
-  },
-  "$defs": {
-    "terminal": {
+      "$ref": "urn:pcbcraft:schema:symbol:9#/properties/source"
+    },
+    "simulation": {
       "type": "object",
+      "required": [
+        "model",
+        "terminals"
+      ],
       "additionalProperties": false,
-      "required": ["id", "electrical_type"],
       "properties": {
-        "id": {
-          "$ref": "urn:pcbcraft:schema:symbol:6#/$defs/terminal/properties/id"
+        "model": {
+          "enum": [
+            "voltage_source",
+            "current_source",
+            "resistor",
+            "capacitor"
+          ]
         },
-        "name": {
-          "$ref": "urn:pcbcraft:schema:symbol:6#/$defs/terminal/properties/name"
-        },
-        "electrical_type": {
-          "$ref": "urn:pcbcraft:schema:symbol:6#/$defs/terminal/properties/electrical_type"
-        },
-        "alternates": {
-          "$ref": "urn:pcbcraft:schema:symbol:6#/$defs/terminal/properties/alternates"
-        },
-        "differential_polarity": {
-          "enum": ["positive", "negative"]
+        "terminals": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_+\\-]{1,8}$"
+          }
         }
       }
     }
