@@ -108,6 +108,7 @@ pub enum BoardData {
     PourKeepouts,
     ViaProtection,
     DrillMapSymbols,
+    Castellations,
     SilkscreenStyle,
     PlacementOrigin,
     /// Placement dimensions, and how they follow a turn.
@@ -258,6 +259,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         placement_origin,
         assembly_profiles,
         via_protection,
+        castellations,
         drill_map_symbols,
         matching_groups,
         definitions,
@@ -291,6 +293,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (matching_groups != &after.matching_groups, BoardData::MatchingGroups),
         (pour_keepouts != &after.pour_keepouts, BoardData::PourKeepouts),
         (via_protection != &after.via_protection, BoardData::ViaProtection),
+        (castellations != &after.castellations, BoardData::Castellations),
         (drill_map_symbols != &after.drill_map_symbols, BoardData::DrillMapSymbols),
         (silkscreen != &after.silkscreen, BoardData::SilkscreenStyle),
         (placement_origin != &after.placement_origin, BoardData::PlacementOrigin),

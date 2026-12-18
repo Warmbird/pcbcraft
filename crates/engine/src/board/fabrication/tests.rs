@@ -1177,6 +1177,8 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
             pending_function = Some(match value {
                 "SMDPad,CuDef" => "SMDPad,CuDef",
+                "CastellatedPad" => "CastellatedPad",
+                "CastellatedDrill" => "CastellatedDrill",
                 "ComponentPad" => "ComponentPad",
                 "ViaPad" => "ViaPad",
                 "ViaDrill" => "ViaDrill",
@@ -3572,6 +3574,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
         let expected_rows: Vec<_> = expected
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
+                castellated: false,
                 plating,
                 tool,
                 diameter_nm,
@@ -3613,6 +3616,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         rows,
         [
             DrillChartRow {
+                castellated: false,
                 plating: DrillPlating::NonPlated,
                 tool: 1,
                 diameter_nm: 3_200_000,
@@ -3621,6 +3625,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
                 finished_hole: None
             },
             DrillChartRow {
+                castellated: false,
                 plating: DrillPlating::NonPlated,
                 tool: 2,
                 diameter_nm: 3_201_000,

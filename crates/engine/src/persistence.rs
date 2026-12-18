@@ -613,6 +613,9 @@ impl Encoder {
         if !project.lifecycle.is_empty() {
             return Err("Lifecycle assessments require split documents or a packed archive.".into());
         }
+        if !project.board.castellations.is_empty() {
+            return Err("Castellated edge bindings require split documents or a packed archive.".into());
+        }
         if !project.board.drill_map_symbols.is_empty() {
             return Err("legacy single-file encoding cannot represent drill-map symbols; use split documents or a packed archive".into());
         }

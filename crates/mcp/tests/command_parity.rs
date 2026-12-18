@@ -900,6 +900,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
             ("pcb.set_dimension_follow", Revision, json!({"board":board,"mode":"keep_layout","expected_revision":null})),
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
+            ("pcb.bind_castellations", Edit, json!({"board":board,"expected_revision":null})),
             ("pcb.set_drill_map_symbols", Edit, json!({"board":board,"symbols":{"pth:300000":"A1"},"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),

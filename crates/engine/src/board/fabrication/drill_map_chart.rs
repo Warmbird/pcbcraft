@@ -147,7 +147,11 @@ impl MapChart {
             let count = tool.count;
             let finished = tool.finished_hole;
             let tolerance = finished.and_then(|hole| hole.tolerance).map(|t| format!("+{}/-{} nm", t.plus_nm, t.minus_nm));
-            let method = finished.filter(|hole| hole.press_fit).map(|_| "press-fit".to_owned());
+            let method = if tool.castellated {
+                Some("castellated".to_owned())
+            } else {
+                finished.filter(|hole| hole.press_fit).map(|_| "press-fit".to_owned())
+            };
             let _ = writeln!(
                 csv,
                 "{symbol},{finished_diameter},{},{plating_text},{},1-{span_end},{count}",
@@ -178,12 +182,16 @@ impl MapChart {
     /// and XNC 6-decimal millimetres). Each glyph fits inside a circle of diameter at most half
     /// its hit's nearest-neighbor distance, including stroke ink.
     pub(super) fn mark_holes(&self, gerber: &mut Gerber, plated: &super::DrillHits, non_plated: &super::DrillHits) -> Result<(), String> {
-        let symbols: BTreeMap<_, _> = self.rows.iter().map(|row| ((row.tool_key.as_str(), row.finished), row.symbol.as_str())).collect();
+        let symbols: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|row| ((row.tool_key.as_str(), row.finished, row.method.as_deref() == Some("castellated")), row.symbol.as_str()))
+            .collect();
         let mut hits = Vec::new();
         for (plating, holes) in [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)] {
             for (diameter, points) in holes {
                 let tool = key(plating, diameter.diameter_nm);
-                let symbol = symbols.get(&(tool.as_str(), diameter.finished)).ok_or("Missing drill map chart tool")?;
+                let symbol = symbols.get(&(tool.as_str(), diameter.finished, diameter.castellated)).ok_or("Missing drill map chart tool")?;
                 for &[a, b] in points {
                     let center = if a == b { a } else { Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 } };
                     let output = gerber.frame.to_output(center);
@@ -297,7 +305,7 @@ fn compact_symbol(gerber: &mut Gerber, symbol: &str, center: Point, height: i64)
 
 /// Left-align generated lettering. Gerber D01 strokes preserve the distinction from D03 hits.
 fn label(gerber: &mut Gerber, text: &str, left: i64, top: i64, height: i64) {
-    let style = silkscreen::Settings { text_height_nm: height, stroke_width_nm: height / 8, pad_clearance_nm: 0 };
+    let style = silkscreen::Settings { text_height_nm: height, stroke_width_nm: height / 8, pad_clearance_nm: 0, ..Default::default() };
     let mut paths = silkscreen::lettering(text, top, style);
     if let Some(min_x) = paths.iter().flatten().map(|p| p.x_nm).min() {
         for path in paths.iter_mut().filter(|path| path.len() >= 2) {

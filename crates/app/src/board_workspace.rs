@@ -1051,6 +1051,15 @@ impl PcbApp {
                 draft = Some(DrillMapControls { board: board.target, revision: self.session.revision(), symbols, offset_mm: 0.0, variant: None });
             }
             let Some(settings) = &mut draft else { return };
+            if ui.button("Bind castellated pads to current edges").clicked() {
+                self.run(
+                    pcbcraft_engine::BIND_CASTELLATIONS,
+                    &serde_json::json!({"board":settings.board.board,"expected_revision":settings.revision}),
+                );
+                if self.message.is_none() {
+                    ui.close();
+                }
+            }
             let label = ui.label("Tool symbols (JSON; empty object restores defaults)");
             ui.small("Example: {\"pth:300000\": \"A1\"}");
             ui.add(egui::TextEdit::multiline(&mut settings.symbols).desired_width(260.0).desired_rows(4).char_limit(16_384)).labelled_by(label.id);

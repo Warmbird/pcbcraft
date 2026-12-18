@@ -562,6 +562,7 @@ pub(crate) struct Board {
     /// The named origin outputs are measured from; absent boards use board zero.
     pub(crate) placement_origin: Option<origin::Origin>,
     /// Optional drill-map symbol overrides keyed by `<pth|npth>:<diameter nm>`.
+    pub(crate) castellations: drc::castellation::Bindings,
     pub(crate) drill_map_symbols: fabrication::drill_map_chart::Overrides,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.
     pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
@@ -604,6 +605,7 @@ impl Board {
             silkscreen,
             rules,
             placement_origin,
+            castellations,
             drill_map_symbols,
             assembly_profiles,
             tracks,
@@ -629,6 +631,7 @@ impl Board {
             && silkscreen == &other.silkscreen
             && rules == &other.rules
             && placement_origin == &other.placement_origin
+            && castellations == &other.castellations
             && drill_map_symbols == &other.drill_map_symbols
             && assembly_profiles == &other.assembly_profiles
             && tracks == &other.tracks

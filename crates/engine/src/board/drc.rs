@@ -1203,6 +1203,17 @@ impl BoardView<'_> {
                 nets: Vec::new(),
             });
         }
+        for item in items {
+            if outline.contacts.get(&item.name) == Some(&None) {
+                found.push(Violation {
+                    kind: Kind::EdgeClearance,
+                    message: format!("Unresolved castellated pad {}: bind one straight exterior edge", item.name),
+                    at: item.at,
+                    items: vec![item.name.clone()],
+                    nets: Vec::new(),
+                });
+            }
+        }
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
                 found.push(Violation {
@@ -1227,6 +1238,24 @@ impl BoardView<'_> {
         for item in items {
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
+            if let Some(&Some(bound)) = outline.contacts.get(&item.name) {
+                if edges.iter().enumerate().any(|(index, edge)| {
+                    if index == bound {
+                        return false;
+                    }
+                    let (gap, crosses) = edge.measure(&item.contour);
+                    crosses || gap < rules.edge_clearance_nm as f64
+                }) {
+                    found.push(Violation {
+                        kind: Kind::EdgeClearance,
+                        message: "Castellated pad violates clearance to another board edge".into(),
+                        at: item.at,
+                        items: vec![item.name.clone()],
+                        nets: Vec::new(),
+                    });
+                }
+                continue;
+            }
             if let Some((at, around)) = outline.off_board(&item.contour) {
                 let mut names = vec![item.name.clone()];
                 let message = if around.is_empty() {
@@ -1462,6 +1491,7 @@ pub(super) struct Outline {
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
     cutout_error: Option<(Point, Vec<Uuid>, String)>,
+    contacts: BTreeMap<String, Option<usize>>,
 }
 
 pub(super) struct OutlineEdge {
@@ -1769,6 +1799,18 @@ impl BoardView<'_> {
     /// edges only; closed drawings contribute a contour and their closing edge, preserving
     /// true circular-arc edges without chord approximation.
     pub(super) fn outline_edges(self) -> Outline {
+        let mut outline = self.profile_edges();
+        if self.has_castellations() {
+            for placement in self.footprints_for_copper() {
+                for pad in placement.pads.iter().filter(|pad| pad.castellated) {
+                    outline.contacts.insert(format!("{}:{}", placement.id, pad.number), pad.bound_edge);
+                }
+            }
+        }
+        outline
+    }
+
+    pub(super) fn profile_edges(self) -> Outline {
         let mut outline = self.authored_outline();
         let owned: Vec<_> = self.footprint_outline().collect();
         let cutout_error = self
@@ -1837,7 +1879,17 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
+        Outline {
+            drawn: !outline.is_empty(),
+            polygons,
+            drawings,
+            component,
+            component_count,
+            ambiguous,
+            edges,
+            cutout_error,
+            contacts: BTreeMap::new(),
+        }
     }
 }
 
@@ -1897,6 +1949,7 @@ mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
 
+pub(crate) mod castellation;
 mod courtyard;
 mod holes;
 pub(in crate::board) use holes::drilled_holes;

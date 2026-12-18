@@ -798,20 +798,32 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| Land {
-        key,
-        corners: land.corners,
-        layers,
-        net,
-        role_membership,
-        plated_slot,
-        group,
-        round_drill,
-        center: land.center,
-        shape: land.shape,
-        analytic: land.analytic,
-        corner_radius_nm: land.corner_radius_nm,
-        size_nm: land.size_nm,
+    let make = move |key, net, role_membership, group, mut land: super::view::PadLand, layers, round_drill| {
+        if let Some(stock) = &pad.finished_stock {
+            // Clip electrical material only. Plotters retain the full pre-profile land and drill.
+            let contour = land.contour();
+            let clipped = contour
+                .resolved_regions()
+                .cloned()
+                .map_or_else(|| contour.planar_region(|point| [point.x_nm, point.y_nm], 0), Ok)
+                .and_then(|material| material.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection));
+            land.analytic = Some(super::view::AnalyticLand::new(clipped.unwrap_or_default()));
+        }
+        Land {
+            key,
+            corners: land.corners,
+            layers,
+            net,
+            role_membership,
+            plated_slot,
+            group,
+            round_drill,
+            center: land.center,
+            shape: land.shape,
+            analytic: land.analytic,
+            corner_radius_nm: land.corner_radius_nm,
+            size_nm: land.size_nm,
+        }
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();

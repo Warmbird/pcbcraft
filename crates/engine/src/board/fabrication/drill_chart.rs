@@ -14,6 +14,9 @@ pub struct DrillChartRow {
     /// The tool diameter as written, in nanometres: every hole or slot width that rounds to this
     /// 0.001 mm size is cut with this one tool.
     pub diameter_nm: i64,
+    /// Plate this tool before cutting the exterior profile.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub castellated: bool,
     /// The diameter exactly as the tool declaration writes it, in millimeters.
     pub size_mm: String,
     /// Tolerance and press-fit of the holes, when they have either.
@@ -38,8 +41,9 @@ impl DrillChart {
         let rows = [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)]
             .into_iter()
             .flat_map(|(plating, holes)| {
-                holes.iter().enumerate().map(move |(index, (&DrillTool { diameter_nm, finished }, points))| DrillChartRow {
+                holes.iter().enumerate().map(move |(index, (&DrillTool { diameter_nm, castellated, finished }, points))| DrillChartRow {
                     plating,
+                    castellated,
                     tool: index + 1,
                     diameter_nm,
                     size_mm: mm(diameter_nm, DRILL_DECIMALS),

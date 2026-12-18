@@ -207,6 +207,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         silkscreen: source.silkscreen,
         rules: source.rules.clone(),
         placement_origin: source.placement_origin.clone(),
+        castellations: copy_map(&source.castellations).await,
         drill_map_symbols: copy_map(&source.drill_map_symbols).await,
         assembly_profiles: copy_items(&source.assembly_profiles).await,
         tracks: kept_tracks,

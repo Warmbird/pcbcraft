@@ -111,6 +111,8 @@ pub struct PadView {
     pub through_hole: bool,
     /// Circular plated through-hole pad marked castellated (half-cut at board outline).
     pub castellated: bool,
+    pub(super) bound_edge: Option<usize>,
+    pub(super) finished_stock: Option<AnalyticLand>,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -835,6 +837,7 @@ impl<'a> BoardView<'a> {
     where
         'a: 's,
     {
+        let mut profile = None;
         placements.filter_map(move |footprint| {
             #[cfg(test)]
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
@@ -900,7 +903,9 @@ impl<'a> BoardView<'a> {
                         });
                         let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                         let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
-                        PadView {
+                        let mut placed_pad = PadView {
+                            bound_edge: None,
+                            finished_stock: None,
                             number: pad.as_str().to_owned(),
                             center,
                             copper,
@@ -922,7 +927,22 @@ impl<'a> BoardView<'a> {
                             castellated: physical.is_some_and(|p| p.castellated),
                             net,
                             net_membership,
+                        };
+                        if placed_pad.castellated && !self.project.board.castellations.is_empty() {
+                            let (outline, stock) = profile.get_or_insert_with(|| {
+                                let outline = self.profile_edges();
+                                let stock = outline.closed_material().ok().map(|(stock, _)| AnalyticLand::new(stock));
+                                (outline, stock)
+                            });
+                            let key = format!("footprint-{}:{}", footprint.id, placed_pad.number);
+                            if let Some(stock) = stock
+                                && let Some(index) = outline.bound_edge(&self.project.board.castellations, &key, &placed_pad)
+                            {
+                                placed_pad.bound_edge = Some(index);
+                                placed_pad.finished_stock = Some(stock.clone());
+                            }
                         }
+                        placed_pad
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),

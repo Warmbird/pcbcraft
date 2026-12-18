@@ -526,6 +526,7 @@ fn data_name(data: BoardData) -> &'static str {
         BoardData::MatchingGroups => "length-matching groups",
         BoardData::PourKeepouts => "pour keepouts",
         BoardData::ViaProtection => "via protection",
+        BoardData::Castellations => "castellated edge bindings",
         BoardData::DrillMapSymbols => "drill map symbols",
         BoardData::SilkscreenStyle => "silkscreen style",
         BoardData::PlacementOrigin => "placement origin",

@@ -68,6 +68,7 @@ pub use board::assembly::variants::{
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
+pub use board::drc::castellation::BIND_CASTELLATIONS;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS, drill_map_chart::SET_DRILL_MAP_SYMBOLS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
@@ -5899,6 +5900,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: BIND_CASTELLATIONS,
+        title: "Bind Castellated Pads",
+        summary: "Bind marked circular plated holes to their current straight exterior edges as one edit. Refuse ambiguous or missing contacts.",
+        params: &[Param { required: true, ..BOARD }, EXPECTED_REVISION],
+    },
+    Command {
         id: SET_DRILL_MAP_SYMBOLS,
         title: "Set Drill Map Symbols",
         summary: "Replace one board's drill-map symbol overrides. One undo step; an empty object clears overrides.",
@@ -8556,6 +8563,7 @@ impl Session {
             | DELETE_FOOTPRINTS
             | SET_RULES
             | SET_PLACEMENT_ORIGIN
+            | BIND_CASTELLATIONS
             | SET_DRILL_MAP_SYMBOLS
             | board::arc::SET_ARCS
             | board::arc::TRANSFORM_ARCS
@@ -8777,6 +8785,7 @@ impl Session {
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
+                    if !board.project().board.castellations.is_empty() { value["castellations"] = json!(board.project().board.castellations); }
                     if !board.drill_map_symbols().is_empty() { value["drill_map_symbols"] = json!(board.drill_map_symbols()); }
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
@@ -9963,6 +9972,7 @@ impl Session {
                 | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
+                | BIND_CASTELLATIONS
                 | SET_DRILL_MAP_SYMBOLS
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -10177,6 +10187,7 @@ impl Session {
                 | DELETE_FOOTPRINTS
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
+                | BIND_CASTELLATIONS
                 | SET_DRILL_MAP_SYMBOLS
                 | PREVIEW_ASSEMBLY_PROFILE
                 | ADOPT_ASSEMBLY_PROFILE
@@ -10518,6 +10529,7 @@ impl Session {
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
+            BIND_CASTELLATIONS => self.bind_castellations(params)?,
             SET_DRILL_MAP_SYMBOLS => self.set_drill_map_symbols(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,

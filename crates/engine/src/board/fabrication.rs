@@ -239,6 +239,8 @@ enum ApertureFunction {
     SmdPad,
     /// A plated through-hole part land, emitted as `ComponentPad` (Ucamco Gerber 2026.05 §5.6.10).
     ThroughHolePad,
+    CastellatedPad,
+    CastellatedDrill,
     ViaPad,
     Conductor,
     EtchedComponent,
@@ -261,6 +263,8 @@ impl ApertureFunction {
     fn set(self, text: &mut String) {
         let value = match self {
             Self::SmdPad => "SMDPad,CuDef",
+            Self::CastellatedPad => "CastellatedPad",
+            Self::CastellatedDrill => "CastellatedDrill",
             Self::ThroughHolePad => "ComponentPad",
             Self::ViaPad => "ViaPad",
             Self::Conductor => "Conductor",
@@ -1099,6 +1103,18 @@ impl BoardView<'_> {
         mut plots: Option<&mut Vec<plot::Plot>>,
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
+        if self.check_castellations()? {
+            if recording {
+                return Err("IPC-2581 cannot represent castellated holes; use the Gerber and plated drill package.".into());
+            }
+            if !selection.drill()
+                || self.layers().iter().any(|layer| {
+                    matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Outline) && !selection.layer(layer.id)
+                })
+            {
+                return Err("Castellated pads require copper, mask, plated drill and profile together.".into());
+            }
+        }
         self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.content() {
@@ -1256,7 +1272,13 @@ impl BoardView<'_> {
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
-                let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
+                let function = if pad.castellated {
+                    ApertureFunction::CastellatedPad
+                } else if pad.through_hole {
+                    ApertureFunction::ThroughHolePad
+                } else {
+                    ApertureFunction::SmdPad
+                };
                 let number = if *has_pin { pad.number.as_str() } else { "" };
                 let pin = outer.then_some(number);
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
@@ -1512,7 +1534,7 @@ impl BoardView<'_> {
             if via.drill_nm < DRILL_UNIT_NM / 2 {
                 return Err(format!("Plated drill diameter {} nm rounds to zero at the 0.001 mm output resolution.", via.drill_nm));
             }
-            vias.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None }).or_default().push([via.at; 2]);
+            vias.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), castellated: false, finished: None }).or_default().push([via.at; 2]);
         }
         let mut pads = DrillHits::new();
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
@@ -1522,7 +1544,7 @@ impl BoardView<'_> {
                 }
                 let diameter_nm = written_drill_nm(drill);
                 let finished = written_finished(pad.finished_hole, drill, diameter_nm, "Plated drill")?;
-                pads.entry(DrillTool { diameter_nm, finished }).or_default().push([pad.center; 2]);
+                pads.entry(DrillTool { diameter_nm, castellated: pad.castellated, finished }).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut pads, slot, pad.finished_hole, "Plated")?;
@@ -1547,7 +1569,7 @@ impl BoardView<'_> {
                 }
                 let diameter_nm = written_drill_nm(hole.diameter_nm);
                 let finished = written_finished(hole.finished_hole, hole.diameter_nm, diameter_nm, "Non-plated drill")?;
-                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([hole.center; 2]);
+                holes.entry(DrillTool { diameter_nm, castellated: false, finished }).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
                 add_routed_opening(&mut holes, slot, None, "Non-plated")?;
@@ -1564,6 +1586,7 @@ impl BoardView<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DrillTool {
     diameter_nm: i64,
+    castellated: bool,
     finished: Option<FinishedHole>,
 }
 
@@ -1583,6 +1606,7 @@ fn combine_drill_hits(first: &DrillHits, second: &DrillHits) -> DrillHits {
 /// using the same 0.001 mm rounded tool diameters and exact whole-nanometre coordinates as XNC.
 fn flash_drill_group(gerber: &mut Gerber, holes: &DrillHits, function: ApertureFunction) {
     for (diameter, points) in holes {
+        let function = if diameter.castellated { ApertureFunction::CastellatedDrill } else { function };
         let width = diameter.diameter_nm;
         let aperture = Aperture::Circle(width);
         let mut sorted = points.clone();
@@ -1614,7 +1638,7 @@ fn add_routed_opening(
     }
     let diameter_nm = written_drill_nm(width);
     let finished = written_finished(finished, width, diameter_nm, &format!("{plating} slot"))?;
-    holes.entry(DrillTool { diameter_nm, finished }).or_default().push([start, end]);
+    holes.entry(DrillTool { diameter_nm, castellated: false, finished }).or_default().push([start, end]);
     Ok(())
 }
 
@@ -1734,14 +1758,16 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     text.push_str("FMAT,2\nMETRIC\n");
     for (index, tool) in holes.keys().enumerate() {
         let finished = tool.finished.unwrap_or_default();
-        if finished.press_fit {
+        if tool.castellated {
+            text.push_str("; Plate before profiling through the castellated holes.\n; #@! TA.AperFunction,CastellatedDrill\n");
+        } else if finished.press_fit {
             text.push_str("; #@! TA.AperFunction,ComponentDrill,PressFit\n");
         }
         if let Some(Tolerance { plus_nm, minus_nm }) = finished.tolerance {
             let _ = writeln!(text, "; #@! TA.DrillTolerance,{},{}", exact_mm(plus_nm), exact_mm(minus_nm));
         }
         let _ = writeln!(text, "T{}C{}", index + 1, mm(tool.diameter_nm, DRILL_DECIMALS));
-        if tool.finished.is_some() {
+        if tool.castellated || tool.finished.is_some() {
             text.push_str("; #@! TD\n");
         }
     }

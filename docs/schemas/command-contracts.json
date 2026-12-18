@@ -10355,6 +10355,26 @@
         "type": "object"
       }
     },
+    "pcb.bind_castellations": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.calculate_impedance": {
       "params": {
         "additionalProperties": false,

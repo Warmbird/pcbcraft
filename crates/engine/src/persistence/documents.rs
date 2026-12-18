@@ -938,6 +938,8 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     placement_origin: Option<crate::board::origin::Origin>,
     #[serde(default, deserialize_with = "present")]
+    castellations: Option<crate::board::drc::castellation::Bindings>,
+    #[serde(default, deserialize_with = "present")]
     drill_map_symbols: Option<crate::board::fabrication::drill_map_chart::Overrides>,
     #[serde(default, deserialize_with = "present")]
     assembly_profiles: Option<Vec<crate::board::assembly_profile::Adoption>>,
@@ -1908,6 +1910,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             pour_keepouts: None,
             rules: None,
             placement_origin: None,
+            castellations: None,
             drill_map_symbols: None,
             assembly_profiles: None,
             setup: None,
@@ -1943,8 +1946,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
     let drill_map_format = board.format == DRILL_MAP_FORMAT;
-    if drill_map_format && board.drill_map_symbols.is_none() {
-        return Err(format!("board.json: {DRILL_MAP_FORMAT} requires drill_map_symbols"));
+    if board.castellations.as_ref().is_some_and(|bindings| !drill_map_format || bindings.is_empty()) {
+        return Err(format!("board.json: castellations requires {DRILL_MAP_FORMAT} and a nonempty object."));
+    }
+    if drill_map_format && board.drill_map_symbols.is_none() && board.castellations.is_none() {
+        return Err(format!("board.json: {DRILL_MAP_FORMAT} requires drill_map_symbols or castellations"));
     }
     if let Some(symbols) = &board.drill_map_symbols {
         if !drill_map_format || symbols.is_empty() {
@@ -3008,6 +3014,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).silkscreen = silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
+    Arc::make_mut(&mut project_data.board).castellations = board.castellations.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).drill_map_symbols = board.drill_map_symbols.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
@@ -5303,6 +5310,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
         && (!board.reference_intent.is_empty()
             || checks.drawing_format.has_curved
             || checks.has_stitch_groups
+            || !board.castellations.is_empty()
             || !board.drill_map_symbols.is_empty()
             || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
             || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
@@ -5323,6 +5331,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
         writeln!(bytes, "  \"placement_origin\": {},", serde_json::to_string(origin).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if !board.castellations.is_empty() {
+        writeln!(bytes, "  \"castellations\": {},", json(&board.castellations)?).map_err(|e| e.to_string())?;
     }
     if !board.drill_map_symbols.is_empty() {
         crate::board::fabrication::drill_map_chart::validate(&board.drill_map_symbols)?;
@@ -5500,7 +5511,7 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if !board.drill_map_symbols.is_empty() {
+    if !board.castellations.is_empty() || !board.drill_map_symbols.is_empty() {
         DRILL_MAP_FORMAT
     } else if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {
         READABLE_TEXT_BOARD_FORMAT
