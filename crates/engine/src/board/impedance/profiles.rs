@@ -47,8 +47,7 @@ impl<'de> Deserialize<'de> for Mode {
 }
 
 /// Nominal target and symmetric tolerance in integer milliohms, independent of geometry.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Target {
     pub mode: Mode,
     pub nominal_milliohm: u32,
@@ -56,34 +55,25 @@ pub struct Target {
 }
 
 /// Declared trace geometry in integer nanometers, not a calculated impedance result.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Dimensions {
     pub width_nm: u32,
-    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gap_nm: Option<u32>,
 }
 
-/// One signal copper layer and at most one declared reference copper layer on each side.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+/// One signal copper layer. Reference assignments belong exclusively to reference intent.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Layer {
-    #[serde(deserialize_with = "profile_id")]
     pub signal: Uuid,
-    #[serde(default, deserialize_with = "optional_profile_id", skip_serializing_if = "Option::is_none")]
-    pub reference_above: Option<Uuid>,
-    #[serde(default, deserialize_with = "optional_profile_id", skip_serializing_if = "Option::is_none")]
-    pub reference_below: Option<Uuid>,
-    #[serde(default, deserialize_with = "crate::persistence::present", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<Dimensions>,
 }
 
-/// A versioned board record. The only supported status is target-only: no dimensions,
-/// declared references or nominal target certify electrical behavior.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+/// A versioned board record. The only supported status is target-only: neither dimensions
+/// nor a nominal target certify electrical behavior.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Profile {
-    #[serde(deserialize_with = "profile_id")]
     pub id: Uuid,
     pub name: String,
     pub target: Target,
@@ -127,9 +117,80 @@ pub(super) fn text_schema(max_length: usize) -> Value {
     json!({"type":"string","minLength":1,"maxLength":max_length,"pattern":format!("^{edge}(?:[\\s\\S]*{edge})?$"),"not":{"pattern":r"[\u0000-\u001F\u007F-\u009F]"}})
 }
 
-/// Optional fields may be omitted but never explicitly null.
-fn optional_profile_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
-    profile_id(deserializer).map(Some)
+/// Require an object without buffering keys: derived field readers still reject duplicates.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an impedance profile record object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    de.deserialize_map(Object(std::marker::PhantomData))
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            mode: Mode,
+            nominal_milliohm: u32,
+            tolerance_milliohm: u32,
+        }
+        let fields: Fields = object(de)?;
+        Ok(Self { mode: fields.mode, nominal_milliohm: fields.nominal_milliohm, tolerance_milliohm: fields.tolerance_milliohm })
+    }
+}
+
+impl<'de> Deserialize<'de> for Dimensions {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            width_nm: u32,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            gap_nm: Option<u32>,
+        }
+        let fields: Fields = object(de)?;
+        Ok(Self { width_nm: fields.width_nm, gap_nm: fields.gap_nm })
+    }
+}
+
+impl<'de> Deserialize<'de> for Layer {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(deserialize_with = "profile_id")]
+            signal: Uuid,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            dimensions: Option<Dimensions>,
+        }
+        let fields: Fields = object(de)?;
+        Ok(Self { signal: fields.signal, dimensions: fields.dimensions })
+    }
+}
+
+impl<'de> Deserialize<'de> for Profile {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(deserialize_with = "profile_id")]
+            id: Uuid,
+            name: String,
+            target: Target,
+            layers: Vec<Layer>,
+        }
+        let fields: Fields = object(de)?;
+        Ok(Self { id: fields.id, name: fields.name, target: fields.target, layers: fields.layers })
+    }
 }
 
 /// Describe the integer token rule JSON Schema's numeric model cannot enforce itself.
@@ -158,7 +219,7 @@ pub(crate) fn schema() -> Value {
                 }},
                 "layers":{"type":"array","maxItems":MAX_LAYERS,"items":{
                     "type":"object","additionalProperties":false,"required":["signal"],"properties":{
-                        "signal":uuid,"reference_above":uuid,"reference_below":uuid,
+                        "signal":uuid,
                         "dimensions":dimensions
                     }
                 }}
@@ -179,11 +240,10 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
         return Err(format!("impedance profiles exceed the limit of {MAX_PROFILES}"));
     }
     let stack = &setup.ok_or("impedance profiles require board setup")?.stackup().strata;
-    let copper: BTreeMap<_, _> = stack
+    let copper: BTreeSet<_> = stack
         .iter()
-        .enumerate()
-        .filter_map(|(i, stratum)| match stratum {
-            Stratum::Copper { layer, .. } => Some((*layer, i)),
+        .filter_map(|stratum| match stratum {
+            Stratum::Copper { layer, .. } => Some(*layer),
             Stratum::Dielectric { .. } => None,
         })
         .collect();
@@ -211,14 +271,11 @@ pub(crate) fn validate(profiles: &[Profile], setup: Option<&BoardSetup>) -> Resu
         }
         let mut signals = BTreeSet::new();
         for row in &profile.layers {
-            let index = copper.get(&row.signal).ok_or_else(|| format!("impedance profile {name}: signal layer must be copper on this board"))?;
+            if !copper.contains(&row.signal) {
+                return Err(format!("impedance profile {name}: signal layer must be copper on this board"));
+            }
             if !signals.insert(row.signal) {
                 return Err(format!("impedance profile {name}: duplicate signal layer"));
-            }
-            if row.reference_above.is_some_and(|id| copper.get(&id).is_none_or(|position| position >= index))
-                || row.reference_below.is_some_and(|id| copper.get(&id).is_none_or(|position| position <= index))
-            {
-                return Err(format!("impedance profile {name}: references must be copper above or below the signal layer as declared"));
             }
             if let Some(dimensions) = &row.dimensions
                 && (!(1..=MAX_DIMENSION_NM).contains(&dimensions.width_nm)
@@ -329,6 +386,7 @@ impl Session {
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -400,7 +458,10 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
                 next.refresh_board_folder();
             }
         }
-        crate::persistence::count_board_document(&next, true, false).await.map_err(CommandError::InvalidParams)?;
+        let mut check = crate::persistence::BoardSizeCheck::new(false);
+        while !check.step(&next, 1).map_err(CommandError::InvalidParams)? {
+            yield_unit().await;
+        }
         if !preview {
             candidate = Some(next);
         }
@@ -441,6 +502,8 @@ async fn copy_board(board: &Board, impedance_profiles: Vec<Profile>) -> Board {
                 closed: item.closed,
                 filled: item.filled,
                 stroke_nm: item.stroke_nm,
+                arcs: copy_records(&item.arcs).await,
+                code: item.code.clone(),
                 text: item.text.clone(),
             });
         }
@@ -449,6 +512,12 @@ async fn copy_board(board: &Board, impedance_profiles: Vec<Profile>) -> Board {
         None
     };
     Board {
+        relations: board.relations.clone(),
+        dimension_follow: board.dimension_follow,
+        reference_intent: board.reference_intent.clone(),
+        local_nets: board.local_nets.clone(),
+        via_protection: board.via_protection,
+        matching_groups: board.matching_groups.clone(),
         zones: copy_records(&board.zones).await,
         pour_keepouts: copy_records(&board.pour_keepouts).await,
         ownership: board.ownership.clone(),

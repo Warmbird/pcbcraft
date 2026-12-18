@@ -1,7 +1,6 @@
 //! Designer editor for board-owned target declarations (not an impedance solver).
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    ops::Range,
     time::Duration,
 };
 
@@ -53,8 +52,8 @@ impl CopperLayers {
         Self { ordered, positions }
     }
 
-    fn label(&self, current: Option<Uuid>, range: &Range<usize>) -> &str {
-        current.map_or("None", |id| self.positions.get(&id).filter(|i| range.contains(i)).map_or("Not on this side", |&i| &self.ordered[i].1))
+    fn label(&self, current: Uuid) -> &str {
+        self.positions.get(&current).map_or("Unknown layer", |&i| &self.ordered[i].1)
     }
 }
 
@@ -189,7 +188,7 @@ impl Draft {
             && ui.button("Add signal layer").clicked()
         {
             changed = true;
-            profile.layers.push(Layer { signal, reference_above: None, reference_below: None, dimensions: None });
+            profile.layers.push(Layer { signal, dimensions: None });
         }
         egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
             let mut remove = None;
@@ -197,15 +196,7 @@ impl Draft {
                 ui.push_id(i, |ui| {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        let mut signal = Some(row.signal);
-                        let count = self.copper.ordered.len();
-                        changed |= layer_choice(ui, "Signal", &mut signal, &self.copper, 0..count, false);
-                        if let Some(signal) = signal {
-                            row.signal = signal;
-                        }
-                        let position = self.copper.positions.get(&row.signal).copied();
-                        changed |= layer_choice(ui, "Above", &mut row.reference_above, &self.copper, 0..position.unwrap_or(0), true);
-                        changed |= layer_choice(ui, "Below", &mut row.reference_below, &self.copper, position.map_or(count, |i| i + 1)..count, true);
+                        changed |= layer_choice(ui, &mut row.signal, &self.copper);
                         if ui.button("Remove layer").clicked() {
                             remove = Some(i);
                         }
@@ -240,18 +231,15 @@ fn number(ui: &mut egui::Ui, label: &str, value: &mut u32, range: std::ops::Rang
     ui.add(egui::DragValue::new(value).range(range)).labelled_by(label.id).changed()
 }
 
-fn layer_choice(ui: &mut egui::Ui, caption: &str, current: &mut Option<Uuid>, layers: &CopperLayers, range: Range<usize>, optional: bool) -> bool {
-    ui.label(caption);
+fn layer_choice(ui: &mut egui::Ui, current: &mut Uuid, layers: &CopperLayers) -> bool {
+    ui.label("Signal");
     let before = *current;
-    let label = layers.label(before, &range);
-    egui::ComboBox::from_id_salt(caption)
+    let label = layers.label(before);
+    egui::ComboBox::from_id_salt("Signal")
         .selected_text(label)
         .show_ui(ui, |ui| {
-            if optional {
-                ui.selectable_value(current, None, "None");
-            }
-            for (id, name) in &layers.ordered[range] {
-                ui.selectable_value(current, Some(*id), name).on_hover_text(name);
+            for (id, name) in &layers.ordered {
+                ui.selectable_value(current, *id, name).on_hover_text(name);
             }
         })
         .response
@@ -392,7 +380,7 @@ impl PcbApp {
                 if ui.add_enabled(enabled, egui::Button::new("Apply profiles")).clicked() {
                     submit = Some(false);
                 }
-                cancel = ui.button("Close").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Close", crate::dialog_target!("impedance_profiles", "close")).clicked();
             });
         });
         if closing || cancel {
@@ -480,19 +468,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layer_labels_follow_physical_order_and_exclude_the_signal() {
+    fn signal_labels_follow_the_captured_stack() {
         // Reverse UUID order to ensure lookup positions come from the captured stack.
         let layers = CopperLayers::new((1..=64).rev().map(|i| (Uuid::from_u128(i), format!("Copper {i}"))).collect());
-        for (i, (id, name)) in layers.ordered.iter().enumerate() {
-            assert_eq!(layers.label(Some(*id), &(0..64)), name);
-            assert_eq!(layers.label(Some(*id), &(0..i)), "Not on this side");
-            assert_eq!(layers.label(Some(*id), &(i + 1..64)), "Not on this side");
-            if i > 0 {
-                let (above, label) = &layers.ordered[i - 1];
-                assert_eq!(layers.label(Some(*above), &(0..i)), label);
-            }
+        for (id, name) in &layers.ordered {
+            assert_eq!(layers.label(*id), name);
         }
-        assert_eq!(layers.label(None, &(0..0)), "None");
-        assert_eq!(layers.label(Some(Uuid::nil()), &(0..64)), "Not on this side");
+        assert_eq!(layers.label(Uuid::nil()), "Unknown layer");
     }
 }
