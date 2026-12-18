@@ -15,6 +15,7 @@ pub mod overlaps;
 pub mod pins;
 pub mod place_fields;
 pub mod query;
+pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
