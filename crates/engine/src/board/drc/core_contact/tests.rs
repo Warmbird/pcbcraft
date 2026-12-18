@@ -522,12 +522,15 @@ fn core_contact_without_mounting_copper_matches_inspection_and_drc() -> Result<(
         )?;
         landless.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":landless.revision()}))?;
     }
+    let expected_items = |session: &Session| -> Vec<String> {
+        view(session).footprints().map(|fp| format!("{}:1", fp.id)).collect::<BTreeSet<_>>().into_iter().collect()
+    };
     assert!(crate::board::track::lands(view(&landless)).is_empty(), "all pads omit mounting copper");
     let nets = view(&landless).core_connected_nets();
     assert_eq!(nets.iter().map(|net| net.name.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["GND", "VOUT"]));
     let sync = findings(&mut landless)?;
     assert_eq!(sync.len(), 1);
-    assert_eq!(sync[0]["items"], json!(["footprint-1:1", "footprint-2:1"]));
+    assert_eq!(sync[0]["items"], json!(expected_items(&landless)));
     assert_eq!(sync[0]["nets"], serde_json::to_value(&nets)?);
     assert_eq!(resumable_findings(&landless)?, sync);
 
@@ -541,7 +544,7 @@ fn core_contact_without_mounting_copper_matches_inspection_and_drc() -> Result<(
     let override_nets = view(&overridden).core_connected_nets();
     let override_sync = findings(&mut overridden)?;
     assert_eq!(override_sync.len(), 1);
-    assert_eq!(override_sync[0]["items"], json!(["footprint-1:1", "footprint-2:1"]));
+    assert_eq!(override_sync[0]["items"], json!(expected_items(&overridden)));
     assert_eq!(override_sync[0]["nets"], serde_json::to_value(&override_nets)?);
     assert_eq!(resumable_findings(&overridden)?, override_sync);
     Ok(())
