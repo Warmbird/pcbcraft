@@ -8726,12 +8726,7 @@ impl Session {
         }
         if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
             self.validate_project_command(id, params)?;
-            let before = self.revision;
-            let report = library::model_align::execute(self, id, params)?;
-            if self.revision != before {
-                self.report_committed(id, params);
-            }
-            return Ok(report);
+            return library::model_align::execute(self, id, params);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;

@@ -3,7 +3,7 @@
 //! Each helper computes a canonical [`Alignment`] (`offset` in whole nanometres within
 //! `±MAX_ORIGIN_OFFSET_NM`, `rotation_mdeg` in whole millidegrees `0..360_000` with intrinsic
 //! `Rx · Ry · Rz` order) and either returns it without editing (`dry_run: true`) or writes it
-//! to the placed footprint's bound model alignment in one undo step (`dry_run: false`).
+//! to a detached editor draft returned to the caller (`dry_run: false`). Project pins never change.
 //! Read-only sessions refuse all three commands with `ErrorCode::OutOfScope`.
 
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::{
     Command, CommandError, Param, ParamKind, Project, Session,
     board::{
         definition::FootprintDefinition,
-        footprint_assets::{Axes, default_step},
+        footprint_assets::default_step,
         model_pose::{model_to_footprint_transform, source_frame_transform, transform_to_json},
     },
     library::{
@@ -43,7 +43,7 @@ pub(crate) const COMMANDS: [Command; 3] = [
     Command {
         id: ALIGN_FACE,
         title: "Align Model Face",
-        summary: "Align a 3D model face onto the board seating plane. Supports model_min_z, model_max_z, or pick(normal), dry_run preview, and one-undo-step apply on a placed footprint's bound model.",
+        summary: "Align a 3D model face onto the board seating plane. Supports model_min_z, model_max_z, or pick(normal), dry_run preview, and application to a returned editor draft.",
         params: &[
             Param { required: false, ..crate::BOARD },
             Param {
@@ -113,7 +113,7 @@ pub(crate) const COMMANDS: [Command; 3] = [
     Command {
         id: ALIGN_TWO_POINTS,
         title: "Align Model Two Points",
-        summary: "Align a 3D model by matching two points to two targets. Maps model_points onto pads or target_points, refuses span mismatch beyond tolerance_nm (default 0.05 mm), supports dry_run and one-undo-step apply.",
+        summary: "Align a 3D model by matching two points to two targets. Maps model_points onto pads or target_points, refuses span mismatch beyond tolerance_nm (default 0.05 mm), and returns an edited draft unless dry_run is true.",
         params: &[
             Param { required: false, ..crate::BOARD },
             Param {
@@ -165,7 +165,7 @@ pub(crate) const COMMANDS: [Command; 3] = [
     Command {
         id: ALIGN_AUTO,
         title: "Auto-Align Model",
-        summary: "Auto-align a 3D model onto a footprint's pad bounds. Seats the lowest face on Z = 0, centers XY on the pad box, supports dry_run preview and one-undo-step apply.",
+        summary: "Auto-align a 3D model onto a footprint's pad bounds. Seats the lowest face on Z = 0, centers XY on the pad box, and returns an edited draft unless dry_run is true.",
         params: &[
             Param { required: false, ..crate::BOARD },
             Param {
@@ -457,8 +457,8 @@ fn parse_face_selector(value: &Value) -> Result<FaceSelector, CommandError> {
 }
 
 /// Dispatch one of the three `model.align_*` commands on a mutable [`Session`].
-/// Enforces `dry_run` preview vs one-undo-step apply to the placed footprint's bound model alignment.
-pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result<Value, CommandError> {
+/// Only the caller owns the resulting draft. Publishing and adoption are separate operations.
+pub(crate) fn execute(session: &Session, id: &str, params: &Value) -> Result<Value, CommandError> {
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     let project = session.project.as_deref();
     let libraries = &session.libraries;
@@ -472,7 +472,7 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
             .and_then(Value::as_str)
             .ok_or_else(|| CommandError::InvalidParams("`footprint` is required when `dry_run` is not true.".into()))?;
         let project = project.ok_or_else(|| CommandError::Unavailable("open a project to apply model alignment".into()))?;
-        // Only alignment is persisted. Reject hypothetical inputs before reading geometry or editing.
+        // The draft changes only alignment. Reject hypothetical inputs before reading geometry.
         let (definition, frame) = resolve_alignment_target(project, board_id, fp_id, libraries)?;
         if let Some(model) = parse_optional::<Reference>(params, "model")?
             && model != definition
@@ -499,8 +499,7 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
         reply["revision"] = json!(session.revision);
         return Ok(reply);
     };
-    let candidate = apply_alignment_to_footprint(project, board_id, fp_id, alignment)?;
-    session.change(candidate)?;
+    reply["draft"] = alignment_draft(project, libraries, fp_id, alignment)?;
     reply["dry_run"] = json!(false);
     reply["applied"] = json!(true);
     reply["footprint"] = json!(fp_id);
@@ -508,15 +507,9 @@ pub(crate) fn execute(session: &mut Session, id: &str, params: &Value) -> Result
     Ok(reply)
 }
 
-/// Update the bound model alignment for `fp_id` in `project`, keeping all shared pins consistent
-/// so native save never observes conflicting pinned definitions.
-fn apply_alignment_to_footprint(
-    project: &Project,
-    board_id: Option<&str>,
-    fp_id: &str,
-    alignment: Option<Alignment>,
-) -> Result<Project, CommandError> {
-    let _target = project.resolve_board(board_id)?;
+/// Start from the exact pin, not a potentially newer catalog revision. Use the same draft
+/// types as the part form and Footprint Editor, never a replacement project dependency.
+fn alignment_draft(project: &Project, libraries: &Catalog, fp_id: &str, alignment: Option<Alignment>) -> Result<Value, CommandError> {
     let numeric = fp_id
         .strip_prefix("footprint-")
         .and_then(|s| s.parse::<u64>().ok())
@@ -534,29 +527,12 @@ fn apply_alignment_to_footprint(
             return Err(CommandError::InvalidParams(format!("footprint {fp_id} is marked no_body and has no 3D model to align")));
         }
         Some((selection, pkg_id, ModelBinding::Library { .. })) => {
-            let part_ref = selection.resolved.definition.reference();
-            let pkg_key = pkg_id.to_owned();
-            let mut next = project.clone();
-            let mut updated_resolved = None;
-            for comp in Arc::make_mut(&mut next.components).values_mut() {
-                let Some(sel) = comp.part.as_mut() else { continue };
-                if sel.resolved.definition.reference() != part_ref {
-                    continue;
-                }
-                let resolved = updated_resolved.get_or_insert_with(|| {
-                    let mut r = (*sel.resolved).clone();
-                    let mut def = (*r.definition).clone();
-                    if let Some(pkg) = def.packages.get_mut(&pkg_key)
-                        && let Some(ModelBinding::Library { alignment: slot, .. }) = &mut pkg.model
-                    {
-                        *slot = alignment;
-                    }
-                    r.definition = Arc::new(def);
-                    Arc::new(r)
-                });
-                sel.resolved = Arc::clone(resolved);
-            }
-            return Ok(next);
+            let mut part = (*selection.resolved.definition).clone();
+            let Some(ModelBinding::Library { alignment: slot, .. }) = part.packages.get_mut(pkg_id).and_then(|pkg| pkg.model.as_mut()) else {
+                return Err(CommandError::Unavailable("Missing package model binding".into()));
+            };
+            *slot = alignment;
+            return Ok(json!({"kind": "part", "package": pkg_id, "record": crate::part_authoring::Record::Part(part)}));
         }
         None => {}
     }
@@ -564,34 +540,13 @@ fn apply_alignment_to_footprint(
     // Case 2: Footprint-level linked default STEP (the exact fields the Footprint Editor edits).
     if let Some(fp_key) = placed.key()
         && let Some(fp_def) = project.board.definitions.get(&fp_key)
-        && default_step::read(&fp_def.assets, &fp_def.imported_body_models).is_some()
+        && let Some(link) = default_step::read(&fp_def.assets, &fp_def.imported_body_models)
     {
-        let mut next = project.clone();
-        let mut updated_fp = (**fp_def).clone();
-        for body in &mut updated_fp.imported_body_models {
-            if body.asset.as_deref() == Some("pcbcraft-default-step") {
-                body.offset = alignment.and_then(|a| a.offset);
-                body.rotation_mdeg = alignment.and_then(|a| a.rotation_mdeg).map(|r| Axes { x: r.x, y: r.y, z: r.z });
-            }
-        }
-        let updated_arc = Arc::new(updated_fp);
-        Arc::make_mut(&mut next.board).definitions.insert(fp_key.clone(), Arc::clone(&updated_arc));
-        if next.schematic_packages.definitions.contains_key(&fp_key) {
-            Arc::make_mut(&mut next.schematic_packages).definitions.insert(fp_key.clone(), Arc::clone(&updated_arc));
-        }
-        for comp in Arc::make_mut(&mut next.components).values_mut() {
-            let Some(sel) = comp.part.as_mut() else { continue };
-            if sel.resolved.footprints.values().any(|f| f.key() == fp_key) {
-                let mut r = (*sel.resolved).clone();
-                for f in r.footprints.values_mut() {
-                    if f.key() == fp_key {
-                        *f = Arc::clone(&updated_arc);
-                    }
-                }
-                sel.resolved = Arc::new(r);
-            }
-        }
-        return Ok(next);
+        let record = link.resolve(libraries).map_err(CommandError::Unavailable)?;
+        let mut item = crate::authoring::Item::edit_footprint(fp_def).map_err(CommandError::InvalidParams)?;
+        default_step::replace(&mut item.assets, &mut item.imported_body_models, Some((&record, alignment))).map_err(CommandError::InvalidParams)?;
+        item.validate().map_err(CommandError::InvalidParams)?;
+        return Ok(json!({"kind": "footprint", "item": item}));
     }
 
     Err(CommandError::InvalidParams(format!("footprint {fp_id} has no bound 3D model to align")))

@@ -456,9 +456,9 @@ fn align_helpers_are_authoring_scoped_discoverable_and_compose_with_component_po
 /// 180° with offset (1, 2, 0.5) mm + 90° Z alignment and a byte-counting library reader.
 /// Verifies: (1) ordinary `project.inspect()` publishes `model.world_pose` within 1 nm with zero
 /// STEP reads, and (2) `model.align_face`, `model.align_two_points` (using footprint `pads` in
-/// both orders), and `model.align_auto` apply in one undo step and undo cleanly.
+/// both orders), and `model.align_auto` edit detached drafts without invalidating future placements.
 #[test]
-fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo() {
+fn placed_footprint_inspection_and_alignment_drafts_preserve_pins_for_repeated_placement() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
@@ -561,7 +561,8 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
     assert_eq!(model["world_pose"]["axes"], json!([[0.0, -1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0]]));
     let initial_alignment = model["alignment"].clone();
 
-    // 2. `model.align_two_points` with footprint `pads` applies in 1 undo step; swapped order rotates 180°.
+    // 2. Apply to the selected package in a part editor draft. Swapping pads rotates 180°.
+    let before = session.revision();
     let rev = session.revision();
     let pad_reply = session
         .execute(
@@ -576,7 +577,11 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
         .unwrap();
     assert_eq!(pad_reply["applied"], true);
     assert_eq!(pad_reply["alignment"]["offset"], json!({"x_nm": 0, "y_nm": 0, "z_nm": -250_000}));
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], pad_reply["alignment"]);
+    assert_eq!(pad_reply["draft"]["kind"], "part");
+    assert_eq!(pad_reply["draft"]["package"], "0603");
+    let draft: crate::part_authoring::Record = serde_json::from_value(pad_reply["draft"]["record"].clone()).unwrap();
+    assert_eq!(draft.reference(), reference);
+    assert_eq!(pad_reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], pad_reply["alignment"]);
 
     let rev = session.revision();
     let swapped = session
@@ -593,13 +598,9 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
     assert_eq!(swapped["applied"], true);
     assert_eq!(swapped["alignment"]["rotation_mdeg"], json!({"x": 0, "y": 0, "z": 180_000}));
 
-    // Undo twice restores exact initial alignment (one undo step per apply).
-    session.execute("edit.undo", &Value::Null).unwrap();
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], pad_reply["alignment"]);
-    session.execute("edit.undo", &Value::Null).unwrap();
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+    assert_eq!(swapped["draft"]["record"]["packages"]["0603"]["model"]["alignment"], swapped["alignment"]);
 
-    // 3. `model.align_face` applies in 1 undo step and undoes cleanly.
+    // 3. Face alignment edits the same draft field.
     let rev = session.revision();
     let face_reply = session
         .execute(
@@ -608,20 +609,27 @@ fn placed_footprint_inspect_reads_no_step_bytes_and_align_helpers_apply_and_undo
         )
         .unwrap();
     assert_eq!(face_reply["applied"], true);
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], face_reply["alignment"]);
-    session.execute("edit.undo", &Value::Null).unwrap();
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+    assert_eq!(face_reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], face_reply["alignment"]);
 
-    // 4. `model.align_auto` on the placed footprint reads the bound STEP & pad bounds, applies in 1 undo step, and undoes cleanly.
+    // 4. Automatic alignment reads the bound STEP and pad bounds.
     if pcbcraft_geometry::read_step(BOX).is_ok() {
         let rev = session.revision();
         let auto_reply = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "expected_revision": rev})).unwrap();
         assert_eq!(auto_reply["applied"], true);
         assert_eq!(auto_reply["seated_z_nm"], 0);
         assert!(reads.load(Ordering::SeqCst) >= 1);
-        session.execute("edit.undo", &Value::Null).unwrap();
-        assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+        assert_eq!(auto_reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], auto_reply["alignment"]);
     }
+    assert_eq!(session.revision(), before);
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"], initial_alignment);
+
+    // A second catalog instance must still share the original pinned definition on save.
+    let mut another = place_params;
+    another["x_nm"] = json!(20_000_000);
+    another["expected_revision"] = json!(before);
+    session.apply(crate::part_instances::PLACE_PART, &another).unwrap();
+    assert_eq!(session.project().unwrap().components.len(), 2);
+    crate::persistence::encode_documents(Arc::new(session.project().unwrap().clone())).unwrap();
 }
 
 /// F1 regression test: linked footprint `default_step` resolves the catalog record's
@@ -744,6 +752,24 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
     assert_eq!(view_model.world_pose.unwrap().translation_nm, [11_200_000, -12_100_000, -1_750_000]);
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 
+    // A linked default edits a Footprint Editor item, not the project's immutable definition.
+    let rev = session.revision();
+    let reply = session
+        .execute(
+            ALIGN_FACE,
+            &json!({"footprint": fp_id, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [0, -1, 0], "expected_revision": rev}),
+        )
+        .unwrap();
+    assert_eq!(reply["draft"]["kind"], "footprint");
+    let item: crate::authoring::Item = serde_json::from_value(reply["draft"]["item"].clone()).unwrap();
+    let link = default_step::read(&item.assets, &item.imported_body_models).unwrap();
+    assert_eq!(link.model, model_record.reference());
+    assert_eq!(link.alignment, parse_alignment(&reply));
+    assert_ne!(link.alignment, Some(alignment));
+    assert_eq!(session.revision(), rev);
+    assert_eq!(&session.inspect()["project"]["board"]["footprints"][0]["model"], model);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+
     // Corrupt the linked asset digest: inspection must report record_missing with no fabricated pose.
     let mut bad_candidate = session.project().unwrap().clone();
     let mut bad_fp = (**bad_candidate.board.definitions.get(&fp_key).unwrap()).clone();
@@ -771,7 +797,7 @@ fn linked_default_step_inspection_resolves_catalog_source_frame_and_flags_digest
 /// reading STEP geometry.
 #[test]
 fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_bytes() {
-    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+    use crate::board::footprint_assets::{Asset, Axes, BodyModel, MediaType, Storage};
 
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": true})).unwrap();
@@ -995,8 +1021,8 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
         )
         .unwrap();
     assert_eq!(face_apply["applied"], true);
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
-    session.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(face_apply["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
+    assert_eq!(session.revision(), rev);
     assert!(session.inspect()["project"]["board"]["footprints"][0]["model"].get("alignment").is_none());
 
     // 2. align_face with pick + explicit point_nm also applies the pinned source_frame.
@@ -1045,7 +1071,9 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
     let rev = session.revision();
     let auto_apply = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": bounds, "expected_revision": rev})).unwrap();
     assert_eq!(auto_apply["applied"], true);
-    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
+    assert_eq!(auto_apply["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
+    assert_eq!(session.revision(), rev);
+    assert_eq!(session.inspect()["project"]["board"]["footprints"][0]["model"], before);
     assert_eq!(reads.load(Ordering::SeqCst), 0, "explicit geometry inputs must never read STEP bytes");
 }
 

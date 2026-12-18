@@ -26,9 +26,8 @@ footprint defaults, and visible imported STEP bodies (`bodies`, with per-body
 pose and scale). Both use the same shared pose composition as the 3D view
 without reading STEP geometry bytes during ordinary inspection.
 
-Authoring sessions also expose three alignment helper commands that compute
-(with `dry_run: true`) or apply in a single undo step to the package or
-footprint's alignment fields:
+Authoring sessions also expose three commands that calculate an alignment
+and, unless `dry_run: true`, apply it to a **returned editor draft**:
 
 - `model.align_face`: seats a chosen model face (`model_min_z`, `model_max_z`,
   `{pick: [nx, ny, nz]}`, or explicit `point_nm` and `normal`) onto the board
@@ -42,6 +41,14 @@ footprint's alignment fields:
 Use `dry_run: true` to preview a different `source_frame` or, for automatic
 alignment, a different `model`. Applying an alignment changes neither field,
 so supplied values must match the footprint’s bound model record.
+For a draft, supply `footprint` and `expected_revision`. `applied: true`
+means the returned `draft` contains the edit, not that the board changed.
+For `kind: part`, `draft.record` is a part authoring record with the named
+`draft.package` updated. For `kind: footprint`, `draft.item` is a Footprint
+Editor item with its default STEP alignment updated. Review and publish the
+draft as a new library revision, then adopt it explicitly. Neither operation
+is automatic: the project revision, undo history and pinned definitions are
+unchanged. A dry run returns only the preview, without a draft.
 All three commands are refused in read-only sessions (`OutOfScope`).
 
 While STEP models load, you can orbit the board and inspect components as they
