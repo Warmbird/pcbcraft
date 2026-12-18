@@ -275,8 +275,8 @@ fn optional_string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d
     Option::<String>::deserialize(deserializer)?.map(|value| T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))).transpose()
 }
 
-/// Recognize clears before optional fields can collapse explicit nulls into missing values.
-fn requirement_or_clear<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<RequirementInput>, D::Error> {
+/// Recognize explicit clears before decoding nullable context fields.
+fn decode_requirement<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<RequirementInput>, D::Error> {
     let value = Value::deserialize(deserializer)?;
     if value.is_null() || value.as_object().is_some_and(|object| object.is_empty()) {
         return Ok(None);
@@ -347,7 +347,7 @@ struct SetInput {
     expected_revision: u64,
     class_a: Uuid,
     class_b: Uuid,
-    #[serde(deserialize_with = "requirement_or_clear")]
+    #[serde(deserialize_with = "decode_requirement")]
     requirement: Option<RequirementInput>,
     #[serde(default)]
     dry_run: bool,
@@ -378,14 +378,14 @@ pub(crate) fn requirement_schema() -> Value {
         "required": ["insulation"],
         "additionalProperties": false
     });
-    json!({"oneOf": [object, {"type": "object", "additionalProperties": false}, {"type": "null"}]})
+    json!({"oneOf": [object, {"type": "object", "maxProperties": 0}, {"type": "null"}]})
 }
 
 /// Validate the `requirement` parameter shape independently of any open project.
 pub(crate) fn validate_requirement_param(value: &Value) -> Result<(), &'static str> {
-    requirement_or_clear(value).map(|_| ()).map_err(|_| {
-        "must be null, {}, or an object with insulation and optional pollution_degree (1..=4), material_group (I, II, IIIa, IIIb), and overvoltage_category (I, II, III, IV)"
-    })
+    decode_requirement(value.clone()).map(|_| ()).map_err(
+        |_| "must be null, {}, or an object with a valid insulation type and optional pollution_degree, material_group and overvoltage_category",
+    )
 }
 
 impl Project {

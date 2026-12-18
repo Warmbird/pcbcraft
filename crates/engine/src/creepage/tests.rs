@@ -201,8 +201,14 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     session.apply("project.new", &json!({"create_board": false})).unwrap();
     let a = create_class(&mut session, "A");
     let b = create_class(&mut session, "B");
-    let valid = json!({"insulation": "basic", "pollution_degree": null, "material_group": null, "overvoltage_category": null});
-    apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": valid}));
+    apply(
+        &mut session,
+        SET_REQUIREMENT,
+        json!({"class_a": a, "class_b": b, "requirement": {
+            "insulation": "basic", "pollution_degree": null, "material_group": null, "overvoltage_category": null
+        }}),
+    );
+    assert!(session.project().unwrap().insulation_requirement(a, b).is_some());
     session.apply("project.rename", &json!({"name": "Temp"})).unwrap();
     session.apply("edit.undo", &Value::Null).unwrap();
 
@@ -211,7 +217,7 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
     let before_history = (session.undo.len(), session.redo.len());
     assert_eq!(before_history.1, 1, "redo entry must survive failed mutations");
 
-    // No nonempty subset of null fields is a clear, even if every field decodes as missing.
+    // A nonempty object is never a clear, even if all of its fields are null.
     let keys = ["insulation", "pollution_degree", "material_group", "overvoltage_category"];
     for mask in 1..(1 << keys.len()) {
         let mut requirement = json!({});
@@ -222,10 +228,10 @@ fn pairwise_insulation_refuses_invalid_and_stale_without_mutation() {
         }
         assert!(validate_requirement_param(&requirement).is_err());
         let mut params = json!({"expected_revision": before_rev, "class_a": a, "class_b": b, "requirement": requirement, "dry_run": true});
-        assert!(session.execute(SET_REQUIREMENT, &params).is_err());
+        assert!(matches!(session.execute(SET_REQUIREMENT, &params), Err(CommandError::InvalidParams(_))));
         params["dry_run"] = json!(false);
-        assert!(session.apply(SET_REQUIREMENT, &params).is_err());
-        assert_eq!(session.project().unwrap().insulation_requirement(a, b).unwrap().insulation, InsulationType::Basic);
+        assert!(matches!(session.apply(SET_REQUIREMENT, &params), Err(CommandError::InvalidParams(_))));
+        assert!(Arc::ptr_eq(&before_snap, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), before_rev);
         assert_eq!((session.undo.len(), session.redo.len()), before_history);
     }
@@ -365,8 +371,7 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     assert_eq!(reopened.insulation_requirements(), session.project().unwrap().insulation_requirements());
     assert_eq!(encode_documents(reopened.clone()).unwrap(), saved_docs);
 
-    // The newer insulation envelope still accepts page references, but the older page
-    // reference and variable-name envelopes must not silently accept insulation records.
+    // Only the newer envelope can contain both page references and insulation records.
     let combined = edit_doc(&saved_docs, ENTRY_POINT, |v| v["page_references"] = json!({"limit": 7}));
     let round_trip = encode_documents(decode_documents(&combined).unwrap()).unwrap();
     assert_eq!(parse_doc(&round_trip, ENTRY_POINT), parse_doc(&combined, ENTRY_POINT));
@@ -389,13 +394,13 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     let old_header = edit_doc(&saved_docs, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&old_header).is_err());
 
-    let empty_under_79 = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
-    assert!(decode_documents(&empty_under_79).is_err());
+    let empty = edit_doc(&saved_docs, ENTRY_POINT, |v| v["insulation_requirements"] = json!([]));
+    assert!(decode_documents(&empty).is_err());
 
-    let missing_under_79 = edit_doc(&saved_docs, ENTRY_POINT, |v| {
+    let missing = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("insulation_requirements");
     });
-    assert!(decode_documents(&missing_under_79).is_err());
+    assert!(decode_documents(&missing).is_err());
 
     let unknown_field = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         v["insulation_requirements"][0]["derived_creepage_nm"] = json!(1_000_000);
@@ -443,4 +448,27 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": l1, "class_b": selv, "requirement": null}));
     let cleared_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     assert_eq!(cleared_docs, baseline_docs);
+}
+
+#[test]
+fn insulation_retains_optional_page_references_and_simulation_setup() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let a = create_class(&mut session, "Primary");
+    let b = create_class(&mut session, "Secondary");
+    let sheet = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    apply(&mut session, crate::page_references::SET, json!({"show":true,"limit":3}));
+    let baseline = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/78");
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], INSULATION_PROJECT_FORMAT);
+    assert!(crate::persistence::project_owns_simulation_setup(&saved[ENTRY_POINT]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.simulation_setup().is_some());
+    assert_eq!(reopened.page_reference_settings().unwrap().limit, 3);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
 }
