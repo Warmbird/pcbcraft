@@ -1377,6 +1377,16 @@ mod native {
                     &serde_json::json!({"layer":copper[0],"width_nm":150_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3_000_000,"y_nm":0}],"expected_revision":session.revision()}),
                 )
                 .unwrap();
+            // Give both fence rows a path to the shielding pads through the top pour.
+            session
+                .apply(
+                    pcbcraft_engine::board::zones::ADD_ZONE,
+                    &serde_json::json!({"layer":copper[0],"target":gnd_target,"points":[
+                        {"x_nm":-8_000_000,"y_nm":-6_000_000},{"x_nm":12_000_000,"y_nm":-6_000_000},
+                        {"x_nm":12_000_000,"y_nm":23_000_000},{"x_nm":-8_000_000,"y_nm":23_000_000}
+                    ],"expected_revision":session.revision()}),
+                )
+                .unwrap();
             let leg = session
                 .project()
                 .unwrap()
