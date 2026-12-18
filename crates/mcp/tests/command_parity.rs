@@ -676,7 +676,11 @@ fn junction_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
-            ("schematic.detach_junction_branch", Edit, json!({"junction":junction,"wire":branch,"expected_revision":null})),
+            (
+                "schematic.detach_junction_branch",
+                Allocate(&[&["/project/schematic/junctions/4/uuid", "/project/sheets/0/schematic/junctions/4/uuid"]]),
+                json!({"junction":junction,"wire":branch,"expected_revision":null}),
+            ),
             ("schematic.inspect_junction", Read, json!({"junction":junction,"wire":branch,"expected_revision":null})),
         ],
     );

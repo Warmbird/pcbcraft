@@ -3172,7 +3172,11 @@ fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
     request["expected_revision"] = preview["revision_exact"].clone();
     let detached = body(&call(&mut server, "execute", json!({"command":detach,"params":request})));
     local.apply(detach, &request).unwrap();
-    assert_eq!(detached["project"]["schematic"]["wires"], local.inspect()["project"]["schematic"]["wires"]);
+    let mut detached_wires = detached["project"]["schematic"]["wires"].clone();
+    let mut local_wires = local.inspect()["project"]["schematic"]["wires"].clone();
+    clear_object_uuids(&mut detached_wires);
+    clear_object_uuids(&mut local_wires);
+    assert_eq!(detached_wires, local_wires);
     let moved = detached["project"]["schematic"]["wires"].as_array().unwrap().iter().find(|wire| wire["id"] == branch["id"]).unwrap().clone();
     assert!(moved["from"]["junction"] == preview["detach_preview"]["new_end"] || moved["to"]["junction"] == preview["detach_preview"]["new_end"]);
     let free = json!({"junction":preview["detach_preview"]["new_end"],"wire":branch["id"],"expected_revision":detached["revision"]});
