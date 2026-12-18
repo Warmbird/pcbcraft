@@ -8905,7 +8905,7 @@
                   },
                   {
                     "required": [
-                      "unconnected_inner"
+                      "unconnected_lands"
                     ]
                   },
                   {
@@ -9082,31 +9082,13 @@
                       }
                     ]
                   },
-                  "unconnected_inner": {
+                  "unconnected_lands": {
                     "oneOf": [
                       {
-                        "additionalProperties": false,
-                        "properties": {
-                          "kind": {
-                            "const": "same"
-                          }
-                        },
-                        "required": [
-                          "kind"
-                        ],
-                        "type": "object"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "properties": {
-                          "kind": {
-                            "const": "none"
-                          }
-                        },
-                        "required": [
-                          "kind"
-                        ],
-                        "type": "object"
+                        "enum": [
+                          "keep",
+                          "remove"
+                        ]
                       },
                       {
                         "additionalProperties": false,
@@ -28789,7 +28771,7 @@
                   },
                   {
                     "required": [
-                      "unconnected_inner"
+                      "unconnected_lands"
                     ]
                   },
                   {
@@ -28966,31 +28948,13 @@
                       }
                     ]
                   },
-                  "unconnected_inner": {
+                  "unconnected_lands": {
                     "oneOf": [
                       {
-                        "additionalProperties": false,
-                        "properties": {
-                          "kind": {
-                            "const": "same"
-                          }
-                        },
-                        "required": [
-                          "kind"
-                        ],
-                        "type": "object"
-                      },
-                      {
-                        "additionalProperties": false,
-                        "properties": {
-                          "kind": {
-                            "const": "none"
-                          }
-                        },
-                        "required": [
-                          "kind"
-                        ],
-                        "type": "object"
+                        "enum": [
+                          "keep",
+                          "remove"
+                        ]
                       },
                       {
                         "additionalProperties": false,

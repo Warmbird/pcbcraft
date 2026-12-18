@@ -94,7 +94,7 @@ impl NetJoin {
                 && bb[0] <= ba[2]
                 && ba[1] <= bb[3]
                 && bb[1] <= ba[3]
-                && a.touches(b)
+                && a.touches_with_layers(la.as_deref(), b, lb.as_deref())
         };
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
         // Lands of one pad are adjacent in node order.
@@ -239,7 +239,9 @@ fn shape(items: CopperItems<'_>, node: usize) -> Option<(CopperShape, Option<Vec
     } else if let Some(track) = items.tracks.get(node - items.lands.len()) {
         (CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)), Some(vec![track.layer]))
     } else if let Some(via) = items.vias.get(node - items.lands.len() - items.tracks.len()) {
-        (CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)), None)
+        let index = node - items.lands.len() - items.tracks.len();
+        let groups = items.via_groups.and_then(|groups| groups.get(index)).map(Vec::as_slice);
+        (CopperShape::via_with_groups(via, items.copper_order, groups), None)
     } else {
         let arc = items.arcs.get(node - items.lands.len() - items.tracks.len() - items.vias.len())?;
         (CopperShape::Arc(ArcGeometry::from_track(arc).ok()?), Some(vec![arc.layer]))
@@ -281,6 +283,7 @@ fn contact_point(a: &CopperShape, b: &CopperShape) -> Option<Point> {
     let on = |shape: &CopperShape, point: Point| CopperShape::Linear(PadContour::capsule(point, point, 0.)).touches(shape);
     let defining = |shape: &CopperShape| match shape {
         CopperShape::Linear(contour) => contour.vertices().to_vec(),
+        CopperShape::LayeredVia { at, .. } => vec![*at],
         CopperShape::Arc(arc) => vec![arc.start_point(), arc.end_point(), arc.midpoint()],
     };
     std::iter::once(contour(a).gap_midpoint(&contour(b))).chain(defining(a)).chain(defining(b)).find(|&point| on(a, point) && on(b, point))
@@ -327,6 +330,7 @@ fn route_rank(item: &Item, route: &RouteIndex) -> usize {
 fn contour(shape: &CopperShape) -> PadContour {
     match shape {
         CopperShape::Linear(contour) => contour.clone(),
+        CopperShape::LayeredVia { at, max_radius, .. } => PadContour::capsule(*at, *at, *max_radius),
         CopperShape::Arc(arc) => PadContour::from_arc(*arc),
     }
 }

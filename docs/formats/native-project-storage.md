@@ -493,21 +493,21 @@ same historical records.
 
 ### Current board records
 
-Boards whose vias or board-local pad overrides author an `unconnected_inner`
+Boards whose vias or board-local pad overrides author an `unconnected_lands`
 inner-layer land policy use `pcbcraft-board/96`. On a via `pad_stack`,
-`unconnected_inner` is `{"kind": "same"}` (default), `{"kind": "none"}` (omit
+`unconnected_lands` is `"keep"` (default), `"remove"` (omit
 the copper land on unconnected inner copper layers), or
 `{"kind": "circle", "diameter_nm": N}` (`diameter_nm > drill_nm`). On a
-through-hole pad `pad_stack`, `unconnected_inner` is `{"kind": "same"}`,
-`{"kind": "none"}`, or `{"kind": "shape", "land": <offset_land>}`. Connected
+through-hole pad `pad_stack`, `unconnected_lands` is `"keep"`,
+`"remove"`, or `{"kind": "shape", "land": <offset_land>}`. Connected
 inner layers (where same-net copper such as a track, arc, or filled zone meets
 the pad or via) always resolve to the normal inner land, and outer layers are
 unaffected. Format 96 also accepts every format 95 record. A board without
-`unconnected_inner` keeps its earlier format, an older board header carrying
-`unconnected_inner` is refused, and format 96 without one is refused. Clipboard
-snippets carrying `unconnected_inner` use `pcbcraft-clipboard/17` with the same
+`unconnected_lands` keeps its earlier format, an older board header carrying
+`unconnected_lands` is refused, and format 96 without one is refused. Clipboard
+snippets carrying `unconnected_lands` use `pcbcraft-clipboard/17` with the same
 lazy-upgrade and strict-gating rule. Pinned library footprints carrying
-`unconnected_inner` use `pcbcraft-footprint/26` without changing the board
+`unconnected_lands` use `pcbcraft-footprint/26` without changing the board
 format.
 
 Boards with at least one via carrying a per-layer `pad_stack` use

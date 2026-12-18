@@ -1239,13 +1239,14 @@ fn arc_job_contacts(project: &crate::Project) -> (Vec<crate::board::track::Land>
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let lands = track::lands(view);
     let arcs: Vec<_> = view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<_, _>>().unwrap();
+    let resolved_groups = view.resolve_via_conductive_groups_if_dynamic();
     let items = track::CopperItems {
         lands: &lands,
         tracks: view.tracks(),
         vias: view.vias(),
         arcs: view.arc_tracks(),
         copper_order: &view.copper_order(),
-        via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+        via_groups: resolved_groups.as_deref(),
     };
     let mut builder = track::IslandBuilder::with_arc_geometries(items, &arcs);
     while !builder.step(usize::MAX) {}

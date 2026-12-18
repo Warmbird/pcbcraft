@@ -46,7 +46,9 @@ impl BoardProjection {
 /// Inspect the placed footprints of the project's sole physical board in document order.
 /// Both board views use these records, so they are identical wherever both appear.
 pub(crate) fn placed_footprints(project: &Project) -> Vec<Value> {
-    project.board.footprints().iter().map(|footprint| footprint.inspect(project)).collect()
+    let lands =
+        project.board_target().and_then(|target| project.board_view(target)).map(super::padstack::inner_lands::InnerLandResolution::for_inspection);
+    project.board.footprints().iter().map(|footprint| footprint.inspect_with_resolution(project, lands.as_deref())).collect()
 }
 
 #[cfg(test)]

@@ -732,14 +732,8 @@ impl<'a> BoardView<'a> {
         physical_representatives: Option<Vec<Option<usize>>>,
     ) -> NetPresentation {
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
-        let items = CopperItems {
-            lands,
-            tracks,
-            vias,
-            arcs,
-            copper_order: &self.copper_order(),
-            via_groups: self.resolve_via_conductive_groups_if_dynamic().as_deref(),
-        };
+        let resolved_groups = self.resolve_via_conductive_groups_if_dynamic();
+        let items = CopperItems { lands, tracks, vias, arcs, copper_order: &self.copper_order(), via_groups: resolved_groups.as_deref() };
         let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let (island_net, gaps) = island_memberships(self.project(), items, members, &intent);
@@ -788,13 +782,14 @@ impl<'a> BoardView<'a> {
     pub(super) fn copper_query_memberships(self, intent: &super::via_nets::Memberships) -> Result<BTreeMap<Uuid, usize>, String> {
         let lands = lands(self);
         lands.iter().try_for_each(Land::validate_material)?;
+        let resolved_groups = self.resolve_via_conductive_groups_if_dynamic();
         let items = CopperItems {
             lands: &lands,
             tracks: self.tracks(),
             vias: self.vias(),
             arcs: self.arc_tracks(),
             copper_order: &self.copper_order(),
-            via_groups: self.resolve_via_conductive_groups_if_dynamic().as_deref(),
+            via_groups: resolved_groups.as_deref(),
         };
         let (copper, members) = islands_with_arcs(items)?;
         let members = with_logical_pad_contacts(items.lands, &copper, members, &DirectPadTies::capture(self));

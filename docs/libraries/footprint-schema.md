@@ -44,7 +44,7 @@ Published and project-pinned revisions retain their original formats and address
 | Current write format for a footprint with filled silkscreen artwork: format 22 plus solid fill on closed silkscreen shapes | `pcbcraft-footprint/23` | [Format 23 schema](../schemas/footprint-v23.schema.json) |
 | Current write format for a footprint with a rule area that allows pad nets: format 22 plus `allow_pad_nets`, with optional filled silkscreen | `pcbcraft-footprint/24` | [Format 24 schema](../schemas/footprint-v24.schema.json) |
 | Current write format for a footprint with a hole tolerance or press-fit: format 24 plus `finished_hole`, with rule areas that allow pad nets optional | `pcbcraft-footprint/25` | [Format 25 schema](../schemas/footprint-v25.schema.json) |
-| Format 25 definition with at least one through-hole pad `pad_stack.unconnected_inner` policy (`same`, `none`, or `shape`) | `pcbcraft-footprint/26` | [Format 26 schema](../schemas/footprint-v26.schema.json) |
+| Format 25 definition with at least one through-hole pad `pad_stack.unconnected_lands` policy (`keep`, `remove`, or a custom shape) | `pcbcraft-footprint/26` | [Format 26 schema](../schemas/footprint-v26.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).

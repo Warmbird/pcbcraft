@@ -97,32 +97,50 @@ pub struct ViaCopperOverride {
     pub feature: ViaLayerFeature,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StandardPolicy {
+    Keep,
+    Remove,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InnerPolicy<T> {
+    Standard(StandardPolicy),
+    Custom(T),
+}
+
 /// Policy for inner copper layers of a via where no copper of the same net connects.
 /// Connected inner layers always retain their normal copper land; outer layers are unaffected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViaUnconnectedInner {
     Same,
     None,
     Circle { diameter_nm: i64 },
 }
 
+impl Serialize for ViaUnconnectedInner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Same => serializer.serialize_str("keep"),
+            Self::None => serializer.serialize_str("remove"),
+            Self::Circle { diameter_nm } => serde_json::json!({"kind":"circle","diameter_nm":diameter_nm}).serialize(serializer),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for ViaUnconnectedInner {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Raw {
-            kind: String,
-            diameter_nm: Option<i64>,
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum Custom {
+            Circle { diameter_nm: i64 },
         }
-        let raw = Raw::deserialize(deserializer)?;
-        match (raw.kind.as_str(), raw.diameter_nm) {
-            ("same", None) => Ok(Self::Same),
-            ("none", None) => Ok(Self::None),
-            ("circle", Some(diameter_nm)) => Ok(Self::Circle { diameter_nm }),
-            ("same" | "none", Some(_)) => Err(serde::de::Error::custom("`diameter_nm` is only valid when `kind` is \"circle\"")),
-            ("circle", None) => Err(serde::de::Error::missing_field("diameter_nm")),
-            (other, _) => Err(serde::de::Error::unknown_variant(other, &["same", "none", "circle"])),
+        match InnerPolicy::<Custom>::deserialize(deserializer)? {
+            InnerPolicy::Standard(StandardPolicy::Keep) => Ok(Self::Same),
+            InnerPolicy::Standard(StandardPolicy::Remove) => Ok(Self::None),
+            InnerPolicy::Custom(Custom::Circle { diameter_nm }) => Ok(Self::Circle { diameter_nm }),
         }
     }
 }
@@ -137,6 +155,7 @@ pub struct ViaPadStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copper: Vec<ViaCopperOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    #[serde(rename = "unconnected_lands")]
     pub unconnected_inner: Option<ViaUnconnectedInner>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub front_mask: Option<ViaLayerFeature>,
@@ -171,7 +190,7 @@ impl ViaPadStack {
             })
     }
 
-    /// Whether this via pad stack authors an `unconnected_inner` policy (requiring board format 70).
+    /// Whether this via pad stack authors an `unconnected_lands` policy (requiring board format 96).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }
@@ -290,18 +309,7 @@ pub(crate) fn via_pad_stack_schema(nullable: bool) -> serde_json::Value {
     });
     let unconnected_inner = serde_json::json!({
         "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": { "kind": { "const": "same" } },
-                "required": ["kind"]
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": { "kind": { "const": "none" } },
-                "required": ["kind"]
-            },
+            {"enum": ["keep", "remove"]},
             {
                 "type": "object",
                 "additionalProperties": false,
@@ -334,13 +342,13 @@ pub(crate) fn via_pad_stack_schema(nullable: bool) -> serde_json::Value {
                     "required": ["layer", "feature"]
                 }
             },
-            "unconnected_inner": unconnected_inner,
+            "unconnected_lands": unconnected_inner,
             "front_mask": feature,
             "back_mask": feature
         },
         "anyOf": [
             { "required": ["copper"], "properties": { "copper": { "minItems": 1 } } },
-            { "required": ["unconnected_inner"] },
+            { "required": ["unconnected_lands"] },
             { "required": ["front_mask"] },
             { "required": ["back_mask"] }
         ]
@@ -416,30 +424,34 @@ pub struct CopperOverride {
 
 /// Policy for inner copper layers of a plated through-hole pad where no same-net copper connects.
 /// Connected inner layers always keep their normal copper land; outer layers are unaffected.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnconnectedInner {
     Same,
     None,
     Shape { land: OffsetLand },
 }
 
+impl Serialize for UnconnectedInner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Same => serializer.serialize_str("keep"),
+            Self::None => serializer.serialize_str("remove"),
+            Self::Shape { land } => serde_json::json!({"kind":"shape","land":land}).serialize(serializer),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for UnconnectedInner {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Raw {
-            kind: String,
-            land: Option<OffsetLand>,
+        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+        enum Custom {
+            Shape { land: OffsetLand },
         }
-        let raw = Raw::deserialize(deserializer)?;
-        match (raw.kind.as_str(), raw.land) {
-            ("same", None) => Ok(Self::Same),
-            ("none", None) => Ok(Self::None),
-            ("shape", Some(land)) => Ok(Self::Shape { land }),
-            ("same" | "none", Some(_)) => Err(serde::de::Error::custom("`land` is only valid when `kind` is \"shape\"")),
-            ("shape", None) => Err(serde::de::Error::missing_field("land")),
-            (other, _) => Err(serde::de::Error::unknown_variant(other, &["same", "none", "shape"])),
+        match InnerPolicy::<Custom>::deserialize(deserializer)? {
+            InnerPolicy::Standard(StandardPolicy::Keep) => Ok(Self::Same),
+            InnerPolicy::Standard(StandardPolicy::Remove) => Ok(Self::None),
+            InnerPolicy::Custom(Custom::Shape { land }) => Ok(Self::Shape { land }),
         }
     }
 }
@@ -451,6 +463,7 @@ pub struct PadStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copper: Vec<CopperOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    #[serde(rename = "unconnected_lands")]
     pub unconnected_inner: Option<UnconnectedInner>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub mounting_mask: Option<LayerFeature>,
@@ -484,7 +497,7 @@ fn present_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 }
 
 impl PadStack {
-    /// Whether this pad stack authors an `unconnected_inner` policy (requiring format 22 / board 70).
+    /// Whether this pad stack authors an `unconnected_lands` policy (requiring format 26 / board 96).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }

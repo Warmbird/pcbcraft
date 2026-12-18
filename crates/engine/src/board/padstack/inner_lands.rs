@@ -66,6 +66,8 @@ impl ResolvedViaLayer {
         json!({
             "layer": self.layer,
             "connected": self.connected,
+            "reason": if self.connected { "connected" } else { "unconnected" },
+            "state": if self.land_diameter_nm.is_some() { "land" } else { "none" },
             "land": match self.land_diameter_nm {
                 Some(diameter_nm) => json!({"shape": "circle", "diameter_nm": diameter_nm}),
                 None => json!("none"),
@@ -88,6 +90,8 @@ impl ResolvedPadLayer {
         json!({
             "layer": self.layer,
             "connected": self.connected,
+            "reason": if self.connected { "connected" } else { "unconnected" },
+            "state": if self.land.is_some() { "land" } else { "none" },
             "land": match &self.land {
                 Some(land) => json!(land),
                 None => json!("none"),

@@ -87,7 +87,7 @@
         "$ref": "#/$defs/pad"
       },
       "contains": {
-        "$ref": "#/$defs/unconnected_inner_pad"
+        "$ref": "#/$defs/unconnected_lands_pad"
       }
     },
     "user_layers": {
@@ -307,34 +307,40 @@
         },
         {
           "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad/allOf/5"
+        },
+        {
+          "if": {
+            "required": [
+              "pad_stack"
+            ],
+            "properties": {
+              "pad_stack": {
+                "required": [
+                  "unconnected_lands"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "drill_nm"
+            ],
+            "not": {
+              "required": [
+                "plated_slot"
+              ]
+            }
+          }
         }
       ]
     },
-    "unconnected_inner": {
+    "unconnected_lands": {
       "oneOf": [
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "same"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "none"
-            }
-          }
+          "enum": [
+            "keep",
+            "remove"
+          ]
         },
         {
           "type": "object",
@@ -362,8 +368,8 @@
         "copper": {
           "$ref": "urn:pcbcraft:schema:footprint:15#/$defs/pad_stack/properties/copper"
         },
-        "unconnected_inner": {
-          "$ref": "#/$defs/unconnected_inner"
+        "unconnected_lands": {
+          "$ref": "#/$defs/unconnected_lands"
         },
         "mounting_mask": {
           "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
@@ -401,18 +407,104 @@
               "opposite_paste_openings"
             ]
           }
+        },
+        {
+          "if": {
+            "required": [
+              "mounting_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "mounting"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "opposite_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "opposite"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       ]
     },
-    "unconnected_inner_pad": {
-      "description": "A through-hole pad whose stack defines an unconnected_inner policy.",
+    "unconnected_lands_pad": {
+      "description": "A through-hole pad whose stack defines an unconnected_lands policy.",
       "required": [
         "pad_stack"
       ],
       "properties": {
         "pad_stack": {
           "required": [
-            "unconnected_inner"
+            "unconnected_lands"
           ]
         }
       }

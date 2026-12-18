@@ -1250,6 +1250,7 @@ impl CopperEditJob {
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
+                | SET_VIA_PAD_STACK
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1310,13 +1311,14 @@ impl CopperEditJob {
                 Err(error) => view.inspect_routed_with_contacts(Err(&error)),
             });
         }
+        let resolved_groups = view.resolve_via_conductive_groups_if_dynamic();
         let items = CopperItems {
             lands: &lands,
             tracks: view.tracks(),
             vias: view.vias(),
             arcs: view.arc_tracks(),
             copper_order: &view.copper_order(),
-            via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+            via_groups: resolved_groups.as_deref(),
         };
         if !self.allows_copper_collisions()
             && let Some(join) =
@@ -1953,13 +1955,14 @@ impl CopperEditJob {
                         });
                     }
                     let merged = builder.finish_members();
+                    let resolved_groups = view.resolve_via_conductive_groups_if_dynamic();
                     let items = CopperItems {
                         lands,
                         tracks: view.tracks(),
                         vias: view.vias(),
                         arcs: &[],
                         copper_order: &view.copper_order(),
-                        via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+                        via_groups: resolved_groups.as_deref(),
                     };
                     if !allow_overlap
                         && let Some(join) =

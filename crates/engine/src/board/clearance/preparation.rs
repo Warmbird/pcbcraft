@@ -166,13 +166,14 @@ impl Preparation {
         lands: Vec<Land>,
         arcs: Vec<ArcGeometry>,
     ) -> Result<ClearanceQuery, CommandError> {
+        let resolved_groups = view.resolve_via_conductive_groups_if_dynamic();
         let items = CopperItems {
             lands: &lands,
             tracks: view.tracks(),
             vias: view.vias(),
             arcs: view.arc_tracks(),
             copper_order: &view.copper_order(),
-            via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+            via_groups: resolved_groups.as_deref(),
         };
         let (copper, members) = builder.finish_with_arcs(items);
         let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));

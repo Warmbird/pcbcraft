@@ -92,7 +92,7 @@ fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
                 "at": via_at,
                 "via_diameter_nm": 600_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "pad_stack": {"unconnected_lands": "remove"},
                 "expected_revision": session.revision(),
             }),
         )
@@ -126,6 +126,7 @@ fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
         assert_eq!(in1_e["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
         assert_eq!(in2_e["connected"], json!(false));
         assert_eq!(in2_e["land"], json!("none"));
+        assert_eq!(in2_e["reason"], "unconnected");
         assert_eq!(back_e["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
 
         // 2D display diameters: In1 = full land, In2 = drill barrel, Front/Back = full land.
@@ -163,6 +164,7 @@ fn done_test_four_layer_via_unconnected_inner_none_track_delete_and_undo() {
         assert_eq!(in1_e["land"], json!("none"));
         assert_eq!(in2_e["connected"], json!(false));
         assert_eq!(in2_e["land"], json!("none"));
+        assert_eq!(in2_e["reason"], "unconnected");
         assert_eq!(layer_entry(&vias[0], front)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
         assert_eq!(layer_entry(&vias[0], back)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
 
@@ -219,7 +221,7 @@ fn opposite_net_clearance_and_custom_unconnected_circle_drc() {
                 "at": via_at,
                 "via_diameter_nm": 800_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "pad_stack": {"unconnected_lands": "remove"},
                 "expected_revision": session.revision(),
             }),
         )
@@ -287,7 +289,7 @@ fn opposite_net_clearance_and_custom_unconnected_circle_drc() {
             SET_VIA_PAD_STACK,
             &json!({
                 "vias": [via_id],
-                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 440_000}},
+                "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 440_000}},
                 "expected_revision": session.revision(),
             }),
         )
@@ -317,7 +319,7 @@ fn inner_layer_arc_track_and_filled_zone_connect_dynamically() {
                 "at": via_at,
                 "via_diameter_nm": 600_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "pad_stack": {"unconnected_lands": "remove"},
                 "expected_revision": session.revision(),
             }),
         )
@@ -470,6 +472,7 @@ fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
     // Footprint format 26 strict gating: format 26 accepts unconnected_inner, format 21 refuses it,
     // and format 26 without unconnected_inner is refused.
     let mut def = FootprintDefinition {
+        courtyard_required: false,
         format: UNCONNECTED_INNER_FOOTPRINT_FORMAT.into(),
         library: "basic-components".into(),
         id: "th-unconn".into(),
@@ -525,7 +528,7 @@ fn board_format_96_and_clipboard_format_17_round_trip_and_strict_gating() {
                 "at": at,
                 "via_diameter_nm": 600_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "none"}},
+                "pad_stack": {"unconnected_lands": "remove"},
                 "expected_revision": session.revision(),
             }),
         )
@@ -586,7 +589,7 @@ fn validation_boundaries_refusals_and_dry_run() {
                 "at": at,
                 "via_diameter_nm": 600_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_000}},
+                "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 300_000}},
                 "expected_revision": session.revision(),
             }),
         )
@@ -603,7 +606,7 @@ fn validation_boundaries_refusals_and_dry_run() {
                         "at": at,
                         "via_diameter_nm": 600_000,
                         "via_drill_nm": 300_000,
-                        "pad_stack": {"unconnected_inner": bad_policy},
+                        "pad_stack": {"unconnected_lands": bad_policy},
                         "expected_revision": session.revision(),
                     }),
                 )
@@ -621,7 +624,7 @@ fn validation_boundaries_refusals_and_dry_run() {
                 "at": at,
                 "via_diameter_nm": 600_000,
                 "via_drill_nm": 300_000,
-                "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_001}},
+                "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 300_001}},
                 "expected_revision": session.revision(),
             }),
         )
@@ -643,14 +646,14 @@ fn validation_boundaries_refusals_and_dry_run() {
     session
         .apply(
             SET_VIA_PAD_STACK,
-            &json!({"vias": [via_id], "pad_stack": {"unconnected_inner": {"kind": "circle", "diameter_nm": 300_001}}, "expected_revision": rev_before}),
+            &json!({"vias": [via_id], "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 300_001}}, "expected_revision": rev_before}),
         )
         .unwrap();
     assert_eq!(session.revision(), rev_before);
 
     // Single undo step for SET_VIA_PAD_STACK.
     session
-        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_inner": {"kind": "none"}}, "expected_revision": rev_before}))
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": rev_before}))
         .unwrap();
     assert_eq!(session.revision(), rev_before + 1);
     session.apply("edit.undo", &Value::Null).unwrap();
@@ -701,7 +704,7 @@ fn every_lookup(session: &Session) {
     for id in &ids {
         assert!(board.footprint(id).is_some());
     }
-    assert_eq!(board.footprints_range(0, 32).count(), ids.len().min(32));
+    assert_eq!(board.footprints_batch(&mut Default::default(), 0, 32).count(), ids.len().min(32));
     for via in board.vias() {
         let _ = board.via_grouped_copper_lands(via);
         let _ = board.via_max_copper_diameter_nm(via);
@@ -736,7 +739,7 @@ fn inner_land_lookups_share_one_resolution_per_snapshot() {
     }
     assert_eq!(resolutions(), start + 1, "inspection resolves once per snapshot");
 
-    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_lands": "remove"})));
     let after_edit = resolutions();
     every_lookup(&session);
     let first_round = resolutions();
@@ -786,7 +789,7 @@ fn an_edit_on_a_dynamic_board_resolves_a_bounded_number_of_times() {
     use crate::board::track::WHOLE_BOARD_ISLANDS;
     let mut session = four_layer_fixture();
     let [_front, inner1, ..] = four_copper(&session);
-    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_lands": "remove"})));
     every_lookup(&session);
     let (resolved, islands) = (resolutions(), WHOLE_BOARD_ISLANDS.get());
     session
@@ -819,7 +822,7 @@ fn an_edit_on_a_dynamic_board_resolves_a_bounded_number_of_times() {
 fn design_check_job_resolves_inner_lands_in_budgeted_steps() {
     let mut session = four_layer_fixture();
     let [_front, inner1, ..] = four_copper(&session);
-    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_lands": "remove"})));
     session
         .apply(
             ADD_TRACKS,
@@ -848,7 +851,7 @@ fn design_check_job_resolves_inner_lands_in_budgeted_steps() {
 fn resumable_resolution_matches_and_contact_queries_stay_local() {
     let mut session = four_layer_fixture();
     let [_front, inner1, inner2, _back] = four_copper(&session);
-    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_inner": {"kind": "none"}})));
+    add_via(&mut session, pt(20_000_000, 20_000_000), Some(json!({"unconnected_lands": "remove"})));
     session
         .apply(
             ADD_TRACKS,

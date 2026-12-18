@@ -262,13 +262,14 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
         return;
     }
     let geometry = query.geometry();
+    let resolved_groups = view.resolve_via_conductive_groups_if_dynamic();
     let copper = CopperItems {
         lands: &geometry.lands,
         tracks: view.tracks(),
         vias: view.vias(),
         arcs: &[],
         copper_order: &view.copper_order(),
-        via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+        via_groups: resolved_groups.as_deref(),
     };
     let intent = view.project().board_intent_memberships();
     view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
