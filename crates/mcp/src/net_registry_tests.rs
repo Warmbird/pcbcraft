@@ -1770,15 +1770,31 @@ fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
         assert_eq!(after_partial["provenance"]["pollution_degree"], "missing");
     }
 
-    // Wire duplicate-key guard refuses repeated keys in `creepage.set_requirement`.
-    let mut server = crate::Server::new(Box::new(Headless::with_project(headless.project().unwrap())));
-    let rev_now = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
-    let dup_line = format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"execute","arguments":{{"command":"{}","inspect":false,"params":{{"expected_revision":{rev_now},"class_a":"{mains_l1}","class_b":"{mains_l2}","requirement":{{"insulation":"basic","pollution_degree":1,"pollution_degree":2}}}}}}}}}}"#,
-        creepage::SET_REQUIREMENT
-    );
-    let refused: Value = serde_json::from_str(&server.handle_line(&dup_line).unwrap()).unwrap();
-    assert_eq!(refused["result"]["isError"], true, "{refused}");
-    assert_eq!(refused["result"]["content"][0]["text"], "Duplicate member in the insulation requirement request.");
-    assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+    // Use the reopened server's revision so a last-wins decode would actually clear the saved pair.
+    for timing in [None, Some(crate::TimingSink::memory().0)] {
+        let mut server = crate::Server::new(Box::new(Headless::with_project(headless.project().unwrap()))).with_optional_timing(timing);
+        let before = server.backend().call("project.inspect", json!({})).unwrap();
+        assert_eq!(before["can_undo"], false);
+        let pair = server.backend().call("engine.execute", query_mains.clone()).unwrap();
+        assert_eq!(pair["requirement"], before_mains["requirement"]);
+        let clear = json!({"expected_revision":before["revision"],"class_a":mains_l1,"class_b":mains_l2,"requirement":null});
+        let mut set = clear.clone();
+        set["requirement"] = json!({"insulation":"basic"});
+        let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute",
+            "arguments":{"command":creepage::SET_REQUIREMENT,"inspect":false,"params":clear}}}).to_string();
+        let wrappers = line.replace(&clear.to_string(), &format!(r#"{set},"params":{clear}"#));
+        let nested = line.replace("null", r#"{"insulation":"basic","pollution_degree":1,"pollution_degree":2}"#);
+        for duplicate in [wrappers, nested] {
+            let batch = format!(r#"[{duplicate},{{"jsonrpc":"2.0","id":2,"method":"ping"}}]"#);
+            for raw in [duplicate, batch] {
+                let reply: Value = serde_json::from_str(&server.handle_line(&raw).unwrap()).unwrap();
+                let refused = if reply.is_array() { &reply[0] } else { &reply };
+                assert_eq!(refused["result"]["isError"], true, "{refused}");
+                assert_eq!(refused["result"]["content"][0]["text"], "Duplicate member in the insulation requirement request.");
+                assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
+                assert_eq!(server.backend().call("project.inspect", json!({})).unwrap(), before);
+                assert_eq!(server.backend().call("engine.execute", query_mains.clone()).unwrap(), pair);
+            }
+        }
+    }
 }
