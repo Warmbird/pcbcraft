@@ -28,6 +28,8 @@
 mod drill_chart;
 pub(crate) mod drill_map_chart;
 mod file_attributes;
+mod handoff;
+pub use handoff::Handoff;
 mod object_attributes;
 mod outline_view;
 mod pours;
@@ -112,6 +114,8 @@ pub struct FabricationOptions {
     pub drill_maps: bool,
     /// Vertical offset for the drill-map legend below the outline, in nanometres (positive is down).
     pub drill_chart_offset_nm: i64,
+    /// Assembly build for a complete drill-map package; None selects Base.
+    pub variant: Option<Uuid>,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -136,6 +140,8 @@ impl Artifact {
 pub struct Manifest {
     pub generator_version: String,
     pub files: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<Handoff>,
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
@@ -151,6 +157,7 @@ impl Manifest {
     pub(super) fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
+            handoff: None,
             selected_outputs,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
@@ -186,6 +193,7 @@ impl Archive {
 /// reader accepted, exactly as a caller saves it.
 struct Captured {
     fabrication: Fabrication,
+    manifest: Manifest,
     archive: Option<Archive>,
 }
 
@@ -1379,7 +1387,17 @@ impl BoardView<'_> {
             }
             let mut map = Gerber::new(frame);
             chart.mark_holes(&mut map, &plated, &non_plated)?;
-            chart.draw_legend(&mut map, chart_anchor.ok_or(OUTLINE_REQUIRED)?, options.drill_chart_offset_nm);
+            // Reserve at least 1 mm to the header: symbol half-height <= 0.3 mm,
+            // including its pen still < 0.6 mm, and the legend pen radius is 0.0625 mm.
+            // Include off-board holes and both slot ends in the lower bound as well.
+            if options.drill_chart_offset_nm < -1_000_000 {
+                return Err("Drill legend offset leaves insufficient clearance below the board and hole symbols.".into());
+            }
+            let mut anchor = chart_anchor.ok_or(OUTLINE_REQUIRED)?;
+            for point in plated.values().chain(non_plated.values()).flatten().flatten() {
+                anchor.y_nm = anchor.y_nm.max(point.y_nm);
+            }
+            chart.draw_legend(&mut map, anchor, options.drill_chart_offset_nm);
             optional_drill_files
                 .push(Output { name: format!("{base}-Drillmap.gbr"), contents: map.finish("Drillmap", "Positive", &frame_id, snapshot_header) });
             drill_map_chart = Some(chart);
@@ -1410,7 +1428,8 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header)?.files);
+            let variant = self.project().selected_variant(&json!({"variant":options.variant})).map_err(|error| error.to_string())?;
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
         }
         unique_file_names(&mut files, copper_count);
         if options.drill_maps {
@@ -1660,6 +1679,10 @@ pub(crate) fn archive_builds() -> usize {
 
 /// Pack outputs with the same member integrity records and an optional selection marker.
 fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
+    zip_manifest(outputs, &Manifest::from_outputs(outputs, selected_outputs))
+}
+
+fn zip_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ARCHIVE_BUILDS.with(|count| count.set(count.get() + 1));
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -1667,7 +1690,7 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
         return Err(format!("{MANIFEST_NAME} is reserved for fabrication integrity records"));
     }
-    let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs, selected_outputs)).map_err(|error| error.to_string())?;
+    let manifest = serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
     let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .system(zip::System::Unix)
@@ -1726,12 +1749,17 @@ impl Project {
         let view = self.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let selection = Selection::output_setup(content.as_ref());
         pour(view, selection)?;
-        let fabrication = view.fabrication_selection(selection, options).map_err(CommandError::Unavailable)?;
-        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-            Some(_) => Some(review_assembly_archive(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?),
-            None => None,
+        let mut fabrication = view.fabrication_selection(selection, options).map_err(CommandError::Unavailable)?;
+        let (manifest, archive) = if options.drill_maps {
+            handoff::package(view, &mut fabrication, options, content.as_ref(), None).map_err(CommandError::Unavailable)?
+        } else {
+            let archive = match content.as_ref().filter(|content| content.assembly_layers) {
+                Some(_) => Some(review_assembly_archive(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?),
+                None => None,
+            };
+            (Manifest::from_outputs(&fabrication.files, has_selection(params)), archive)
         };
-        Ok(Captured { fabrication, archive })
+        Ok(Captured { fabrication, manifest, archive })
     }
 }
 
@@ -1822,8 +1850,7 @@ impl Session {
             }
             return Ok(report);
         }
-        let fabrication = self.fabrication(params, true)?.fabrication;
-        let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+        let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
         let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
@@ -1881,7 +1908,11 @@ fn parse_options(params: &Value) -> Result<FabricationOptions, CommandError> {
         })
         .transpose()?
         .unwrap_or_default();
-    Ok(FabricationOptions { drill_maps, drill_chart_offset_nm })
+    let variant = serde_json::from_value(params["variant"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    if !drill_maps && variant.is_some() {
+        return Err(CommandError::InvalidParams("A fabrication variant requires drill_maps for the assembly handoff.".into()));
+    }
+    Ok(FabricationOptions { drill_maps, drill_chart_offset_nm, variant })
 }
 
 /// Extract an explicit recipe ID, refusing combinations with an inline configuration.

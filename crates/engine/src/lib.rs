@@ -6408,6 +6408,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::OutputRecipeId,
             },
             Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID for the drill-map handoff; absent or null selects Base",
+                kind: ParamKind::VariantSelection,
+            },
+            Param {
                 name: "drill_maps",
                 required: false,
                 summary: "When true, also generate Gerber X2 drill files (-PTH.gbr, optional -NPTH.gbr) and -Drillmap.gbr with a symbol chart",

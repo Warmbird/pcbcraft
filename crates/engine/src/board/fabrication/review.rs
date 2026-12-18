@@ -183,6 +183,9 @@ pub enum Finding {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub generator_version: String,
+    pub handoff: Option<super::Handoff>,
+    /// Verified assembly CSV members, not plot layers.
+    pub assembly: Vec<Output>,
     /// The package came from explicitly selected outputs, so the default file set is optional.
     pub selected_outputs: bool,
     pub layers: Vec<Layer>,
@@ -236,6 +239,8 @@ impl Package {
         }
         let mut expected: BTreeMap<_, _> = manifest.files.iter().map(|file| (file.name.as_str(), file)).collect();
         let mut layers = Vec::with_capacity(members.len());
+        let mut assembly = Vec::new();
+        let mut tables = BTreeSet::new();
         let mut frame = None;
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
@@ -247,6 +252,21 @@ impl Package {
                 return Err(format!("{name}: size or SHA-256 differs from the fabrication manifest"));
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: expected UTF-8 fabrication data"))?;
+            if manifest.handoff.is_some()
+                && let Some((suffix, header)) = [
+                    ("-BOM.csv", "Reference,"),
+                    ("-BOM_Grouped.csv", "References,"),
+                    ("-Placement.csv", "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID\r\n"),
+                ]
+                .into_iter()
+                .find(|(suffix, _)| name.ends_with(suffix))
+            {
+                if !tables.insert(suffix) || !text.starts_with(header) {
+                    return Err(format!("{name}: duplicate or invalid assembly table"));
+                }
+                assembly.push(Output { name, contents: text.to_owned() });
+                continue;
+            }
             if let Some((stem, drill, role)) =
                 [(NPTH_MACHINING_SUFFIX, "-NPTH.drl", LayerRole::NonPlatedDrill), (PTH_MACHINING_SUFFIX, "-PTH.drl", LayerRole::PlatedDrill)]
                     .into_iter()
@@ -316,7 +336,20 @@ impl Package {
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let mut findings = preflight(&layers, manifest.selected_outputs);
         findings.extend(unverified);
-        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
+        if manifest.handoff.is_some()
+            && (tables.len() != 3 || !layers.iter().any(|layer| layer.role == LayerRole::DrillMap))
+        {
+            return Err("Incomplete drill-map handoff: expected a drawing, both BOMs and placement.".into());
+        }
+        Ok(Self {
+            generator_version: manifest.generator_version,
+            handoff: manifest.handoff,
+            assembly,
+            selected_outputs: manifest.selected_outputs,
+            layers,
+            findings,
+            bounds,
+        })
     }
 }
 

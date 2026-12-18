@@ -123,7 +123,7 @@ impl Session {
 
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
-fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+pub(super) fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     let reasons = pending_parts(project);
     if reasons.is_empty() {
         return Ok(());
@@ -325,7 +325,7 @@ impl<'a> Tables<'a> {
     }
 
     /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
-    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
+    pub(super) fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
         vec![
             Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
             Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },

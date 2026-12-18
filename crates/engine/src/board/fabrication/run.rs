@@ -278,10 +278,9 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
-        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, true)?) } else { None };
+        let mut fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
-        let record = RunRecord {
+        let mut record = RunRecord {
             target: self.target,
             snapshot_id: self.snapshot_id.clone(),
             snapshot_sha256: self.snapshot_sha256.clone(),
@@ -294,6 +293,15 @@ impl CapturedRun {
             origin: fabrication.origin,
             drc: self.drc,
             manifest: Manifest::from_outputs(&fabrication.files, true),
+        };
+        let archive = if options.drill_maps {
+            let (manifest, archive) = super::handoff::package(view, &mut fabrication, options, Some(&recipe.content), Some(&record))?;
+            record.manifest = manifest;
+            archive
+        } else if recipe.content.assembly_layers {
+            Some(super::review_assembly_archive(&fabrication.files, true)?)
+        } else {
+            None
         };
         Ok(GeneratedRun {
             files: fabrication.files,
@@ -308,7 +316,7 @@ impl CapturedRun {
 
 /// Hash the logical folder encoding in sorted path order, framing each UTF-8 path and
 /// document by its byte length. Container metadata and filesystem state are not inputs.
-fn snapshot_digest(project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+pub(super) fn snapshot_digest(project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:fabrication-snapshot:1\0");
     for (path, bytes) in encode_documents(project)? {
