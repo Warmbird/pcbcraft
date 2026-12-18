@@ -344,6 +344,16 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
     assert_eq!(reopened.insulation_requirements(), session.project().unwrap().insulation_requirements());
     assert_eq!(encode_documents(reopened.clone()).unwrap(), saved_docs);
 
+    // The newer insulation envelope still accepts page references, but the older page
+    // reference and variable-name envelopes must not silently accept insulation records.
+    let combined = edit_doc(&saved_docs, ENTRY_POINT, |v| v["page_references"] = json!({"limit": 7}));
+    let round_trip = encode_documents(decode_documents(&combined).unwrap()).unwrap();
+    assert_eq!(parse_doc(&round_trip, ENTRY_POINT), parse_doc(&combined, ENTRY_POINT));
+    for older in ["pcbcraft-project/73", "pcbcraft-project/78"] {
+        let old = edit_doc(&combined, ENTRY_POINT, |v| v["format"] = json!(older));
+        assert!(decode_documents(&old).is_err());
+    }
+
     // Packed `.pc` archive round-trip preserves identical records and provenance.
     let packed = encode_packed(session.snapshot().unwrap()).unwrap();
     let unpacked = decode_packed(&packed).unwrap();

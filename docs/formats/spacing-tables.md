@@ -5,10 +5,27 @@ rationalised voltage, and altitude correction tables. **PCBCraft ships no spacin
 from IEC, IPC, or other paid standards.** The loader reads a user-supplied file or payload and
 returns `NotSupplied` when none is provided.
 
-This first slice defines the schema, bounded loader, row-level validation, canonical ordering, and
-SHA-256 digest in `pcbcraft_engine::board::spacing_tables` and the bounded native file reader in
-`pcbcraft_storage::spacing_tables`. Lookup/interpolation, creepage/clearance DRC checking, and GUI
-table selection are deferred to later slices.
+`pcbcraft_engine::board::spacing_tables` validates and orders rows and computes the SHA-256
+digest. `pcbcraft_storage::spacing_tables` provides a bounded native file reader.
+
+### Case-A air-clearance sizing
+
+`pcbcraft_engine::board::insulation_clearance::derive` accepts the loaded table and resolved
+inputs for one pair. No table returns `NotSupplied`. Supply the maximum applicable frequency
+and reference altitude in metadata, the complete inhomogeneous-field peak series (including
+intermediate rows), and impulse distances for the applicable pollution degree and surface.
+An explicit surface series replaces the generic one, including its voltage limits. Supply any
+printed-wiring exceptions in that series. For reinforced insulation the caller also provides
+the preferred impulse series and multiplier in ppm. The next preferred value applies on an
+exact match; otherwise the multiplier applies. The peak always uses that multiplier for reinforcement.
+
+The engine rounds impulse and altitude up to the first covering row. It interpolates peak
+clearance linearly, rounding up to whole nm (below the first row it uses that row), then applies
+the altitude factor to the larger distance, rounding up again. Missing coverage above a series
+is an error. The result identifies the dataset digest, synthetic flag and contributing rows.
+The user is responsible for table completeness and applicability. This is not a board check,
+creepage measurement or compliance verdict. It does not change authored declarations or add
+GUI table selection.
 
 ## Top-level structure and limits
 
