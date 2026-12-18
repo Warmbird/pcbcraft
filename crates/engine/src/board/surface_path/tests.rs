@@ -187,6 +187,7 @@ fn fixture() -> Fixture {
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let definition = basic_components("resistor-0402").unwrap();
+    let x_nm = [0, 4_000_000, 30_000_000, 34_000_000];
     for (index, (_, component)) in symbols.iter().enumerate() {
         apply(
             &mut session,
@@ -194,11 +195,7 @@ fn fixture() -> Fixture {
             json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
             "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
         );
-        apply(
-            &mut session,
-            PLACE_ASSIGNED_FOOTPRINT,
-            json!({"component":format!("component-{component}"),"x_nm":[0, 4_000_000, 30_000_000, 34_000_000][index],"y_nm":2_000_000}),
-        );
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":x_nm[index],"y_nm":2_000_000}));
     }
     for (from, to) in [(0, 1), (2, 3)] {
         apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
