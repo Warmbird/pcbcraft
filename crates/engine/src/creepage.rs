@@ -383,9 +383,9 @@ pub(crate) fn requirement_schema() -> Value {
 
 /// Validate the `requirement` parameter shape independently of any open project.
 pub(crate) fn validate_requirement_param(value: &Value) -> Result<(), &'static str> {
-    decode_requirement(value.clone()).map(|_| ()).map_err(|_| {
-        "must be null, {}, or an object with a valid insulation type and optional pollution_degree, material_group and overvoltage_category"
-    })
+    decode_requirement(value.clone()).map(|_| ()).map_err(
+        |_| "must be null, {}, or an object with a valid insulation type and optional pollution_degree, material_group and overvoltage_category",
+    )
 }
 
 impl Project {
