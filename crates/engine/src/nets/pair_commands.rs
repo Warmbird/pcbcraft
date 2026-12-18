@@ -83,6 +83,12 @@ impl PreparedPairEdit {
     pub fn is_effectful(&self) -> bool {
         self.params["dry_run"].as_bool() != Some(true) && self.edit.replacement.is_some()
     }
+
+    /// Only a candidate that leaves every non-pair document section identical to its preview
+    /// source proves a reusable pair-row budget for that unchanged source snapshot.
+    fn source_budget(&self) -> Option<PairDocumentBudget> {
+        self.edit.affected_pair_classes.is_empty().then_some(self.budget).flatten()
+    }
 }
 
 /// Disposable draft and preview records shared by both clients, including the classes whose
@@ -489,7 +495,7 @@ impl Session {
         if prepared.params["dry_run"].as_bool() == Some(true) {
             let preview = prepared.edit.preview(self.revision());
             check_reply(&preview)?;
-            self.remember_pair_budget(prepared.budget);
+            self.remember_pair_budget(prepared.source_budget());
             return Ok(preview);
         }
         let revision = self.revision();
@@ -533,7 +539,7 @@ impl Session {
     /// Describe an edit without publishing it or changing the revision, including no-op updates.
     pub(crate) fn preview_pair_edit(&self, command: &str, params: &Value) -> Result<Value, CommandError> {
         let prepared = self.prepare_pair_edit(command, params)?.finish()?;
-        self.remember_pair_budget(prepared.budget);
+        self.remember_pair_budget(prepared.source_budget());
         Ok(prepared.edit.preview(self.revision()))
     }
 
@@ -545,8 +551,10 @@ impl Session {
             // The source check compared the exact Arc. A pair-only edit changes neither the
             // numeric identities nor their watermark, so there is nothing to recalculate.
             self.publish_validated_snapshot(candidate.clone(), self.revision());
+            self.remember_pair_budget(prepared.budget);
+        } else {
+            self.remember_pair_budget(prepared.source_budget());
         }
-        self.remember_pair_budget(prepared.budget);
     }
 
     /// Preserve the ordinary synchronous headless API and its observer owned by `Session::apply`.

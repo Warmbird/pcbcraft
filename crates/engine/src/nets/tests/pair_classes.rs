@@ -1528,3 +1528,172 @@ fn pair_resolution_reports_status_revisions_and_needs_review_after_topology_chan
     assert_eq!(reviewed["needs_review"], false);
     assert_eq!(reviewed["pair_state"], json!({"kind": "active"}));
 }
+
+/// Previewing a differential-pair removal that prunes pair-class membership shrinks non-pair
+/// bytes in the candidate. Neither synchronous nor prepared preview completion may cache that
+/// pruned candidate's inflated pair-row budget onto the unchanged source snapshot.
+#[test]
+fn pair_removal_preview_pruning_class_membership_does_not_inflate_folder_budget() {
+    use crate::{
+        CommandError,
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES},
+        schematic::{Point, TextAlign, fields::Field},
+        sheet_text::{DEFAULT_HEIGHT_NM, MAX_TEXTS, Text},
+        sheets::CREATE_SHEET,
+    };
+
+    let (mut session, pins) = circuit(36, false);
+    connect(&mut session, &pins[0], &pins[1]);
+    connect(&mut session, &pins[2], &pins[3]);
+    connect(&mut session, &pins[4], &pins[5]);
+    connect(&mut session, &pins[6], &pins[7]);
+    let p1_pos = promote(&mut session, &pins[0]);
+    let p1_neg = promote(&mut session, &pins[2]);
+    let p2_pos = promote(&mut session, &pins[4]);
+    let p2_neg = promote(&mut session, &pins[6]);
+    let first = Uuid::from_u128(0x101);
+    let second = Uuid::from_u128(0x102);
+    apply(&mut session, CREATE_PAIR, json!({"pair":first,"name":"First","positive":p1_pos,"negative":p1_neg}));
+    apply(&mut session, CREATE_PAIR, json!({"pair":second,"name":"Second","positive":p2_pos,"negative":p2_neg}));
+    let class = Uuid::from_u128(0x201);
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Lane","priority":1,"pairs":[first]}));
+    for number in 2..=18 {
+        apply(&mut session, CREATE_SHEET, json!({"name":format!("Sheet {number}")}));
+    }
+    apply(&mut session, "project.rename", json!({"name":"PairCapA"}));
+
+    let mut project = session.project().unwrap().clone();
+    let line = "😀".repeat(127);
+    let note_text = vec![line.as_str(); 16].join("\n");
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0).max(10_000);
+    for sheet in Arc::make_mut(&mut project.sheets).iter_mut().skip(1) {
+        let mut texts = Vec::with_capacity(MAX_TEXTS);
+        for _ in 0..MAX_TEXTS {
+            next_id += 1;
+            texts.push(Text {
+                id: next_id,
+                text: note_text.clone(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                rotation: 0,
+                height_nm: DEFAULT_HEIGHT_NM,
+                align: TextAlign::Start,
+            });
+        }
+        sheet.texts = Arc::new(texts);
+    }
+    project.numeric_id_high_water = Some(next_id);
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        component.metadata.fields =
+            (1..=64).map(|i| (Uuid::from_u128(i).to_string(), Field { name: format!("Test field {i}"), value: String::new() })).collect();
+    }
+    let base = encode_documents(Arc::new(project.clone())).unwrap();
+    let base_total: usize = base.values().map(Vec::len).sum();
+    assert!(base_total + 8 < MAX_DOCUMENTS_BYTES, "base folder too large: {base_total}");
+    let mut padding = MAX_DOCUMENTS_BYTES - base_total - 8;
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        for field in component.metadata.fields.values_mut() {
+            let chunk = padding.min(2048 * 4);
+            field.value = "😀".repeat(chunk / 4);
+            field.value.push_str(["", "x", "λ", "界"][chunk % 4]);
+            padding -= chunk;
+        }
+        component.metadata.validate().unwrap();
+    }
+    assert_eq!(padding, 0);
+    let docs = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(MAX_DOCUMENTS_BYTES - docs.values().map(Vec::len).sum::<usize>(), 8);
+    let reopened = decode_documents(&docs).unwrap();
+    let instances_path = reopened.instances_document_path().expect("adopted instances document");
+    assert!(reopened.part_group_memberships.is_empty());
+    assert!(MAX_DOCUMENT_BYTES - docs[&instances_path].len() > 1024 * 1024);
+    assert!(MAX_DOCUMENT_BYTES - docs[ENTRY_POINT].len() > 1024 * 1024);
+    assert_eq!(reopened.differential_pairs().len(), 2);
+    assert_eq!(reopened.net_classes().pair_classes[0].revision, 1);
+    assert_eq!(reopened.net_classes().pair_classes[0].pairs, vec![first]);
+
+    let cold_session = || {
+        let mut s = Session::default();
+        s.open_snapshot(reopened.clone());
+        apply(&mut s, "project.rename", json!({"name":"PairCapB"}));
+        apply(&mut s, "project.rename", json!({"name":"PairCapC"}));
+        apply(&mut s, "edit.undo", json!({}));
+        assert!(!s.undo.is_empty() && !s.redo.is_empty());
+        s
+    };
+    let grow_params = |rev: u64, dry_run: bool| {
+        let mut params = json!({
+            "pair": second,
+            "name": "Second0123456789abcdef",
+            "positive": p2_pos,
+            "negative": p2_neg,
+            "expected_revision": rev,
+        });
+        if dry_run {
+            params["dry_run"] = json!(true);
+        }
+        params
+    };
+    let run_prepared_err = |s: &Session, command: &str, params: &Value| -> CommandError {
+        let mut job = s.prepare_pair_edit(command, params).unwrap();
+        while !job.step(256) {}
+        match job.take_result() {
+            Err(err) => err,
+            Ok(_) => panic!("expected {command} preparation to fail"),
+        }
+    };
+
+    // Baseline without any prior preview: growing the second pair by 16 ASCII bytes exceeds
+    // the remaining 8 bytes of the 48 MiB folder cap in both synchronous and prepared paths.
+    let mut control = cold_session();
+    let control_rev = control.revision();
+    let control_snap = control.snapshot().unwrap();
+    let control_saved = encode_documents(control_snap.clone()).unwrap();
+    assert_eq!(MAX_DOCUMENTS_BYTES - control_saved.values().map(Vec::len).sum::<usize>(), 8);
+    let control_history = [control.undo.len(), control.redo.len()];
+    let expected_err = control.apply(UPDATE_PAIR, &grow_params(control_rev, false)).unwrap_err();
+    assert!(matches!(&expected_err, CommandError::CapExceeded(msg) if msg.contains("size limit")), "{expected_err:?}");
+    assert_eq!(run_prepared_err(&control, UPDATE_PAIR, &grow_params(control_rev, false)), expected_err);
+    assert_eq!(control.revision(), control_rev);
+    assert!(Arc::ptr_eq(&control.snapshot().unwrap(), &control_snap));
+    assert_eq!([control.undo.len(), control.redo.len()], control_history);
+    assert_eq!(encode_documents(control.snapshot().unwrap()).unwrap(), control_saved);
+
+    // Cold synchronous removal preview prunes class membership while keeping has_pairs=true.
+    // The over-limit rename must still fail identically in synchronous and prepared paths.
+    let mut sync_session = cold_session();
+    let rev = sync_session.revision();
+    let snap = sync_session.snapshot().unwrap();
+    let saved = encode_documents(snap.clone()).unwrap();
+    let history = [sync_session.undo.len(), sync_session.redo.len()];
+    let preview = sync_session.execute(REMOVE_PAIR, &json!({"pair":first,"expected_revision":rev,"dry_run":true})).unwrap();
+    assert_eq!(preview["pair_change"]["changed"], true);
+    assert_eq!(preview["pair_change"]["affected_pair_classes"], json!([class]));
+    assert_eq!(sync_session.apply(UPDATE_PAIR, &grow_params(rev, false)).unwrap_err(), expected_err);
+    assert_eq!(sync_session.execute(UPDATE_PAIR, &grow_params(rev, true)).unwrap_err(), expected_err);
+    assert_eq!(run_prepared_err(&sync_session, UPDATE_PAIR, &grow_params(rev, false)), expected_err);
+    assert_eq!(sync_session.revision(), rev);
+    assert!(Arc::ptr_eq(&sync_session.snapshot().unwrap(), &snap));
+    assert_eq!([sync_session.undo.len(), sync_session.redo.len()], history);
+    assert_eq!(encode_documents(sync_session.snapshot().unwrap()).unwrap(), saved);
+
+    // Cold prepared removal preview (`prepare_pair_edit` + `complete_pair_edit`) must likewise
+    // leave the unpruned source uncached so both prepared and synchronous renames refuse it.
+    let mut prep_session = cold_session();
+    let rev = prep_session.revision();
+    let snap = prep_session.snapshot().unwrap();
+    let saved = encode_documents(snap.clone()).unwrap();
+    let history = [prep_session.undo.len(), prep_session.redo.len()];
+    let mut preview_job = prep_session.prepare_pair_edit(REMOVE_PAIR, &json!({"pair":first,"expected_revision":rev,"dry_run":true})).unwrap();
+    while !preview_job.step(256) {}
+    let prepared_preview = preview_job.take_result().unwrap().unwrap();
+    assert!(!prepared_preview.is_effectful());
+    let preview = prep_session.complete_pair_edit(prepared_preview, false).unwrap();
+    assert_eq!(preview["pair_change"]["changed"], true);
+    assert_eq!(preview["pair_change"]["affected_pair_classes"], json!([class]));
+    assert_eq!(run_prepared_err(&prep_session, UPDATE_PAIR, &grow_params(rev, false)), expected_err);
+    assert_eq!(prep_session.apply(UPDATE_PAIR, &grow_params(rev, false)).unwrap_err(), expected_err);
+    assert_eq!(prep_session.revision(), rev);
+    assert!(Arc::ptr_eq(&prep_session.snapshot().unwrap(), &snap));
+    assert_eq!([prep_session.undo.len(), prep_session.redo.len()], history);
+    assert_eq!(encode_documents(prep_session.snapshot().unwrap()).unwrap(), saved);
+}
