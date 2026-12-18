@@ -93,6 +93,8 @@ enum Mode {
     Payload(&'static str),
     /// Request a full result for an authored edit.
     Edit,
+    /// An edit whose requested state is already present; no revision or undo entry.
+    UnchangedEdit,
     /// Request a full result for an authored edit that attaches named report fields to inspection.
     EditWith(&'static [&'static str]),
     /// An authored edit that returns a named report field alongside the revision without inspection.
@@ -306,7 +308,10 @@ impl Coverage {
                 |pair: &mut Pair| pair.same_reply("engine.execute", json!({"command":"project.inspect_variants","params":{}}))["variants"].clone();
             let variants_before = matches!(mode, VariantEdit).then(|| list_variants(&mut pair));
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
-            let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
+            let inspect = matches!(
+                mode,
+                Read | Edit | Mode::UnchangedEdit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. }
+            );
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
                 Payload(payload @ ("radius_route" | "guide_route")) => {
@@ -372,6 +377,7 @@ impl Coverage {
             };
             let after = captured_after.unwrap_or_else(|| pair.inspect());
             match mode {
+                Mode::UnchangedEdit => assert_eq!(before, after, "idempotent edit {id} changed the project or history"),
                 Read | Payload(_) | PreparedClipboard { .. } => {
                     assert_eq!(before, after, "read-only command {id} changed the project or history");
                 }
@@ -410,7 +416,9 @@ impl Coverage {
                 }
             }
             match mode {
-                Edit | ParameterEdit | VariantEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
+                Edit | Mode::UnchangedEdit | ParameterEdit | VariantEdit | CaptureEdit => {
+                    assert_eq!(reply, after, "{id} did not return project inspection")
+                }
                 EditWith(fields) => {
                     for field in fields {
                         let extra = reply.as_object_mut().and_then(|object| object.remove(*field));
@@ -900,7 +908,8 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_copper_locked", Edit, json!({"board":board,"tracks":[track],"locked":true,"expected_revision":null})),
             ("pcb.set_dimension_follow", Revision, json!({"board":board,"mode":"keep_layout","expected_revision":null})),
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
-            ("pcb.bind_castellations", Edit, json!({"board":board,"expected_revision":null})),
+            // This board has no marked holes. Binding an empty set leaves history untouched.
+            ("pcb.bind_castellations", Mode::UnchangedEdit, json!({"board":board,"expected_revision":null})),
             ("pcb.set_drill_map_symbols", Edit, json!({"board":board,"symbols":{"pth:300000":"A1"},"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
