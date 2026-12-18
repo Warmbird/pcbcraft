@@ -98,32 +98,6 @@ fn deleted_counter_paths_do_not_accumulate() {
     assert_eq!(nodes(&history.into_iter().collect::<Vec<_>>()), 17 * (crate::MAX_HISTORY / 2));
 }
 
-/// Selection normalization must resolve each UUID from the snapshot's index without visiting
-/// unrelated schematic collections. Exercise the editor boundary, excluding fixture setup.
-#[test]
-fn window_selection_resolves_a_thousand_uuids_at_two_project_sizes() {
-    use crate::Session;
-    use serde_json::json;
-
-    for count in [1000_u64, 10_000] {
-        let mut session = Session::default();
-        session.apply("project.new", &json!({})).unwrap();
-        let mut project = Project::clone(session.project().unwrap());
-        let table = Arc::make_mut(&mut project.object_ids);
-        for counter in 1..=count {
-            table.set((Kind::Wire, counter), Some(Uuid::from_u128(u128::from(counter))));
-        }
-        let selected: Vec<_> = (1..=count).step_by((count / 1000) as usize).collect();
-        let expected: Vec<_> = selected.iter().map(|n| format!("wire-{n}")).collect();
-        let params = json!({"items":{"wires":selected.iter().map(|&n| Uuid::from_u128(u128::from(n))).collect::<Vec<_>>()}});
-        let start = std::time::Instant::now();
-        let resolved = project.window_selection_handles("view.select", &params, AddressMode::UuidOnly).unwrap();
-        let elapsed = start.elapsed();
-        assert_eq!(resolved["items"]["wires"], json!(expected));
-        eprintln!("{count} indexed wires, normalize 1000 selected UUIDs: {elapsed:?}");
-    }
-}
-
 /// The public gesture commit must not inspect IDs on an unrelated sheet. A subsequent small
 /// add/delete also exercises the incremental allocator, not just the unchanged-key path.
 #[test]
@@ -203,6 +177,16 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
 }
 
 #[test]
+fn mixed_handle_fields_require_uuid_support_for_every_kind() {
+    let mut schema = serde_json::json!({"type":"string","pattern":"^(net-label|label|text|component)-[1-9][0-9]*$"});
+    let original = schema.clone();
+    assert!(!crate::offer_object_uuids(&mut schema));
+    assert_eq!(schema, original);
+    assert!(handle_kinds(original["pattern"].as_str().unwrap()).is_empty());
+    assert_eq!(handle_kinds("^(sheet-symbol|label)-[1-9][0-9]*$").len(), 2);
+}
+
+#[test]
 fn parse_handle_requires_canonical_positive_display_handles() {
     assert_eq!(Kind::Symbol.parse_handle("symbol-1"), Some(1));
     assert_eq!(Kind::Symbol.parse_handle("symbol-9999"), Some(9999));
@@ -216,7 +200,7 @@ fn parse_handle_requires_canonical_positive_display_handles() {
 }
 
 /// With no project open, valid schematic UUIDs and derived net-anchor UUIDs return `unavailable`
-/// under both API 1 and API 2 (matching display handles under API 1), while API 2 still refuses
+/// under both address modes, while strict mode still refuses
 /// display handles and counter-owned anchors with `invalid_params`.
 #[test]
 fn no_project_uuid_and_net_anchor_commands_return_unavailable() {

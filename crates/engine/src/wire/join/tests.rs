@@ -188,8 +188,8 @@ fn strict_join_uses_both_wire_uuids_for_preview_and_apply() {
     assert!(s.execute(JOIN, &preview).is_ok());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     let applied = s.apply(JOIN, &public).unwrap();
-    assert!(applied > history["revision"].as_u64().unwrap());
     assert_eq!(applied, s.revision());
+    assert!(applied > history["revision"].as_u64().unwrap());
 }
 
 /// Every refusal comes before an edit: the project, revision and history stay as they were.

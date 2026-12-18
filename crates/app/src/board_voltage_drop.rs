@@ -61,7 +61,7 @@ impl Pad {
 
 #[derive(Debug, Deserialize)]
 struct Net {
-    target: ClassTarget,
+    target: Value,
     name: Option<String>,
 }
 
@@ -109,6 +109,9 @@ impl Opening {
     fn prepare(self, session: &mut Session, track: Uuid) -> Result<Preparation, String> {
         let value = session.execute(CONTEXT, &json!({"board":self.board.board,"track":track})).map_err(|error| error.to_string())?;
         let mut prepared: Preparation = serde_json::from_value(value).map_err(|error| format!("Invalid voltage-drop context: {error}"))?;
+        let project = session.project().ok_or("No project is open.")?;
+        ClassTarget::from_command_value(project, &prepared.voltage_drop_context.net.target)
+            .map_err(|error| format!("Invalid voltage-drop context: {error}"))?;
         if prepared.revision != session.revision()
             || prepared.voltage_drop_context.board != self.board
             || prepared.voltage_drop_context.track != track
