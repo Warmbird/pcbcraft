@@ -292,7 +292,8 @@ When the preferred width does not fit, it reports the largest legal width and th
 a width edit that would detach copper or cannot meet the minimum is refused. Every selected
 track is planned against the same state (tracks that must narrow are narrowed first), so the
 result does not depend on selection or UUID order; when two selected tracks would both grow
-into the same gap, both keep their narrowed-or-current width and report the clash. Locked tracks
+into the same gap, they share the available growth and report the limiting clearance.
+A discrete widening step that would cause a clash is skipped for both tracks. Locked tracks
 are unchanged. Boards containing circular arc tracks or teardrops are refused with `unavailable`
 without edits. Optional `widen: {"steps_nm":{"<copper-layer-uuid>":[300000,400000]}}`
 must be that object (a positional array is refused), names each layer once (spellings of one

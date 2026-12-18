@@ -94,14 +94,33 @@ fn retrace_net_class_steps_through_relation_contacts() {
     assert_eq!(track(&s, chosen[0]).width_nm, 200_000);
 }
 
-/// A keepout 0.175 mm from the centerline caps a continuous retrace just below 0.35 mm;
-/// stepped widening reaches 0.30 mm but cannot take the 0.40 mm step.
-#[test]
-fn retrace_and_widen_stop_at_footprint_rule_area() {
+/// Add a track keepout beyond `edge` in board coordinates.
+fn restrict_tracks(s: &mut Session, edge: i64) {
     use crate::board::{
         footprint_rule_area::{Restriction, RuleArea},
         padstack::CopperSelector,
     };
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let fp = board.footprints()[0].clone();
+    let local = |x, y| Point { x_nm: x - fp.x_nm, y_nm: y - fp.y_nm };
+    let def = board.definitions.values_mut().find(|d| d.id == fp.definition && d.revision == fp.definition_revision).unwrap();
+    Arc::make_mut(def).rule_areas.push(RuleArea {
+        id: "retrace-limit".into(),
+        name: Some("Width Limit".into()),
+        boundary: vec![local(2_000_000, edge), local(4_000_000, edge), local(4_000_000, 12_000_000), local(2_000_000, 12_000_000)],
+        holes: vec![],
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+        allow_pad_nets: vec![],
+    });
+    s.open_snapshot(Arc::new(project));
+}
+
+/// A keepout 0.175 mm from the centerline caps a continuous retrace just below 0.35 mm;
+/// stepped widening reaches 0.30 mm but cannot take the 0.40 mm step.
+#[test]
+fn retrace_and_widen_stop_at_footprint_rule_area() {
     for stepped in [false, true] {
         let mut s = super::tests::routed_fixture();
         let b = view(&s).target.board;
@@ -109,21 +128,7 @@ fn retrace_and_widen_stop_at_footprint_rule_area() {
         let rules = RuleValues { preferred_track_width_nm: if stepped { 250_000 } else { 400_000 }, ..RuleValues::default() };
         s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":rules})).unwrap();
         let ids = add(&mut s, b, l, 200_000, &[(0, 10_000_000), (6_000_000, 10_000_000)]);
-        let mut project = s.project().unwrap().clone();
-        let board = Arc::make_mut(&mut project.board);
-        let fp = board.footprints()[0].clone();
-        let local = |x, y| Point { x_nm: x - fp.x_nm, y_nm: y - fp.y_nm };
-        let def = board.definitions.values_mut().find(|d| d.id == fp.definition && d.revision == fp.definition_revision).unwrap();
-        Arc::make_mut(def).rule_areas.push(RuleArea {
-            id: "retrace-limit".into(),
-            name: Some("Width Limit".into()),
-            boundary: vec![local(2_000_000, 10_175_000), local(4_000_000, 10_175_000), local(4_000_000, 12_000_000), local(2_000_000, 12_000_000)],
-            holes: vec![],
-            layers: vec![CopperSelector::Mounting],
-            disallow: vec![Restriction::Tracks],
-            allow_pad_nets: vec![],
-        });
-        s.open_snapshot(Arc::new(project));
+        restrict_tracks(&mut s, 10_175_000);
         let mut p = basic(&s, b, &ids);
         if stepped {
             p["widen"] = json!({"steps_nm":{(l.to_string()):[300_000,400_000]}});
@@ -343,7 +348,7 @@ fn pair(preferred: i64, widths: [i64; 2], pitch: i64, first_lower: bool) -> (Ses
 }
 
 /// Plain retrace and widening do not depend on UUID order: shrinking neighbours narrow before
-/// planning, and two tracks competing for one gap are rolled back symmetrically.
+/// planning, and two tracks competing for one gap share continuous growth symmetrically.
 #[test]
 fn retrace_and_widen_are_independent_of_uuid_order() {
     for first_lower in [true, false] {
@@ -373,13 +378,48 @@ fn retrace_and_widen_are_independent_of_uuid_order() {
             assert_eq!(segment["steps_taken_nm"], json!([]));
         }
 
-        // Two 0.2 mm tracks at 0.37 mm pitch cannot both grow to 0.25 mm: both keep 0.2 mm.
+        // 0.37 mm pitch minus 0.13 mm clearance allows both to reach 0.24 mm.
         let (mut s, b, _, ids) = pair(250_000, [200_000, 200_000], 370_000, first_lower);
-        let p = basic(&s, b, &ids);
+        let counts = |s: &mut Session| s.execute(crate::CHECK_DESIGN, &json!({"board":b})).unwrap()["design_check"]["counts"].clone();
+        let baseline = counts(&mut s);
+        let mut p = basic(&s, b, &ids);
         let r = run(&mut s, &p);
-        assert_eq!(ids.map(|id| track(&s, id).width_nm), [200_000, 200_000], "order {first_lower}: {r}");
+        assert_eq!(ids.map(|id| track(&s, id).width_nm), [240_000, 240_000], "order {first_lower}: {r}");
         assert_eq!(r["narrowed"].as_array().unwrap().len(), 2);
-        assert!(r["narrowed"].as_array().unwrap().iter().all(|n| n["retrace_width_nm"] == 200_000 && n["stop"]["reason"] == "clearance"));
+        assert!(r["narrowed"].as_array().unwrap().iter().all(|n| n["retrace_width_nm"] == 240_000 && n["stop"]["reason"] == "clearance"));
+        assert_eq!(counts(&mut s), baseline);
+        p["expected_revision"] = json!(s.revision());
+        assert_eq!(run(&mut s, &p)["changed"], false);
+    }
+}
+
+/// A mandatory shrink on the far side of the second track frees room on the first run.
+#[test]
+fn retrace_uses_space_freed_by_rule_area_in_both_orders() {
+    for first_lower in [true, false] {
+        let mut s = super::tests::routed_fixture();
+        let b = view(&s).target.board;
+        let l = super::tests::copper_layers(&s)[0];
+        let rules = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":rules})).unwrap();
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let [a, b_id] = if first_lower { [1, 2] } else { [2, 1] }.map(Uuid::from_u128);
+        for (id, width_nm, y_nm) in [(a, 200_000, 10_000_000), (b_id, 300_000, 10_420_000)] {
+            board.tracks.push(Track { id, layer: l, width_nm, start: Point { x_nm: 0, y_nm }, end: Point { x_nm: 6_000_000, y_nm }, locked: false });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+        restrict_tracks(&mut s, 10_530_000);
+        let mut p = basic(&s, b, &[a, b_id]);
+        let r = run(&mut s, &p);
+        assert_eq!(track(&s, a).width_nm, 300_000, "{r}");
+        assert!((219_990..=220_000).contains(&track(&s, b_id).width_nm), "{r}");
+        let limited = r["segments"].as_array().unwrap().iter().find(|v| v["track"] == json!(b_id)).unwrap();
+        assert_eq!(limited["stop"]["reason"], "rule_area");
+        assert!(limited["stop"]["blocker"].as_str().unwrap().contains("Width Limit"));
+        p["expected_revision"] = json!(s.revision());
+        assert_eq!(run(&mut s, &p)["changed"], false);
     }
 }
 
