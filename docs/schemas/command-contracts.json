@@ -41641,31 +41641,6 @@
       },
       "scope": "window"
     },
-    "view.save_preset": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "name": {
-            "maxLength": 80,
-            "minLength": 1,
-            "type": "string"
-          },
-          "replace": {
-            "type": "boolean"
-          },
-          "view": {
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "view",
-          "name"
-        ],
-        "type": "object"
-      },
-      "scope": "window"
-    },
     "view.reveal_schematic_object": {
       "params": {
         "additionalProperties": false,
@@ -41699,6 +41674,31 @@
           "view",
           "uuid",
           "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.save_preset": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "replace": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "name"
         ],
         "type": "object"
       },
