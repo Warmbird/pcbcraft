@@ -147,6 +147,14 @@ fn coincident_markers_join_each_other_and_indexed_wire_contacts() {
     check(s.project().unwrap(), false, false);
     apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":-5*G,"y_nm":0},"to":{"x_nm":5*G,"y_nm":0},"bends":[]}));
     check(s.project().unwrap(), true, false);
+    // A paste trial can isolate just one of the two coincident markers from the host wire.
+    let project = s.project().unwrap();
+    let isolated = WireEndpoint::NetLabel(project.net_labels()[1].id);
+    let host = WireEndpoint::NetLabel(project.net_labels()[0].id);
+    let graph = project.topology_with_contacts(None, |a, b| a != isolated && b != isolated);
+    let wire_net = graph.net_index_for_endpoint(project.wires()[0].endpoints()[0]).unwrap();
+    assert_eq!(graph.net_index_for_endpoint(host), Some(wire_net));
+    assert_ne!(graph.net_index_for_endpoint(isolated).unwrap(), wire_net);
     apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":-2*G},"to":{"x_nm":0,"y_nm":8*G},"bends":[]}));
     check(s.project().unwrap(), true, true);
 }

@@ -575,6 +575,29 @@ fn multi_unit_shared_terminal_counts_once_and_preserves_appearances() {
     assert_eq!(multi_unit_member.1.len(), 2, "both unit appearances must be preserved");
     let seen_symbols: Vec<&str> = multi_unit_member.1.iter().map(|app| app.symbol.as_str()).collect();
     assert_eq!(seen_symbols, [unit_a_symbol_id.as_str(), unit_b_symbol_id.as_str()]);
+
+    // Measure the actual success frame, not just the conflict list. At the limit both
+    // locations survive; one byte below, retain the first and keep the logical counts.
+    let result = session.execute(RUN, &json!({})).unwrap();
+    assert_eq!(session.execute(REPORT, &json!({})).unwrap(), result);
+    let frame = json!({"result": result});
+    let limit = serde_json::to_vec(&frame).unwrap().len();
+    let mut shared = run(session.project().unwrap(), session.revision());
+    crate::erc::budget::fit(&mut shared, limit);
+    assert_eq!(json!({"result": crate::erc::budget::current(&shared)}), frame);
+    crate::erc::budget::fit(&mut shared, limit - 1);
+    let reduced = json!({"result": crate::erc::budget::current(&shared)});
+    assert!(serde_json::to_vec(&reduced).unwrap().len() < limit);
+    let conflicts = shared.pin_conflict().unwrap();
+    assert!(shared.rules[5].truncated && conflicts.truncated);
+    assert_eq!((conflicts.total_findings, conflicts.error_count, conflicts.warning_count), (1, 1, 0));
+    let compact = &conflicts.findings[0];
+    assert_eq!((compact.first_count, compact.second_count, compact.total_members, compact.members.len()), (2, 2, 2, 2));
+    for (original, retained) in finding.members.iter().zip(&compact.members) {
+        let Endpoint::Pin { appearances, .. } = &original.endpoint else { panic!() };
+        let Endpoint::Pin { appearances: kept, .. } = &retained.endpoint else { panic!() };
+        assert_eq!(json!(kept), json!(&appearances[..1]));
+    }
 }
 
 /// Default #47 matrix behaviors: wiring a `no_connect` pin to a `passive` pin or `interface_passive`
@@ -685,9 +708,9 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(pin_report.warning_count, NET_COUNT * 6);
     assert!(pin_report.truncated);
     assert!(pin_report.findings.iter().all(|f| !f.members_truncated), "truncation must be driven by MAX_FINDINGS, not members");
-    assert_eq!(erc_report.rules[3].rule, RULE_ID);
-    assert!(erc_report.rules[3].truncated);
-    assert_eq!(erc_report.rules[3].total_findings, NET_COUNT * 22);
+    assert_eq!(erc_report.rules[5].rule, RULE_ID);
+    assert!(erc_report.rules[5].truncated);
+    assert_eq!(erc_report.rules[5].total_findings, NET_COUNT * 22);
 }
 
 /// A net with more than `MAX_FINDING_MEMBERS` conflicting pins reports exact counts while
@@ -725,8 +748,8 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
     assert_eq!(pin_report.total_findings, 1);
     assert_eq!(pin_report.error_count, 1);
     assert!(pin_report.truncated);
-    assert_eq!(report.rules[3].rule, RULE_ID);
-    assert!(report.rules[3].truncated);
+    assert_eq!(report.rules[5].rule, RULE_ID);
+    assert!(report.rules[5].truncated);
 
     let finding = &pin_report.findings[0];
     assert_eq!(finding.cell, "output:output");
