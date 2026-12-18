@@ -124,6 +124,11 @@ fn format_matches(matches: &[MatchDetail]) -> String {
 impl PcbApp {
     /// Open the design-wide schematic search view over the current project.
     pub(super) fn open_schematic_search(&mut self) {
+        // Asking again while Find is open returns keyboard focus to its query, keeping the results.
+        if let Dialog::SchematicSearch(search) = &mut self.dialog {
+            search.focus = true;
+            return;
+        }
         if self.session.project().is_some() {
             let source = self.views.active.id();
             self.dialog = Dialog::SchematicSearch(Box::new(Search::new(source)));

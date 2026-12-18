@@ -317,7 +317,7 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 8] = [
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
@@ -325,6 +325,7 @@ const NEWER_DEFAULTS: [(&str, Scope); 7] = [
     (BOARD_RADIUS_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+    (SCHEMATIC_SEARCH, Scope::Everywhere),
 ];
 
 pub const SHORTCUTS: &[ShortcutSpec] = &[
@@ -1871,6 +1872,30 @@ mod tests {
         assert!(saved.keys(SCHEMATIC_FIND_REPLACE).is_empty());
         assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
         assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+    }
+
+    /// A shortcut saved before Find in schematic had a default keeps Ctrl+F, in any scope: Save
+    /// (everywhere) and Find and replace (schematic) both stay, and Find in schematic starts
+    /// unbound; without that clash it gets Ctrl+F.
+    #[test]
+    fn a_saved_shortcut_keeps_the_find_in_schematic_chord() {
+        for (id, chord) in [(FILE_SAVE, "Ctrl+F"), (SCHEMATIC_FIND_REPLACE, "Ctrl+F"), (BOARD_FLIP, "Ctrl+F")] {
+            let saved = Keymap::load(&json!({ id: chord }));
+            assert_eq!(saved.keys(id), [chord], "{id} keeps its saved chord");
+            assert!(saved.keys(SCHEMATIC_SEARCH).is_empty(), "{id}: Find in schematic starts unbound");
+            assert!(saved.first_conflict().is_none());
+        }
+        assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_SEARCH), ["Ctrl+F"]);
+        assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_SEARCH), ["Ctrl+F"]);
+    }
+
+    /// Find in schematic works in the browser too; Search commands (Ctrl+K) stays desktop-only.
+    #[test]
+    fn find_in_schematic_is_not_desktop_only_and_command_search_is() {
+        assert!(!find_spec(SCHEMATIC_SEARCH).unwrap().desktop_only);
+        assert!(find_spec(FILE_COMMAND_SEARCH).unwrap().desktop_only);
+        assert!(entries_in_section_for_browser("Schematic", true).any(|spec| spec.id == SCHEMATIC_SEARCH));
+        assert!(!entries_in_section_for_browser("File", true).any(|spec| spec.id == FILE_COMMAND_SEARCH));
     }
 
     #[test]

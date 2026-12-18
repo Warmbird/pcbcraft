@@ -482,3 +482,49 @@ fn unified_search_covers_hidden_fields_nets_ports_notes_and_structured_queries()
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// Ctrl+F belongs to the window that owns it: with Preferences open over a project, it focuses
+/// the Preferences search and leaves the window (and its draft) open instead of replacing it with
+/// Find. Pressing it again while Find is open keeps the query and its results and returns
+/// keyboard focus to the query field.
+#[test]
+fn ctrl_f_focuses_preferences_search_and_refocuses_an_open_find() {
+    let (mut app, _, _) = twelve_10k_across_three_sheets();
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let unfocus = |h: &mut Harness<'_, PcbApp>| {
+        h.ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        h.run();
+    };
+
+    h.state_mut().open_preferences();
+    h.run();
+    unfocus(&mut h);
+    assert!(!h.get_by_label("Search preferences").is_focused());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "Ctrl+F must leave Preferences open");
+    assert!(h.get_by_label("Search preferences").is_focused(), "Ctrl+F focuses the Preferences search");
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    let Dialog::SchematicSearch(search) = &mut h.state_mut().dialog else { panic!("Ctrl+F opens Find over a project") };
+    search.query = "10k".into();
+    h.run();
+    unfocus(&mut h);
+    let focused = |h: &Harness<'_, PcbApp>| h.query_all_by_role(egui::accesskit::Role::TextInput).any(|node| node.accesskit_node().is_focused());
+    assert!(!focused(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("Ctrl+F keeps Find open") };
+    assert_eq!(search.query, "10k");
+    assert_eq!(search.report().map(|report| report.hits.len()), Some(12));
+    assert!(focused(&h), "Ctrl+F returns focus to the Find query");
+}
