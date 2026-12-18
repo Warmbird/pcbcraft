@@ -3699,12 +3699,10 @@ impl PcbApp {
         if self.keymap.consume(ctx, keymap::FILE_PREFERENCES) {
             self.open_preferences();
         }
-        // Find in schematic opens over a project with no other dialog up, or refocuses an open
-        // Find. Any other window (Preferences focuses its own search on Ctrl+F) keeps the chord.
-        if self.session.project().is_some()
-            && matches!(self.dialog, Dialog::None | Dialog::SchematicSearch(_))
-            && self.keymap.consume(ctx, keymap::SCHEMATIC_SEARCH)
-        {
+        // Find in schematic needs a project; without one the chord stays with other handlers.
+        // While any dialog is open this function returned above, so Preferences keeps Ctrl+F for
+        // its own search and an open Find refocuses its query itself.
+        if self.session.project().is_some() && self.keymap.consume(ctx, keymap::SCHEMATIC_SEARCH) {
             self.open_schematic_search();
         }
         #[cfg(not(target_arch = "wasm32"))]

@@ -180,6 +180,11 @@ impl PcbApp {
             return;
         }
         search.refresh(&project, revision);
+        // `shortcuts` stands down while a dialog is open, so the open Find takes its own chord:
+        // Ctrl+F again returns keyboard focus to the query and keeps the results.
+        if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_SEARCH) {
+            search.focus = true;
+        }
 
         let mode_options = [("auto", "Auto (query or text)".to_owned()), ("text", "Plain text".to_owned()), ("query", "Object query".to_owned())];
         let mut mode_key = search.mode.as_str().to_owned();
