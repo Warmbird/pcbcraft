@@ -131,6 +131,7 @@ impl<'de> Deserialize<'de> for BlockDocument {
 /// Wrap a captured sheet or exposed selected interface in a parent sheet symbol. This gives
 /// each insertion its own child and pin identities without changing the interface names.
 fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
+    let previous = fragment.project.saves_object_ids().then(|| Arc::clone(&fragment.project));
     let project = Arc::make_mut(&mut fragment.project);
     if project.sheets.len() >= crate::sheets::MAX_SHEETS {
         return Err(CommandError::CapExceeded("block exceeds the 64-sheet limit".into()));
@@ -155,6 +156,9 @@ fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
     sheets.insert(0, root);
     project.sheet_index = 0;
     project.numeric_id_high_water = Some(cursor - 1);
+    if let Some(previous) = previous.as_deref() {
+        project.assign_object_ids(Some(previous))?;
+    }
     fragment.anchor = origin;
     Ok(())
 }
@@ -1080,7 +1084,7 @@ impl Session {
         }
         check_copied_groups(&source, &source_pages, &destination, &next)?;
         check_placement_contacts(&next, first_id)?;
-        let mut next = validate_candidate(next)?;
+        let mut next = validate_candidate(next, &destination)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
         if !render_preview {
