@@ -277,9 +277,7 @@ fn rules_survive_reopening_an_assembly_variant_project() {
     let project = session.snapshot().unwrap();
     // An identified project saves the current envelope; the same project without its schematic
     // UUIDs keeps the assembly-variant envelope. Both carry the rules.
-    for (project, format) in
-        [(project.clone(), CURRENT_PROJECT_FORMAT), (project.without_held_ids(), crate::persistence::VARIANT_PROJECT_FORMAT)]
-    {
+    for (project, format) in [(project.clone(), CURRENT_PROJECT_FORMAT), (project.without_held_ids(), crate::persistence::VARIANT_PROJECT_FORMAT)] {
         let documents = encode_documents(project.clone()).unwrap();
         assert_eq!(format_of(&documents), format);
         let reopened = decode_documents(&documents).unwrap();

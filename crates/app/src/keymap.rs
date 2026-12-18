@@ -2008,10 +2008,10 @@ mod tests {
     #[test]
     fn definition_editor_publish_alias_ignores_only_inactive_actions() {
         let inactive = inactive_in_definition_editors();
-        for id in [FILE_NEW, FILE_OPEN, FILE_SAVE_AS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, SCHEMATIC_MOVE, BOARD_VIA, SCHEMATIC_SEARCH]
-        {
+        for id in [FILE_NEW, FILE_OPEN, FILE_SAVE_AS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, SCHEMATIC_MOVE, BOARD_VIA] {
             assert!(inactive.contains(&id), "{id} is inactive in definition editors");
         }
+        assert!(inactive.contains(&SCHEMATIC_SEARCH), "Find in schematic is inactive in definition editors");
         for id in [
             FILE_SAVE,
             FILE_PREFERENCES,
