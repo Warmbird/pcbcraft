@@ -1282,6 +1282,8 @@ impl CopperEditJob {
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
+                | crate::FENCE_ROUTE
+                | crate::STITCH_ZONES
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
@@ -1324,6 +1326,15 @@ impl CopperEditJob {
         };
         self.arc_contacts = None;
         let arc_contacts::Contacts { lands, arcs, copper, members, merged } = contacts;
+        if matches!(self.command, crate::FENCE_ROUTE | crate::STITCH_ZONES) {
+            // The stitch planner already checked the candidate against baseline DRC. As on
+            // straight boards, only the pad-joined groups for relation verification remain.
+            self.lands = Some(Arc::new(lands));
+            self.relation_groups = Some(merged);
+            self.relation_only_contacts = false;
+            self.finish_prepared()?;
+            return Ok(true);
+        }
         // Direct pad contacts join islands for naming only when a via carries an explicit
         // assignment, and for shorts also when pads moved, as in the synchronous short check and
         // routed inspection.
