@@ -98,23 +98,11 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
-    assert_eq!(report.rules[1].title, rules()[1].title);
-    assert_eq!(report.rules[1].total_findings, 0);
-    assert!(!report.rules[1].truncated);
-    assert_eq!(report.rules[2].title, rules()[2].title);
-    assert_eq!(report.rules[2].total_findings, 0);
-    assert!(!report.rules[2].truncated);
-    for i in 3..=4 {
-        assert_eq!(report.rules[i].title, rules()[i].title);
-        assert_eq!(report.rules[i].total_findings, 0);
-        assert!(!report.rules[i].truncated);
+    for (run, rule) in report.rules.iter().zip(rules()).skip(1) {
+        assert_eq!(run.title, rule.title);
+        assert_eq!(run.total_findings, 0);
+        assert!(!run.truncated);
     }
-    assert_eq!(report.rules[5].title, rules()[5].title);
-    assert_eq!(report.rules[5].total_findings, 0);
-    assert!(!report.rules[5].truncated);
-    assert_eq!(report.rules[6].title, rules()[6].title);
-    assert_eq!(report.rules[6].total_findings, 0);
-    assert!(!report.rules[6].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
