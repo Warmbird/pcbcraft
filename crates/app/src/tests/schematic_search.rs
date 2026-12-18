@@ -226,7 +226,8 @@ fn live_note_reveal_checks_search_address_and_only_frames_the_source_pane() {
             &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
         )
     };
-    let peer = h.state().views.active.id();
+    // Splitting keeps focus on the original pane; the new pane is the peer.
+    let peer = crate::ViewId(1);
     h.state_mut().split_editors(&ctx, true);
     h.run();
     let source = h.state().views.active.id();
