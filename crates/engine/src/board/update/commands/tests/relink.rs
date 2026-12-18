@@ -91,7 +91,7 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(report["changes"]["removed_nets"], json!([]));
     assert_eq!(report["changes"]["added_nets"], json!([]));
     assert_eq!(report["changes"]["blockers"], json!([]));
-    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+    assert_eq!(report["removal_safety"]["parts"], json!([]));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let revision = session.revision();
     let replaced = session.apply(APPLY_UPDATE, &json!({"plan_token":ordinary["plan_token"],"expected_revision":revision})).unwrap_err();
@@ -196,7 +196,7 @@ fn relink_review_stays_one_row_per_part_on_a_populated_board() {
     assert_eq!(rows.len(), 80);
     assert!(rows.iter().all(|row| row["kind"] == "relinked"));
     assert_eq!(report["change_choices"].as_array().unwrap().len(), rows.len());
-    assert_eq!(report["removal_safety"]["unblocked_removals"], 0);
+    assert_eq!(report["removal_safety"]["parts"], json!([]));
 }
 
 /// A partial Apply gives the accepted unplaced relink a usable assignment, not the deferred one.

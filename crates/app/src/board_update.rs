@@ -6,7 +6,7 @@ use pcbcraft_chrome::{pcb_update as form, shell};
 use pcbcraft_engine::{
     APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, Project,
     board::{
-        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetState, Package},
+        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
         view::BoardTarget,
     },
 };
@@ -37,6 +37,7 @@ pub(super) struct Edit {
     relink_by_designator: bool,
     filters: form::Filters,
     excluded: BTreeSet<u32>,
+    limit_draft: String,
     selected_removals: usize,
     confirm_removals: bool,
     selection_needs_review: bool,
@@ -83,6 +84,7 @@ enum Action {
     Initialize,
     Review,
     Apply,
+    SaveLimit(u32),
     Assign(u64),
     Probe(usize),
     PlaceAll,
@@ -97,7 +99,10 @@ impl Edit {
 
     /// Only the current selection may use the user's confirmation.
     fn removals_authorized(&self, limit: Option<usize>) -> bool {
-        self.confirm_removals || limit.is_none_or(|limit| self.selected_removals <= limit)
+        limit.is_some_and(|limit| {
+            self.limit_draft.parse::<u32>().ok().map(|value| value as usize) == Some(limit)
+                && (self.confirm_removals || self.selected_removals <= limit)
+        })
     }
 
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
@@ -139,6 +144,7 @@ impl PcbApp {
             relink_by_designator: false,
             filters: form::Filters::default(),
             excluded: BTreeSet::new(),
+            limit_draft: String::new(),
             selected_removals: 0,
             confirm_removals: false,
             selection_needs_review: false,
@@ -175,7 +181,8 @@ impl PcbApp {
         edit.plan = Some(preview.plan_token);
         edit.source = source;
         edit.excluded.clear();
-        edit.selected_removals = preview.removal_safety.unblocked_removals;
+        edit.limit_draft = preview.removal_safety.limit.to_string();
+        edit.selected_removals = preview.removal_safety.parts.len();
         edit.confirm_removals = false;
         edit.selection_needs_review = false;
         edit.report = report_entries(&preview);
@@ -300,16 +307,46 @@ impl PcbApp {
                                 ui.label("Uncheck changes to leave them for later. Related rows are checked together.");
                             }
                             let safety = preview.removal_safety;
+                            pcbcraft_chrome::controls::collapsing(
+                                ui,
+                                "removal_limit",
+                                &format!("Removal limit: {}", safety.limit),
+                                false,
+                                None,
+                                |ui| {
+                                    ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
+                                    pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    if let Ok(limit) = edit.limit_draft.parse::<u32>() {
+                                        if pcbcraft_chrome::controls::named_button(
+                                            ui,
+                                            limit as usize != safety.limit,
+                                            "Save removal limit",
+                                            "board_update:save_limit",
+                                        )
+                                        .clicked()
+                                        {
+                                            action = Action::SaveLimit(limit);
+                                        }
+                                    } else {
+                                        ui.label("Enter a whole number from 0 to 4294967295.");
+                                    }
+                                },
+                            );
                             if edit.selected_removals > safety.limit {
                                 ui.label(format!(
                                     "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",
                                     edit.selected_removals, safety.accepted_parts, safety.limit
                                 ));
+                                egui::ScrollArea::vertical().id_salt(("removal_parts", &report_scope)).max_height(72.0).show(ui, |ui| {
+                                    for part in safety.selected_parts(&edit.excluded) {
+                                        ui.label(format!("{} ({})", part.reference, part.part_id));
+                                    }
+                                });
                                 pcbcraft_chrome::controls::checkbox(ui, &mut edit.confirm_removals, "Confirm part removals");
                             }
                             selection_changed = draw_report(ui, &mut edit, &mut action, preview.changes.is_noop(), true, &report_scope);
                             if selection_changed {
-                                edit.selected_removals = safety.selected_removals(&edit.excluded);
+                                edit.selected_removals = safety.selected_parts(&edit.excluded).count();
                                 edit.confirm_removals = false;
                             }
                             if let Some(project) = project.as_ref() {
@@ -393,6 +430,17 @@ impl PcbApp {
                     edit.phase = Phase::Review;
                     self.review_board_update(&mut edit)
                 }),
+            Action::SaveLimit(limit) if current_plan => self
+                .session
+                .apply(
+                    pcbcraft_engine::SET_REMOVAL_LIMIT,
+                    &json!({"board":edit.board.map(|board|board.board),"expected_revision":edit.source.revision,"limit":limit}),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|_| {
+                    self.views.sync(&self.session);
+                    self.review_board_update(&mut edit)
+                }),
             Action::Review => {
                 self.cancel_board_update_review(&mut edit);
                 edit.phase = self.session.project().map_or(Phase::Review, update_phase);
@@ -462,13 +510,7 @@ impl PcbApp {
     /// accepted assignments for a disposable group placement. Cancelling placement retains them.
     fn begin_updated_footprints(&mut self, edit: &Edit, ctx: &egui::Context) -> Result<(), String> {
         let project = self.session.project().ok_or("No project is open.")?;
-        let components: Vec<_> = project
-            .footprint_assignments()
-            .into_iter()
-            .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
-            .filter_map(|a| a["component"].as_str().map(str::to_owned))
-            .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
-            .collect();
+        let components = ready_to_place(project);
         let board = edit.board.ok_or("The board is unavailable.")?;
         let candidate = if components.is_empty() {
             None
@@ -637,6 +679,12 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             );
         }
     }
+    for net in &preview.changes.promoted_nets {
+        rows.push(
+            ReportRow::new(form::Kind::Action, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None)
+                .with_choice(choices.next()),
+        );
+    }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
     }
@@ -663,27 +711,45 @@ fn draw_report(ui: &mut egui::Ui, edit: &mut Edit, action: &mut Action, trailing
 /// Display terminal membership in a captured connection group using board annotations.
 fn net_label(preview: &BoardUpdatePreview<'_>, net: &NetState) -> String {
     let name = net.display_name.clone().unwrap_or_else(|| if net.names.is_empty() { "Unresolved net".into() } else { net.names.join(", ") });
-    let terminals = net
-        .terminals
-        .iter()
-        .map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{name}: {terminals}")
+    format!("{name}: {}", terminals_label(preview, &net.terminals))
+}
+
+/// `R1.1, R2.2` for the terminals of one net.
+fn terminals_label(preview: &BoardUpdatePreview<'_>, terminals: &[TerminalKey]) -> String {
+    terminals.iter().map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal)).collect::<Vec<_>>().join(", ")
+}
+
+/// A net whose older record gets its current name, and for a single pin of unknown origin what
+/// Apply records about it.
+fn promotion_label(preview: &BoardUpdatePreview<'_>, net: &NetPromotion) -> String {
+    let terminals = terminals_label(preview, &net.terminals);
+    let mut text = if net.from == net.to {
+        format!("Net {} — {terminals}.", net.to)
+    } else {
+        format!("Rename net {} → {} — {terminals}.", net.from, net.to)
+    };
+    match net.records_origin {
+        Some(NetOrigin::Schematic) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is now."),
+        Some(NetOrigin::PadOnly) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is not now."),
+        None => {}
+    }
+    text
+}
+
+/// Unplaced board-eligible components already accepted in the board baseline.
+fn ready_to_place(project: &Project) -> Vec<String> {
+    project
+        .footprint_assignments()
+        .into_iter()
+        .filter(|assignment| assignment["placed"] == false && assignment["pending_update"] == false && assignment["pending_removal"] != true)
+        .filter_map(|assignment| assignment["component"].as_str().map(str::to_owned))
+        .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
+        .collect()
 }
 
 /// New accepted packages remain unplaced; each action enters the existing explicit placement tool.
 fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action, show_empty: bool) {
-    let assignments = project.footprint_assignments();
-    let unplaced: Vec<_> = assignments
-        .iter()
-        .filter(|assignment| {
-            assignment["placed"] == false
-                && assignment["pending_removal"] != true
-                && assignment["pending_update"] != true
-                && assignment["component"].as_str().and_then(component_number).is_some_and(|id| project.component_is_board_eligible(id))
-        })
-        .collect();
+    let unplaced = ready_to_place(project);
     if unplaced.is_empty() {
         if show_empty {
             ui.label("No unplaced footprints.");
