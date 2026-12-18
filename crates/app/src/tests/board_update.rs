@@ -2,6 +2,7 @@
 use super::*;
 use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
+    board::padstack::SET_PAD_PROPERTIES,
     persistence::{decode_documents, encode_documents},
 };
 
@@ -179,6 +180,31 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     assert_eq!(h.state().session.project().unwrap().footprint_assignments()[1]["pending_update"], true);
 }
 
+/// Before the first accepted baseline, unplaced additions cannot bypass Update PCB via Place footprints.
+#[test]
+fn unplaced_additions_cannot_resume_placement_before_first_acceptance() {
+    let mut h = fixture(true);
+    add_assigned_resistor(&mut h);
+    let no_baseline =
+        |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().footprint_assignments().iter().all(|a| a.get("pending_update").is_none());
+    assert!(no_baseline(&h));
+    let before = h.state().session.revision();
+    open(&mut h);
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("2 footprints ready to place").is_none());
+
+    click(&mut h, "Add footprint R2: basic-components / resistor-0603 · r4.");
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("1 footprint ready to place").is_none());
+
+    click(&mut h, "Add footprint R1: basic-components / resistor-0402 · r4.");
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert_eq!(h.state().session.revision(), before);
+    assert!(no_baseline(&h));
+    assert!(h.state().views.active.board.placement.is_none());
+}
+
 /// Returning from a package correction cannot silently approve a previously unchecked change.
 #[test]
 fn package_correction_requires_fresh_selection_review() {
@@ -202,6 +228,69 @@ fn package_correction_requires_fresh_selection_review() {
     let assignments = h.state().session.project().unwrap().footprint_assignments();
     assert_eq!(assignments[0]["pending_update"], true);
     assert_eq!(assignments[1]["pending_update"], false);
+}
+
+/// A board saved before display names were stored lists its generated net name as a rename, and
+/// Apply accepts it in one step.
+#[test]
+fn a_legacy_net_name_is_reviewed_as_a_rename() {
+    let mut h = super::board_tracks::routable();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let (format, name) = ("pcbcraft-board-baseline/4", "\"display_name\":\"Net-0001\",");
+    let bytes = documents.values_mut().find(|bytes| String::from_utf8_lossy(bytes).contains(format)).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(text.matches(name).count(), 1, "{text}");
+    *bytes = text.replace(format, "pcbcraft-board-baseline/3").replace(name, "").into_bytes();
+    h.state_mut().session.open_snapshot(decode_documents(&documents).unwrap());
+    h.run();
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Rename net R1.1 → Net-0001 — R1.1, R2.1.");
+    assert!(h.query_by_label_contains("previous connections").is_none());
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!((h.state().message.as_ref(), h.state().session.revision()), (None, revision + 1));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("PCB is up to date.");
+}
+
+/// A package change lists all incompatible placed-pad overrides and disables Apply.
+/// Resetting the overrides makes the same desired package available for review.
+#[test]
+fn pad_override_conflicts_block_apply_until_reset() {
+    let mut h = fixture(true);
+    place_first(&mut h, 0, 0);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprint_ids().next().unwrap();
+    for pad in ["1", "2"] {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let mut properties = board.pad_properties(&footprint, pad).unwrap().effective.clone();
+        properties.width_nm += 20_000;
+        edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":pad,"properties":properties}));
+    }
+    assign(&mut h, "resistor-0603", json!({"1":"1","2":"2"}));
+    let before = h.state().session.snapshot().unwrap();
+    open(&mut h);
+    h.get_by_label("Total warnings: 0, errors: 2.");
+    for pad in ["1", "2"] {
+        h.get_by_label(&format!("Reset the board-local override on R1 ({footprint}) pad {pad} in Pad Properties."));
+    }
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Close");
+
+    for pad in ["1", "2"] {
+        edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":pad,"properties":null}));
+    }
+    open(&mut h);
+    h.get_by_label("Total warnings: 0, errors: 0.");
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
 }
 
 /// Missing packages explain the blocker; assignment refreshes the review without extra confirmation.
@@ -1002,6 +1091,55 @@ fn selective_apply_applied_skipped_label_state() {
     h.get_by_label("1 footprint ready to place");
 }
 
+/// A rename alone is checked by default, and deferring it disables Apply.
+#[test]
+fn selective_apply_legacy_rename_checkbox() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    let revision = h.state().session.revision();
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, row);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, row);
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// The checked rename remains applicable beside an unrelated missing package.
+#[test]
+fn legacy_rename_with_independent_blocker() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0}));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    assert!(h.query_by_label(row).is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
 /// Stop on the dialog error when a legacy baseline with a blocker refuses adding a net.
 #[test]
 fn selective_apply_legacy_baseline_refusal_state() {
@@ -1044,7 +1182,7 @@ fn selective_apply_legacy_baseline_refusal_state() {
     edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":third,"terminal":"1"},"to":{"symbol":fourth,"terminal":"1"}}));
     open(&mut h);
     click(&mut h, "Update PCB");
-    h.get_by_label("Resolve blocked changes and apply the whole update once to record net names, then select changes");
+    h.get_by_label("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names.");
     assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
 }
 

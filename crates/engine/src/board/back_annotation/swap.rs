@@ -15,6 +15,7 @@ pub mod worker;
 use uuid::Uuid;
 
 use super::super::{
+    relations::RelationStage,
     update::{self, Baseline, NetState},
     view::BoardTarget,
     work::{Progress, Source, yield_unit},
@@ -86,7 +87,9 @@ fn check_swap_preconditions<'a>(snapshot: &'a Project, board: BoardTarget, param
     let id = params.get("footprint").and_then(Value::as_str).unwrap_or_default();
     let footprint =
         snapshot.board_view(board).and_then(|view| view.placement(id)).ok_or_else(|| CommandError::NotFound("unknown placed footprint".into()))?;
-    let component = footprint.component;
+    let component = footprint
+        .schematic_owner()
+        .ok_or_else(|| CommandError::Unavailable("board-only footprints have no schematic part instance to swap".into()))?;
     let part = snapshot
         .components
         .get(&component)
@@ -161,6 +164,7 @@ impl Session {
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -170,13 +174,14 @@ impl Session {
         };
         let request = Arc::new(());
         self.swap_request = Some(request.clone());
-        let candidate = Box::pin(TerminalSwapJob::prepare(source.clone(), request.clone(), params.clone(), self.defer_net_reconciliation));
+        let candidate =
+            Box::pin(TerminalSwapJob::prepare(source.clone(), request.clone(), params.clone(), self.defer_net_reconciliation, self.relation_stage));
         Ok(TerminalSwapJob {
             source,
             candidate: Some(candidate),
             candidate_steps: 0,
             #[cfg(any(test, target_arch = "wasm32"))]
-            browser: worker::Bridge::new(request, params.clone(), self.defer_net_reconciliation),
+            browser: worker::Bridge::new(request, params.clone(), self.defer_net_reconciliation, self.relation_stage),
             pending: None,
             result: None,
             done: false,
@@ -252,7 +257,13 @@ impl TerminalSwapJob {
     }
 
     /// Prepare the proposed schematic and board together before checking their saved documents.
-    async fn prepare(source: Source, request: Arc<()>, params: Value, defer_net_reconciliation: bool) -> Result<PreparedTerminalSwap, CommandError> {
+    async fn prepare(
+        source: Source,
+        request: Arc<()>,
+        params: Value,
+        defer_net_reconciliation: bool,
+        relation_stage: RelationStage,
+    ) -> Result<PreparedTerminalSwap, CommandError> {
         let snapshot = &source.snapshot;
         let board = source.target();
         let SwapPreconditions { id, component, part, accepted, package, kind, from, to, swap } = check_swap_preconditions(snapshot, board, &params)?;
@@ -265,13 +276,16 @@ impl TerminalSwapJob {
         yield_unit().await;
         let next = swap.schematic_candidate(snapshot)?;
         yield_unit().await;
-        // The later complete encoding checks board size along with the other documents.
-        let (mut next, highest) = Session::prepare_checked_change(
+        // The shared detached preparation finalizes board relation references after the
+        // explicit anchor continuation. No review here can accept a staged loss or remap.
+        let (mut next, highest) = Session::prepare_change_from_snapshot(
             Some(snapshot),
+            source.revision(),
             defer_net_reconciliation,
+            relation_stage,
             next,
             |next, _| next.remap_terminal_net_anchors(snapshot, component, &swap.exchange),
-            false,
+            |disclosure| disclosure.require_no_decisions(),
         )?;
         yield_unit().await;
         let mut after = Baseline::proposed(&next, &choices, accepted.source.clone()).map_err(CommandError::InvalidParams)?;

@@ -18,6 +18,7 @@ struct Request {
     revision: u64,
     params: Value,
     defer_net_reconciliation: bool,
+    outer_relations: bool,
     documents: BTreeMap<String, String>,
 }
 
@@ -28,6 +29,7 @@ struct RequestHeader<'a> {
     revision: u64,
     params: &'a Value,
     defer_net_reconciliation: bool,
+    outer_relations: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -191,13 +193,14 @@ pub(super) struct Bridge {
     request: Arc<()>,
     params: Value,
     defer_net_reconciliation: bool,
+    relation_stage: RelationStage,
     capture: CaptureState,
     nonce: Option<Uuid>,
 }
 
 impl Bridge {
-    pub(super) fn new(request: Arc<()>, params: Value, defer_net_reconciliation: bool) -> Self {
-        Self { request, params, defer_net_reconciliation, capture: CaptureState::Idle, nonce: None }
+    pub(super) fn new(request: Arc<()>, params: Value, defer_net_reconciliation: bool, relation_stage: RelationStage) -> Self {
+        Self { request, params, defer_net_reconciliation, relation_stage, capture: CaptureState::Idle, nonce: None }
     }
 }
 
@@ -225,6 +228,7 @@ impl TerminalSwapJob {
                 revision: self.source.revision(),
                 params: &self.browser.params,
                 defer_net_reconciliation: self.browser.defer_net_reconciliation,
+                outer_relations: self.browser.relation_stage == RelationStage::Outer,
             })
             .map_err(|error| error.to_string())?;
             let prefix = header.strip_suffix('}').ok_or("Bad swap worker request header")?;
@@ -308,6 +312,7 @@ fn check(request: Request) -> Result<Checked, Refusal> {
     let effective = snapshot.board_view(request.target).ok_or_else(|| Refusal::Invalid("Unknown swap worker board".into()))?.effective_rules();
     let source = Source {
         fill_authority: snapshot.fill_authority(),
+        fill_slot_stamp: None,
         snapshot: snapshot.clone(),
         session: Arc::new(()),
         opening: 0,
@@ -315,7 +320,9 @@ fn check(request: Request) -> Result<Checked, Refusal> {
         target: request.target,
         effective,
     };
-    let mut candidate = std::pin::pin!(TerminalSwapJob::prepare(source, Arc::new(()), request.params, request.defer_net_reconciliation));
+    let relation_stage = if request.outer_relations { RelationStage::Outer } else { RelationStage::Raw };
+    let mut candidate =
+        std::pin::pin!(TerminalSwapJob::prepare(source, Arc::new(()), request.params, request.defer_net_reconciliation, relation_stage));
     let preview = loop {
         if let Poll::Ready(result) = candidate.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             break result?;
@@ -524,7 +531,7 @@ impl Patch {
                 wire.endpoints = [WireEndpoint::parse(&a).ok_or("Bad swap endpoint")?, WireEndpoint::parse(&b).ok_or("Bad swap endpoint")?];
             }
         }
-        // Invalidate every sheet's cached connectivity, matching native prepare_checked_change
+        // Invalidate every sheet's cached connectivity, matching native preparation
         // and invalidate_net_presentation so cross-sheet presentation never stays stale.
         for sheet in Arc::make_mut(&mut next.sheets) {
             sheet.connectivity = Arc::default();
@@ -544,7 +551,10 @@ impl Patch {
         if !self.registry_anchors.is_empty() {
             let mut registry = (*source.net_registry).clone();
             for anchor in self.registry_anchors {
-                let record = registry.records.get_mut(anchor.index).filter(|record| record.id == anchor.id).ok_or("Missing swap net record")?;
+                let record = Arc::make_mut(&mut registry.records)
+                    .get_mut(anchor.index)
+                    .filter(|record| record.id == anchor.id)
+                    .ok_or("Missing swap net record")?;
                 record.primary = anchor.primary;
                 record.fallbacks = anchor.fallbacks;
             }
