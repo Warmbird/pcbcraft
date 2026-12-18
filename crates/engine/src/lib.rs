@@ -1067,7 +1067,8 @@ impl ParamKind {
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
-                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000}
+                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000},
+                "text_readability":{"type":"string","enum":["off","bottom_or_right","bottom_or_left"],"default":"off"}
             },"required":["text_height_nm","stroke_width_nm","pad_clearance_nm"],"additionalProperties":false}),
             Self::BoardId | Self::SheetId | Self::NetId => json!({"type":"string", "format":"uuid"}),
             Self::NetTarget => {
@@ -2990,6 +2991,34 @@ const CATALOG: &[Command] = &[
                 required: false,
                 kind: ParamKind::Text,
                 summary: "Suffix for new counterparts' named nets; unavailable with reuse",
+            },
+        ],
+    },
+    Command {
+        id: clipboard::blocks::CAPTURE,
+        title: "Capture Reusable Block",
+        summary: "Capture a sheet or selection as a .pcblock document. The standalone document is returned without changing the project.",
+        params: &[
+            Param { name: "name", required: true, kind: ParamKind::Text, summary: "Reusable block display name" },
+            Param { required: false, ..ITEMS },
+            CLIPBOARD_OBJECTS,
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: clipboard::blocks::INSERT,
+        title: "Insert Reusable Block",
+        summary: "Preview or insert a saved .pcblock document. Inserted parts get fresh references and isolated local nets, retaining the block's interfaces.",
+        params: &[
+            Param { name: "text", required: true, kind: ParamKind::ClipboardText, summary: "Reusable-block .pcblock (pcbcraft-block/1) UTF-8 text" },
+            SYMBOL_X,
+            SYMBOL_Y,
+            EXPECTED_REVISION,
+            Param {
+                name: "dry_run",
+                required: false,
+                kind: ParamKind::Flag,
+                summary: "Return the proposed references, nets, ports, sheets, texts and counts without editing",
             },
         ],
     },
@@ -7367,9 +7396,18 @@ pub fn replaces_project(id: &str) -> bool {
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
 /// these commands out of discovery and refuse them before work. A dedicated desktop worker can
 /// still run a library check on an immutable capture; a model import reads STEP, so the desktop
-/// runs it on a worker through `app.library_import_model`.
+/// runs it on a worker through `app.library_import_model`, while whole-project imports and
+/// reusable schematic block codecs need off-thread preparation before an interactive editor
+/// exposes them.
 pub fn headless_only(id: &str) -> bool {
-    matches!(id, kicad_import::IMPORT | library::check::CHECK | library::sources::PREPARE_MODEL_IMPORT)
+    matches!(
+        id,
+        kicad_import::IMPORT
+            | library::check::CHECK
+            | library::sources::PREPARE_MODEL_IMPORT
+            | clipboard::blocks::CAPTURE
+            | clipboard::blocks::INSERT
+    )
 }
 
 /// Whether a board relation command uses the typed relation reply, independent of session scope.
@@ -8634,6 +8672,8 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | clipboard::blocks::CAPTURE
+            | clipboard::blocks::INSERT
             | schematic::align::ALIGN_SYMBOLS
             | schematic::align::DISTRIBUTE_SYMBOLS
             | clipboard::COPY
@@ -8960,6 +9000,14 @@ impl Session {
                 self.apply_observed(id, params, request_params)?;
             }
             return Ok(json!({"clipboard":text,"revision":self.revision}));
+        }
+        if id == clipboard::blocks::CAPTURE {
+            self.validate_project_command(id, params)?;
+            return self.capture_block(params);
+        }
+        if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.block_candidate(params, true).map(|(_, preview)| preview);
         }
         if id.starts_with("library.") {
             let before = self.revision;
@@ -9636,6 +9684,11 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            self.block_candidate(params, false)?;
+            return Ok(self.revision);
+        }
         if board::track::preparation::can_prepare_copper_edit(id, params) {
             self.edit_tracks(id, params)?;
             return Ok(self.revision);
@@ -9767,13 +9820,14 @@ impl Session {
         Ok(imported.report)
     }
 
-    /// Tell the edit observer that `command` with `params` produced the current project. An
-    /// import's source text (KiCad or artwork) is reported as its SHA-256 and length: the resulting project already
-    /// carries everything a journal needs, and the file itself stays out of recovery records.
+    /// Tell the edit observer that `command` with `params` produced the current project. Large
+    /// payloads (KiCad, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// and length: the resulting project already carries everything a journal needs, and the file
+    /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK)
+            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -10125,6 +10179,8 @@ impl Session {
                 | SET_SYMBOL_FIELDS
                 | annotation::PREVIEW
                 | annotation::APPLY
+                | clipboard::blocks::CAPTURE
+                | clipboard::blocks::INSERT
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
                 | sheet_split::PREVIEW_MERGE
@@ -10420,6 +10476,15 @@ impl Session {
             }
             clipboard::CUT => self.cut_schematic(params)?,
             clipboard::PASTE => self.paste_schematic(params)?,
+            clipboard::blocks::CAPTURE => {
+                self.capture_block(params)?;
+            }
+            clipboard::blocks::INSERT => {
+                let (prepared, _) = self.block_candidate(params, false)?;
+                if params["dry_run"].as_bool() != Some(true) {
+                    self.publish(prepared);
+                }
+            }
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
             schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,

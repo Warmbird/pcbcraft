@@ -227,7 +227,8 @@ fn native_object_ids(documents: &Documents) -> Vec<(pcbcraft_engine::identity::K
 
 /// A previous split folder opens through desktop/preview and upgrades on an unchanged Save.
 /// Save writes paper and permanent IDs without changing revision or unrelated payload bytes.
-/// Local history keeps the normalized pre-save documents, with the legacy entry emitted as project.json.
+/// Local history keeps the normalized pre-save documents, with the legacy entry emitted as
+/// project.json.
 #[test]
 fn previous_split_folder_opens_previews_and_saves_in_place() {
     let dir = tempfile::tempdir().unwrap();

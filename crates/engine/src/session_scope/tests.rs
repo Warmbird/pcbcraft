@@ -224,6 +224,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let symbol = project.object_uuid(crate::identity::Kind::Symbol, symbol.ordinal).unwrap();
                 json!({"items":{"symbols":[symbol],"wires":[]},"expected_revision":revision})
             }
+            clipboard::blocks::CAPTURE => {
+                let symbol = project.object_uuid(crate::identity::Kind::Symbol, symbol.ordinal).unwrap();
+                json!({"name":"Single part","items":{"symbols":[symbol],"wires":[]},"expected_revision":revision})
+            }
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
@@ -535,6 +539,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE) {
             // These readers create a disposable project to build a fragment with its own IDs.
             assert!(actual["clipboard"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
+            assert_eq!(actual["revision"], expected["revision"], "{id}");
+        } else if id == clipboard::blocks::CAPTURE {
+            // Capture allocates a fresh block UUID on each call.
+            assert!(actual["block"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
             assert_eq!(actual["revision"], expected["revision"], "{id}");
         } else {
             assert_eq!(actual, expected, "{id}");
