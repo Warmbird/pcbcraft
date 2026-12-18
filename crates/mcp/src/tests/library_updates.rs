@@ -2,7 +2,7 @@
 use super::{body, call, server};
 use crate::{
     Backend, Failure, Headless, Server,
-    live::{Editor, call_editor, call_editor_with_package_commit, normalize_request},
+    live::{Editor, call_editor, normalize_request},
 };
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, Session, SessionScope,
@@ -437,9 +437,9 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     let mut preview = headless.call("engine.execute", request.clone()).unwrap();
     let preview_request = json!({"method":"engine.execute","params":request});
     let mut live_preview = call_editor(&mut editor, &preview_request).unwrap();
-    let deny = || Err(Failure::new(ErrorCode::Cancelled, "grant denied"));
-    assert_eq!(call_editor_with_package_commit(&mut editor, &preview_request, deny).unwrap_err().code(), "cancelled");
-    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
+    let discovery = json!({"method":"engine.execute","params":{"command":AVAILABLE_REVISIONS,"params":{},"inspect":false}});
+    check_adoption_dispatch(&mut editor, &discovery, &before, revision);
+    check_adoption_dispatch(&mut editor, &preview_request, &before, revision);
     let token = preview.as_object_mut().unwrap().remove("preview").unwrap();
     let live_token = live_preview.as_object_mut().unwrap().remove("preview").unwrap();
     assert_ne!(token, live_token);
@@ -456,8 +456,7 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     let mut result = headless.call("engine.execute", request).unwrap();
     params["preview"] = live_token;
     let request = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":params,"inspect":false}});
-    assert_eq!(call_editor_with_package_commit(&mut editor, &request, deny).unwrap_err().code(), "cancelled");
-    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
+    check_adoption_dispatch(&mut editor, &request, &before, revision);
     // The denied preview did not replace this token; the denied apply did not spend it.
     let mut live_result = call_editor(&mut editor, &request).unwrap();
     result.as_object_mut().unwrap().remove("preview");
@@ -469,15 +468,42 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
         let request = json!({"command":command,"params":{}});
         headless.call("engine.execute", request.clone()).unwrap();
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
-        let headless_inspect = headless.call("project.inspect", json!({})).unwrap();
+        let mut headless_inspect = headless.call("project.inspect", json!({})).unwrap();
         let mut live_inspect = editor.session.inspect();
-        if command == "edit.undo" {
-            // Live retains the pre-existing "next undo" local edit below the undone adoption.
-            assert_eq!(headless_inspect["can_undo"], json!(false));
-            assert_eq!(live_inspect["can_undo"], json!(true));
-            live_inspect["can_undo"] = json!(false);
-        }
+        // The live session retains its earlier local history entry beneath the adoption edit.
+        assert_eq!(headless_inspect["can_undo"], command == "edit.redo");
+        assert_eq!(live_inspect["can_undo"], true);
+        headless_inspect.as_object_mut().unwrap().remove("can_undo");
+        live_inspect.as_object_mut().unwrap().remove("can_undo");
         assert_eq!(headless_inspect, live_inspect);
+    }
+}
+
+fn check_adoption_dispatch(editor: &mut OpenEditor, request: &Value, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
+    use crate::live::{MAX_REPLY_BYTES, call_editor_with_commit_limit};
+    for timed in [false, true] {
+        for limit in [1, MAX_REPLY_BYTES] {
+            let deny = || {
+                assert_eq!(limit, MAX_REPLY_BYTES, "must check reply size before authorization");
+                Err(Failure::new(ErrorCode::Cancelled, "grant denied"))
+            };
+            let result = if timed {
+                #[cfg(target_arch = "wasm32")]
+                continue;
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::live::call_editor_with_commit_limit_timed(editor, request, limit, &mut crate::timing::EditorTiming::default(), deny)
+            } else {
+                call_editor_with_commit_limit(editor, request, limit, deny)
+            };
+            if limit == 1 {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::CapExceeded.as_str());
+            } else if request["params"]["command"] == AVAILABLE_REVISIONS {
+                assert!(result.unwrap()["instances"].is_array());
+            } else {
+                assert_eq!(result.unwrap_err().code(), "cancelled");
+            }
+            assert_refused_adoption_preserved(&mut editor.session, before, revision);
+        }
     }
 }
 

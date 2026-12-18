@@ -290,7 +290,7 @@ impl Review {
         }
         let Some(list_revision) = self.list_revision else { return };
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         if self.candidates.is_empty() {
             ui.label("No supported updates from loaded sources.");
         } else {
@@ -398,6 +398,9 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, report: &Value, page: &mut usi
                 row["from"]["revision"],
                 pin["revision"]
             ));
+            if row["drawing_changed"] == true {
+                ui.label("Drawing changed; pins and connection points stay the same.");
+            }
             let change = &row["change"];
             if let (Some(reason), Some(note)) = (change["reason"].as_str(), change["note"].as_str()) {
                 let label = match reason {
