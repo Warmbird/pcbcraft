@@ -1527,6 +1527,8 @@ persistent net UUID in this project's registry), and `entries` (1–16 objects):
   clearance limit. The directive's net is positive. At most one pair.
 - `kind: "reference"`: `net`, a required reference net UUID distinct from
   either signal member. At most one reference.
+- `kind: "impedance"`: positive unsigned 32-bit `target_milliohms` (for
+  example, `100000` for 100 Ω). At most one impedance target.
 
 Use `schematic.set_directives` through `engine.execute` with the inspected
 `project` UUID, `expected_revision` and complete `directives` array (empty
@@ -1545,6 +1547,21 @@ missing a requested class. Correct the request or the registry to reconcile it.
 A class must be removed from declarations before deleting it. These are
 unverified requests, not applied board rules, memberships, differential pairs
 or evidence of a filled plane. Selection copies do not carry them.
+
+Update PCB (`pcb.preview_update`) maps each persistent net through its component
+terminals to the proposed board. Check `directives.messages` and `conflicts`
+before `pcb.apply_update`. A complete update creates board-and-net scoped
+rules, assigns classes and creates pairs in the same undo step. A partial update
+defers directives. A conflicting rule at the same scope and priority must be
+reconciled first. Removing a request does not delete independent rules, class
+assignments or pairs; edit those explicitly.
+
+The board's optional `electrical_targets` array retains the accepted pair gaps,
+reference requests and impedance targets in directive order, without duplicating
+rule or class entries. The next complete update replaces this list. Inspect
+`project.boards[].electrical_targets` for the accepted directives and their
+`UNRESOLVED` status. Transfer does not require a stackup or claim an impedance
+calculation or a connected reference plane.
 
 ### Intentional no-connect records
 

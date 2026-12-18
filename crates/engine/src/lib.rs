@@ -11766,11 +11766,16 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
+        if before.reference_intent == after.reference_intent
+            && before.electrical_targets == after.electrical_targets
+            && before.dimension_follow == after.dimension_follow
+            && before.rules == after.rules
+        {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
+        candidate.electrical_targets = before.electrical_targets.clone();
         candidate.dimension_follow = before.dimension_follow;
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();

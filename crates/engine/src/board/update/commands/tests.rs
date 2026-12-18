@@ -29,7 +29,7 @@ fn plan(session: &mut Session) -> Value {
     result["board_update_preview"].clone()
 }
 
-/// Two separate, unnamed connections use the same terminal numbers but different components.
+/// Three separate, unnamed connections use the same terminal numbers but different components.
 fn directive_fixture() -> (Session, Value) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -85,6 +85,26 @@ fn directive_transfer_previews_and_persists_one_scoped_transaction() {
     assert_eq!(s.revision(), rev);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn directive_transfer_defers_for_partial_apply_and_reports_missing_terminals() {
+    let (mut s, mut request) = directive_fixture();
+    edit(&mut s, crate::directives::SET, request.clone());
+    let review = plan(&mut s);
+    let exclude = &review["change_choices"][0]["id"];
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":review["plan_token"],"exclude_changes":[exclude]}));
+    assert!(s.project().unwrap().design_rules().is_empty());
+    assert!(s.project().unwrap().differential_pairs().is_empty());
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"Isolated","style":"local","x_nm":0,"y_nm":0}));
+    let p = s.project().unwrap();
+    let label = p.net_labels()[0].id;
+    let id = p.net_registry.records.iter().find(|r| r.primary.object == label).unwrap().id;
+    request["directives"][0]["entries"][3]["net"] = json!(id);
+    edit(&mut s, crate::directives::SET, request);
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false);
+    assert!(blocked["directives"]["conflicts"].to_string().contains("no proposed board terminals"));
 }
 
 #[test]

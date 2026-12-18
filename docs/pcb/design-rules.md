@@ -37,13 +37,12 @@ A scope is the AND of its present terms. Each set term is an OR of its ids.
 | (none: `{}`) | Every object in the project | project |
 | `boards` | Objects on any listed board | board |
 | `net_classes` | Objects whose net belongs to any listed class | class |
+| `nets` | Objects on the listed persistent net UUIDs, not similarly named nets | net |
 
-A `boards` list holds 1–256 board UUIDs of the project, and a `net_classes`
-list 1–256 existing class UUIDs, each once. Commands sort them; saved files
-keep them in ascending order. A scope with both terms selects objects on the
-listed boards whose net is in a listed class. Later terms (layers and layer
-groups, nets and other objects, part groups, regions) are added as further
-optional fields, so a saved rule keeps its meaning when they arrive.
+Each list holds 1–256 distinct UUIDs from the project's corresponding catalog.
+Commands sort them; saved files keep them in ascending order. Update PCB uses
+both `boards` and `nets` to limit each schematic rule to the reviewed board and
+net. A retired net remains addressable, not an alias for a successor.
 
 ## Commands
 
