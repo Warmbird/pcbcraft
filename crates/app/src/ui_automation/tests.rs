@@ -435,6 +435,29 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
     }
 }
 
+/// The supply form replaces the ERC list, so dismiss must cancel the draft before closing ERC.
+#[test]
+fn external_supply_dismiss_cancels_only_the_draft_without_edits() {
+    let mut h = crate::tests::no_connect::external_supply_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let before = document_state(&h);
+    h.query_all_by_label("Mark externally supplied").next().unwrap().click();
+    h.run();
+    let dialog = inspected_dialog(&h);
+    let dismiss = dialog["dismiss"].as_str().unwrap();
+    assert_eq!(dismiss, "dialog:no_connect_check:supply_cancel");
+    command(&mut h, "ui.at", json!({"window":0,"handle":dismiss})).unwrap();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":dismiss})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 1);
+    click_handle(&mut h, dismiss);
+    assert_eq!(inspected_dialog(&h)["dismiss"], "dialog:no_connect_check:close");
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    assert_eq!(document_state(&h), before);
+}
+
 /// A held command is refused while Rules is open, names its dismiss target, and runs once that
 /// target has closed the dialog.
 #[test]

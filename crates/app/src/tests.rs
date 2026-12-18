@@ -77,7 +77,7 @@ mod multiple_sheets;
 mod multiunit;
 mod net_appearance;
 mod net_labels;
-mod no_connect;
+pub(super) mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;

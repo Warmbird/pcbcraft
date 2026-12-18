@@ -1981,6 +1981,16 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     }
 }
 
+/// Mark a passive pin using the public command, without adding a net registry record.
+fn declare_external_source(session: &mut Session) {
+    let part = session.project().unwrap().symbols()[1].component_id();
+    apply(
+        session,
+        crate::erc::power_nets::SET_EXTERNAL_SOURCE,
+        json!({"target":{"kind":"pin","part":part,"terminal":"1"},"reason":"Private supply"}),
+    );
+}
+
 /// Hand-crafted `.pcblock` payloads carrying assembly profiles, net classes, project parameters,
 /// lifecycle assessments, non-default layout roots or net registries are rejected without mutation.
 #[test]
@@ -2004,6 +2014,9 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     let symbols: Vec<_> = source.project().unwrap().symbols().iter().map(|s| s.id()).collect();
     apply(&mut source, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[2],"terminal":"1"}}));
     let wires: Vec<_> = source.project().unwrap().wires().iter().map(|w| w.id()).collect();
+    declare_external_source(&mut source);
+    let fragment = Fragment::capture(source.project().unwrap(), &Selection::one_symbol(symbols[1].clone())).unwrap();
+    assert!(fragment.project.external_power_sources().is_empty());
     let clean_text = source
         .execute(CAPTURE, &json!({"name":"Tamper base","items":{"symbols":symbols,"wires":wires},"expected_revision":source.revision()}))
         .unwrap()["block"]
@@ -2018,6 +2031,8 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
         .map(|(path, text)| (path.clone(), text.as_str().unwrap().as_bytes().to_vec()))
         .collect();
     let base_project = crate::persistence::decode_documents(&clean_docs).unwrap();
+    assert!(base_project.external_power_sources().is_empty());
+    assert_eq!(source.project().unwrap().external_power_sources().len(), 1);
 
     let tamper = |mutate: &dyn Fn(&mut Session)| -> String {
         let mut s = Session::default();
@@ -2032,6 +2047,7 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     };
 
     let cases: Vec<(&str, String)> = vec![
+        ("external_power_sources", tamper(&declare_external_source)),
         (
             "layout_root",
             tamper(&|s| {

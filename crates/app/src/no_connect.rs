@@ -53,6 +53,15 @@ fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
 }
 
 impl Inspection {
+    /// Publish the dismissal control rendered by the active ERC form.
+    pub(super) fn dismiss_target(&self) -> &'static str {
+        if self.supply.is_some() {
+            crate::dialog_target!("no_connect_check", "supply_cancel")
+        } else {
+            crate::dialog_target!("no_connect_check", "close")
+        }
+    }
+
     pub(super) fn new(source: ViewInput) -> Self {
         Self {
             source,
@@ -550,6 +559,7 @@ impl PcbApp {
         };
         let (mut navigate, mut edit, mut close, mut rerun) = (None::<Navigation>, None::<RowAction>, false, false);
         let (mut apply, mut cancel) = (false, false);
+        let dismiss = inspection.dismiss_target();
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             if let Some(draft) = &mut inspection.supply {
                 ui.label(format!("Attach external supply to {}", draft.attachment));
@@ -558,8 +568,9 @@ impl PcbApp {
                 ui.add(field.desired_width(f32::INFINITY)).labelled_by(label.id);
                 ui.horizontal(|ui| {
                     let enabled = input.is_some() && !draft.reason.trim().is_empty();
-                    apply = ui.add_enabled_ui(enabled, |ui| controls::button(ui, "Add external source")).inner.clicked();
-                    cancel = controls::button(ui, "Cancel").clicked();
+                    apply = controls::named_button(ui, enabled, "Add external source", crate::dialog_target!("no_connect_check", "supply_apply"))
+                        .clicked();
+                    cancel = controls::named_button(ui, true, "Cancel", dismiss).clicked();
                 });
                 return;
             }
@@ -644,7 +655,7 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
+                close = controls::named_button(ui, true, "Close", dismiss).clicked();
             });
         });
         if rerun && input.is_some() {

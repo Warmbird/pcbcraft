@@ -1578,12 +1578,9 @@ fn erc_dialog_displays_and_navigates_power_net_warnings() {
     h.get_by_label("Show GND");
 }
 
-/// Declaring an explicit external power source on a passive connector pin clears the rail's
-/// warning, lists the declaration with its reason in both the ERC dialog and live MCP's
-/// `schematic.erc_report`, navigates to the connector, and removes/undoes in one step.
-#[test]
-fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() {
-    use pcbcraft_engine::{CONNECT_PINS, erc};
+/// Open ERC with two undriven rails connected to a passive header.
+pub(crate) fn external_supply_editor() -> Harness<'static, PcbApp> {
+    use pcbcraft_engine::CONNECT_PINS;
 
     let mut app = PcbApp::default();
     app.parts.open = false;
@@ -1636,13 +1633,23 @@ fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() 
     let rev = app.session.revision();
     app.run(pcbcraft_engine::nets::PROMOTE, &json!({"anchor":anchor,"expected_revision":rev}));
     assert!(app.message.is_none(), "{:?}", app.message);
-    let connector_part = app.session.project().unwrap().symbols()[1].component_id();
-    let connector_symbol = app.session.project().unwrap().symbols()[1].id();
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
-
-    // Passive connector pins alone still leave both rails warned.
     open_erc(&mut h);
+    h
+}
+
+/// Declaring an explicit external power source on a passive connector pin clears the rail's
+/// warning, lists the declaration with its reason in both the ERC dialog and live MCP's
+/// `schematic.erc_report`, navigates to the connector, and removes/undoes in one step.
+#[test]
+fn erc_dialog_lists_navigates_and_removes_external_power_sources_matching_mcp() {
+    use pcbcraft_engine::erc;
+
+    let mut h = external_supply_editor();
+    let connector_part = h.state().session.project().unwrap().symbols()[1].component_id();
+    let connector_symbol = h.state().session.project().unwrap().symbols()[1].id();
+    // Passive connector pins alone still leave both rails warned.
     h.get_by_label("No-connect markers: 0 · Findings: 2");
     assert!(h.query_by_label("External power sources: 1").is_none());
     for rail in ["+3V3", "GND"] {
