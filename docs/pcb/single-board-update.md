@@ -261,9 +261,13 @@ Editing a single placed reference in Properties (including **Rename…**) remain
 separate. Moving printed text or overriding it does not change a part reference.
 
 Numbering starts at 1 for each symbol definition's reference prefix and continues
-across both sides. Top precedes bottom. On each side, sort footprint origins by
-increasing board Y, then increasing X within an exact Y row, then numeric footprint
-ID. Neither position nor printed text identifies a part: the addressed board's
+across both sides. Top precedes bottom. On each side, footprint origins are read
+across then down in top-view coordinates: rows group on the nearest 1.27 mm line of
+board Y, then X increases within a row, then the stable part instance ID breaks
+ties. This is the same ordering key as
+[annotation by board position](../schematic/annotation.md#order-by-board-position)
+with `across_then_down`, so both number placed parts in the same order.
+Neither position nor printed text identifies a part: the addressed board's
 placements must map to live component IDs and compatible terminals and pads.
 
 This whole-board operation refuses missing counterparts (including board-only

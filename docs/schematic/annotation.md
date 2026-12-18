@@ -320,6 +320,16 @@ Board ordering changes the same schematic designators as schematic ordering.
 It does not move footprints or support assigning names back from a separate
 board file or across multiple boards.
 
+The PCB's [Renumber by position](../pcb/single-board-update.md#renumber-by-board-position)
+uses the same reading key (side, row, column, stable part ID) with
+`across_then_down`, so on the same board both number placed parts in the same
+order. The difference is the numbering path: Renumber by position renumbers
+every placed part of the board from 1 per prefix and refuses the whole batch
+when it would change a locked designator or a part has no placed counterpart,
+while board-ordered annotation goes through this
+annotation review, so scope, saved ranges, sheet numbering, prefix starts,
+locks and the duplicate policy still apply.
+
 ## What changes on an existing PCB
 
 A footprint follows the stable part instance, not the reference text. When

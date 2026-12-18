@@ -1,7 +1,11 @@
 //! Position orders proposals, never identifies owners. Build and validate the entire final
 //! namespace before changing the session so cycles (including R1 ↔ R2) need no temporary IDs.
 use super::*;
-use crate::{Project, board::update};
+use crate::{
+    Project,
+    annotation::options::{Order, board_reading_key},
+    board::update,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +19,12 @@ impl Session {
         let target = project.resolve_board(params["board"].as_str())?;
         let choices = update::Baseline::current_choices(project);
         let mut footprints: Vec<_> = project.board.footprints().iter().collect();
-        footprints.sort_by_key(|fp| (fp.bottom, fp.y_nm, fp.x_nm, fp.id));
+        // The same key as board-ordered annotation. The footprint ID only orders footprints that
+        // share an owner (or have none), which are refused below.
+        footprints.sort_by_key(|fp| {
+            let at = crate::Point { x_nm: fp.x_nm, y_nm: fp.y_nm };
+            (board_reading_key(Order::AcrossThenDown, fp.bottom, at, fp.component), fp.id)
+        });
         let mut seen = BTreeSet::new();
         let mut numbers = BTreeMap::new();
         let mut symbols = BTreeMap::<_, Vec<Value>>::new();

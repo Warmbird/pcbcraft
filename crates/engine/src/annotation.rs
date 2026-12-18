@@ -237,12 +237,16 @@ async fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options, bat
         target.at = target.board.map_or_else(|| options.point(target.unit), |position| position.at);
         #[cfg(test)]
         tests::count_work(|work| work.sort_keys += 1);
-        let (group, spatial) = match (options.source, target.board) {
-            (Source::Schematic, _) => (target.page, options.key(target.at)),
-            (Source::Board, Some(board)) => (if board.bottom { 1 } else { 0 }, options.key(target.at)),
-            (Source::Board, None) => (usize::MAX, (0, 0)),
+        // Placed parts use the board reading key shared with Renumber by position.
+        let key = match (options.source, target.board) {
+            (Source::Schematic, _) => {
+                let (row, column) = options.key(target.at);
+                (target.page, row, column, target.part.ordinal)
+            }
+            (Source::Board, Some(board)) => options.board_key(board.bottom, board.at, target.part.ordinal),
+            (Source::Board, None) => (usize::MAX, 0, 0, target.part.ordinal),
         };
-        ordered.insert((group, spatial, target.part.ordinal), target);
+        ordered.insert(key, target);
     }
     let mut result = Vec::with_capacity(ordered.len());
     for target in ordered.into_values() {

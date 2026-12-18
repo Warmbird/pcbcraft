@@ -2056,12 +2056,27 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
-            // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
+            // Optional part-instance scope, duplicate-repair mode and board-position ordering
+            // (#45) with its source-specific conditions: nothing else changes.
             crate::annotation::PREVIEW => {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
-                let options = props["options"]["properties"].as_object_mut().unwrap();
+                let options = props["options"].as_object_mut().unwrap();
+                let examples = json!([{}, {"source":"schematic","origin":"designator"}, {"source":"board","side":"top","prefix_starts":{"R":100}}]);
+                assert_eq!(options.remove("examples"), Some(examples), "{name}");
+                let board_only = json!({"anyOf":[{"required":["source"]},{"required":["side"]},{"required":["prefix_starts"]}]});
+                assert_eq!(options.remove("if"), Some(board_only), "{name}");
+                let conditions = json!({"required":["source"],"if":{"properties":{"source":{"const":"board"}}},
+                    "then":{"not":{"required":["origin"]}},"else":{"not":{"anyOf":[{"required":["side"]},{"required":["prefix_starts"]}]}}});
+                assert_eq!(options.remove("then"), Some(conditions), "{name}");
+                let options = options["properties"].as_object_mut().unwrap();
                 assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
+                let source = json!({"type":"string","enum":["schematic","board"],"default":"schematic"});
+                assert_eq!(options.remove("source"), Some(source), "{name}");
+                assert_eq!(options.remove("side"), Some(json!({"type":"string","enum":["top","bottom","top_then_bottom"]})), "{name}");
+                let starts = json!({"type":"object","maxProperties":64,"propertyNames":{"minLength":1,"maxLength":4,"not":{"pattern":"[^A-Z]"}},
+                    "additionalProperties":{"type":"integer","minimum":1,"maximum":crate::MAX_REFERENCE_NUMBER}});
+                assert_eq!(options.remove("prefix_starts"), Some(starts), "{name}");
             }
             // Independent Simulation source settings are optional (#1265). Compare every
             // pre-existing field and the original required list below.

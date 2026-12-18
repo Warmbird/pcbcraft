@@ -95,6 +95,54 @@ fn board_order_renames_in_one_edit_without_changing_accepted_board_connectivity(
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Board-ordered annotation and Renumber by position share one reading key. A footprint 0.6 mm
+/// below its row still reads first in that row, top precedes bottom, and both commands propose
+/// the same reference for every part in the same order. Once the batch is applied, annotation
+/// proposes no further change.
+#[test]
+fn board_annotation_and_renumber_by_position_share_one_order() {
+    let mut session = fixture(&[Some((20, 20)), Some((0, 0)), Some((10, 20)), Some((20, 0)), Some((0, 20)), Some((10, 0)), Some((5, 0))]);
+    let symbols: Vec<_> = session.project().unwrap().all_symbols().map(SymbolPlacement::id).collect();
+    for (symbol, reference) in symbols.iter().zip(["R18", "R15", "R32", "R11", "R25", "R9", "R40"]) {
+        edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"10k"}));
+    }
+    let footprint_at = |session: &Session, x_mm: i64| {
+        let footprints = session.project().unwrap().board.footprints();
+        format!("footprint-{}", footprints.iter().find(|footprint| (footprint.x_nm, footprint.y_nm) == (x_mm * 1_000_000, 0)).unwrap().id)
+    };
+    // An exact-Y sort would read this footprint after (10, 0) and (20, 0).
+    let nudged = footprint_at(&session, 0);
+    edit(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":nudged,"x_nm":0,"y_nm":600_000,"rotation":0,"side":"front"}));
+    let flipped = footprint_at(&session, 5);
+    edit(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":flipped,"x_nm":5_000_000,"y_nm":0,"rotation":0,"side":"back"}));
+    let board = session.project().unwrap().board_target().unwrap().board.to_string();
+
+    let annotation = session.execute(PREVIEW, &json!({"options":{"source":"board","renumber_unlocked":true}})).unwrap();
+    let report = &annotation["annotation_preview"];
+    assert_eq!(report["errors"], json!([]));
+    let rows = report["rows"].as_array().unwrap();
+    let current: Vec<_> = rows.iter().map(|row| row["current"].as_str().unwrap()).collect();
+    assert_eq!(current, ["R15", "R9", "R11", "R25", "R32", "R18", "R40"]);
+    let annotated: Vec<_> = rows.iter().map(|row| (row["part_instance"].clone(), row["proposed"].clone())).collect();
+    let proposed: Vec<_> = annotated.iter().map(|(_, reference)| reference.as_str().unwrap()).collect();
+    assert_eq!(proposed, ["R1", "R2", "R3", "R4", "R5", "R6", "R7"]);
+
+    let renumber = session.execute(crate::PREVIEW_REFERENCE_RENUMBER, &json!({"board":board,"expected_revision":session.revision()})).unwrap();
+    let review = &renumber["back_annotation_preview"];
+    let changes = review["changes"].as_array().unwrap();
+    let renumbered: Vec<_> = changes.iter().map(|change| (change["part_instance"].clone(), change["after"].clone())).collect();
+    assert_eq!(annotated, renumbered);
+
+    let revision = session.revision();
+    let apply = json!({"board":board,"token":review["token"],"expected_revision":revision});
+    session.execute(crate::APPLY_REFERENCE_RENAME, &apply).unwrap();
+    assert_eq!(session.revision(), revision + 1);
+    let again = session.execute(PREVIEW, &json!({"options":{"source":"board","renumber_unlocked":true}})).unwrap();
+    let rows = again["annotation_preview"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|row| row["current"] == row["proposed"]), "{rows:?}");
+}
+
 /// Both sides use top-view coordinates; unchanged parts reserve their names and a flip stales the review.
 #[test]
 fn board_sides_prefix_starts_locks_and_unplaced_parts_keep_their_scope() {

@@ -12,9 +12,10 @@ use crate::{
     schematic::{GRID_NM, SymbolPlacement, check_reference, fields},
 };
 
+/// Reading order of an annotation preview. Renumber by position always reads across then down.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Order {
+pub(crate) enum Order {
     #[default]
     AcrossThenDown,
     AcrossThenUp,
@@ -206,16 +207,42 @@ impl Options {
         }
     }
 
+    /// The row and column of a schematic anchor in the chosen reading order.
+    pub(super) fn key(&self, at: Point) -> (i64, i64) {
+        self.order.key(at)
+    }
+
+    /// The shared board reading key of a placed part in the chosen reading order.
+    pub(super) fn board_key(&self, bottom: bool, at: Point, part: u64) -> ReadingKey {
+        board_reading_key(self.order, bottom, at, part)
+    }
+}
+
+impl Order {
     /// Sort by the nearest default schematic grid line on the principal axis, then by the
     /// exact coordinate in each lane. Positive Y points down; stable part ID breaks ties.
-    pub(super) fn key(&self, at: Point) -> (i64, i64) {
-        match self.order {
+    fn key(self, at: Point) -> (i64, i64) {
+        match self {
             Order::AcrossThenDown => (bin(at.y_nm), at.x_nm),
             Order::AcrossThenUp => (-bin(at.y_nm), at.x_nm),
             Order::UpThenAcross => (bin(at.x_nm), -at.y_nm),
             Order::DownThenAcross => (bin(at.x_nm), at.y_nm),
         }
     }
+}
+
+/// Side (0 top, 1 bottom), row, column and stable part instance ID, compared in that order.
+pub(crate) type ReadingKey = (usize, i64, i64, u64);
+
+/// The one board reading order. Board-ordered annotation (`annotate.preview` with
+/// `source: board`) and Renumber by position (`pcb.preview_reference_renumber`, always
+/// `across_then_down`) both sort placed parts with this key, so the two commands can never
+/// number them differently: top before bottom, then the row and column of `order` over the
+/// footprint origin in top-view board coordinates (positive Y down, rows grouped on the nearest
+/// 1.27 mm line), then the stable part instance ID.
+pub(crate) fn board_reading_key(order: Order, bottom: bool, at: Point, part: u64) -> ReadingKey {
+    let (row, column) = order.key(at);
+    (usize::from(bottom), row, column, part)
 }
 
 /// Round signed nanometers to the nearest grid line, with exact midpoints toward positive infinity.
