@@ -640,6 +640,7 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
     let start = rounded(t_in);
     let end = arc_end(centre_nm, start, t_out);
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id,
         layer: corner.layer,

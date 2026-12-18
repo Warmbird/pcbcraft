@@ -214,6 +214,7 @@ mod tests {
     #[test]
     fn native_arcs_are_clipped_with_the_authored_cap() {
         let arc = Contour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),
@@ -238,6 +239,7 @@ mod tests {
     #[test]
     fn a_diagonal_stock_edge_does_not_refuse_an_interior_arc() {
         let arc = Contour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),

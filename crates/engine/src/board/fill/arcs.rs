@@ -2,31 +2,33 @@
 use super::Regions;
 use crate::board::arc::geometry::{ArcGeometry, CONTACT_TOLERANCE_NM};
 
-/// The integer end point may lie just off the circle defined by the center and start.
-fn end_error_nm(arc: &ArcGeometry) -> f64 {
+/// Either integer joint can lie just off an imported sweep circle.
+fn joint_error_nm(arc: &ArcGeometry, (x, y): (f64, f64)) -> f64 {
     let (cx, cy) = arc.center();
-    let (x, y) = arc.end();
     ((x - cx).hypot(y - cy) - arc.radius()).abs()
 }
 
-/// Include both the sweep and the authored end cap for contact and tighter DRC checks.
+/// Include the sweep and both authored caps for contact and tighter DRC checks.
 pub(super) fn intersects(island: &Regions, arc: &ArcGeometry, margin: i64) -> Result<bool, String> {
     let sweep = stroke(arc, margin as f64)?;
     if !super::clip(island, &sweep, super::Operation::Intersection)?.is_empty() {
         return Ok(true);
     }
-    if end_error_nm(arc) <= CONTACT_TOLERANCE_NM {
-        return Ok(false);
-    }
-    let end = arc.end_point();
     let diameter = (2.0 * arc.half_width()) as i64 + 2 * margin;
-    let cap = Regions::circle([end.x_nm, end.y_nm], diameter).map_err(|e| e.to_string())?;
-    Ok(!super::clip(island, &cap, super::Operation::Intersection)?.is_empty())
+    for (point, joint) in [(arc.start_point(), arc.start()), (arc.end_point(), arc.end())] {
+        if joint_error_nm(arc, joint) > CONTACT_TOLERANCE_NM {
+            let cap = Regions::circle([point.x_nm, point.y_nm], diameter).map_err(|e| e.to_string())?;
+            if !super::clip(island, &cap, super::Operation::Intersection)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Reserve enough clearance around a slightly off-circle endpoint during fill.
 pub(super) fn exclusion(arc: &ArcGeometry, margin: i64) -> Result<Regions, String> {
-    let error = end_error_nm(arc);
+    let error = joint_error_nm(arc, arc.start()).max(joint_error_nm(arc, arc.end()));
     let extension = if error > CONTACT_TOLERANCE_NM { error.ceil() } else { 0.0 };
     stroke(arc, margin as f64 + extension)
 }

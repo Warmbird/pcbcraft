@@ -563,6 +563,7 @@ fn boards_with_copper_arcs_or_teardrops_accept_artwork() {
         };
         if with_arc {
             let arc = ArcTrack {
+                source_center_offset_cnm: [0, 0],
                 source_radius_cnm: None,
                 id: Uuid::from_u128(0xa11c),
                 layer: front,

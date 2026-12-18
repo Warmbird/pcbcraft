@@ -14,6 +14,7 @@ const CLEARANCE: f64 = 200_000.;
 /// A right semicircle (through `center.x + radius`) on `layer`.
 fn semicircle(id: u128, layer: Uuid, center: Point, radius: i64) -> ArcTrack {
     ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(id),
         layer,
@@ -75,6 +76,7 @@ fn arc_routing_hulls_enclose_the_whole_sweep() {
     // 60 degrees above +x, rounded to whole nanometres within the 1 nm radial tolerance.
     let sixty = p(center.x_nm + radius / 2, center.y_nm - 2_598_076);
     let arc = |start: Point, end: Point, direction| ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(1),
         layer,

@@ -147,7 +147,9 @@ net with the board's connected copper. The converter reflects Y about the shared
 origin and projects the radius before rounding endpoints to nanometres. When
 only one joint represents the source radius exactly, that joint becomes the
 native start, reversing direction if needed. When neither does, the record keeps
-`source_radius_cnm` for clearance. Equal joint radii permit either storage order;
+`source_radius_cnm` for clearance. A center between grid points always keeps
+that radius and the signed `[x, y]` remainder in `source_center_offset_cnm`,
+both in hundredths of a nanometre. Equal joint radii permit either storage order;
 otherwise traverse the stored track backwards if needed. Unsupported
 geometry, including full circles, returns an error rather than a straight track.
 This is a record conversion API, not a command to open a complete Altium board.

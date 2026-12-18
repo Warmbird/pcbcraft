@@ -33,6 +33,7 @@ fn pad(s: &Session, footprint: &str, number: &str) -> Point {
 fn right_bulge(s: &Session, top: Point, bottom: Point) -> ArcTrack {
     assert_eq!((top.x_nm, (top.y_nm + bottom.y_nm) % 2), (bottom.x_nm, 0));
     ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa11d),
         layer: copper_layers(s)[0],

@@ -48,6 +48,7 @@ fn board_query_refuses_invalid_arcs_without_returning_partial_matches() {
     assert!(!session.query_board_objects(target, "true").unwrap().objects.is_empty());
     let mut project = session.snapshot().unwrap().as_ref().clone();
     Arc::make_mut(&mut project.board).arcs.push(super::super::arc::ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xc099),
         layer,

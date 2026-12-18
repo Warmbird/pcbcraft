@@ -3689,6 +3689,7 @@ fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
     };
     // Narrower than the default minimum track width, spanning a 15 mm radius quarter-circle.
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xdead_beef),
         layer: top_id,

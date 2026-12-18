@@ -11,6 +11,7 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
 /// A right semicircle with extrema absent from the endpoint chord.
 fn semicircle(id: u128, layer: Uuid, x: i64, y: i64, radius: i64) -> ArcTrack {
     ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(id),
         layer,

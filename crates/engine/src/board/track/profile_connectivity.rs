@@ -346,6 +346,7 @@ mod tests {
         use crate::board::arc::{ArcTrack, Direction};
 
         let arc = PadContour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(0x26341),
             layer: Uuid::from_u128(0x26342),
@@ -436,6 +437,7 @@ mod tests {
         use crate::board::arc::{ArcTrack, Direction};
 
         let arc = PadContour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(0x26351),
             layer: Uuid::from_u128(0x26352),

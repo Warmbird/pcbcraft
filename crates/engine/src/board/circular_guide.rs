@@ -182,6 +182,7 @@ pub fn plan(circle: &Circle, spec: &Spec) -> Result<Plan, CommandError> {
     let represented = ((start.x_nm - circle.center.x_nm) as f64).hypot((start.y_nm - circle.center.y_nm) as f64);
     let end = tangent(circle.center, represented, spec.to, spec.clockwise, false)?;
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(1),
         layer: spec.layer,

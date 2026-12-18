@@ -78,7 +78,8 @@ impl ArcGeometry {
     /// coordinates/widths, and endpoints more than 1 nm off the start circle.
     pub fn from_track(arc: &ArcTrack) -> Result<Self, String> {
         arc.validate()?;
-        let mut geometry = Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0)?;
+        let mut geometry =
+            Self::from_validated(arc.center, arc.start, arc.end, arc.direction, arc.width_nm as f64 / 2.0, arc.source_center_offset_cnm)?;
         if let Some(radius) = arc.source_radius_cnm {
             geometry.radius = radius as f64 / 100.0;
             let (cx, cy) = geometry.center;
@@ -99,7 +100,7 @@ impl ArcGeometry {
             return Err(format!("an arc stroke width must lie between {MIN_WIDTH_NM} and {MAX_WIDTH_NM} nm"));
         }
         super::validate_arc_geometry(center, start, end)?;
-        Self::from_validated(center, start, end, direction, width_nm as f64 / 2.0)
+        Self::from_validated(center, start, end, direction, width_nm as f64 / 2.0, [0, 0])
     }
 
     /// Derive exact unexpanded circular geometry from a validated drawing [`ArcEdge`].
@@ -110,12 +111,19 @@ impl ArcGeometry {
     /// Derive exact circular geometry with a caller-supplied stroke half-width from a validated [`ArcEdge`].
     pub(in crate::board) fn from_edge_with_radius(arc: crate::board::geometry::ArcEdge, half_width: f64) -> Result<Self, String> {
         super::validate_arc_geometry(arc.center, arc.start, arc.end)?;
-        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, half_width)
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, half_width, [0, 0])
     }
 
     /// Build exact circular sweep geometry after endpoint and center validation.
-    fn from_validated(center_pt: Point, start_pt: Point, end_pt: Point, direction: Direction, half_width: f64) -> Result<Self, String> {
-        let center = (center_pt.x_nm as f64, center_pt.y_nm as f64);
+    fn from_validated(
+        center_pt: Point,
+        start_pt: Point,
+        end_pt: Point,
+        direction: Direction,
+        half_width: f64,
+        [dx, dy]: [i64; 2],
+    ) -> Result<Self, String> {
+        let center = (center_pt.x_nm as f64 + dx as f64 / 100.0, center_pt.y_nm as f64 + dy as f64 / 100.0);
         let start = (start_pt.x_nm as f64, start_pt.y_nm as f64);
         let end = (end_pt.x_nm as f64, end_pt.y_nm as f64);
         let radius = (start.0 - center.0).hypot(start.1 - center.1);
@@ -135,8 +143,10 @@ impl ArcGeometry {
         // Near 0 or TAU, `atan2` subtraction can round to 0 or flip order across adjacent ULPs.
         // Decide tiny sweep vs near-full circle from exact integer cross and dot products.
         if sweep <= 1e-12 || sweep >= TAU - 1e-12 {
-            let (sx, sy) = (start_pt.x_nm as i128 - center_pt.x_nm as i128, start_pt.y_nm as i128 - center_pt.y_nm as i128);
-            let (ex, ey) = (end_pt.x_nm as i128 - center_pt.x_nm as i128, end_pt.y_nm as i128 - center_pt.y_nm as i128);
+            let ray =
+                |p: Point| (i128::from(p.x_nm - center_pt.x_nm) * 100 - i128::from(dx), i128::from(p.y_nm - center_pt.y_nm) * 100 - i128::from(dy));
+            let (sx, sy) = ray(start_pt);
+            let (ex, ey) = ray(end_pt);
             let cross = sx * ey - sy * ex;
             let dot = sx * ex + sy * ey;
             if dot > 0 {
@@ -217,7 +227,7 @@ impl ArcGeometry {
             let y = i128::from(point.y_nm) - self.center.1 as i128;
             x * x + y * y
         };
-        self.has_off_circle_start() || squared(self.start_point) != squared(self.end_point)
+        self.has_off_circle_start() || self.circular_end != self.end || squared(self.start_point) != squared(self.end_point)
     }
 
     /// Start angle in radians (`atan2(y - cy, x - cx)` in X-right, Y-down coordinates).
@@ -276,8 +286,8 @@ impl ArcGeometry {
             Direction::Clockwise => 1.0,
             Direction::Counterclockwise => -1.0,
         };
-        pcbcraft_geometry::planar::Regions::circular_stroke(
-            [x as i64, y as i64],
+        pcbcraft_geometry::planar::Regions::circular_stroke_at(
+            [x, y],
             self.radius(),
             self.start_angle(),
             direction * self.sweep(),
@@ -572,7 +582,17 @@ mod tests {
     }
 
     fn make_arc(center: Point, start: Point, end: Point, width_nm: i64, direction: Direction) -> ArcTrack {
-        ArcTrack { source_radius_cnm: None, id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm, center, start, end, direction }
+        ArcTrack {
+            source_center_offset_cnm: [0, 0],
+            source_radius_cnm: None,
+            id: Uuid::from_u128(1),
+            layer: Uuid::from_u128(2),
+            width_nm,
+            center,
+            start,
+            end,
+            direction,
+        }
     }
 
     fn q1_cw() -> ArcGeometry {

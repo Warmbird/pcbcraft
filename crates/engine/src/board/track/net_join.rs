@@ -343,6 +343,7 @@ mod tests {
         let mm = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
         // A 7 mm radius arc over the top of (5, 7) mm meets the y = 0 track only near x = 5 mm.
         let arc = ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),

@@ -20,7 +20,8 @@ pub fn import_netted_arc(
     let net = record.integer("NET").map_err(|e| e.to_string())?.filter(|n| *n >= 0).ok_or("expected a netted arc")?;
     let layer = record.value("LAYER").and_then(copper_layer).ok_or("unknown copper layer")?;
     let length = |key: &str| record.length(key).map_err(|e| e.to_string())?.ok_or_else(|| format!("missing {key}"));
-    let center = Point { x_nm: length("LOCATION.X")?.to_nm(), y_nm: -length("LOCATION.Y")?.to_nm() };
+    let (cx, cy) = (length("LOCATION.X")?, length("LOCATION.Y")?);
+    let center = Point { x_nm: cx.to_nm(), y_nm: -cy.to_nm() };
     let width_nm = length("WIDTH")?.to_nm();
     // Do not round the radius before projecting it. One internal unit is exactly 127/50 nm.
     let radius_cnm = length("RADIUS")?.internal_units().checked_mul(254).ok_or("arc radius out of range")?;
@@ -37,7 +38,20 @@ pub fn import_netted_arc(
     let point = |x: i64, y: i64| Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y };
     let start = point(a.0.round() as i64, a.1.round() as i64);
     let (x, y) = (b.0.round() as i64, b.1.round() as i64);
-    let mut arc = ArcTrack { id, layer, width_nm, center, start, end: point(x, y), direction: Direction::Counterclockwise, source_radius_cnm: None };
+    // Retain the residual separately: the integer joints still meet native tracks,
+    // while clearance uses the original center and radius together.
+    let offset = [cx.internal_units() * 254 - center.x_nm * 100, -cy.internal_units() * 254 - center.y_nm * 100];
+    let mut arc = ArcTrack {
+        id,
+        layer,
+        width_nm,
+        center,
+        start,
+        end: point(x, y),
+        direction: Direction::Counterclockwise,
+        source_center_offset_cnm: offset,
+        source_radius_cnm: (offset != [0, 0]).then_some(radius_cnm),
+    };
     // Independent rounding can place opposite ends over 1 nm apart radially. Only in
     // that case, choose the nearest neighbouring lattice point on the same circle.
     let start_radius = a.0.round().hypot(a.1.round());

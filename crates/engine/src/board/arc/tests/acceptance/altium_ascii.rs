@@ -73,6 +73,7 @@ fn netted_arcs_match_source_geometry_connectivity_and_drc() {
         .iter()
         .zip(endpoints)
         .map(|(r, (id, start, end))| ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id,
             layer: r.layer,
@@ -113,6 +114,9 @@ fn netted_arcs_match_source_geometry_connectivity_and_drc() {
         let dx = i128::from(arc.center.x_nm) * 100 - cx;
         let dy = i128::from(arc.center.y_nm) * 100 - 1_016_000_000;
         assert!(dx * dx + dy * dy <= 10_000);
+        let geometry = geometry::ArcGeometry::from_track(arc).unwrap();
+        assert_eq!(geometry.center(), (cx as f64 / 100.0, 10_160_000.0));
+        assert_eq!(geometry.radius(), radius as f64 / 100.0);
         for point in [arc.start, arc.end] {
             assert!(((radius - 100).pow(2)..=(radius + 100).pow(2)).contains(&(distance_squared(arc.center, point) * 10_000)));
         }
@@ -146,6 +150,20 @@ fn check_bottom_clearance(s: &mut Session, reference: &[ArcTrack], imported: Vec
         expected[2] = ArcTrack { start, end, direction, source_radius_cnm, ..bottom.clone() };
         check_clearance_case(s, &expected, imported.clone(), source.as_bytes());
     }
+    // Equal fractional shifts cancel at the north tangent. Keeping only the
+    // radius would move the sweep 0.48 nm into the clearance envelope.
+    let source =
+        b"|RECORD=Arc|NET=7|LAYER=BOTTOM|LOCATION.X=350mil|LOCATION.Y=-400.0012mil|RADIUS=50.0012mil|STARTANGLE=45|ENDANGLE=135|WIDTH=12mil\r\n";
+    let mut expected = reference.to_vec();
+    expected[2] = ArcTrack {
+        center: p(8_890_000, 10_160_030),
+        start: p(9_788_047, 9_261_983),
+        end: p(7_991_953, 9_261_983),
+        source_center_offset_cnm: [0, 48],
+        source_radius_cnm: Some(127_003_048),
+        ..bottom.clone()
+    };
+    check_clearance_case(s, &expected, imported, source);
 }
 
 fn check_clearance_case(s: &mut Session, reference: &[ArcTrack], mut imported: Vec<ArcTrack>, source: &[u8]) {
@@ -167,7 +185,19 @@ fn check_clearance_case(s: &mut Session, reference: &[ArcTrack], mut imported: V
     for direction in [Direction::Counterclockwise, Direction::Clockwise] {
         let (net, arc) = altium::import_netted_arc(&row, bottom.id, |_| Some(bottom.layer), direction).unwrap();
         assert_eq!(net, 7);
-        assert_eq!(geometry::ArcGeometry::from_track(&arc).unwrap().radius(), 1_270_000.0);
+        let geometry = geometry::ArcGeometry::from_track(&arc).unwrap();
+        let fractional = bottom.source_center_offset_cnm != [0, 0];
+        assert_eq!(geometry.radius(), if fractional { 1_270_030.48 } else { 1_270_000.0 });
+        assert_eq!(geometry.center().0, 8_890_000.0);
+        assert!((geometry.center().1 - geometry.radius() - 8_890_000.0).abs() < 1e-6);
+        if fractional {
+            let origin = p(0, 0);
+            let vertical = crate::schematic::MirrorAxis::Vertical;
+            assert_eq!(arc.rotated_quarter_turns(origin, 1).unwrap().source_center_offset_cnm, [48, 0]);
+            assert_eq!(arc.mirrored(origin, vertical).unwrap().source_center_offset_cnm, [0, -48]);
+            assert_eq!(arc.apply_transform(origin, Some(vertical), 1, 1, 2).unwrap().source_center_offset_cnm, [-48, 0]);
+            assert_eq!(arc.transformed(origin, origin, 3).unwrap().source_center_offset_cnm, [-48, 0]);
+        }
         if arc.direction == bottom.direction {
             assert_eq!(&arc, bottom);
         } else {

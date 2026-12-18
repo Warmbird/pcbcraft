@@ -414,6 +414,7 @@ fn arcs_overlapping_on_one_circle_are_unsupported() {
     let (a, b) = (center(&session, &from), center(&session, &to));
     let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
     let whole = crate::board::arc::ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000003),
         layer,

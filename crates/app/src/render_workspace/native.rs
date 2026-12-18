@@ -1834,6 +1834,7 @@ mod tests {
         let front = copper::layers(board)[0].id;
         let silk = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Back)).unwrap().id;
         let arc = ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: uuid::Uuid::from_u128(17),
             layer: front,

@@ -739,6 +739,7 @@ fn matches_on_boards_with_circular_tracks_and_active_teardrops() {
     let board_id = view(&with_arc).target.board;
     let layer = copper_layers(&with_arc)[0];
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: uuid::Uuid::from_u128(0xa11c),
         layer,

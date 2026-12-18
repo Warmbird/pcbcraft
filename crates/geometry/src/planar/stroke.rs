@@ -34,6 +34,14 @@ impl Regions {
         circular_stroke(point_mm(center_nm)?, radius_nm, start, sweep, half_width_nm)
     }
 
+    /// Sweep around a fractional-nanometre center without snapping the stroke to the grid.
+    pub fn circular_stroke_at([x, y]: [f64; 2], radius_nm: f64, start: f64, sweep: f64, half_width_nm: f64) -> Result<Self> {
+        if ![x, y].into_iter().all(|v| v.abs() <= MAX_LENGTH_NM as f64) {
+            return Err(invalid("coordinate exceeds the supported range"));
+        }
+        circular_stroke(Vec2::new(x, y) / NM_PER_MM as f64, radius_nm, start, sweep, half_width_nm)
+    }
+
     /// Sweep through three authored points while retaining the circle's fractional center.
     pub fn circular_stroke_through(start: [i64; 2], mid: [i64; 2], end: [i64; 2], half_width_nm: f64) -> Result<Self> {
         let origin = point_mm(start)?;

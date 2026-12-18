@@ -1816,6 +1816,7 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     let anchor = view(&s).ratsnest().unwrap().lines[0].from.clone();
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let arc = |id, layer, start: Point| ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(id),
         layer,
@@ -1877,6 +1878,7 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     let zone_id = zone.id;
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(1),
         layer: zone.layers[0],
@@ -1984,6 +1986,7 @@ fn curved_drawings_and_circular_copper_refill_parity() {
         let [front, _] = copper_layers(s).try_into().unwrap();
         let target = view(s).target;
         let arc = ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(11),
             layer: front,

@@ -5390,6 +5390,7 @@ fn strands_cross_where_their_centerlines_do() {
         |start: Point, end: Point| Track { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm: DEFAULT_WIDTH_NM, start, end, locked: false };
     // The half circle above the center, from (-5, 0) to (5, 0) over (0, -5) mm.
     let half = crate::board::arc::ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(1),
         layer: Uuid::from_u128(2),
@@ -5434,6 +5435,7 @@ fn a_ring_on_the_old_path_is_not_taken_for_a_stub() {
     let outward = (a.x_nm - b.x_nm).signum() * 3 * MM;
     let ring = [Direction::Clockwise, Direction::Counterclockwise]
         .map(|direction| ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(0x1001),
             layer: front,

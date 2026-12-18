@@ -81,9 +81,16 @@ pub struct ArcTrack {
     pub start: Point,
     pub end: Point,
     pub direction: Direction,
+    /// Sub-grid displacement of the analytic center from `center`, in hundredths of a nanometre.
+    #[serde(default, skip_serializing_if = "zero_offset")]
+    pub source_center_offset_cnm: [i64; 2],
     /// Source radius in hundredths of a nanometre when integer joints cannot encode it.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "source_radius")]
     pub source_radius_cnm: Option<i64>,
+}
+
+fn zero_offset(offset: &[i64; 2]) -> bool {
+    *offset == [0, 0]
 }
 
 fn source_radius<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
@@ -117,6 +124,11 @@ impl ArcTrack {
             return Err("an arc needs non-nil identities, bounded points and a supported track width".into());
         }
         validate_arc_geometry(self.center, self.start, self.end)?;
+        if !zero_offset(&self.source_center_offset_cnm)
+            && (self.source_radius_cnm.is_none() || self.source_center_offset_cnm.iter().any(|v| v.unsigned_abs() > 50))
+        {
+            return Err("a fractional center requires a source radius and offsets within half a nanometre".into());
+        }
         if let Some(radius) = self.source_radius_cnm {
             let r = i128::from(radius);
             if r <= 0
@@ -142,11 +154,18 @@ impl ArcTrack {
         Ok(next)
     }
 
+    fn transformed_offset(&self, mirror: Option<crate::schematic::MirrorAxis>, turns: u8) -> Result<[i64; 2], CommandError> {
+        let [x_nm, y_nm] = self.source_center_offset_cnm;
+        let offset = transform_point(Point { x_nm, y_nm }, Point { x_nm: 0, y_nm: 0 }, mirror, turns, 0, 0)?;
+        Ok([offset.x_nm, offset.y_nm])
+    }
+
     /// Rotate `center`, `start` and `end` by counterclockwise quarter turns about `anchor`.
     /// Quarter-turn rotations are orientation-preserving integer isometries: endpoints stay on the
     /// exact integer circle (0 nm error) and sweep direction is unchanged.
     pub fn rotated_quarter_turns(&self, anchor: Point, turns: u8) -> Result<Self, CommandError> {
         let next = Self {
+            source_center_offset_cnm: self.transformed_offset(None, turns)?,
             center: rotate_point_about(self.center, anchor, turns)?,
             start: rotate_point_about(self.start, anchor, turns)?,
             end: rotate_point_about(self.end, anchor, turns)?,
@@ -161,6 +180,7 @@ impl ArcTrack {
     /// turning clockwise arcs counterclockwise and vice versa.
     pub fn mirrored(&self, anchor: Point, axis: crate::schematic::MirrorAxis) -> Result<Self, CommandError> {
         let next = Self {
+            source_center_offset_cnm: self.transformed_offset(Some(axis), 0)?,
             center: mirror_point_about(self.center, anchor, axis)?,
             start: mirror_point_about(self.start, anchor, axis)?,
             end: mirror_point_about(self.end, anchor, axis)?,
@@ -183,6 +203,7 @@ impl ArcTrack {
         dy_nm: i64,
     ) -> Result<Self, CommandError> {
         let next = Self {
+            source_center_offset_cnm: self.transformed_offset(mirror, turns)?,
             center: transform_point(self.center, anchor, mirror, turns, dx_nm, dy_nm)?,
             start: transform_point(self.start, anchor, mirror, turns, dx_nm, dy_nm)?,
             end: transform_point(self.end, anchor, mirror, turns, dx_nm, dy_nm)?,
@@ -200,6 +221,7 @@ impl ArcTrack {
             return Err(CommandError::InvalidParams("paste exceeds coordinate bounds".into()));
         }
         let next = Self {
+            source_center_offset_cnm: self.transformed_offset(None, turns)?,
             center: crate::clipboard::transformed(self.center, anchor, at, turns)?,
             start: crate::clipboard::transformed(self.start, anchor, at, turns)?,
             end: crate::clipboard::transformed(self.end, anchor, at, turns)?,
@@ -490,6 +512,7 @@ pub(crate) fn schema() -> Value {
         "properties":{"id":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
             "width_nm":{"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM},
             "center":crate::point_schema(),"start":crate::point_schema(),"end":crate::point_schema(),
+            "source_center_offset_cnm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":-50,"maximum":50}},
             "source_radius_cnm":{"type":"integer","minimum":1},
             "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}});
     for field in INSPECTION_ONLY_FIELDS {

@@ -16,6 +16,7 @@ use crate::{
 fn fixture() -> (Session, ArcTrack) {
     let session = routed_fixture();
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: copper_layers(&session)[0],

@@ -725,6 +725,7 @@ fn transform_arc_tracks_preview_and_apply_on_relation_bearing_board() {
     add(&mut s, "horizontal", origin(), fp0);
 
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa201),
         layer,
@@ -906,6 +907,7 @@ fn transform_arc_tracks_rejects_unauthorized_net_tie_bridge_contact_in_preview_a
     // Unassigned arc well clear of both pads and the bridge; translating dy = -5_000_000
     // lands its start on the bridge while staying clear of both member pads at at.x ± 1 mm.
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa301),
         layer,
@@ -978,6 +980,7 @@ fn relation_island_short_check_includes_surviving_arcs() {
     // (simulating an opened board with a pre-existing arc short on the relation island).
     let mid = pt((pa.x_nm + pb.x_nm) / 2, (pa.y_nm + pb.y_nm) / 2);
     let bridge_arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa401),
         layer,
@@ -1046,6 +1049,7 @@ fn set_arc_tracks_reversing_off_circle_arc_checks_relation_island_short() {
     // 1 nm off-circle arc bridging pad_a and pad_b: reversing start/end changes the derived radius
     // and must trigger `affected_short` rather than hitting the unchanged-geometry fast path.
     let off_arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa402),
         layer,
@@ -1072,6 +1076,7 @@ fn set_arc_tracks_reversing_off_circle_arc_checks_relation_island_short() {
     // Exact-circle counterpart: both endpoints have identical squared radius from `mid`, so
     // reversing endpoints with flipped direction leaves copper geometry unchanged.
     let exact_arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa403),
         layer,
@@ -1106,6 +1111,7 @@ fn preview_relation_admits_edit_intents_on_arc_boards() {
     let row = add(&mut s, "horizontal", origin(), fp0);
 
     let arc = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa501),
         layer,

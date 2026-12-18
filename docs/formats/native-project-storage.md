@@ -2018,8 +2018,11 @@ stores UUID `id` and copper `layer`, integer `width_nm`, integer-nanometre
 `center`, `start`, `end` points and `clockwise`/`counterclockwise` `direction`.
 The radius defaults to the center/start distance. Imported tracks can retain
 `source_radius_cnm` (positive integer hundredths of a nanometre), within 1 nm
-of each joint's radius. Older readers that reject unknown fields cannot open
-records with this optional field. Each arc occupies one line
+of each joint's radius about the integer center. The optional `[x, y]` pair
+`source_center_offset_cnm` shifts the sweep center by up to ±50 hundredths of
+a nanometre per axis and defaults to zero. Nonzero offsets require the source
+radius. Older readers that reject unknown fields cannot open records with
+these optional fields. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require

@@ -25653,6 +25653,16 @@
                 "net": {},
                 "net_id": {},
                 "net_status": {},
+                "source_center_offset_cnm": {
+                  "items": {
+                    "maximum": 50,
+                    "minimum": -50,
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
                 "source_radius_cnm": {
                   "minimum": 1,
                   "type": "integer"

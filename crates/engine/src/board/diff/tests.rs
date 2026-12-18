@@ -259,6 +259,7 @@ fn arcs_are_compared_by_id_in_any_stored_order() {
     let board = before.board_target().unwrap();
     let layer = track::tests::copper_layers(&session)[0];
     let arc = |id, x_nm| arc::ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(id),
         layer,

@@ -688,6 +688,7 @@ fn moved_bridge_uses_completed_zero_zone_fill_with_routed_copper() {
     route(&mut track, front, &[remote, Point { x_nm: 2_000_000, ..remote }]).unwrap();
     let (mut arc, front) = fixture();
     let curve = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa11c),
         layer: front,

@@ -340,6 +340,7 @@ fn integer_arc_ends_stay_on_their_circle() {
         let ideal = (radius * angle.cos(), radius * angle.sin());
         let end = arc_end(centre, start, ideal);
         let arc = ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),

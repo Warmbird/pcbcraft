@@ -344,6 +344,7 @@ fn same_arc_geometry(a: &ArcTrack, b: &ArcTrack) -> bool {
     a.layer == b.layer
         && a.width_nm == b.width_nm
         && a.center == b.center
+        && a.source_center_offset_cnm == b.source_center_offset_cnm
         && a.source_radius_cnm == b.source_radius_cnm
         && ((a.start == b.start && a.end == b.end && a.direction == b.direction)
             || (a.start == b.end
@@ -706,6 +707,7 @@ mod tests {
 
         let at = |x_nm, y_nm| Point { x_nm, y_nm };
         let exact = ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(10),
             layer: Uuid::from_u128(2),

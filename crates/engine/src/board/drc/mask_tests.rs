@@ -434,6 +434,7 @@ fn strips_beside_analytic_openings_are_probed_between_the_measured_boundaries() 
     let land = pcbcraft_geometry::planar::Regions::chamfered_rectangle([4 * MM, 2 * MM], 0, 250_000, [true; 4]).unwrap();
     let chamfered = Contour::from_regions(std::sync::Arc::new(land.place_profile([10 * MM, 10 * MM]).unwrap()), at(10 * MM, 10 * MM));
     let sweep = Contour::circular(&ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(1),
         layer: Uuid::from_u128(2),
@@ -473,6 +474,7 @@ fn an_arc_opening_over_the_strip_covers_it() {
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
     let sweep = |y_nm: i64| {
         Contour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(2),

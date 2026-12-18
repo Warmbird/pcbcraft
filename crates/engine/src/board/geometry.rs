@@ -272,17 +272,15 @@ impl Contour {
         let gap = if let Some(other) = self.resolved_regions() {
             regions.material_gap_nm(other)?
         } else if let Some(arc) = self.arc_geometry() {
-            let (x, y) = arc.center();
-            let sweep = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-            let stroke = Regions::circular_stroke([x as i64, y as i64], arc.radius(), arc.start_angle(), sweep, arc.half_width())?;
-            // The authored end may be up to one nanometre off the circle and
-            // carries its own round copper cap in the native contact predicate.
-            let end = point_nm_f64(arc.end_point());
-            let cap_gap = regions.segment_gap_nm(end, end)?.map(|gap| gap - arc.half_width());
-            match (regions.material_gap_nm(&stroke)?, cap_gap) {
-                (Some(stroke), Some(cap)) => Some(stroke.min(cap)),
-                (stroke, cap) => stroke.or(cap),
+            let mut nearest = regions.material_gap_nm(&arc.stroke_regions(0.0)?)?;
+            // Either authored joint may protrude beyond the projected sweep.
+            for joint in [arc.start_point(), arc.end_point()] {
+                let point = point_nm_f64(joint);
+                if let Some(gap) = regions.segment_gap_nm(point, point)? {
+                    nearest = Some(nearest.unwrap_or(f64::INFINITY).min(gap - arc.half_width()));
+                }
             }
+            nearest
         } else if self.orientation() == 0 {
             // A point or line core has no planar area. Measure its closed
             // skeleton directly before subtracting the finite copper radius.
@@ -1029,8 +1027,39 @@ mod nearest_pair_tests {
     }
 
     #[test]
+    fn resolved_pad_touches_only_the_protruding_arc_cap_in_either_order() {
+        let mut track = ArcTrack {
+            source_center_offset_cnm: [0, 0],
+            source_radius_cnm: Some(99_999_950),
+            id: uuid::Uuid::from_u128(1),
+            layer: uuid::Uuid::from_u128(2),
+            center: at(0, 0),
+            start: at(1_000_000, 0),
+            end: at(0, 1_000_000),
+            width_nm: 200_000,
+            direction: Direction::Clockwise,
+        };
+        for gap in [0, 1] {
+            let x = 1_100_000 + gap;
+            let corners = [at(x, -50_000), at(x + 100_000, -50_000), at(x + 100_000, 50_000), at(x, 50_000)];
+            let region = Regions::polygon(&corners.map(|p| [p.x_nm, p.y_nm])).unwrap();
+            let resolved = Contour::from_regions(Arc::new(region), at(x + 50_000, 0));
+            let core = Contour::pad(at(x + 50_000, 0), corners, crate::board::definition::PadShape::Rectangle, 0, (100_000, 100_000));
+            for direction in [Direction::Clockwise, Direction::Counterclockwise] {
+                track.direction = direction;
+                let arc = Contour::circular(&track).unwrap();
+                assert_eq!(resolved.touches(&arc), gap == 0);
+                assert_eq!(core.touches(&arc), gap == 0);
+                assert!((resolved.gap(&arc) - core.gap(&arc)).abs() < 1e-6);
+                std::mem::swap(&mut track.start, &mut track.end);
+            }
+        }
+    }
+
+    #[test]
     fn resolved_contour_measures_native_arc_sweeps() {
         let arc = Contour::circular(&ArcTrack {
+            source_center_offset_cnm: [0, 0],
             source_radius_cnm: None,
             id: uuid::Uuid::from_u128(1),
             layer: uuid::Uuid::from_u128(2),

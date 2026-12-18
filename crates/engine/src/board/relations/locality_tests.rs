@@ -1264,6 +1264,7 @@ fn an_arc_board_route_reuses_its_budgeted_contacts_for_relation_islands() {
     add(&mut s, "horizontal", origin(), fp0);
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
     let distant = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: uuid::Uuid::from_u128(0xa400),
         layer,
@@ -1302,6 +1303,7 @@ fn an_arc_board_route_reuses_its_budgeted_contacts_for_relation_islands() {
         fps.iter().flat_map(|f| f.pads.iter()).find(|pad| pad.net_membership.is_some() && pad.net_membership != pad_a.net_membership).unwrap();
     let (pa, pb) = (pad_a.center, pad_b.center);
     let bridge = ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: uuid::Uuid::from_u128(0xa401),
         layer,

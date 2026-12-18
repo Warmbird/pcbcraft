@@ -32,6 +32,7 @@ fn outline(s: &mut Session, [left, top, right, bottom]: [i64; 4]) {
 /// leave for the incoming route: its centerline apex is (6.5, -0.9) mm.
 fn cap(layer: Uuid) -> ArcTrack {
     ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa1),
         layer,
@@ -48,6 +49,7 @@ fn cap(layer: Uuid) -> ArcTrack {
 /// 0.475 mm the incoming route needs without entering the arc's clearance.
 fn cradle(layer: Uuid) -> ArcTrack {
     ArcTrack {
+        source_center_offset_cnm: [0, 0],
         source_radius_cnm: None,
         id: Uuid::from_u128(0xa2),
         layer,
