@@ -268,10 +268,14 @@ fn check_component(
             .collect::<Vec<_>>()
     };
     let connected = |component, token: &str| {
-        project
-            .component_terminals(component, token)
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .any(|net| wired_nets.contains(&net) || graph.is_named(net))
+        let mut placed = false;
+        for terminal in project.component_terminals(component, token) {
+            placed = true;
+            if graph.net_index_for(terminal).is_some_and(|net| wired_nets.contains(&net) || graph.is_named(net)) {
+                return Some(true);
+            }
+        }
+        placed.then_some(false)
     };
     for (token, &expected) in &part.no_connects {
         let target = Target { part: part.id(), terminal: token.clone() };
@@ -284,7 +288,7 @@ fn check_component(
         if pin.is_some_and(|pin| project.effective_pin(part, pin).1 != expected) {
             issues.push("no_connect_incompatible_terminal");
         }
-        if connected(part.ordinal, token) {
+        if connected(part.ordinal, token) == Some(true) {
             issues.push("no_connect_connected");
         }
         for &rule in &issues {
@@ -298,8 +302,7 @@ fn check_component(
     for pin in part.definition.pins() {
         if !part.no_connects.contains_key(&pin.number)
             && project.effective_pin(part, pin).1 != ElectricalType::NoConnect
-            && project.component_terminal(part.ordinal, &pin.number).is_some()
-            && !connected(part.ordinal, &pin.number)
+            && connected(part.ordinal, &pin.number) == Some(false)
         {
             if report.findings.len() < MAX_FINDINGS {
                 let target = Target { part: part.id(), terminal: pin.number.clone() };

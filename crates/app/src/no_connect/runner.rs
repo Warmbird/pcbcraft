@@ -411,6 +411,30 @@ fn build_rows(session: &Session, report: &erc::Report) -> Vec<Row> {
             }
         }));
     }
+    if let Some(check) = report.undriven_input() {
+        rows.extend(check.findings.iter().map(|finding| {
+            let label = &finding.net_name;
+            Row {
+                target: None,
+                summary: format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers),
+                show_label: format!("Show {label}"),
+                position: finding.receivers.iter().flat_map(|pin| &pin.appearances).next().map(Navigation::from),
+                removable: false,
+            }
+        }));
+    }
+    if let Some(check) = report.multiply_driven() {
+        rows.extend(check.findings.iter().map(|finding| {
+            let label = &finding.net_name;
+            Row {
+                target: None,
+                summary: format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str()),
+                show_label: format!("Show {label}"),
+                position: finding.drivers.iter().flat_map(|pin| &pin.appearances).next().map(Navigation::from),
+                removable: false,
+            }
+        }));
+    }
     if let Some(footprint) = report.footprint() {
         extend_footprint_rows(footprint, &mut rows);
     }

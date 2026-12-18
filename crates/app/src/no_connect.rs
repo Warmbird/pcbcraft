@@ -310,7 +310,7 @@ impl PcbApp {
     }
 
     /// Queue read-only ERC and open the report dialog. Cancellation is checked between steps.
-    /// The last step runs bus and hierarchy checks synchronously, including a possible cold
+    /// The last step runs bus, hierarchy and driver checks synchronously, including a possible cold
     /// connectivity rebuild. This can block a browser frame or delay native worker shutdown.
     /// Only current results are published to the dialog and MCP's `schematic.erc_report`.
     pub(super) fn run_erc(&mut self) {
@@ -405,6 +405,8 @@ impl PcbApp {
                 let shown_findings = report.no_connect().map_or(0, |r| r.findings.len() + r.wire_findings.len())
                     + report.bus().map_or(0, |r| r.findings.len().min(BUS_ROWS))
                     + report.hierarchy_pairing().map_or(0, |r| r.findings.len())
+                    + report.undriven_input().map_or(0, |r| r.findings.len())
+                    + report.multiply_driven().map_or(0, |r| r.findings.len())
                     + report.footprint().map_or(0, |r| r.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }

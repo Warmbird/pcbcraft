@@ -193,6 +193,9 @@ impl Project {
     /// remain authoritative.
     pub(super) fn check_wire_no_connects_sheet(&self, sheet_index: usize, report: &mut Report) {
         let Some(sheet) = self.sheets.get(sheet_index) else { return };
+        if sheet.junctions.is_empty() {
+            return;
+        }
         let sheet_target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
         let mut degree = BTreeMap::new();
         let mut owners = BTreeMap::new();

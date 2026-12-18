@@ -9,7 +9,7 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
-//! The fourth checks part footprints against pinned copies, built-ins and active libraries.
+//! Two driver rules check undriven inputs and conflicting drivers. The last rule checks part footprints against pinned copies, built-ins and active libraries.
 
 use crate::{CommandError, Project, Session, buses, library::sources::Catalog, no_connect};
 use serde::Serialize;
@@ -19,6 +19,9 @@ use std::sync::Arc;
 pub mod conflict_table;
 pub mod footprint;
 pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
+pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -52,12 +55,18 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
+
 /// Check that every board-eligible placed part has an assigned footprint that resolves from
 /// pinned copies, built-in definitions or active libraries.
 pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, FOOTPRINT];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, FOOTPRINT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -84,6 +93,14 @@ fn hierarchy_pairing_rule(project: &Project, _libraries: &Catalog, revision: u64
     RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
 }
 
+fn undriven_input_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+}
+
+fn multiply_driven_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -94,6 +111,10 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
     /// Missing or unresolved part footprints.
     FootprintCheck(footprint::Report),
 }
@@ -105,6 +126,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::FootprintCheck(report) => report.total_findings,
         }
     }
@@ -116,6 +139,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
             Self::FootprintCheck(report) => report.total_findings,
         }
     }
@@ -126,6 +151,8 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::FootprintCheck(report) => report.truncated,
         }
     }
@@ -134,7 +161,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::FootprintCheck(_) => None,
+            _ => None,
         }
     }
 
@@ -142,7 +169,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::FootprintCheck(_) => None,
+            _ => None,
         }
     }
 
@@ -150,7 +177,23 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::FootprintCheck(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            _ => None,
         }
     }
 
@@ -158,7 +201,7 @@ impl RuleResult {
     pub fn footprint(&self) -> Option<&footprint::Report> {
         match self {
             Self::FootprintCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
+            _ => None,
         }
     }
 }
@@ -218,6 +261,16 @@ impl Report {
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
     }
 
     /// The footprint rule's report, which lists missing or unresolved part footprints.
@@ -306,7 +359,7 @@ impl RunJob {
     /// Advance no-connect or footprint work by `budget` units (at least one). Yield once
     /// more before finalization so callers can cancel by dropping the job. The final call
     /// ignores `budget`: bus entries can initialize the entire named connectivity graph,
-    /// and hierarchy pairing scans and sorts unmatched labels. Neither check yields.
+    /// hierarchy pairing sorts unmatched labels, and driver checks scan the nets. None yields.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
@@ -328,6 +381,8 @@ impl RunJob {
                     let project = &self.source.snapshot;
                     let bus = project.check_buses();
                     let pairing = hierarchy_pairing::check(project, self.source.revision);
+                    let inputs = undriven_input::check(project, self.source.revision);
+                    let drivers = multiply_driven::check(project, self.source.revision);
                     let rules = vec![
                         RuleRun {
                             rule: NO_CONNECT.id,
@@ -349,6 +404,20 @@ impl RunJob {
                             total_findings: pairing.total_findings,
                             truncated: pairing.truncated,
                             result: RuleResult::HierarchyPairing(pairing),
+                        },
+                        RuleRun {
+                            rule: UNDRIVEN_INPUT.id,
+                            title: UNDRIVEN_INPUT.title,
+                            total_findings: inputs.total_findings,
+                            truncated: inputs.truncated,
+                            result: RuleResult::UndrivenInputCheck(inputs),
+                        },
+                        RuleRun {
+                            rule: MULTIPLY_DRIVEN.id,
+                            title: MULTIPLY_DRIVEN.title,
+                            total_findings: drivers.total_findings,
+                            truncated: drivers.truncated,
+                            result: RuleResult::MultiplyDrivenCheck(drivers),
                         },
                         RuleRun {
                             rule: FOOTPRINT.id,
@@ -410,7 +479,7 @@ impl Session {
     }
 
     /// Capture the current immutable project and catalog snapshots in O(1). Callers can
-    /// cancel between steps, not during synchronous bus and hierarchy finalization (see
+    /// cancel between steps, not during synchronous bus, hierarchy and driver finalization (see
     /// [`RunJob::step`]). Never mutates authored project data, history or revision.
     pub fn erc_run_job(&self) -> Result<RunJob, CommandError> {
         self.open_project()?;
