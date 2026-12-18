@@ -207,8 +207,17 @@ pub const SCHEMATIC_ZOOM: &[&str] = &[
 /// modifier-tolerant dispatch in the definition editors (Save/Publish, Undo/Redo, Preferences,
 /// Command Search, Quit, Select All, Duplicate, Assistant), and their exact bindings never block
 /// modifier-tolerant matching of `Scope::LibraryEditor` actions.
-const DEFINITION_EDITOR_INACTIVE: &[&str] =
-    &[FILE_NEW, FILE_OPEN, FILE_SAVE_AS, EDIT_PASTE_OPTIONS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, VIEW_HIGHLIGHT_NET];
+const DEFINITION_EDITOR_INACTIVE: &[&str] = &[
+    FILE_NEW,
+    FILE_OPEN,
+    FILE_SAVE_AS,
+    EDIT_PASTE_OPTIONS,
+    VIEW_SWITCH_UNITS,
+    VIEW_GRID_FINER,
+    VIEW_GRID_COARSER,
+    VIEW_HIGHLIGHT_NET,
+    SCHEMATIC_SEARCH,
+];
 
 /// Action ids that cannot run in a Symbol/Footprint definition editor.
 pub fn inactive_in_definition_editors() -> Vec<&'static str> {
@@ -1999,7 +2008,8 @@ mod tests {
     #[test]
     fn definition_editor_publish_alias_ignores_only_inactive_actions() {
         let inactive = inactive_in_definition_editors();
-        for id in [FILE_NEW, FILE_OPEN, FILE_SAVE_AS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, SCHEMATIC_MOVE, BOARD_VIA] {
+        for id in [FILE_NEW, FILE_OPEN, FILE_SAVE_AS, VIEW_SWITCH_UNITS, VIEW_GRID_FINER, VIEW_GRID_COARSER, SCHEMATIC_MOVE, BOARD_VIA, SCHEMATIC_SEARCH]
+        {
             assert!(inactive.contains(&id), "{id} is inactive in definition editors");
         }
         for id in [
@@ -2039,6 +2049,12 @@ mod tests {
         let mut move_tool = Keymap::default();
         assert_eq!(move_tool.bind(LIBRARY_MOVE, "Shift+P", true), Ok(()));
         assert!(!move_tool.matches_key_event(LIBRARY_PLACE_PIN_PAD, egui::Key::P, shift), "an active library action keeps its chord");
+        // Find in schematic never runs in a definition editor, so its default Ctrl+F does not
+        // block the modifier-tolerant fallback of a library action bound to plain F.
+        let mut properties = Keymap::default();
+        assert!(properties.matches_chord(SCHEMATIC_SEARCH, "Ctrl+F"));
+        assert_eq!(properties.bind(LIBRARY_PROPERTIES, "F", true), Ok(()));
+        assert!(properties.matches_key_event_with_mode(LIBRARY_PROPERTIES, egui::Key::F, CTRL, MatchMode::AnyModifier));
     }
 
     #[test]

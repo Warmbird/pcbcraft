@@ -181,8 +181,10 @@ impl PcbApp {
         }
         search.refresh(&project, revision);
         // `shortcuts` stands down while a dialog is open, so the open Find takes its own chord:
-        // Ctrl+F again returns keyboard focus to the query and keeps the results.
-        if self.keymap.consume(ctx, crate::keymap::SCHEMATIC_SEARCH) {
+        // Ctrl+F again returns keyboard focus to the query and keeps the results. While the query
+        // owns the keyboard only command chords are taken, so a rebound plain key (End, Home)
+        // still reaches the text field.
+        if self.keymap.consume_unless_typing(ctx, crate::keymap::SCHEMATIC_SEARCH, ctx.egui_wants_keyboard_input()) {
             search.focus = true;
         }
 

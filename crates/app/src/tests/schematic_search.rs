@@ -528,3 +528,29 @@ fn ctrl_f_focuses_preferences_search_and_refocuses_an_open_find() {
     assert_eq!(search.report().map(|report| report.hits.len()), Some(12));
     assert!(focused(&h), "Ctrl+F returns focus to the Find query");
 }
+
+/// A plain key bound to Find in schematic stays with the focused query field: while the query
+/// owns the keyboard the open Find takes only command chords, so End still moves the caret.
+#[test]
+fn a_plain_find_key_stays_with_the_focused_query() {
+    let (mut app, _, _) = twelve_10k_across_three_sheets();
+    app.home = false;
+    assert_eq!(app.keymap.bind(crate::keymap::SCHEMATIC_SEARCH, "End", true), Ok(()));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.state_mut().open_schematic_search();
+    h.run();
+    let focused = |h: &Harness<'_, PcbApp>| h.query_all_by_role(egui::accesskit::Role::TextInput).any(|node| node.accesskit_node().is_focused());
+    assert!(focused(&h), "Find opens with its query focused");
+    h.event(egui::Event::Text("10k".into()));
+    h.run();
+    h.key_press(Key::Home);
+    h.run();
+    h.key_press(Key::End);
+    h.run();
+    h.event(egui::Event::Text("x".into()));
+    h.run();
+    let Dialog::SchematicSearch(search) = &h.state().dialog else { panic!("End keeps Find open") };
+    assert_eq!(search.query, "10kx", "End reached the query field and moved its caret to the end");
+    assert!(focused(&h));
+}

@@ -51,7 +51,7 @@ here.
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
 | Ctrl+K | Search commands | Desktop only (in the browser use the ribbon's Search commands control or File → Search Commands…); finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
-| Ctrl+F | Find in schematic | With a project open and no other window up (Preferences keeps Ctrl+F for its own search); searches every sheet for designators, values, fields (hidden too), net names and notes, and again while Find is open returns focus to its query (see [object queries](../design/object-queries.md)) |
+| Ctrl+F | Find in schematic | With a project open and no other window up (Preferences keeps Ctrl+F for its own search); searches every sheet for designators, values, fields (hidden too), net names and notes, and again while Find is open returns focus to its query (a rebound key without Ctrl stays with the query while you type in it; see [object queries](../design/object-queries.md)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |
@@ -129,7 +129,7 @@ listed beside it.
 | --- | --- | --- |
 | Project keys (Ctrl+N/O/S/Shift+S/,,/Q) | `PcbApp::shortcuts` → `new_project`, `open_project_file`, `save_project_file`, `open_preferences`, `request_project_close` | — |
 | Command search (Ctrl+K) | `PcbApp::shortcuts` → `open_command_search` in [command_search.rs](../../crates/app/src/command_search.rs) | [tests/command_search.rs](../../crates/app/src/tests/command_search.rs) |
-| Find in schematic (Ctrl+F) | `PcbApp::shortcuts` → `open_schematic_search` in [schematic_search.rs](../../crates/app/src/schematic_search.rs) | [tests/schematic_search.rs](../../crates/app/src/tests/schematic_search.rs) (`search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity`, `ctrl_f_focuses_preferences_search_and_refocuses_an_open_find`) |
+| Find in schematic (Ctrl+F) | `PcbApp::shortcuts` → `open_schematic_search` in [schematic_search.rs](../../crates/app/src/schematic_search.rs) | [tests/schematic_search.rs](../../crates/app/src/tests/schematic_search.rs) (`search_10k_across_three_sheets_jumps_to_all_twelve_hits_with_mcp_parity`, `ctrl_f_focuses_preferences_search_and_refocuses_an_open_find`, `a_plain_find_key_stays_with_the_focused_query`) |
 | Undo/Redo (Ctrl+Z/Y, Ctrl+Shift+Z) | `PcbApp::shortcuts` → `session.available` + `run` on `edit.undo`/`edit.redo` | `tests/redo_shortcut.rs` (`ctrl_shift_z_redoes_project_edits`) |
 | Clipboard (Ctrl+C/X/V/Shift+V, Ctrl+D) | `clipboard_shortcuts` → `copy_clipboard`, `request_clipboard`, `duplicate_clipboard` in [clipboard.rs](../../crates/app/src/clipboard.rs) | [clipboard/tests.rs](../../crates/app/src/clipboard/tests.rs): `copy_between_independent_instances_uses_system_clipboard_events` and `paste_options_and_duplicate_share_the_validated_path` cover OS events and handlers/options, rather than physical key chords |
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |
