@@ -15,6 +15,27 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
 }
 
 #[test]
+fn oblique_ends_round_to_one_valid_circle_in_either_traversal() {
+    // Nearest lattice points alone give radii of 254033.516 and 254032.354 nm.
+    let source = b"|RECORD=Arc|NET=0|LAYER=TOP|LOCATION.X=0mil|LOCATION.Y=0mil|RADIUS=10.0013mil|STARTANGLE=23|ENDANGLE=135|WIDTH=8mil\r\n";
+    let row = Records::new(&source[..], Dialect::new().with_kind_property("RECORD"), Limits::default()).next().unwrap().unwrap();
+    let import = |direction| altium::import_netted_arc(&row, Uuid::from_u128(1), |_| Some(Uuid::from_u128(2)), direction);
+    let (_, forward) = import(Direction::Counterclockwise).unwrap();
+    let (_, reverse) = import(Direction::Clockwise).unwrap();
+    assert_eq!((forward.start, forward.end), (reverse.end, reverse.start));
+    for direction in [Direction::Clockwise, Direction::Counterclockwise] {
+        let (net, arc) = import(direction).unwrap();
+        assert_eq!(net, 0);
+        assert_eq!(arc.direction, direction);
+        assert_eq!(arc.center, p(0, 0));
+        for point in [arc.start, arc.end] {
+            assert!(((25_403_302_i128 - 100).pow(2)..=(25_403_302_i128 + 100).pow(2)).contains(&(distance_squared(arc.center, point) * 10_000)));
+        }
+        assert!(arc.validate().is_ok());
+    }
+}
+
+#[test]
 fn netted_arcs_match_source_geometry_connectivity_and_drc() {
     let mut s = crate::board::ratsnest::tests::fixture();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();

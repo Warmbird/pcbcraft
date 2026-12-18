@@ -138,6 +138,17 @@ codes. Each error identifies the record's kind, byte offset and line, and the
 property name. It quotes up to 64 source bytes of the value, replacing invalid
 UTF-8 with the replacement character.
 
+## Netted copper arcs
+
+The engine's `board::arc::altium::import_netted_arc` converts one framed ASCII
+`Arc` record into a native circular track and its source `NET` index. The caller
+maps the copper layer and identity, chooses the traversal, and reconciles the
+net with the board's connected copper. The converter reflects Y about the shared
+origin and projects the radius before rounding endpoints to nanometres. Reverse
+traversal swaps the endpoints without changing the sweep's extent. Unsupported
+geometry, including full circles, returns an error rather than a straight track.
+This is a record conversion API, not a command to open a complete Altium board.
+
 ## Inventory
 
 `inventory` classifies every record with a kind as read, known but not read,

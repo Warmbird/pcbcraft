@@ -32,10 +32,7 @@ pub fn import_netted_arc(
         let (sin, cos) = (angle.microdegrees() as f64 / 1_000_000.0).to_radians().sin_cos();
         Ok((radius * cos, -radius * sin))
     };
-    let (mut a, mut b) = (endpoint("STARTANGLE")?, endpoint("ENDANGLE")?);
-    if traversal == Direction::Clockwise {
-        std::mem::swap(&mut a, &mut b);
-    }
+    let (a, b) = (endpoint("STARTANGLE")?, endpoint("ENDANGLE")?);
     let point = |x: i64, y: i64| Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y };
     let start = point(a.0.round() as i64, a.1.round() as i64);
     let (x, y) = (b.0.round() as i64, b.1.round() as i64);
@@ -55,6 +52,10 @@ pub fn import_netted_arc(
                 }
             }
         }
+    }
+    // Reverse only after rounding, so traversal cannot move a joint.
+    if traversal == Direction::Clockwise {
+        std::mem::swap(&mut arc.start, &mut arc.end);
     }
     arc.validate()?;
     Ok((net, arc))
