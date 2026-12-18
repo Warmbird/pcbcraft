@@ -1779,5 +1779,6 @@ fn pairwise_insulation_requirements_mcp_round_trip_provenance_and_wire_guard() {
     );
     let refused: Value = serde_json::from_str(&server.handle_line(&dup_line).unwrap()).unwrap();
     assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(refused["result"]["content"][0]["text"], "Duplicate member in the insulation requirement request.");
     assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params");
 }

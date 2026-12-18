@@ -213,12 +213,16 @@ impl<'de> DeserializeSeed<'de> for RepeatedKeys {
 }
 
 /// Refuse an electrical intent edit whose command parameters repeat a member at any depth.
-fn raw_intent_duplicate(mut text: &str) -> Option<&'static str> {
+fn raw_intent_duplicate(msg: &Value, mut text: &str) -> Option<&'static str> {
     for key in ["params", "arguments", "params"] {
         text = raw_member(text, key).ok()?;
     }
     let repeated = serde_json::Deserializer::from_str(text).deserialize_any(RepeatedKeys).ok()?;
-    repeated.then_some("Duplicate member in the electrical intent request.")
+    repeated.then_some(if msg["params"]["arguments"]["command"] == pcbcraft_engine::creepage::SET_REQUIREMENT {
+        "Duplicate member in the insulation requirement request."
+    } else {
+        "Duplicate member in the electrical intent request."
+    })
 }
 
 /// Detect duplicate item members and drawing/unit keys; keep normalized size accounting.
@@ -389,7 +393,7 @@ impl Server {
         let raw_error = if has_raw_remap_item(&msg) {
             raw_remap_duplicate(raw).map(str::to_owned)
         } else if has_raw_intent_edit(&msg) {
-            raw_intent_duplicate(raw).map(str::to_owned)
+            raw_intent_duplicate(&msg, raw).map(str::to_owned)
         } else if let Some(path) = drawing_arc_params(&msg) {
             raw_drawing_arc_error(raw, path)
         } else {
@@ -951,7 +955,7 @@ fn raw_duplicate_error(msg: &Value, raw: &str) -> Option<&'static str> {
     if has_raw_remap_item(msg) {
         raw_remap_duplicate(raw)
     } else if has_raw_intent_edit(msg) {
-        raw_intent_duplicate(raw)
+        raw_intent_duplicate(msg, raw)
     } else {
         None
     }

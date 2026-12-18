@@ -126,17 +126,18 @@ impl<'de> Deserialize<'de> for PollutionDegree {
     }
 }
 
-/// Authored overvoltage category (`I`, `II`, `III`, `IV`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum OvervoltageCategory {
-    #[serde(rename = "I")]
-    One,
-    #[serde(rename = "II")]
-    Two,
-    #[serde(rename = "III")]
-    Three,
-    #[serde(rename = "IV")]
-    Four,
+pub use crate::board::spacing_tables::OvervoltageCategory;
+
+// Declarations use integers on disk; spacing tables use PD1 through PD4.
+impl From<PollutionDegree> for crate::board::spacing_tables::PollutionDegree {
+    fn from(value: PollutionDegree) -> Self {
+        match value {
+            PollutionDegree::One => Self::One,
+            PollutionDegree::Two => Self::Two,
+            PollutionDegree::Three => Self::Three,
+            PollutionDegree::Four => Self::Four,
+        }
+    }
 }
 
 impl OvervoltageCategory {
@@ -145,12 +146,7 @@ impl OvervoltageCategory {
 
     /// Exact serialized spelling.
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::One => "I",
-            Self::Two => "II",
-            Self::Three => "III",
-            Self::Four => "IV",
-        }
+        self.name()
     }
 }
 
