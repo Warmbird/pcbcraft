@@ -1458,9 +1458,13 @@ fn append_filler_symbols(project: &mut Project, template: &crate::SymbolDefiniti
 /// (replacing the old pin) and partial adoption onto an already-pinned target succeed.
 #[test]
 fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
+    use crate::library::revision_change::{Change, Reason};
     use crate::persistence::MAX_DOCUMENTS;
 
-    let (mut session, documents, key) = fixture(2);
+    let (mut session, mut documents, key) = fixture(2);
+    let native = documents.remove("symbols/later-r2.json").unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "Correct the symbol title".into() };
+    documents.insert("symbols/later-r2.pcrelease.json".into(), change.encode_record(&native).unwrap());
     place(&mut session, &key);
     place(&mut session, &key);
     let mut project = (*session.snapshot().unwrap()).clone();
@@ -1470,6 +1474,7 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     let padded = Arc::new(project);
     let encoded_before = encode_documents(padded.clone()).unwrap();
     assert_eq!(encoded_before.len(), MAX_DOCUMENTS);
+    let mut session = Session::default();
     session.open_snapshot(decode_documents(&encoded_before).unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
 
@@ -1488,6 +1493,8 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     let error = session.execute(PREVIEW_ADOPTION, &partial).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
     assert!(error.to_string().contains("document count or total size limit"), "{error}");
+    let attributed = format!("Symbol {}/{}: Publisher note r2 — Error fix: Correct the symbol title", key.library, key.id);
+    assert!(error.to_string().contains(&attributed), "{error}");
     state.assert_unchanged(&session);
 
     // Full adoption replaces r1 with r2 -> stays at 4,096 documents -> Preview, Apply, Save, reopen succeed.

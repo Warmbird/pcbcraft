@@ -442,6 +442,7 @@ async fn prepare_project(
     // Share each history across instances, including those pinned at different revisions.
     // Only traverse loaded addresses, never the numeric gaps between revision numbers.
     let mut notes = vec![Value::Null; histories.len()];
+    let mut target_notes = Vec::new();
     let index = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
     for (target, (slot, mut first)) in histories {
         first.revision += 1;
@@ -450,6 +451,9 @@ async fn prepare_project(
             meter.charge(1).await;
             if let Some(change) = catalog.item(key).ok().and_then(|item| item.change()) {
                 meter.charge(1 + change.note.len() / 64).await;
+                if key == target {
+                    target_notes.push((key, change));
+                }
                 let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
                 digest.update(entry.to_string());
                 history.push(entry);
@@ -508,7 +512,27 @@ async fn prepare_project(
     }
     drop(inventory);
     let candidate = Arc::new(candidate);
-    Inventory::collect_cooperative(&candidate, meter).await?;
+    if let Err(mut reason) = validate_candidate(&candidate, meter).await {
+        // The entire selection failed, not one instance. Identify each distinct noted target once.
+        for (key, change) in target_notes {
+            meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
+            reason.push_str(&format!(
+                "\n{:?} {}/{}: Publisher note r{} — {}: {}",
+                key.kind,
+                key.library,
+                key.id,
+                key.revision,
+                change.reason.label(),
+                change.note
+            ));
+        }
+        return Err(reason);
+    }
+    Ok((candidate, changes, notes, content))
+}
+
+async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Result<(), String> {
+    Inventory::collect_cooperative(candidate, meter).await?;
     // Verify native save limits (MAX_DOCUMENTS, MAX_DOCUMENT_BYTES and MAX_DOCUMENTS_BYTES)
     // incrementally so Preview and Apply agree and never publish an unsavable project.
     let mut encoder = crate::persistence::DocumentsEncoder::new(candidate.clone());
@@ -516,10 +540,9 @@ async fn prepare_project(
         let (finished, delta_bytes) = encoder.step_metered()?;
         meter.charge(1 + delta_bytes / 64).await;
         if finished {
-            break;
+            return Ok(());
         }
     }
-    Ok((candidate, changes, notes, content))
 }
 
 /// Which part of the definition outside its connections and drawing differs, or `None` when only
