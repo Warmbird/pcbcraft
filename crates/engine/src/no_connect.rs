@@ -131,13 +131,7 @@ impl Report {
         self.total_errors += usize::from(severity == "error");
         if self.findings.len() < MAX_FINDINGS {
             let (target, appearances) = detail();
-            self.findings.push(Finding {
-                key: format!("{rule}/{}/{}", target.part, target.terminal),
-                rule,
-                severity,
-                target,
-                appearances,
-            });
+            self.findings.push(Finding { key: format!("{rule}/{}/{}", target.part, target.terminal), rule, severity, target, appearances });
         }
         self.truncated = self.total_findings > self.findings.len();
     }
