@@ -124,6 +124,7 @@ project-level immutable pinning (`pcbcraft-project/79`) and single-board profile
 - Saving a project with a nonempty `fabrication_profiles` catalog writes `pcbcraft-project/79`,
   and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/95`. Projects and
   boards that do not use fabrication profiles continue writing their existing formats byte-identically.
+  On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.
 
 ## Pinned minima in design checks
 
@@ -140,4 +141,3 @@ The comparison is advisory, not an extra geometry violation. `sources.clearance_
 the profile UUID and revision when it raises clearance, and findings at that limit include the
 same identity. A stricter local or class clearance is not attributed to the profile. With no
 differences the list is omitted; unpinning restores the ordinary board checks.
-  On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.

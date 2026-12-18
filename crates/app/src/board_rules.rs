@@ -70,7 +70,8 @@ impl HoleField {
 impl Edit {
     /// Capture immutable board values for either a standalone modal or an embedded setup page.
     pub(super) fn capture(source: ViewInput, board: pcbcraft_engine::board::view::BoardView<'_>, unit: units::Unit) -> Self {
-        let values = json!(board.effective_rules().values);
+        let defaults = board.base_rules();
+        let values = json!(defaults.values);
         let fields = Property::ALL
             .into_iter()
             .map(|property| {
@@ -79,9 +80,9 @@ impl Edit {
                 Field { property, label: crate::rule_diagram::label(property), original, captured: original, initial: text.clone(), text }
             })
             .collect();
-        let spacing = board.effective_rules().hole_spacing;
+        let spacing = defaults.hole_spacing;
         let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
-        let solder_mask = board.effective_rules().solder_mask;
+        let solder_mask = defaults.solder_mask;
         let mask = pcbcraft_engine::board::rules::MASK_FIELDS.iter().map(|key| HoleField::new(key, solder_mask.get(key), unit)).collect();
         Self {
             source,
@@ -437,6 +438,42 @@ mod tests {
             click(&mut h, "Apply");
             assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         }
+    }
+
+    #[test]
+    fn board_rules_apply_does_not_save_profile_minima() {
+        use pcbcraft_engine::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE, SET_RULES};
+
+        let mut h = harness(1200.);
+        let app = h.state_mut();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let rules = Values { clearance_nm: 100_000, ..Values::default() };
+        app.run(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":app.session.revision()}));
+        let id = uuid::Uuid::from_u128(0xfab);
+        let content = json!({
+            "format":"pcbcraft-fabrication-profile/1", "id":id, "revision":1, "name":"Standard",
+            "fabricator":"Synthetic Fab Co", "process":"4-layer standard", "version_date":"2026-12-01",
+            "provenance":{"document":"Synthetic Capability Table","revision":"rev-1","locator":"https://example.invalid/fab"},
+            "units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":150_000},"holes":{"min_hole_to_hole_clearance_nm":120_000}}
+        });
+        app.run(SET_FABRICATION_PROFILE, &json!({"profile":id,"content":content,"expected_revision":app.session.revision()}));
+        let pin = json!({"profile":id,"revision":1});
+        app.run(PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":pin,"expected_revision":app.session.revision()}));
+        let effective = app.session.project().unwrap().boards().next().unwrap().effective_rules();
+        assert_eq!(effective.values.clearance_nm, 150_000);
+        assert_eq!(effective.hole_spacing.hole_to_hole_nm, Some(120_000));
+        app.begin_board_rules();
+        h.run();
+        replace(&mut h, "Preferred track width", "0.400001 mm");
+        click(&mut h, "Apply");
+        let app = h.state_mut();
+        assert!(matches!(app.dialog, Dialog::None));
+        assert_eq!(app.views.active.board.tracks.width_nm, 400_001);
+        app.run(PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":null,"expected_revision":app.session.revision()}));
+        let restored = app.session.project().unwrap().boards().next().unwrap().effective_rules();
+        assert_eq!(restored.values.clearance_nm, 100_000);
+        assert_eq!(restored.hole_spacing.hole_to_hole_nm, None);
     }
 
     /// Contradictory dimensions cannot apply, and a concurrent authored edit invalidates a draft.

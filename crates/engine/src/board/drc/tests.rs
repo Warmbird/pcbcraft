@@ -185,6 +185,11 @@ fn pinned_clearance_floor_is_read_only_and_shared_by_job_and_command() {
     }
     assert_eq!(s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"], json!(report));
     assert_eq!(view(&s).check_design(rules), report);
+    let resolved = view(&s).effective_rules().values;
+    assert_eq!(view(&s).check_design(resolved), report);
+    let strict = view(&s).check_design(Rules { clearance_nm: 170_000, ..resolved });
+    assert_eq!(strict.rules.clearance_nm, 170_000);
+    assert_eq!(strict.sources["clearance_nm"], crate::board::rules::Source::Request);
     assert_eq!(view(&s).resolve_rules(&json!({"clearance_nm":120_000})).unwrap().values.clearance_nm, 150_000);
     let stricter = view(&s).resolve_rules(&json!({"clearance_nm":170_000})).unwrap();
     assert_eq!(stricter.values.clearance_nm, 170_000);

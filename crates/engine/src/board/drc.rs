@@ -803,16 +803,21 @@ impl BoardView<'_> {
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
-        let mut effective = self.base_rules();
+        // Callers may pass either authored defaults or already resolved values.
+        // Neither is a request override, even when a pin separates them.
+        let defaults = self.base_rules();
+        let base = json!(defaults.values);
+        let profile = self.pinned_fabrication_profile();
+        let mut effective = defaults.with_profile(profile);
+        let resolved = json!(effective.values);
         let supplied = json!(rules);
-        let base = json!(effective.values);
         for name in super::rules::LIMIT_FIELDS.iter().chain(super::rules::PREFERENCE_FIELDS) {
-            if supplied[*name] != base[*name] {
+            if supplied[*name] != base[*name] && supplied[*name] != resolved[*name] {
                 effective.sources.insert((*name).into(), super::rules::Source::Request);
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective.with_profile(self.pinned_fabrication_profile()), Page::default())
+        self.check_design_resolved(effective.with_profile(profile), Page::default())
     }
 
     /// Clearance findings of routed copper, pads and openings that involve an object for which
