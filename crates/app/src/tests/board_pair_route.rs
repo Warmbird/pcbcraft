@@ -32,6 +32,7 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
     // Every part here has one symbol, so both are in the same order.
     let index = project.symbols().iter().position(|candidate| candidate.id() == symbol).unwrap();
     let component: u64 = project.components().nth(index).unwrap().id().strip_prefix("component-").unwrap().parse().unwrap();
+    let component = project.object_uuid(pcbcraft_engine::identity::Kind::PartInstance, component).unwrap().to_string();
     let registry = project.inspect_net_registry().unwrap();
     let ids: Vec<_> = registry["nets"]
         .as_array()

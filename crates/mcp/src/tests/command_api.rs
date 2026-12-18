@@ -154,6 +154,8 @@ fn command_api_v2_rejects_live_display_handles_without_mutation() {
             "from":{"x_nm":0,"y_nm":0},"to":{"x_nm":25_400_000,"y_nm":0},"bends":[],"expected_revision":opened["revision"]
         }}),
     ));
+    let inspected = body(&call(&mut s, "inspect_project", json!({})));
+    assert_eq!(inspected["project"], before["project"]);
     let wire = &before["project"]["schematic"]["wires"][0];
     assert!(wire["id"].as_str().unwrap().starts_with("wire-"));
     assert_eq!(wire["uuid"].as_str().unwrap().len(), 36);
@@ -166,7 +168,7 @@ fn command_api_v2_rejects_live_display_handles_without_mutation() {
             let refused = call(&mut s, "execute", request(&wire["id"], revision, inspect));
             assert_eq!(refused["isError"], true, "{refused}");
             assert_eq!(refused["structuredContent"]["error"]["code"], code, "{refused}");
-            assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
+            assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), inspected);
         }
     }
     let accepted = call(&mut s, "execute", request(&wire["uuid"], &before["revision"], false));

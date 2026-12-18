@@ -1229,7 +1229,7 @@ fn hierarchy_tools_share_engine_transactions_and_endpoint_schemas() {
     assert_eq!(state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["at"]["x_nm"], 30_480_000);
     let pin = state["project"]["sheets"][0]["schematic"]["sheet_symbols"][0]["pins"][0]["endpoint"]["sheet_pin"].clone();
     let schema = body(&call(&mut s, "describe_command", json!({"command":pcbcraft_engine::hierarchy::MOVE_SHEET_PIN})));
-    assert_eq!(schema["params"]["properties"]["pin"]["pattern"], "^label-[1-9][0-9]*$");
+    assert_eq!(schema["params"]["properties"]["pin"]["format"], "uuid");
     let state = body(&call(
         &mut s,
         "execute",
@@ -3315,7 +3315,17 @@ fn mcp_inspects_a_junction_and_detaches_the_previewed_branch() {
     request["expected_revision"] = preview["revision_exact"].clone();
     let detached = body(&call(&mut server, "execute", json!({"command":detach,"params":request})));
     local.apply(detach, &request).unwrap();
-    assert_eq!(detached["project"]["schematic"]["wires"], local.inspect()["project"]["schematic"]["wires"]);
+    let geometry = |state: &Value| {
+        let mut wires = state["project"]["schematic"]["wires"].clone();
+        for wire in wires.as_array_mut().unwrap() {
+            assert!(wire.as_object_mut().unwrap().remove("uuid").is_some());
+        }
+        wires
+    };
+    assert_eq!(geometry(&detached), geometry(&local.inspect()));
+    for wire in detached["project"]["schematic"]["wires"].as_array().unwrap() {
+        assert_eq!(wire["uuid"], wires.iter().find(|old| old["id"] == wire["id"]).unwrap()["uuid"]);
+    }
     let moved = detached["project"]["schematic"]["wires"].as_array().unwrap().iter().find(|wire| wire["id"] == branch["id"]).unwrap().clone();
     assert!(moved["from"]["junction"] == preview["detach_preview"]["new_end"] || moved["to"]["junction"] == preview["detach_preview"]["new_end"]);
     let free = json!({"junction":preview["detach_preview"]["new_end"],"wire":branch["id"],"expected_revision":detached["revision"]});

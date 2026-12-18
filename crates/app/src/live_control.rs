@@ -3192,7 +3192,7 @@ mod copper_tests {
             for _ in 0..100 {
                 app.poll_remote_copper(&ctx);
             }
-            assert_eq!(reply.try_recv().unwrap()["result"], json!({"revision":revision + 1}), "version {version}");
+            assert_eq!(reply.try_recv().unwrap()["result"]["revision"], revision + 1, "version {version}");
             assert_eq!(app.session.address_mode(), engine::identity::AddressMode::HandleOrUuid);
             let project = app.session.project().unwrap();
             let vias = project.board_view(project.board_target().unwrap()).unwrap().inspect_vias();
