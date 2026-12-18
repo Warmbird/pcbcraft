@@ -128,7 +128,7 @@ fn width_harness() -> (Harness<'static, PcbApp>, String) {
         for index in 0..2 {
             session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
         }
-        let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+        let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
         session
             .apply(
                 CONNECT_PINS,
@@ -157,7 +157,7 @@ fn width_harness() -> (Harness<'static, PcbApp>, String) {
             let view = session.project().unwrap().board_view(target).unwrap();
             let front = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
             let line = view.ratsnest().unwrap().lines[0].clone();
-            (front, format!("{}:{}", line.from.footprint, line.from.pad.number), line.from.position, line.to.position)
+            (front, format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap()), line.from.position, line.to.position)
         };
         session
             .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":front,"width_nm":250_000,"points":[from,to],"expected_revision":session.revision()}))

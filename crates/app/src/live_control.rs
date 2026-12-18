@@ -2582,7 +2582,7 @@ mod checker_tests {
         for index in 0..2 {
             app.session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
         }
-        let symbols: Vec<_> = app.session.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
+        let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
         app.session
             .apply(
                 CONNECT_PINS,
@@ -2624,7 +2624,7 @@ mod checker_tests {
                 .unwrap()
                 .id;
             let line = view.ratsnest().unwrap().lines[0].clone();
-            (front, format!("{}:{}", line.from.footprint, line.from.pad.number), line.from.position, line.to.position)
+            (front, format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap()), line.from.position, line.to.position)
         };
         app.session
             .apply(
