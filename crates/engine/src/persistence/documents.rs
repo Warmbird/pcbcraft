@@ -4001,7 +4001,11 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /74 owns the setup implicitly; later formats require the flag.
-                    if supports_setup_flag(format) && !p.simulation_setups.is_empty() {
+                    let explicit_setup = p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some()
+                        || !p.insulation_requirements.is_empty();
+                    if explicit_setup && !p.simulation_setups.is_empty() {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
