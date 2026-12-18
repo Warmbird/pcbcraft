@@ -839,7 +839,7 @@ impl BoardView<'_> {
     fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
-        let geometry = match self
+        let mut geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
             .and_then(|()| self.require_no_teardrops())
@@ -848,6 +848,7 @@ impl BoardView<'_> {
             Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, page, message),
         };
+        geometry.apply_diagnostic_spacing(&effective);
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
         let items = &geometry.items;

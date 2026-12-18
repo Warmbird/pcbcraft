@@ -158,6 +158,13 @@ fn board_rule_area_reduces_spacing_and_names_the_source_at_pickup() {
     apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"rule_areas":[area]}));
     assert_eq!(count(&s) + 1, outside);
     findings(&s);
+    let violations = |params: Value| {
+        let query = s.clearance_query_with_rules(view(&s).target, &params).unwrap();
+        query.pairs().decisions.iter().filter(|d| d.clearance_violation).count()
+    };
+    let ordinary = violations(json!({}));
+    assert_eq!(violations(json!({"clearance_nm":300_000})), ordinary + 1);
+    assert_eq!(violations(json!({})), ordinary);
     let mut query = |x, layer| {
         let args = json!({"board":board,"at":{"x_nm":x,"y_nm":9_800_000},"layer":layer});
         s.execute(crate::board::class_rules::ROUTE_RULES, &args).unwrap()["route_rules"].clone()

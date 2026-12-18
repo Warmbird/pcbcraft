@@ -12,7 +12,11 @@ Net names, class names and physical traversal order do not select rules.
 It accepts an explicit `board` UUID and an optional copper `layer` UUID; omitting
 `board` follows the existing single-board compatibility rule. With a layer,
 only contacts on that board's layer participate; without one, through-via pickup
-combines contacts across the copper stack. Free space returns `applied: null`.
+combines contacts across the copper stack. Free space returns `applied: null`
+unless a [board rule area](../pcb/board-rules.md#board-rule-areas) covers the
+point. A matching area replaces the inherited clearance and appends a `rule_area`
+source with its `id` and `name` to `resolution.contributions.clearance_nm`.
+The other dimensions and class bindings remain unchanged.
 Foreign boards, technical/foreign layers and out-of-range points are refused.
 The query returns `revision` and `route_rules: {board, at, layer, baseline, applied}`
 without changing the snapshot, history or saved bytes. Live and headless MCP keep

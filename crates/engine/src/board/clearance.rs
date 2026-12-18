@@ -288,13 +288,16 @@ impl Session {
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
             cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
         });
-        let geometry = if let Some(geometry) = geometry {
+        let diagnostic = overrides.get("clearance_nm").is_some() && !rules.rule_areas.is_empty();
+        let geometry = if let Some(geometry) = geometry.filter(|_| !diagnostic) {
             geometry
         } else {
             view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
             view.require_post_machining_support().map_err(CommandError::Unavailable)?;
-            let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
-            if let Ok(mut cache) = self.clearance_cache.try_lock() {
+            let mut geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+            geometry.apply_diagnostic_spacing(&rules);
+            let geometry = Arc::new(geometry);
+            if !diagnostic && let Ok(mut cache) = self.clearance_cache.try_lock() {
                 *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
             }
             geometry
@@ -978,6 +981,14 @@ thread_local! {
 }
 
 impl BoardGeometry {
+    /// A diagnostic minimum must still detect tight gaps in fields with relaxed spacing.
+    /// Keep the saved areas intact for ordinary queries on the same snapshot.
+    pub(super) fn apply_diagnostic_spacing(&mut self, rules: &super::rules::Effective) {
+        if matches!(rules.sources.get("clearance_nm"), Some(super::rules::Source::Request)) {
+            self.areas.retain(|area| area.clearance_nm >= rules.values.clearance_nm);
+        }
+    }
+
     /// Apply the same scoped minimum to board pairs, probes and explanations.
     fn resolve_area(&self, contour: &Contour, layers: &[Uuid], item: &Object, base: i64) -> super::rule_area::Explanation<'_> {
         let base = base.max(item.local_clearance_nm);

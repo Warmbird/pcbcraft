@@ -308,7 +308,8 @@ impl CheckJob {
                 }
             }
             3 => {
-                if let Some(g) = &self.geometry {
+                if let Some(g) = &mut self.geometry {
+                    g.apply_diagnostic_spacing(&self.source.effective);
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }

@@ -201,9 +201,30 @@ Choose a distinct non-nil area UUID and use copper layer UUIDs from this board.
 Up to 64 areas can be saved. Both copper objects must share a selected layer.
 `entire` requires both objects' bounds to fit within the rectangle; `center`
 checks their bounding-box centers instead. Points on the boundary count.
-An area can raise, never lower, the pair minimum. For overlapping areas the
-largest minimum wins, then the lowest UUID. A tie with the existing minimum
-keeps that existing source. These areas are not footprint keepouts or placement groups.
+The winning area replaces the board and individual net-class spacing for
+that pair. For example, set 100000 nm in a BGA field on a board with a
+300000 nm minimum. A pair with only one member inside still needs 300000 nm
+or its stricter class minimum. An explicit pad minimum still applies on either
+side. An explicit diagnostic clearance ignores areas below the requested
+minimum without changing the saved rules. The separate [class-to-class resolver](../formats/net-classes.md#class-to-class-clearance)
+has no geometry; its entries do not participate in board checks yet.
+Of overlapping areas the largest clearance wins, then the lowest UUID.
+These areas are not footprint keepouts or placement groups.
+
+To inspect a point, send `pcb.route_rules` with `at` and a copper `layer` UUID.
+For a through-via pickup, omit `layer` to consider all copper layers. Both
+containment modes include a point on the boundary. Read the spacing from
+`route_rules.applied.resolution.values.clearance_nm`, or from
+`route_rules.baseline.values.clearance_nm` when `applied` is null. When an
+area supplies it, the last entry in `resolution.contributions.clearance_nm`
+identifies the winner, for example:
+
+```json
+{"source":{"kind":"rule_area","id":"bc2f8269-ccf1-46ff-a370-2371cbb91974","name":"Isolation"},"value_nm":500000}
+```
+
+This explains the pickup point even without a net assignment or a violation.
+Checking a completed route instead tests both copper objects' bounds.
 
 When an area sets the minimum for a clearance violation, `pcb.check_design`
 and the resumable DRC report name that area and give its exact minimum in the
@@ -213,12 +234,14 @@ message, for example `rule area "Isolation" requires 300000 nm`.
 `objects()`. It returns `None` for an out-of-range index, the same index twice,
 a mechanical object or two objects without a shared copper layer. Otherwise it
 returns the effective clearance in nanometres and the supplying area's name
-and ID. The area is absent if no area raised the minimum.
+and ID. The area is absent when no area covers the pair or a higher pad
+minimum determines the gap.
 
 Paired routes check each segment, including the approaches to the pads.
 Rounding corners and regenerating teardrops also use area spacing. Pours
-apply it per layer to the islands left by ordinary cuts; equal-priority
-foreign outlines reserve space from each other before either is filled.
+retain ordinary cuts even when a smaller spacing is allowed. They apply
+larger spacing per layer to the remaining islands; equal-priority foreign
+outlines reserve space from each other before either is filled.
 DRC checks the final island bounds again because cuts and minimum-width
 trimming can change which areas apply. Fabrication capability checks use
 the profile's spacing, not the designer's area minima.
