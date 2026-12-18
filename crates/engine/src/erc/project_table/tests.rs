@@ -29,7 +29,9 @@ fn set(session: &mut Session, cell: &str, severity: &str) -> Value {
 /// The single pin-conflict finding of a fresh run, or `None` when the net passes.
 fn conflict(session: &mut Session) -> Option<Value> {
     let ran = session.execute(RUN, &json!({})).unwrap();
-    let findings = ran["erc_report"]["rules"][3]["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
+    let rules = ran["erc_report"]["rules"].as_array().unwrap();
+    let rule = rules.iter().find(|rule| rule["rule"] == "pin_conflict").unwrap();
+    let findings = rule["result"]["pin_conflict_check"]["findings"].as_array().unwrap().clone();
     assert!(findings.len() <= 1, "{findings:?}");
     findings.into_iter().next()
 }
