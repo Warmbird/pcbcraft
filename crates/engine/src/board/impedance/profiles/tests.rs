@@ -357,6 +357,8 @@ fn teardrop_board_profile_preparation_yields_and_skips_unchanged_teardrop_valida
 
 #[test]
 fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+
     let (mut s, _, records) = fixture();
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().last().unwrap().id();
@@ -369,13 +371,13 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
     let footprint = s.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
     let mut properties = s.project().unwrap().board_view(target).unwrap().pad_properties(&footprint, "1").unwrap().effective.clone();
     properties.width_nm += 30_000;
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
     let overridden_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = test_board_path(&overridden_60);
     assert_eq!(serde_json::from_slice::<Value>(&overridden_60[&path]).unwrap()["format"], "pcbcraft-board/60");
 
     // Resetting the last pad override keeps pcbcraft-board/60 without any stored pad_overrides.
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
     let baseline_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let base_board: Value = serde_json::from_slice(&baseline_60[&path]).unwrap();
     assert_eq!(base_board["format"], "pcbcraft-board/60");
