@@ -32,7 +32,9 @@ impl Pending {
         let request = source.clone();
         let task: Task = Box::pin(async move {
             let reply = request.prepare().await;
-            review_rows(&project, &reply, renumber, reset_duplicates).await.ok_or_else(|| "The annotation preview could not be read. Preview again.".into())
+            review_rows(&project, &reply, renumber, reset_duplicates)
+                .await
+                .ok_or_else(|| "The annotation preview could not be read. Preview again.".into())
         });
         #[cfg(target_arch = "wasm32")]
         return Ok(Self { source, task });
