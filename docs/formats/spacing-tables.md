@@ -33,6 +33,24 @@ The user is responsible for table completeness and applicability. This is not a 
 creepage measurement or compliance verdict. It does not change authored declarations or add
 GUI table selection.
 
+### Creepage sizing for a resolved pair
+
+`pcbcraft_engine::board::insulation_creepage::derive` uses the supplied `creepage` series
+for the exact surface and pollution degree, matching the material group unless the series
+is material-independent. Supply positive working RMS millivolts across the pair, a known
+frequency (zero for DC), and the separately derived positive clearance requirement for
+that insulation type. Do not use measured copper spacing as the clearance input.
+
+At or below the first voltage it takes the first row. Between rows it interpolates linearly
+and rounds up to whole nanometres. Functional, basic and supplementary use that value;
+reinforced needs a project multiplier above unity in parts per million, rounded up again.
+The result is at least the supplied required clearance. Double insulation needs separate
+resolution. Missing data, PD4, absent or exceeded frequency coverage and voltages above
+the final row return errors, not passing results. The caller must establish applicability
+and completeness of the series. The report identifies the input, checksum, synthetic flag
+and bounding rows; it neither measures a surface path nor verifies compliance or changes
+stored intent.
+
 ## Top-level structure and limits
 
 A spacing table document is a UTF-8 JSON object with:
