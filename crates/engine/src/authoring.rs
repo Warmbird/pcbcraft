@@ -1410,14 +1410,9 @@ impl Item {
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
-        let heights = [
-            COURTYARD_HEIGHT_ITEM_FORMAT,
-            FILLED_SILK_ITEM_FORMAT,
-            PAD_NET_AREA_ITEM_FORMAT,
-            FINISHED_HOLE_ITEM_FORMAT,
-            CORE_CONTACT_ITEM_FORMAT,
-        ]
-        .contains(&item.format.as_str());
+        let heights =
+            [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT, CORE_CONTACT_ITEM_FORMAT]
+                .contains(&item.format.as_str());
         if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }

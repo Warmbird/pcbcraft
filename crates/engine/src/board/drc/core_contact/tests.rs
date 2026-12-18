@@ -234,7 +234,9 @@ fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error:
     let mut value: Value = serde_json::from_slice(&saved)?;
     assert_eq!(value["format"], "pcbcraft-library-item/19");
     assert_eq!(Item::decode(&saved)?.encode()?, saved);
-    for legacy in ["pcbcraft-library-item/1", "pcbcraft-library-item/7", "pcbcraft-library-item/10", "pcbcraft-library-item/13", "pcbcraft-library-item/18"] {
+    for legacy in
+        ["pcbcraft-library-item/1", "pcbcraft-library-item/7", "pcbcraft-library-item/10", "pcbcraft-library-item/13", "pcbcraft-library-item/18"]
+    {
         value["format"] = json!(legacy);
         assert_eq!(Item::decode(&serde_json::to_vec(&value)?).err().as_deref(), Some("Invalid or oversized native library item."));
     }
