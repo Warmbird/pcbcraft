@@ -14393,6 +14393,10 @@
           "mirror": {
             "type": "boolean"
           },
+          "net": {
+            "format": "uuid",
+            "type": "string"
+          },
           "origin": {
             "additionalProperties": false,
             "properties": {

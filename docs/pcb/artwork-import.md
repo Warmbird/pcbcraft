@@ -10,8 +10,13 @@ Open it from **File → Import Artwork…**, from **Home → Import Artwork…**
 from **PCB Layout → Draw → Import → Artwork**. Agents use `pcb.import_artwork`;
 see [Board commands](../automation/board-commands.md#artwork-import).
 
-PNG and other raster images aren't imported yet. Copper artwork isn't offered:
-choose a non-copper layer.
+PNG and other raster images aren't imported yet. The dialog offers non-copper
+layers. For printed antennas and copper logos, use `pcb.import_artwork` with
+DXF and a copper layer UUID. Set `stroke_nm` for open paths and optionally
+`net` to assign both tracks and pours. Preview with `dry_run: true` first:
+shorts, clearance violations and clipped pours block the edit. Closed DXF
+contours on a solder-mask layer create openings rather than strokes; nested
+contours keep their holes. The default chord tolerance is 1 µm.
 
 ## Choosing and placing the artwork
 
@@ -46,7 +51,8 @@ Cancel stay at the bottom of the dialog while the fields scroll.
   `circle`, `ellipse`, `line`, `polyline` and `polygon`, inside `svg`, `g`, `a`
   and `switch`, with `transform`, `fill-rule` and `display: none`.
 - DXF: `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `LWPOLYLINE` and `POLYLINE` with
-  bulges, and `SPLINE` from its control points, knots and weights, unless it has a gap. DXF pieces
+  bulges, `SOLID`, `TRACE`, solid `HATCH` with closed polyline boundaries,
+  and `SPLINE` from its control points, knots and weights, unless it has a gap. DXF pieces
   whose ends meet are joined into one contour. DXF Y points up and is flipped.
 
 Board drawings are straight segments, so curves become short straight pieces
@@ -56,7 +62,7 @@ within the chosen tolerance.
 
 The import is exact or it doesn't happen; a refusal says why and where.
 
-- Text, images, `<use>`, hatches, block references, fit-point-only splines and
+- Text, images, `<use>`, patterned hatches, block references, fit-point-only splines and
   other elements the import can't represent refuse the import with their
   location, such as `<text> "title" at line 12` or `TEXT at line 88, layer "0"`, unless
   **Skip elements that can't be imported** is on. Skipped elements are then
@@ -69,7 +75,7 @@ The import is exact or it doesn't happen; a refusal says why and where.
   material. A contour holds at most 256 points. **Replace the existing board outline** removes the
   drawings on the chosen layer only.
 - On a board with teardrops an outline can't be imported, because teardrops are
-  shaped within it; remove them first. Other layers are unaffected.
+  shaped within it; remove them first. Copper import also requires geometry that DRC can check.
 - Solid fill is offered on silkscreen layers only, and open DXF contours can't
   be filled.
 - A board holds at most 512 drawings, 4096 stroked points and 16384 filled

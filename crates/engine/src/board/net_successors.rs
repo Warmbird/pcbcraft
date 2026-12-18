@@ -14,10 +14,23 @@ use uuid::Uuid;
 pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>, local: impl Fn(&NetAddress) -> bool) {
     let follows =
         |via: &Via| !via.locked && via.net_assignment.as_ref().is_some_and(|address| local(address) && successors.contains_key(&address.net));
-    if !board.zones.iter().any(|zone| successors.contains_key(&zone.net)) && !board.vias.iter().any(follows) {
+    let tracks: BTreeMap<_, _> = board
+        .local_nets
+        .track_assignments()
+        .iter()
+        .filter_map(|(&id, net)| {
+            let next = *successors.get(net)?;
+            let index = board.tracks.binary_search_by_key(&id, |track| track.id).ok()?;
+            (!board.tracks[index].locked).then_some((id, next))
+        })
+        .collect();
+    if tracks.is_empty() && !board.zones.iter().any(|zone| successors.contains_key(&zone.net)) && !board.vias.iter().any(follows) {
         return;
     }
     let board = Arc::make_mut(board);
+    if !tracks.is_empty() {
+        Arc::make_mut(&mut board.local_nets).retarget(&tracks);
+    }
     for zone in &mut board.zones {
         if let Some(next) = successors.get(&zone.net) {
             zone.net = *next;

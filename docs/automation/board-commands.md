@@ -685,10 +685,9 @@ arc format and currently block fabrication export and whole-board pours.
 
 ## Artwork import
 
-`pcb.import_artwork` adds SVG or DXF artwork to a non-copper board layer as
-ordinary drawings, or imports a board outline from closed contours, in one undo
-step. It takes `format` (`"svg"` or `"dxf"`), `text` (the file's UTF-8 text, at
-most 4 MiB), `layer` (a non-copper layer UUID) and `expected_revision`, plus
+`pcb.import_artwork` adds SVG or DXF drawings, imports a board outline, or
+places DXF copper and solder-mask openings in one undo step. It takes `format` (`"svg"` or `"dxf"`), `text` (the file's UTF-8 text, at
+most 4 MiB), `layer` (a board layer UUID) and `expected_revision`, plus
 optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
 `px`; omit to use the file's own units), `scale` (0.001 to 1000), `anchor`
 (`file_origin`, `center`, `top_left`, `top_right`, `bottom_left` or
@@ -696,10 +695,21 @@ optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
 `solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline
 unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
 the artwork keeps its exact size, and a passed width is noted as unused),
-`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
+`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 1000),
 `source_layers` (names of file layers to import; an empty name is SVG artwork
 outside the listed groups), `replace_outline` (Board
 Outline only), `skip_unsupported` and `dry_run`.
+
+For DXF on copper, supply an optional active persistent `net` UUID and `stroke_nm`
+for open tracks. Closed contours become solid zones, with even-odd nesting for
+holes. Without `net`, tracks follow physical contacts and pours stay isolated.
+On mask, closed contours become filled openings; open contours are dropped.
+These two destinations choose fill by geometry rather than `fill`. A copper
+preview returns `tracks` (chains), `zones` (including holes) and `conflicts`
+with locations. Resolve any conflicts before applying. Success adds `track_ids`
+and `zone_ids` instead of drawing IDs. Each DXF `entities` entry has `kind`,
+`where`, and `status`: `exact`, `approximated` with a conservative maximum
+chord error `max_error_nm`, or `dropped` with `reason`.
 
 The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
 `units_source`, `scale`, `anchor`, `origin`, `mirror`, `bounds`), the
@@ -713,7 +723,7 @@ fabrication can't use (open drawings, a contour over 256 points, or a footprint 
 outside board material), and imports
 beyond the board drawing limits, with their counts. A refused file's source
 layers are named too when it has several. Copper arcs on the board don't block
-an import; teardrops block only an outline import (`unavailable`). See [Artwork import](../pcb/artwork-import.md) for
+an import; teardrops block outline imports and prevent a complete copper safety check. See [Artwork import](../pcb/artwork-import.md) for
 what each format reads. The dialog publishes `artwork_import:VIEW_ID:` targets
 `browse`, `path`, `load`, `format`, `layer`, `units`, `scale`, `anchor`, `x`,
 `y`, `stroke`, `fill`, `tolerance`, `mirror`, `replace_outline`,

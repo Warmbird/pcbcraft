@@ -1,4 +1,4 @@
-//! Board-authored net assignments for copper without a schematic counterpart.
+//! Board-authored copper assignments: local net numbers and persistent track identities.
 
 use super::{Board, Pad};
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,22 @@ impl LocalNets {
         self.copper(object).or_else(|| memberships.ids.get(self.persistent.get(&object)?).copied())
     }
 
+    pub(crate) fn track_assignments(&self) -> &BTreeMap<Uuid, Uuid> {
+        &self.persistent
+    }
+
+    /// Keep the sorted native rows and lookup in sync when a net has a unique successor.
+    pub(super) fn retarget(&mut self, changes: &BTreeMap<Uuid, Uuid>) {
+        for row in &mut self.rows {
+            if let Row::Track { object, net } = row
+                && let Some(&next) = changes.get(object)
+            {
+                *net = next;
+                self.persistent.insert(*object, next);
+            }
+        }
+    }
+
     /// Supply display names for the same memberships used by copper contact analysis.
     pub(crate) fn names(&self) -> impl Iterator<Item = (usize, String)> + '_ {
         self.names.iter().map(|(&id, name)| (Self::membership(id), name.clone()))
@@ -134,31 +150,22 @@ impl LocalNets {
     /// Give each fresh replacement fragment the original track's authored net.
     /// Reusing the original ID already preserves its assignment.
     pub(super) fn with_track_fragments(&self, origins: &BTreeMap<Uuid, Uuid>) -> Option<Self> {
-        if !self.persistent.is_empty() && origins.iter().any(|(id, source)| id != source && self.persistent.contains_key(source)) {
-            let mut nets = self.clone();
-            for (&object, source) in origins.iter().filter(|(id, source)| id != source) {
-                if let Some(&net) = self.persistent.get(source) {
-                    nets.persistent.insert(object, net);
-                    nets.rows.push(Row::Track { object, net });
-                } else if let Some(&net) = self.copper.get(source) {
-                    nets.copper.insert(object, net);
-                    nets.rows.push(Row::Copper { object, net });
-                }
+        if self.copper.is_empty() && self.persistent.is_empty() {
+            return None;
+        }
+        let mut changed = None;
+        for (&object, source) in origins.iter().filter(|(id, source)| id != source) {
+            if let Some(&net) = self.persistent.get(source) {
+                let nets = changed.get_or_insert_with(|| self.clone());
+                nets.persistent.insert(object, net);
+                nets.rows.push(Row::Track { object, net });
+            } else if let Some(&net) = self.copper.get(source) {
+                let nets = changed.get_or_insert_with(|| self.clone());
+                nets.copper.insert(object, net);
+                nets.rows.push(Row::Copper { object, net });
             }
-            nets.rows.sort_unstable();
-            return Some(nets);
         }
-        let mut assignments = origins
-            .iter()
-            .filter(|(fragment, original)| fragment != original)
-            .filter_map(|(&fragment, original)| self.copper.get(original).map(|&net| (fragment, net)))
-            .peekable();
-        assignments.peek()?;
-        let mut nets = self.clone();
-        for (object, net) in assignments {
-            nets.copper.insert(object, net);
-            nets.rows.push(Row::Copper { object, net });
-        }
+        let mut nets = changed?;
         nets.rows.sort_unstable();
         Some(nets)
     }

@@ -104,8 +104,11 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
             ids.insert(net);
         }
     }
+    ids.extend(before.board.local_nets.track_assignments().values().copied());
     for zone in &before.board.zones {
-        ids.insert(zone.net);
+        if zone.net != zone.id {
+            ids.insert(zone.net);
+        }
     }
     for via in &before.board.vias {
         if let Some(address) = &via.net_assignment

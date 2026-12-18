@@ -604,8 +604,11 @@ Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
 assigns nets to existing board-owned pads by placement and pad number or to
 tracks, arcs and vias by object UUID. These assignments persist independently of
-physical copper contacts and need no schematic terminal. Boards without a local
-net table retain their existing storage format.
+physical copper contacts and need no schematic terminal. A `track` row instead
+pairs a track `object` UUID with a persistent registry `net` UUID, so an isolated
+antenna keeps its assigned net across saves. Boards without a local net table
+retain their existing storage format. A floating artwork zone uses its own zone
+UUID as its private isolation key in `net`; this is not a registry assignment.
 
 Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
 drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
@@ -634,7 +637,7 @@ Boards with board-only footprints use `pcbcraft-board/61`. A board-only
 placement stores its designator in `board_reference` and omits `component`.
 It pins a footprint definition, has an empty terminal mapping, and lists all
 its physical pads as unconnected. Reviewed schematic updates leave these
-placements on the board. Boards with filled silkscreen polygons use
+placements on the board. Boards with filled silkscreen or mask polygons use
 `pcbcraft-board/62` and retain the `/59`–`/61` vocabulary. Boards with circular-arc drawing edges use `pcbcraft-board/85` and retain the full
 `/59`–`/73`, `/75` and `/79`–`/82` vocabulary; with reference intent they use
 `pcbcraft-board/83` or `/84`, which also accept drawing arcs.
