@@ -151,7 +151,7 @@ impl Drivers {
                 let mut total = 0;
                 while !self.logical.is_empty() {
                     meter.visit().await;
-                    let (order, ty) = observe(self.logical.pop_first().unwrap());
+                    let Some((order, ty)) = observe(self.logical.pop_first()) else { break };
                     if (undriven && is_receiver(ty)) || conflict.as_ref().is_some_and(|c| c.involved[ConnectionKind::Pin(ty).index()]) {
                         total += 1;
                         if selected.len() < MAX_PINS_PER_FINDING {
@@ -186,7 +186,7 @@ impl Drivers {
         }
         while !self.ranked.is_empty() {
             meter.visit().await;
-            let ((_, key, row), candidate) = observe(self.ranked.pop_first().unwrap());
+            let Some(((_, key, row), candidate)) = observe(self.ranked.pop_first()) else { break };
             let mut pins = Vec::new();
             for ((component, order), electrical_type) in candidate.selected {
                 meter.visit().await;
