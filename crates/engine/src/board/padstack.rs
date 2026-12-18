@@ -138,7 +138,7 @@ pub struct PadStack {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub opposite_paste: Option<LayerFeature>,
     /// Two or more separate paste openings on the mounting face, for a windowed stencil. They
-    /// replace that face's single paste aperture, carry no copper, and need footprint format 15 or 21,
+    /// replace that face's single paste aperture, carry no copper, and need footprint format 15, 21 or 22,
     /// or board format 67 when only a board-local pad override carries them.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_openings")]
     pub mounting_paste_openings: Vec<OffsetLand>,
@@ -187,13 +187,9 @@ impl PadStack {
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
     }
 
-    /// Transform the authored orientations and offset vectors around the pad's own center,
-    /// including every separate paste opening. Fails when an offset leaves native bounds.
-    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
-        let zero = Point { x_nm: 0, y_nm: 0 };
-        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
-        let lands = self
-            .copper
+    /// Every authored land of the stack: copper, mask and paste, with separate paste openings.
+    pub(crate) fn lands_mut(&mut self) -> impl Iterator<Item = &mut OffsetLand> {
+        self.copper
             .iter_mut()
             .map(|entry| &mut entry.feature)
             .chain(
@@ -206,8 +202,15 @@ impl PadStack {
                 LayerFeature::Omitted => None,
             })
             .chain(self.mounting_paste_openings.iter_mut())
-            .chain(self.opposite_paste_openings.iter_mut());
-        for land in lands {
+            .chain(self.opposite_paste_openings.iter_mut())
+    }
+
+    /// Transform the authored orientations and offset vectors around the pad's own center,
+    /// including every separate paste opening. Fails when an offset leaves native bounds.
+    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
+        for land in self.lands_mut() {
             land.offset = vector.point(land.offset)?;
             land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
             land.geometry.shape = land.geometry.shape.reflected_local(transform);
@@ -221,7 +224,7 @@ impl PadStack {
         if mounting { &self.mounting_paste_openings } else { &self.opposite_paste_openings }
     }
 
-    /// Whether either face has a windowed paste pattern, which needs footprint format 15 or 21.
+    /// Whether either face has a windowed paste pattern, which needs footprint format 15, 21 or 22.
     pub fn has_paste_openings(&self) -> bool {
         !self.mounting_paste_openings.is_empty() || !self.opposite_paste_openings.is_empty()
     }
@@ -326,7 +329,7 @@ impl PadStack {
 }
 
 /// A present override must be a named-field object. Omit the key for a uniform pad.
-pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<LandGeometry>, D::Error> {
+pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<LandGeometry>>, D::Error> {
     struct LandObject;
     impl<'de> serde::de::Visitor<'de> for LandObject {
         type Value = LandGeometry;
@@ -339,7 +342,7 @@ pub(super) fn present_land<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
             LandGeometry::deserialize(serde::de::value::MapAccessDeserializer::new(map))
         }
     }
-    deserializer.deserialize_map(LandObject).map(Some)
+    deserializer.deserialize_map(LandObject).map(|land| Some(Box::new(land)))
 }
 
 fn zero(value: &i64) -> bool {
@@ -459,7 +462,7 @@ impl PlatedPadStack {
             return Err("the copper stackup has no layers");
         }
         let transform = |point: Point| super::placed_point(origin, rotation, bottom, point);
-        let opposite_land = match &self.opposite_land {
+        let opposite_land = match self.opposite_land.as_ref() {
             Some(land) => {
                 let opposite_layer =
                     CopperSelector::Opposite.resolve(&layers, bottom).ok_or("an opposite copper land requires at least two copper layers")?;
@@ -557,7 +560,9 @@ pub(crate) fn validate_footprint(
         if !default.is_some_and(|default| {
             let mut default = default.clone();
             default.process = None;
+            default.finished_hole = None;
             pad.process.is_none()
+                && pad.finished_hole.is_none()
                 && pad.number == *number
                 && pad.center == default.center
                 && pad.copper == default.copper
@@ -567,6 +572,9 @@ pub(crate) fn validate_footprint(
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        // The library's tolerance still applies, so it must also fit the overridden hole.
+        let hole = super::definition::RectPad { finished_hole: default.and_then(|default| default.finished_hole), ..pad.clone() };
+        hole.validate_finished_hole().map_err(|why| format!("Footprint {} pad {number}: {why}", footprint.id))?;
         let process = default
             .and_then(|default| default.process)
             .unwrap_or_default()
@@ -652,6 +660,7 @@ impl crate::Session {
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let mut default = properties.default.clone();
         let inherited_process = default.process.take();
+        let inherited_hole = default.finished_hole.take();
         if let Some(pad) = &mut replacement {
             if pad.process.is_some() && pad.process != inherited_process {
                 return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
@@ -660,6 +669,10 @@ impl crate::Session {
                 return Err(CommandError::InvalidParams("Edit metal-base core contact in the footprint definition.".into()));
             }
             pad.process = None;
+            if pad.finished_hole.is_some() && pad.finished_hole != inherited_hole {
+                return Err(CommandError::InvalidParams("Edit the hole tolerance and press-fit in the footprint definition.".into()));
+            }
+            pad.finished_hole = None;
         }
         if replacement.as_ref() == Some(&default) {
             replacement = None;
@@ -687,10 +700,8 @@ impl crate::Session {
         if super::track::pad_edit_loses_contact(view, after, id, number) {
             return Err(CommandError::InvalidParams("the pad edit would disconnect existing copper".into()));
         }
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &Default::default(), &[id.to_owned()].into_iter().collect())
-            .map_err(CommandError::InvalidParams)?
-        {
-            return Err(CommandError::InvalidParams(format!("the pad edit would connect nets {a} and {b}")));
+        if let Some(join) = super::track::short_for_pad_edit(&next, id, number).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("the pad edit would connect nets {a} and {b}"), &Default::default()));
         }
         self.change(next)
     }

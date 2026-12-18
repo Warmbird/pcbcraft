@@ -108,7 +108,7 @@ impl Preparation {
     pub(in crate::board::drc) fn step(&mut self, view: BoardView<'_>, budget: usize) -> bool {
         let project = view.project();
         let baseline = project.board.baseline.as_deref();
-        let graph = (self.finding.is_some() && baseline.is_none()).then(|| project.named_connectivity_ref());
+        let graph = (self.finding.is_some() && baseline.is_none()).then(|| project.borrowed_electrical_connectivity());
         for _ in 0..budget.min(self.remaining) {
             self.unit(baseline, graph);
             self.remaining -= 1;

@@ -53,18 +53,20 @@ fn material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut Option<
 }
 
 /// Pinned material selector for strata that require an existing embedded material revision.
-fn pinned_material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut MaterialRef, materials: &[Material]) {
+fn pinned_material_choice(ui: &mut Ui, id: impl egui::AsIdSalt, reference: &mut MaterialRef, materials: &[Material], handle: &str) {
     let text =
         materials.iter().find(|m| m.reference() == *reference).map(|m| format!("{} · r{}", m.name, m.revision)).unwrap_or_else(|| "Unknown".into());
-    pcbcraft_chrome::controls::Choice::from_id_salt(id)
+    let trigger = pcbcraft_chrome::controls::Choice::from_id_salt(id)
         .selected_text(text)
         .show_ui(ui, |ui| {
             for material in materials {
-                ui.selectable_value(reference, material.reference(), format!("{} · r{}", material.name, material.revision));
+                let option = ui.selectable_value(reference, material.reference(), format!("{} · r{}", material.name, material.revision));
+                automation::publish(ui, &option, format!("{handle}:{}:{}", material.id, material.revision));
             }
         })
-        .response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Pinned material"));
+        .response;
+    trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Pinned material"));
+    automation::publish(ui, &trigger, handle);
 }
 
 impl Edit {
@@ -76,6 +78,29 @@ impl Edit {
             if section == 0 {
                 let [height, stroke, clearance] = &mut self.silkscreen;
                 form::silkscreen(ui, [&mut height.text, &mut stroke.text, &mut clearance.text]);
+                properties::section(ui, "Designator readability");
+                form::card(ui, |ui| {
+                    form::field(ui, "Keep readable", |ui| {
+                        let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("silkscreen_text_readability")
+                            .selected_text(readability_label(self.text_readability))
+                            .show_ui(ui, |ui| {
+                                for (mode, key) in [
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::Off, "off"),
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::BottomOrRight, "bottom_or_right"),
+                                    (pcbcraft_engine::board::silkscreen::TextReadability::BottomOrLeft, "bottom_or_left"),
+                                ] {
+                                    let option = ui.selectable_value(&mut self.text_readability, mode, readability_label(mode));
+                                    automation::publish(ui, &option, format!("board_setup:silkscreen:text_readability:{key}"));
+                                }
+                            })
+                            .response;
+                        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Keep readable"));
+                        automation::publish(ui, &trigger, "board_setup:silkscreen:text_readability");
+                    });
+                    ui.label(
+                        "Flips rotated reference designators 180° in place for display, Gerber silkscreen and assembly drawings without changing part rotation.",
+                    );
+                });
             } else {
                 let (style, preview) =
                     match self.silk_style().and_then(|style| pcbcraft_engine::board::silkscreen::preview(style).map(|p| (style, p))) {
@@ -114,14 +139,17 @@ impl Edit {
         let mut metal_base = self.candidate.setup.has_metal_base();
         let previous_construction = metal_base;
         form::field(ui, "Board construction", |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt("board_construction")
+            let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("board_construction")
                 .selected_text(if metal_base { "Single-copper metal base" } else { "Rigid" })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut metal_base, false, "Rigid");
-                    ui.selectable_value(&mut metal_base, true, "Single-copper metal base");
+                    let rigid = ui.selectable_value(&mut metal_base, false, "Rigid");
+                    automation::publish(ui, &rigid, "board_setup:construction:rigid");
+                    let metal = ui.selectable_value(&mut metal_base, true, "Single-copper metal base");
+                    automation::publish(ui, &metal, "board_setup:construction:metal_base");
                 })
-                .response
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board construction"));
+                .response;
+            trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board construction"));
+            automation::publish(ui, &trigger, "board_setup:construction");
         });
         if metal_base != previous_construction {
             let switched = self
@@ -378,6 +406,7 @@ impl Edit {
         if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit, &mut metal_switch) {
             self.error = Some(error);
         }
+        Self::solder_masks(ui, candidate, self.unit);
         Self::layer_groups(ui, candidate);
         if let Some(metal) = metal_switch {
             match self.candidate.value(self.unit).and_then(|s| s.with_metal_base(metal).map_err(|e| e.to_string())) {
@@ -587,17 +616,20 @@ impl Edit {
                     if let Stratum::MetalBase { metal, .. } = stratum {
                         let mut chosen = *metal;
                         form::field(ui, "Base metal", |ui| {
-                            pcbcraft_chrome::controls::Choice::from_id_salt("base_metal")
+                            let trigger = pcbcraft_chrome::controls::Choice::from_id_salt("base_metal")
                                 .selected_text(match chosen {
                                     BaseMetal::Aluminium => "Aluminium",
                                     BaseMetal::Copper => "Copper",
                                 })
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut chosen, BaseMetal::Aluminium, "Aluminium");
-                                    ui.selectable_value(&mut chosen, BaseMetal::Copper, "Copper");
+                                    let aluminium = ui.selectable_value(&mut chosen, BaseMetal::Aluminium, "Aluminium");
+                                    automation::publish(ui, &aluminium, format!("{handle}:base_metal:aluminium"));
+                                    let copper = ui.selectable_value(&mut chosen, BaseMetal::Copper, "Copper");
+                                    automation::publish(ui, &copper, format!("{handle}:base_metal:copper"));
                                 })
-                                .response
-                                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Base metal"));
+                                .response;
+                            trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Base metal"));
+                            automation::publish(ui, &trigger, format!("{handle}:base_metal"));
                         });
                         if chosen != *metal {
                             *metal_switch = Some(chosen);
@@ -606,11 +638,11 @@ impl Edit {
                     if matches!(stratum, Stratum::ThermalDielectric { .. } | Stratum::MetalBase { .. }) {
                         if let Some(Some(reference)) = candidate.pinned_materials.get_mut(i) {
                             form::field(ui, "Pinned material", |ui| {
-                                pinned_material_choice(ui, "pinned_material", reference, &candidate.materials);
+                                pinned_material_choice(ui, "pinned_material", reference, &candidate.materials, &format!("{handle}:material"));
                             });
                         }
                         if let Some(tolerance) = candidate.tolerance.get_mut(i) {
-                            form::text(ui, "Thickness tolerance", &mut tolerance.text);
+                            form::named_text(ui, "Thickness tolerance", &mut tolerance.text, format!("{handle}:tolerance"));
                         }
                     }
                     if matches!(stratum, Stratum::Copper { .. }) {
