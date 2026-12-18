@@ -3651,7 +3651,8 @@ fn named_swap_units_dialog_previews_cancels_and_applies_through_handles() {
     let revision = h.state().session.revision();
 
     let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
-        let at = project(h, view, 0, 0).unwrap();
+        // The 1–2 wire crosses the origin and wins hit testing there. Click the body outline instead.
+        let at = project(h, view, 2_540_000, -2_540_000).unwrap();
         command(h, "ui.click", json!({"window":0,"button":"right","target":{"x":at["x"],"y":at["y"]}})).unwrap();
         assert_eq!(finish(h)["state"], "completed");
         h.run();
