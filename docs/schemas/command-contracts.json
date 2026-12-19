@@ -9267,6 +9267,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10105,6 +10130,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -18682,6 +18732,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -29395,6 +29470,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
