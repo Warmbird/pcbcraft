@@ -394,6 +394,102 @@ fn annotation_dialog_saves_ranges_and_protects_the_unsaved_draft() {
     assert!(h.state().session.project().unwrap().annotation_ranges().is_empty());
 }
 
+/// A concurrent `annotate.set_sheet_ranges` on the same sheet between drafting and Save must not
+/// be overwritten silently: the intervening rule and Undo history survive, the user's draft is
+/// retained, and explicit refresh/reconciliation is required before saving or previewing again.
+#[test]
+fn annotation_dialog_blocks_stale_range_save_and_requires_explicit_reconciliation() {
+    use pcbcraft_engine::annotation::ranges::{Range, SET};
+
+    let fill_range_draft = |h: &mut Harness<'_, PcbApp>, prefix: &str, start: &str, end: &str| {
+        for (label, value) in [("Prefix (blank for fallback)", prefix), ("First number", start), ("Last number", end)] {
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).scroll_to_me();
+            h.run();
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).click();
+            h.run();
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, label).type_text(value);
+            h.run();
+        }
+    };
+
+    // Case 1: Save clicked immediately after an intervening SET (without a prior repaint) must
+    // neither replace the C rule nor add an undo step; Reload saved ranges adopts C cleanly.
+    let (mut h, _) = fixture();
+    let Some(crate::editor_view::DocumentTarget::Sheet(shown)) = h.state().views.active.target() else { panic!("the view shows no sheet") };
+    open(&mut h);
+    click(&mut h, "Current sheet's saved ranges");
+    click(&mut h, "Add range");
+    fill_range_draft(&mut h, "R", "100", "199");
+    h.get_by_label("Save sheet ranges").scroll_to_me();
+    h.run();
+    assert!(!h.get_by_label("Save sheet ranges").accesskit_node().is_disabled());
+
+    let external_rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(SET, &json!({"sheet": shown.id(), "ranges": [{"prefix": "C", "start": 200, "end": 299}], "expected_revision": external_rev}))
+        .unwrap();
+    let after_external_rev = h.state().session.revision();
+    let after_external_snapshot = h.state().session.snapshot().unwrap();
+
+    // Clicking Save directly without an intervening frame still sees the stale baseline and refuses.
+    click(&mut h, "Save sheet ranges");
+    assert_eq!(h.state().session.revision(), after_external_rev);
+    assert!(Arc::ptr_eq(&after_external_snapshot, &h.state().session.snapshot().unwrap()));
+    let c_rule = vec![Range { prefix: Some("C".into()), start: 200, end: 299 }];
+    assert_eq!(h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges(), c_rule.as_slice());
+    assert!(h.get_by_label("Save sheet ranges").accesskit_node().is_disabled());
+    h.get_by_label(
+        "Saved ranges changed outside this dialog (now: C 200–299). Reload saved ranges or keep your draft on the current revision before saving.",
+    );
+    h.get_by_label("Saved ranges changed outside this dialog. Reload or reconcile them before saving.");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix (blank for fallback)").value().as_deref(), Some("R"));
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "First number").value().as_deref(), Some("100"));
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Last number").value().as_deref(), Some("199"));
+
+    // Reload saved ranges discards the draft, loads C 200–299, and preserves Undo history.
+    click(&mut h, "Reload saved ranges");
+    assert_eq!(h.state().session.revision(), after_external_rev);
+    assert!(!h.get_by_label("Preview again").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges(), c_rule.as_slice());
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix (blank for fallback)").value().as_deref(), Some("C"));
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert!(h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges().is_empty());
+
+    // Case 2: Explicit reconciliation via "Keep draft on current revision" retains the draft without
+    // writing yet, then allows an intentional Save on the new revision whose Undo restores C.
+    let (mut h, _) = fixture();
+    let Some(crate::editor_view::DocumentTarget::Sheet(shown)) = h.state().views.active.target() else { panic!("the view shows no sheet") };
+    open(&mut h);
+    click(&mut h, "Current sheet's saved ranges");
+    click(&mut h, "Add range");
+    fill_range_draft(&mut h, "R", "100", "199");
+
+    let external_rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(SET, &json!({"sheet": shown.id(), "ranges": [{"prefix": "C", "start": 200, "end": 299}], "expected_revision": external_rev}))
+        .unwrap();
+    h.run();
+    let after_external_rev = h.state().session.revision();
+    assert!(h.get_by_label("Save sheet ranges").accesskit_node().is_disabled());
+
+    click(&mut h, "Keep draft on current revision");
+    assert_eq!(h.state().session.revision(), after_external_rev);
+    assert_eq!(h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges(), c_rule.as_slice());
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Prefix (blank for fallback)").value().as_deref(), Some("R"));
+    assert!(!h.get_by_label("Save sheet ranges").accesskit_node().is_disabled());
+
+    click(&mut h, "Save sheet ranges");
+    assert_eq!(h.state().session.revision(), after_external_rev + 1);
+    assert_eq!(
+        h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges(),
+        &[Range { prefix: Some("R".into()), start: 100, end: 199 }]
+    );
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(h.state().session.project().unwrap().for_sheet(shown).unwrap().annotation_ranges(), c_rule.as_slice());
+}
+
 /// Overlaps for two prefixes on one sheet pair must be distinguishable in the review.
 #[test]
 fn annotation_dialog_displays_each_overlapping_prefix_and_its_bounds() {
