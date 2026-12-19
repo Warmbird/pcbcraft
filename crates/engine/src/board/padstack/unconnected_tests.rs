@@ -1,6 +1,6 @@
 //! Dynamic per-inner-layer land resolution for unconnected inner layers on vias and through-hole
 //! pads: Done test, custom shapes, opposite-net clearance/DRC, arcs, filled zones, storage format
-//! gating (board/97, clipboard/17, footprint/26), and command/validation boundaries.
+//! gating (board/97, clipboard/17, footprint/27), and command/validation boundaries.
 
 use super::*;
 use crate::{
@@ -631,8 +631,8 @@ fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
     assert_eq!(pad_view(&session).copper_land_on(inner1).unwrap().size_nm.0, 1_600_000);
     assert_eq!(pad_view(&session).copper_land_on(inner2).unwrap().size_nm.0, 1_100_000);
 
-    // Footprint format 26 strict gating: format 26 accepts unconnected_inner, format 21 refuses it,
-    // and format 26 without unconnected_inner is refused.
+    // Footprint format 27 strict gating: format 27 accepts unconnected_inner, format 22 refuses it,
+    // and format 27 without unconnected_inner is refused.
     let mut def = FootprintDefinition {
         courtyard_required: false,
         format: UNCONNECTED_INNER_FOOTPRINT_FORMAT.into(),
@@ -670,11 +670,11 @@ fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
     decoded.validate().unwrap();
 
     def.format = CURRENT_FOOTPRINT_FORMAT.into();
-    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/26"));
+    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/27"));
 
     def.format = UNCONNECTED_INNER_FOOTPRINT_FORMAT.into();
     def.pads[0].pad_stack = None;
-    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/26"));
+    assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/27"));
 }
 
 /// Board format 97 and clipboard format 17 lazy activation, byte-for-byte round-trip, downgrade
