@@ -939,11 +939,8 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
             }),
         )
         .unwrap();
-        s.apply(
-            crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":components[0],"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":components[0],"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}))
+            .unwrap();
 
         let mut rounded_def = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
         rounded_def.library = "drc-copper-features".into();
@@ -978,11 +975,8 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
             }),
         )
         .unwrap();
-        s.apply(
-            crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":components[1],"x_nm":7 * MM,"y_nm":5 * MM,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":components[1],"x_nm":7 * MM,"y_nm":5 * MM,"expected_revision":s.revision()}))
+            .unwrap();
         s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
         let fp = view(&s).footprints().next().unwrap().id;
         let target = json!(view(&s).net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap());
