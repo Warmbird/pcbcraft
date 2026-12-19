@@ -715,7 +715,7 @@ entries, driving relations, unconnected-island area limits,
 requires at least one grouped via. Format 87 also accepts the member, without
 requiring it, when a dimension stores a slanted edge, and so does
 [format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork). Every other header,
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -733,7 +733,7 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
 [Format 89](#matching-group-path-members), [format 90](#dimension-follow-setting),
-[format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept the rule. The writer selects those formats first when their features are present.
+[format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept the rule. The writer selects those formats first when their features are present.
 Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
 format and bytes, and clearing it returns the board to the format its other records
@@ -744,7 +744,7 @@ need.
 Unless imported copper or mask artwork, a hatched zone or readable reference text takes precedence, boards with a [matching group](#matching-groups) that lists a `path` member use
 `pcbcraft-board/89`. It accepts every format 88 record, each optional, solder mask
 rules, slanted relation witnesses, via stitch groups and drawing arcs included, and
-requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept path members. Every earlier header
+requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept path members. Every earlier header
 refuses them. Path members take precedence over the earlier formats. Builds
 whose newest board format is 88 or lower report such a board as saved by a newer
 release. Groups of nets alone keep their format and bytes, and removing the last path
@@ -757,7 +757,7 @@ A board set to [Keep layout](../pcb/placement-dimensions.md#keep-layout) stores
 format 89 record, each optional (the solder mask rule, slanted relation witnesses, via stitch
 groups and drawing arcs included), and requires the field. The field has no other value: Least
 movement, the default, is never stored, and every header but this one, [format 91](#code-drawings),
-[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
+[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
 selects.
 Builds whose newest board format is 89 or lower report such a board as saved by a newer
 release. Boards with Least movement keep their format and bytes, and returning to it returns
@@ -771,7 +771,7 @@ centre of the code, no stroke, fill, arcs or text, and a `code` record with `sym
 (90, 180 or 270, counterclockwise after mirroring), `mirrored` and `inverted` are saved only when
 set. The printed squares are derived and never saved. Format 91 accepts every format 90 record, each
 optional, Keep layout, path members and solder mask rules included, and requires a code. [Format 92](#parallel-run-limits),
-[format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
+[format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
 limits. Builds whose newest board format is 90 or lower report such a board
 as saved by a newer release, and removing the last code returns the board to the format its other
 records need.
@@ -784,7 +784,7 @@ Unless imported copper or mask artwork, a hatched zone, readable reference text,
 `length_nm`. At most 64 limits are accepted, none of them twice. A class that the project does not
 have is accepted on load; the design check reports that the limit was not checked. Format 92
 accepts every format 91 record, each optional, QR codes, Keep layout, path members and the solder mask rule
-included, and requires a limit. [Format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept limits; every other header refuses
+included, and requires a limit. [Format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept limits; every other header refuses
 the list. The writer checks for limits right after pair members and pair skew limits. Builds whose newest board format is 91 or lower report such a board as saved by a newer
 release, and removing the last limit returns the board to the format its other records need.
 
@@ -793,7 +793,7 @@ release, and removing the last limit returns the board to the format its other r
 Unless imported copper or mask artwork, a hatched zone or readable reference text takes precedence, boards with a [matching group](#matching-groups) that lists a `pair` member or sets
 `max_pair_skew_nm` use `pcbcraft-board/93`. It accepts every format 92 record, each optional,
 parallel run limits, QR codes, Keep layout, path members and solder mask rules included, and
-requires a pair member or a skew limit. Only [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept them. The writer checks for them
+requires a pair member or a skew limit. Only [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept them. The writer checks for them
 after imported artwork, hatched zones and readability. Builds whose newest board format is 92 or lower report such a board as saved by a newer
 release. Removing the last pair member and skew limit returns the board to the format its other
 records need.
@@ -814,7 +814,7 @@ Board format `pcbcraft-board/94` accepts every format 93 record, each optional
 reference intent and exact review lineage included), and adds
 `silkscreen.text_readability`. It is written when `text_readability` is
 non-default and neither imported copper/mask artwork nor a hatched zone takes precedence, and it requires a non-default value; `"off"` is omitted and never
-written. [Format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) also accept it; earlier headers refuse `text_readability`, so boards leaving
+written. [Format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) also accept it; earlier headers refuse `text_readability`, so boards leaving
 readability off keep their earlier header and bytes.
 
 ### Hatched zones
@@ -822,11 +822,11 @@ readability off keep their earlier header and bytes.
 Boards with a [hatched zone](../pcb/copper-zone-outlines.md#hatched-fill) use `pcbcraft-board/95`.
 The zone's `options` carry a `hatch` record with `line_width_nm`, `gap_nm` and `angle_mdeg`. The
 openings are derived and never saved. Format 95 accepts every format 94 record (readable text included), each optional, and
-requires a hatched zone. [Format 96](#imported-copper-and-mask-artwork) also accepts hatched zones optionally; every other header refuses one. The writer checks for a hatched zone right after imported copper and mask artwork.
+requires a hatched zone. [Format 96](#imported-artwork-on-copper-and-solder-mask) also accepts hatched zones optionally; every other header refuses one. The writer checks for a hatched zone right after imported copper and mask artwork.
 Builds whose newest board format is 94 or lower report such a board as saved by a newer release, and
 making the last hatched zone solid returns the board to the format its other records need.
 
-### Imported copper and mask artwork
+### Imported artwork on copper and solder mask
 
 Board format `pcbcraft-board/96` accepts every format 95 record, each optional
 (hatched zones and text readability included), and adds the records that
@@ -875,7 +875,7 @@ and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
 format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with a
 [matching-group path member](#matching-group-path-members), 90 with
-[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), or 96 with [imported copper or mask artwork](#imported-copper-and-mask-artwork)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 96
+[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), 94 with [readable text](#silkscreen-text-readability), 95 with [a hatched zone](#hatched-zones), or 96 with [imported copper or mask artwork](#imported-artwork-on-copper-and-solder-mask)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 96
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -1141,7 +1141,7 @@ lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
 [Format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-copper-and-mask-artwork) accept slanted witnesses without requiring one.
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members), [format 94](#silkscreen-text-readability), [format 95](#hatched-zones) and [format 96](#imported-artwork-on-copper-and-solder-mask) accept slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
@@ -1224,7 +1224,7 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: [imported copper or mask artwork](#imported-copper-and-mask-artwork) first, then a [hatched zone](#hatched-zones), then [readable reference text](#silkscreen-text-readability), then a
+feature precedence: [imported copper or mask artwork](#imported-artwork-on-copper-and-solder-mask) first, then a [hatched zone](#hatched-zones), then [readable reference text](#silkscreen-text-readability), then a
 [matching-group pair member or skew limit](#matching-group-pair-members), then a
 [parallel run limit](#parallel-run-limits), then the
 [Keep layout setting](#dimension-follow-setting), then a
