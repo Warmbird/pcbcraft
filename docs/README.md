@@ -82,6 +82,7 @@ before treating an older plan as implemented behavior.
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
 | Place footprints around a circle | [Arrange footprints on a circle](pcb/arrange-on-circle.md) |
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
+| Place footprints within net length limits | [Placement guide for length limits](pcb/placement-length-guide.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |

@@ -118,6 +118,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::length_guide::PLACEMENT_LENGTH_GUIDE
             | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES

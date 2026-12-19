@@ -1277,6 +1277,51 @@ fn placement_report_shares_live_and_headless_reports() {
     assert_eq!(placement["limit"], 3);
 }
 
+#[test]
+fn placement_length_guide_shares_live_and_headless_reports() {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::length_guide::PLACEMENT_LENGTH_GUIDE};
+    let mut setup = Session::default();
+    apply(&mut setup, "project.new", json!({"create_board":true}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":25_400_000,"y_nm":0}));
+    let components: Vec<_> = setup.project().unwrap().components().map(|component| component.id().to_owned()).collect();
+    let package = setup.project().unwrap().footprint_catalog().into_iter().find(|package| package.id == "resistor-0402").unwrap();
+    for (index, component) in components.iter().enumerate() {
+        apply(
+            &mut setup,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut setup, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index as i64 * 10_000_000,"y_nm":0}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let project = setup.snapshot().unwrap();
+    let fps: Vec<String> = project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().collect();
+    let query = json!({
+        "command": PLACEMENT_LENGTH_GUIDE,
+        "inspect": false,
+        "params": {
+            "footprint": fps[1],
+            "metric": "octilinear",
+            "limits": [{"near_pad": "1", "far": {"footprint": fps[0], "pad": "2"}, "max_length_nm": 30_000_000}],
+        }
+    });
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let revision = session.revision();
+    let mut live = OpenEditor { session, blocked: false };
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let guide = &report["placement_length_guide"];
+    assert_eq!(guide["status"], "pass");
+    assert_eq!(guide["metric"], "octilinear");
+    assert_eq!(guide["region"].as_array().unwrap().len(), 8);
+}
+
 /// Route length is one engine command on both hosts: live and headless MCP list it
 /// and return the same report with inspection suppressed, and the live revision is
 /// unchanged by the read.

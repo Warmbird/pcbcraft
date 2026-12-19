@@ -967,6 +967,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::length_guide::PLACEMENT_LENGTH_GUIDE
                 | pcbcraft_engine::board::statistics::STATISTICS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES

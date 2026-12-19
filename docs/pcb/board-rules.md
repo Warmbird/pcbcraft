@@ -246,7 +246,9 @@ rules. This slice does not change the project, board-folder or archive layout.
 
 Scoped [design rules](design-rules.md), with a stable id, a kind, a project,
 board or net-class scope, a priority and live/full enabling, are saved in the
-project beside the net classes; they do not change these defaults.
+project beside the net classes; they do not change these defaults. Authored
+maximum net length limits also drive the [placement guide for length limits](placement-length-guide.md)
+on the PCB canvas and via `pcb.placement_length_guide`.
 
 The [net-class catalog and explicit-set resolver](../formats/net-classes.md) are available
 through shared commands, along with [persistent assignments](../formats/net-class-assignments.md).

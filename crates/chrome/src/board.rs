@@ -459,6 +459,44 @@ pub fn placement_dimension(p: &Painter, anchors: [Pos2; 2], ends: [Pos2; 2], off
     p.galley(rect.center() - galley.size() / 2., galley, color);
 }
 
+/// Outline stroke of the placement length-guide region, colored for pass or fail from the active
+/// canvas scheme.
+pub fn length_guide_stroke(pass: bool) -> Stroke {
+    let scheme = canvas_scheme::active();
+    let color = if pass { scheme.route_preview } else { scheme.drc_error };
+    Stroke::new(1.5, color)
+}
+
+/// Draw the feasible placement region for a footprint's length limits together with a live
+/// pass/fail indicator badge. A polygon with at least three vertices is softly filled and outlined;
+/// degenerate 1- or 2-point regions render as a marker or segment.
+pub fn placement_length_guide(p: &Painter, region: &[Pos2], indicator_at: Pos2, label: &str, pass: bool) {
+    let t = Tokens::plain();
+    let scheme = canvas_scheme::active();
+    let stroke = length_guide_stroke(pass);
+    let color = stroke.color;
+    let fill = color.gamma_multiply(0.14);
+    match region.len() {
+        0 => {}
+        1 => {
+            p.circle_filled(region[0], 4., color);
+            p.circle_stroke(region[0], 7., stroke);
+        }
+        2 => {
+            p.line_segment([region[0], region[1]], stroke);
+        }
+        _ => {
+            p.add(egui::Shape::convex_polygon(region.to_vec(), fill, Stroke::NONE));
+            p.add(egui::Shape::closed_line(region.to_vec(), stroke));
+        }
+    }
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), color);
+    let rect = Rect::from_center_size(indicator_at, galley.size() + vec2(t.space_8, t.space_4));
+    p.rect_filled(rect, t.radius_sm, scheme.background.gamma_multiply(0.9));
+    p.rect_stroke(rect, t.radius_sm, Stroke::new(1., color), egui::StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2., galley, color);
+}
+
 /// Mark a design rules finding: a small warning triangle in the error color, filled and ringed
 /// when it is the focused finding.
 pub fn drc_marker(p: &Painter, at: Pos2, focused: bool) {

@@ -1343,6 +1343,7 @@ pub(super) fn show(
         unit,
         moved.map(|(draft, _)| (draft.footprint.as_str(), &pose as &dyn Fn(Point) -> Point)),
     );
+    crate::board_length_guide::paint(&p, rect, camera, project, state, unit, moved.map(|(draft, _)| draft));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
     if footprints.is_empty()

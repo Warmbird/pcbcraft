@@ -1560,6 +1560,21 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.set_length_guide",
+            title: "Placement Length Guide",
+            summary: "Show or hide the placement length-limit guide, set its routing distance metric (manhattan or octilinear), or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "visible", summary: "Show the placement length guide overlay", required: false, kind: Kind::Bool },
+                Param {
+                    name: "metric",
+                    summary: "Routing distance metric: manhattan or octilinear",
+                    required: false,
+                    kind: Kind::Choice(&["manhattan", "octilinear"]),
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.set_dim_inactive_layers",
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
@@ -2464,6 +2479,8 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("length_guide_visible".into(), json!(view.board.length_guide_visible()));
+                    board.insert("length_guide_metric".into(), json!(view.board.length_guide_metric().as_str()));
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
@@ -2901,6 +2918,27 @@ mod live {
                     }
                     if let Some(visible) = relations {
                         state.board.set_relations_visible(visible);
+                    }
+                }
+                ("view.set_length_guide", Some((view, _)), _) => {
+                    let visible = params["visible"].as_bool();
+                    let metric = params["metric"]
+                        .as_str()
+                        .map(|value| {
+                            pcbcraft_engine::board::length_guide::Metric::parse(value)
+                                .ok_or_else(|| "Expected `manhattan` or `octilinear`".to_owned())
+                        })
+                        .transpose()?;
+                    if visible.is_none() && metric.is_none() {
+                        return Err("Give `visible`, `metric` or both".into());
+                    }
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    if let Some(visible) = visible {
+                        state.board.set_length_guide_visible(visible);
+                    }
+                    if let Some(metric) = metric {
+                        state.board.set_length_guide_metric(metric);
                     }
                 }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {

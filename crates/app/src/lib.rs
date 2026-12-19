@@ -29,6 +29,7 @@ mod board_dimensions;
 mod board_drawing;
 mod board_drc;
 mod board_fills;
+mod board_length_guide;
 mod board_measure;
 mod board_move;
 mod board_nudge;
@@ -2010,6 +2011,24 @@ impl PcbApp {
                 active: board.relations_visible(),
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Show length guide",
+                description: "Show placement guide for maximum net length limits",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.length_guide_visible(),
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
+                icon: ToolIcon::Measure,
+                label: "Octilinear length guide",
+                description: "Use 45-degree octilinear distance for placement length guide (otherwise Manhattan)",
+                shortcut: "",
+                enabled: board_nets,
+                active: board.length_guide_metric() == pcbcraft_engine::board::length_guide::Metric::Octilinear,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
         let overlays: &[RibbonTool<'_>] = if schematic { &[] } else { &overlays };
         match workspace::ribbon_group_with_menu(ui, "Display", &grid, overlays) {
@@ -2021,6 +2040,18 @@ impl PcbApp {
             Some(2) => {
                 let board = &mut self.views.active.board;
                 board.set_relations_visible(!board.relations_visible());
+            }
+            Some(3) => {
+                let board = &mut self.views.active.board;
+                board.set_length_guide_visible(!board.length_guide_visible());
+            }
+            Some(4) => {
+                let board = &mut self.views.active.board;
+                let next = match board.length_guide_metric() {
+                    pcbcraft_engine::board::length_guide::Metric::Manhattan => pcbcraft_engine::board::length_guide::Metric::Octilinear,
+                    pcbcraft_engine::board::length_guide::Metric::Octilinear => pcbcraft_engine::board::length_guide::Metric::Manhattan,
+                };
+                board.set_length_guide_metric(next);
             }
             _ => {}
         }

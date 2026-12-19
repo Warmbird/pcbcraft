@@ -38,6 +38,7 @@ pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;
+pub mod length_guide;
 mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
@@ -387,19 +388,23 @@ impl Footprint {
     pub(crate) fn point(&self, local: Point) -> Point {
         placed_point(Point { x_nm: self.x_nm, y_nm: self.y_nm }, self.rotation, self.bottom, local)
     }
-    /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
-    fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
-        let local = if self.library.is_some() {
-            board.definition_pad(self, pad.as_str())?.center
+    /// Locate a real pad center in footprint-local coordinates from the pinned definition, or
+    /// the legacy marker's known pitch.
+    pub(crate) fn pad_local_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
+        if self.library.is_some() {
+            Some(board.definition_pad(self, pad.as_str())?.center)
         } else {
             let x_nm = match pad.as_str() {
                 "1" => -HALF_PAD_PITCH_NM,
                 "2" => HALF_PAD_PITCH_NM,
                 _ => return None,
             };
-            Point { x_nm, y_nm: 0 }
-        };
-        Some(self.point(local))
+            Some(Point { x_nm, y_nm: 0 })
+        }
+    }
+    /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
+    fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
+        Some(self.point(self.pad_local_position(pad, board)?))
     }
     /// The footprint definition's own version of a pad that may be overridden on this board.
     /// Process settings and finished-hole requirements come from it, as an override has neither.
@@ -536,7 +541,7 @@ pub fn rotate(x: i64, y: i64, degrees: u16) -> (i64, i64) {
 }
 
 /// Project a local footprint point, rounding once after the rotation.
-fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Point {
+pub(crate) fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Point {
     let local_x = if bottom { -local.x_nm } else { local.x_nm };
     let (x, y) = rotate(local_x, local.y_nm, rotation);
     Point { x_nm: origin.x_nm + x, y_nm: origin.y_nm + y }

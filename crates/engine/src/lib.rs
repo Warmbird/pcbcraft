@@ -675,6 +675,12 @@ enum ParamKind {
     RouteBudget,
     /// Rows per ranked list in a placement report.
     PlacementReportLimit,
+    /// Distance metric for placement length guide (`manhattan` or `octilinear`).
+    LengthGuideMetric,
+    /// Optional candidate pose for placement length guide (`at`, `rotation`, `side`).
+    LengthGuidePose,
+    /// Optional explicit pad-pair length limits for placement length guide.
+    LengthGuideLimits,
     /// A bounded text whose references are resolved.
     ParameterText,
     /// Bounded CSV/TSV pin-table text for preview.
@@ -1095,6 +1101,9 @@ impl ParamKind {
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
             Self::PlacementReportLimit => board::placement_report::limit_schema(),
+            Self::LengthGuideMetric => board::length_guide::metric_schema(),
+            Self::LengthGuidePose => board::length_guide::pose_schema(),
+            Self::LengthGuideLimits => board::length_guide::limits_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
@@ -1809,6 +1818,9 @@ impl ParamKind {
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::PlacementReportLimit => board::placement_report::validate_limit(value),
+            Self::LengthGuideMetric => board::length_guide::validate_metric(value),
+            Self::LengthGuidePose => board::length_guide::validate_pose(value),
+            Self::LengthGuideLimits => board::length_guide::validate_limits(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ImpedanceSection => board::impedance::validate_section(value),
             Self::ImpedanceCover => board::impedance::validate_cover(value),
@@ -6410,6 +6422,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::length_guide::PLACEMENT_LENGTH_GUIDE,
+        title: "Placement Length Guide",
+        summary: "Compute the feasible placement region and live pass/fail status for a footprint's maximum net length limits without editing. Uses authored max_length_nm electrical intent by default, or explicit pad-pair limits for what-if checks, under Manhattan (L1) or octilinear (45-degree) routing distance.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprint",
+                required: true,
+                summary: "Placed footprint whose feasible placement region is computed",
+                kind: ParamKind::FootprintId,
+            },
+            Param {
+                name: "metric",
+                required: false,
+                summary: "Routing distance metric: manhattan (default) or octilinear",
+                kind: ParamKind::LengthGuideMetric,
+            },
+            Param {
+                name: "pose",
+                required: false,
+                summary: "Candidate pose override ({at, rotation, side}); defaults to the footprint's current placement",
+                kind: ParamKind::LengthGuidePose,
+            },
+            Param {
+                name: "limits",
+                required: false,
+                summary: "Optional explicit pad-pair maximum length limits (1 to 64); omit to use authored net max_length_nm intent",
+                kind: ParamKind::LengthGuideLimits,
+            },
+        ],
+    },
+    Command {
         id: board::statistics::STATISTICS,
         title: "Board Statistics",
         summary: "Report the board's numbers for a quote without editing: outline size and area, copper layers and thickness, holes by finished size with slots apart, parts per side, pads, vias, test points, and the smallest track width, drill, annular ring and copper clearance with positions. A figure that cannot be derived gives its reason. With format, also returns the report as a CSV or JSON file.",
@@ -8923,6 +8967,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::length_guide::PLACEMENT_LENGTH_GUIDE
             | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
@@ -9515,6 +9560,10 @@ impl Session {
         if id == board::placement_report::PLACEMENT_REPORT {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
+        }
+        if id == board::length_guide::PLACEMENT_LENGTH_GUIDE {
+            self.validate_project_command(id, params)?;
+            return self.placement_length_guide_query(params);
         }
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
@@ -10385,6 +10434,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::length_guide::PLACEMENT_LENGTH_GUIDE
                 | board::statistics::STATISTICS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
@@ -11028,6 +11078,9 @@ impl Session {
             }
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
+            }
+            board::length_guide::PLACEMENT_LENGTH_GUIDE => {
+                self.placement_length_guide_query(params)?;
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;

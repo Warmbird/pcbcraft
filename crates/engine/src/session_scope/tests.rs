@@ -394,6 +394,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
                 continue;
             }
+            board::length_guide::PLACEMENT_LENGTH_GUIDE => {
+                let params = json!({"board":board,"footprint":"footprint-1"});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert!(expected.as_ref().err().is_none_or(|(code, _)| *code != ErrorCode::OutOfScope), "{id}: {expected:?}");
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
+                continue;
+            }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
             board::model_states::INSPECT_MODEL_STATES => json!({"board":board}),

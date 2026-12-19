@@ -23,11 +23,26 @@ pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
 const RELATIONS_KEY: &str = "relations";
+/// Present when this view hides the placement length-limit guide overlay.
+const LENGTH_GUIDE_KEY: &str = "length_guide";
+/// Present when this view uses octilinear (45-degree) distance for the placement length guide;
+/// absent selects the default Manhattan (L1) metric.
+const LENGTH_GUIDE_OCTILINEAR_KEY: &str = "length_guide_octilinear";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
+    matches!(
+        id,
+        RATSNEST_KEY
+            | NET_NAMES_KEY
+            | NET_COLORS_KEY
+            | DIM_INACTIVE_KEY
+            | DIMENSIONS_KEY
+            | RELATIONS_KEY
+            | LENGTH_GUIDE_KEY
+            | LENGTH_GUIDE_OCTILINEAR_KEY
+    )
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -1112,6 +1127,41 @@ impl BoardState {
             self.hidden_layers.remove(RELATIONS_KEY);
         } else {
             self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
+    /// Whether this view draws the placement length-limit guide overlay. On by default.
+    pub(super) fn length_guide_visible(&self) -> bool {
+        !self.hidden_layers.contains(LENGTH_GUIDE_KEY)
+    }
+
+    /// Show or hide the placement length-limit guide in this view only.
+    pub(super) fn set_length_guide_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(LENGTH_GUIDE_KEY);
+        } else {
+            self.hidden_layers.insert(LENGTH_GUIDE_KEY.into());
+        }
+    }
+
+    /// Routing distance metric used by this view's placement length guide. Manhattan by default.
+    pub(super) fn length_guide_metric(&self) -> pcbcraft_engine::board::length_guide::Metric {
+        if self.hidden_layers.contains(LENGTH_GUIDE_OCTILINEAR_KEY) {
+            pcbcraft_engine::board::length_guide::Metric::Octilinear
+        } else {
+            pcbcraft_engine::board::length_guide::Metric::Manhattan
+        }
+    }
+
+    /// Set the routing distance metric used by this view's placement length guide.
+    pub(super) fn set_length_guide_metric(&mut self, metric: pcbcraft_engine::board::length_guide::Metric) {
+        match metric {
+            pcbcraft_engine::board::length_guide::Metric::Manhattan => {
+                self.hidden_layers.remove(LENGTH_GUIDE_OCTILINEAR_KEY);
+            }
+            pcbcraft_engine::board::length_guide::Metric::Octilinear => {
+                self.hidden_layers.insert(LENGTH_GUIDE_OCTILINEAR_KEY.into());
+            }
         }
     }
 

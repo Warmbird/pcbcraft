@@ -17537,6 +17537,114 @@
         "type": "object"
       }
     },
+    "pcb.placement_length_guide": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprint": {
+            "pattern": "^footprint-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "limits": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "far": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "footprint": {
+                      "pattern": "^footprint-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    "pad": {
+                      "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "footprint",
+                    "pad"
+                  ],
+                  "type": "object"
+                },
+                "max_length_nm": {
+                  "maximum": 10000000000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "near_pad": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "near_pad",
+                "far",
+                "max_length_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "metric": {
+            "default": "manhattan",
+            "enum": [
+              "manhattan",
+              "octilinear"
+            ],
+            "type": "string"
+          },
+          "pose": {
+            "additionalProperties": false,
+            "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "rotation": {
+                "maximum": 359,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "side": {
+                "enum": [
+                  "front",
+                  "back"
+                ],
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "footprint"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.placement_report": {
       "params": {
         "additionalProperties": false,
@@ -41799,6 +41907,32 @@
         "required": [
           "view",
           "mode"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_length_guide": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "metric": {
+            "enum": [
+              "manhattan",
+              "octilinear"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "view"
         ],
         "type": "object"
       },

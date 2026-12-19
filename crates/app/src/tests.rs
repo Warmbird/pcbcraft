@@ -30,6 +30,7 @@ mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
 mod board_layers;
+mod board_length_guide;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
