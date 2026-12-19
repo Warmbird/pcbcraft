@@ -222,9 +222,12 @@ fn imported_artwork_needs_board_format_96() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-    // A hatched zone alone saves as format 95; adding imported artwork upgrades it to format 96,
-    // preserving pad_override_format, and undoing the artwork steps back down to format 95.
+    // An ordinary assigned zone alone does not upgrade the board to format 96; adding hatched fill
+    // saves as format 95, adding persistent-net tracks upgrades it to format 96 (preserving
+    // pad_override_format), and undoing the tracks steps back down to format 95.
     import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":dxf_text(&[LOGO],Some("4")),"origin":pt(0,20_000_000)})).unwrap();
+    let assigned_logo_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_ne!(board_format(&assigned_logo_only), newest);
     let zone_id = view(&s).zones()[0].id;
     let mut options = view(&s).zones()[0].options.clone();
     options.hatch = Some(zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 });
@@ -456,4 +459,201 @@ fn straightening_respects_floating_artwork_pour_holding_back_a_zone() {
     assert_eq!(report["changed"], false, "{report}");
     assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
     assert!(joined(&s), "the active zone remains joined");
+}
+
+/// Entities whose edges collapse to zero length on board-grid rounding are reported dropped even
+/// when chained onto surviving geometry, across open ends, reversed middle pieces and closed loops.
+#[test]
+fn collapsed_segment_in_joined_chain_is_reported_dropped() {
+    let (mut s, top, net) = assigned_board();
+    let before_tracks = view(&s).tracks().len();
+    let dropped = |r: &Value| r["status"] == "dropped" && r["reason"].is_string() && r.get("max_error_nm").is_none() && r.get("error_mm").is_none();
+
+    // Exact F1 pair: 1 mm LINE followed by a 0.1 nm LINE that joins and collapses on nm rounding.
+    let pair = dxf_text(
+        &[
+            &[(0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0")],
+            &[(0, "LINE"), (10, "1"), (20, "0"), (11, "1.0000001"), (21, "0")],
+        ],
+        Some("4"),
+    );
+    let mut params = json!({"format":"dxf","layer":top,"net":net,"text":pair,"stroke_nm":150_000,"origin":pt(0,20_000_000),"dry_run":true});
+    let preview = import(&mut s, params.clone()).unwrap()["artwork_import"].clone();
+    assert_eq!(preview["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["tracks"][0]["points"].as_array().unwrap().len(), 2);
+    let preview_rows = preview["entities"].as_array().unwrap();
+    assert_eq!(preview_rows.len(), 2, "{preview_rows:?}");
+    assert_eq!(preview_rows[0]["status"], "exact");
+    assert!(dropped(&preview_rows[1]), "{preview_rows:?}");
+
+    params["dry_run"] = json!(false);
+    let applied = import(&mut s, params).unwrap()["artwork_import"].clone();
+    assert_eq!(applied["entities"], preview["entities"]);
+    assert_eq!(applied["track_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(view(&s).tracks().len(), before_tracks + 1);
+
+    // Reversed 0.1 nm middle piece in a 3-LINE chain: ends stay exact, collapsed middle drops.
+    let middle = dxf_text(
+        &[
+            &[(0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0")],
+            &[(0, "LINE"), (10, "1.0000001"), (20, "0"), (11, "1"), (21, "0")],
+            &[(0, "LINE"), (10, "1.0000001"), (20, "0"), (11, "2"), (21, "0")],
+        ],
+        Some("4"),
+    );
+    let mid_report = import(
+        &mut s,
+        json!({"format":"dxf","layer":top,"net":net,"text":middle,"stroke_nm":150_000,"origin":pt(0,22_000_000),"dry_run":true}),
+    )
+    .unwrap()["artwork_import"]
+        .clone();
+    let mid_rows = mid_report["entities"].as_array().unwrap();
+    assert_eq!(mid_rows.len(), 3, "{mid_rows:?}");
+    assert_eq!(mid_rows[0]["status"], "exact");
+    assert!(dropped(&mid_rows[1]), "{mid_rows:?}");
+    assert_eq!(mid_rows[2]["status"], "exact");
+    assert_eq!(mid_report["tracks"][0]["points"].as_array().unwrap().len(), 3);
+
+    // Closed loop whose 2nd edge is 0.1 nm long: all 5 LINEs join into one closed contour, the 4
+    // surviving sides stay exact, and the collapsed 0.1 nm edge is reported dropped on copper and mask.
+    let closed_loop = dxf_text(
+        &[
+            &[(0, "LINE"), (10, "0"), (20, "0"), (11, "5"), (21, "0")],
+            &[(0, "LINE"), (10, "5"), (20, "0"), (11, "5"), (21, "0.0000001")],
+            &[(0, "LINE"), (10, "5"), (20, "0.0000001"), (11, "5"), (21, "5")],
+            &[(0, "LINE"), (10, "5"), (20, "5"), (11, "0"), (21, "5")],
+            &[(0, "LINE"), (10, "0"), (20, "5"), (11, "0"), (21, "0")],
+        ],
+        Some("4"),
+    );
+    let mask = layer(&s, LayerPurpose::Mask);
+    for dest in [top, mask] {
+        let report = import(&mut s, json!({"format":"dxf","layer":dest,"text":closed_loop,"origin":pt(8_000_000,20_000_000),"dry_run":true}))
+            .unwrap()["artwork_import"]
+            .clone();
+        let rows = report["entities"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert_eq!(rows[0]["status"], "exact", "{rows:?}");
+        assert!(dropped(&rows[1]), "{rows:?}");
+        assert!(rows[2..].iter().all(|r| r["status"] == "exact"), "{rows:?}");
+    }
+}
+
+/// Solid HATCH group 75 controls nested region fill on both copper and mask: style 0 alternates
+/// parity, style 1 keeps outer and first hole only (omitting deeper islands), style 2 ignores all
+/// inner loops, and unknown styles refuse or drop when `skip_unsupported` is set.
+#[test]
+fn hatch_style_controls_nested_copper_and_mask_regions() {
+    let nested_hatch = |style: &'static str| -> Vec<(i32, &'static str)> {
+        vec![
+            (0, "HATCH"),
+            (70, "1"),
+            (91, "3"),
+            // Outer 10x10 square (area 100 mm^2)
+            (92, "3"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, "0"),
+            (20, "0"),
+            (10, "10"),
+            (20, "0"),
+            (10, "10"),
+            (20, "10"),
+            (10, "0"),
+            (20, "10"),
+            (97, "0"),
+            // Middle 6x6 square (area 36 mm^2)
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, "2"),
+            (20, "2"),
+            (10, "8"),
+            (20, "2"),
+            (10, "8"),
+            (20, "8"),
+            (10, "2"),
+            (20, "8"),
+            (97, "0"),
+            // Inner 2x2 square (area 4 mm^2)
+            (92, "2"),
+            (72, "0"),
+            (73, "1"),
+            (93, "4"),
+            (10, "4"),
+            (20, "4"),
+            (10, "6"),
+            (20, "4"),
+            (10, "6"),
+            (20, "6"),
+            (10, "4"),
+            (20, "6"),
+            (97, "0"),
+            (75, style),
+        ]
+    };
+
+    // Place at origin (10 mm, 25 mm): DXF (x, y) -> board (10 + x, 25 - y) mm.
+    // Probes: outer ring (11, 24) mm, middle ring (13, 22) mm, inner center (15, 20) mm.
+    let probes = [[11_000_000, 24_000_000], [13_000_000, 22_000_000], [15_000_000, 20_000_000]];
+    for (style, expected_zones, expected_holes, expected_copper, expected_mask_mm2) in [
+        ("0", 2usize, 1usize, [true, false, true], 68i128),
+        ("1", 1, 1, [true, false, false], 64),
+        ("2", 1, 0, [true, true, true], 100),
+    ] {
+        let mut s = session();
+        drc::tests::outline(&mut s);
+        let top = copper_layers(&s)[0];
+        let mask =
+            view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(crate::board::setup::Side::Front)).unwrap().id;
+        let hatch = nested_hatch(style);
+        let text = dxf_text(&[&hatch], Some("4"));
+
+        // Copper destination: check zone count, hole count, and filled copper at all 3 probes.
+        let copper_reply = import(&mut s, json!({"format":"dxf","layer":top,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap();
+        assert_eq!(copper_reply["artwork_import"]["entities"][0]["status"], "exact");
+        assert_eq!(view(&s).zones().len(), expected_zones, "style {style}");
+        assert_eq!(view(&s).zones().iter().map(|z| z.holes.len()).sum::<usize>(), expected_holes, "style {style}");
+        let poured = view(&s).fill_for_check().unwrap();
+        let has_copper = |p: [i64; 2]| poured.zones.iter().flat_map(|z| &z.islands).any(|i| i.region.contains(p).unwrap() == Some(true));
+        let actual = probes.map(has_copper);
+        assert_eq!(actual, expected_copper, "copper probes for style {style}");
+
+        // Mask destination: check filled area and Gerber mask openings.
+        let mask_reply = import(&mut s, json!({"format":"dxf","layer":mask,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap();
+        assert_eq!(mask_reply["artwork_import"]["entities"][0]["status"], "exact");
+        let drawings = drawings_on(&s, mask);
+        assert!(drawings.iter().all(|d| d.filled && d.stroke_nm.is_none()));
+        assert_eq!(drawings.iter().map(|d| twice_area(&d.points).abs()).sum::<i128>(), 2 * expected_mask_mm2 * 1_000_000_000_000, "mask area style {style}");
+        let output = view(&s).fabrication_outputs().unwrap();
+        let gerber = output.iter().find(|file| file.name.ends_with("-Mask_Top.gbr")).unwrap();
+        assert_eq!(gerber.contents.matches("G36*").count(), drawings.len(), "gerber style {style}");
+    }
+
+    // Unknown hatch style refuses by default and drops with a reason when skip_unsupported is set.
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let mask = layer(&s, LayerPurpose::Mask);
+    let bad = nested_hatch("3");
+    let keep: &[(i32, &str)] =
+        &[(0, "LWPOLYLINE"), (70, "1"), (10, "12"), (20, "0"), (10, "14"), (20, "0"), (10, "14"), (20, "2"), (10, "12"), (20, "2")];
+    let text = dxf_text(&[&bad, keep], Some("4"));
+    for dest in [top, mask] {
+        let refused = message(import(&mut s, json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap_err());
+        assert!(refused.contains("unsupported hatch style 3"), "{refused}");
+        let skipped = import(
+            &mut s,
+            json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000),"skip_unsupported":true,"dry_run":true}),
+        )
+        .unwrap()["artwork_import"]
+            .clone();
+        let rows = skipped["entities"].as_array().unwrap();
+        assert_eq!(rows[0]["status"], "dropped", "{rows:?}");
+        assert!(rows[0]["reason"].as_str().unwrap().contains("unsupported hatch style 3"), "{rows:?}");
+        assert!(rows[0].get("max_error_nm").is_none());
+        assert_eq!(rows[1]["status"], "exact", "{rows:?}");
+    }
 }

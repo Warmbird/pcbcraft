@@ -63,19 +63,23 @@ pub(super) fn plan(
     if options.net.is_some() && !track_ids.is_empty() {
         board.local_nets = Arc::new(LocalNets::from_rows(assignments, board).map_err(invalid)?);
     }
-    for (outer, holes) in regions(&slices, FillRule::EvenOdd).0 {
-        let id = crate::fresh_id()?;
-        let zone = zones::Zone {
-            id,
-            layers: vec![options.layer],
-            net: options.net.unwrap_or(id),
-            points: slices[outer].to_vec(),
-            holes: holes.into_iter().map(|i| slices[i].to_vec()).collect(),
-            options: zones::Options { connection: zones::Connection::Solid, ..Default::default() },
-        };
-        pours.push(json!({"points":zone.points,"holes":zone.holes}));
-        zone_ids.push(id);
-        board.zones.push(zone);
+    for group in closed.chunk_by(|a, b| a.shape == b.shape) {
+        let group_slices: Vec<_> = group.iter().map(|ring| ring.points.as_slice()).collect();
+        let rule = parsed.shapes[group[0].shape].fill_rule;
+        for (outer, holes) in regions(&group_slices, rule).0 {
+            let id = crate::fresh_id()?;
+            let zone = zones::Zone {
+                id,
+                layers: vec![options.layer],
+                net: options.net.unwrap_or(id),
+                points: group_slices[outer].to_vec(),
+                holes: holes.into_iter().map(|i| group_slices[i].to_vec()).collect(),
+                options: zones::Options { connection: zones::Connection::Solid, ..Default::default() },
+            };
+            pours.push(json!({"points":zone.points,"holes":zone.holes}));
+            zone_ids.push(id);
+            board.zones.push(zone);
+        }
     }
     board.zones.sort_by_key(|zone| zone.id);
     zones::validate(&next).map_err(invalid)?;

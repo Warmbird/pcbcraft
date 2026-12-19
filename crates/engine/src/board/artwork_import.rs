@@ -228,11 +228,18 @@ impl Fill {
     }
 }
 
-/// How nested contours of one shape decide what is filled, as SVG's `fill-rule` does.
+/// How nested contours of one shape decide what is filled, as SVG's `fill-rule` and DXF hatch
+/// styles do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FillRule {
     NonZero,
     EvenOdd,
+    /// Fill outermost boundaries and cut only their direct holes, ignoring deeper islands (DXF
+    /// HATCH style 1).
+    Outer,
+    /// Fill outermost boundaries completely, ignoring all nested loops inside them (DXF HATCH
+    /// style 2).
+    Ignore,
 }
 
 /// One traced path in millimetres, Y down, before placement.
@@ -240,7 +247,9 @@ pub(crate) enum FillRule {
 pub(crate) struct Contour {
     points: Vec<P>,
     closed: bool,
-    entities: Vec<usize>,
+    /// Source entity index per edge (`points.len() - 1` when open, `points.len()` when closed),
+    /// or empty when per-entity reporting is unused.
+    edge_entities: Vec<usize>,
     /// Where it came from in the file, for refusals.
     source: String,
 }
@@ -522,7 +531,7 @@ fn chain(contours: Vec<Contour>, join: f64) -> Vec<Contour> {
         }
         used[first] = true;
         let mut points = open[first].points.clone();
-        let mut entities = open[first].entities.clone();
+        let mut edge_entities = open[first].edge_entities.clone();
         let mut pieces = 1;
         loop {
             let end = points[points.len() - 1];
@@ -539,12 +548,14 @@ fn chain(contours: Vec<Contour>, join: f64) -> Vec<Contour> {
             let Some(piece) = next else { break };
             used[piece] = true;
             pieces += 1;
-            entities.extend_from_slice(&open[piece].entities);
             let mut extension = open[piece].points.clone();
+            let mut ext_edges = open[piece].edge_entities.clone();
             if !near(extension[0], end) {
                 extension.reverse();
+                ext_edges.reverse();
             }
             points.extend(extension.into_iter().skip(1));
+            edge_entities.extend(ext_edges);
         }
         let closed = points.len() > 3 && near(points[0], points[points.len() - 1]);
         if closed {
@@ -552,7 +563,7 @@ fn chain(contours: Vec<Contour>, join: f64) -> Vec<Contour> {
         }
         let source =
             if pieces > 1 { format!("{} and {} more pieces joined end to end", open[first].source, pieces - 1) } else { open[first].source.clone() };
-        out.push(Contour { points, closed, source, entities });
+        out.push(Contour { points, closed, source, edge_entities });
     }
     out
 }
@@ -596,7 +607,7 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
     let mut rings = Vec::new();
     for (shape_index, shape) in shapes.iter().enumerate() {
         for contour in &shape.contours {
-            let mut points: Vec<Point> = Vec::with_capacity(contour.points.len());
+            let mut placed_raw: Vec<Point> = Vec::with_capacity(contour.points.len());
             for &point in &contour.points {
                 let q = scaled(point);
                 let (x, y) = (options.origin.x_nm as f64 + (q[0] - anchor[0]) * 1e6, options.origin.y_nm as f64 + (q[1] - anchor[1]) * 1e6);
@@ -607,24 +618,43 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                         contour.source
                     )));
                 }
-                let placed = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+                placed_raw.push(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 });
+            }
+            let mut points: Vec<Point> = Vec::with_capacity(placed_raw.len());
+            let mut surviving_edges: Vec<Option<usize>> = Vec::with_capacity(contour.edge_entities.len());
+            for (i, &placed) in placed_raw.iter().enumerate() {
                 if points.last() != Some(&placed) {
+                    if i > 0 {
+                        surviving_edges.push(contour.edge_entities.get(i - 1).copied());
+                    }
                     points.push(placed);
                 }
             }
             let mut closed = contour.closed;
-            while closed && points.len() > 1 && points.first() == points.last() {
-                points.pop();
+            if closed {
+                if placed_raw.len() > 1 && placed_raw.first() != placed_raw.last() {
+                    surviving_edges.push(contour.edge_entities.get(placed_raw.len() - 1).copied());
+                }
+                while points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
             }
             if points.len() < 2 || (closed && points.len() < 3) {
                 if closed && points.len() == 2 {
                     closed = false;
+                    surviving_edges.truncate(1);
                 } else {
                     *notes.entry("contours smaller than 1 nm left out".into()).or_default() += 1;
                     continue;
                 }
             }
-            rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index, entities: contour.entities.clone() });
+            let mut entities = Vec::new();
+            for entity in surviving_edges.into_iter().flatten() {
+                if !entities.contains(&entity) {
+                    entities.push(entity);
+                }
+            }
+            rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index, entities });
         }
     }
     Ok(rings)
@@ -810,6 +840,8 @@ fn regions(rings: &[&[Point]], rule: FillRule) -> (Vec<(usize, Vec<usize>)>, usi
         inside[i] = match rule {
             FillRule::NonZero => winding[i] != 0,
             FillRule::EvenOdd => depth[i] % 2 == 1,
+            FillRule::Outer => depth[i] == 1,
+            FillRule::Ignore => true,
         };
     }
     let outside = |i: usize| parent[i].is_some_and(|p| inside[p]);

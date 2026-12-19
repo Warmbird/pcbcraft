@@ -234,7 +234,7 @@ impl Reader<'_> {
             return Ok(());
         }
         self.detail.error = 0.;
-        let traced = match self.trace(entity, vertices) {
+        let (traced, fill_rule) = match self.trace(entity, vertices) {
             Ok(Some(traced)) => traced,
             Ok(None) => return Ok(()),
             Err(what) => {
@@ -261,15 +261,23 @@ impl Reader<'_> {
             row["error_mm"] = json!(self.detail.error * mm);
         }
         self.parsed.entities[index] = row;
-        for (points, closed) in traced {
-            let points = points.into_iter().map(|[x, y]| [x * mm, -y * mm]).collect();
-            self.contours.push(Contour { points, closed, source: source.clone(), entities: vec![index] });
+        let contours: Vec<Contour> = traced
+            .into_iter()
+            .map(|(points, closed)| {
+                let edge_count = if closed { points.len() } else { points.len() - 1 };
+                let points = points.into_iter().map(|[x, y]| [x * mm, -y * mm]).collect();
+                Contour { points, closed, source: source.clone(), edge_entities: vec![index; edge_count] }
+            })
+            .collect();
+        match fill_rule {
+            Some(fill_rule) => self.parsed.shapes.push(Shape { contours, fill_rule }),
+            None => self.contours.extend(contours),
         }
         Ok(())
     }
 
     /// Trace one entity in drawing units, or say why it can't be imported. `None` draws nothing.
-    fn trace(&mut self, entity: &Entity<'_>, vertices: &[Entity<'_>]) -> Result<Option<Traced>, String> {
+    fn trace(&mut self, entity: &Entity<'_>, vertices: &[Entity<'_>]) -> Result<Option<(Traced, Option<FillRule>)>, String> {
         let malformed = |error: String| format!("malformed {} ({error})", entity.kind);
         // Object coordinate systems with a -Z extrusion mirror X; other planes aren't flat on the board.
         let (nx, ny, nz) = (
@@ -409,6 +417,16 @@ impl Reader<'_> {
             "TEXT" | "MTEXT" | "ATTDEF" | "ATTRIB" => return Err("text (explode it to lines in your CAD program)".into()),
             "INSERT" => return Err("block reference (explode it in your CAD program)".into()),
             "HATCH" if entity.integer(70) == 1 => {
+                let style = match entity.get(75) {
+                    None => 0,
+                    Some(value) => value.parse::<i64>().map_err(|_| malformed("group 75 isn't an integer".into()))?,
+                };
+                let fill_rule = match style {
+                    0 => FillRule::EvenOdd,
+                    1 => FillRule::Outer,
+                    2 => FillRule::Ignore,
+                    _ => return Err(format!("unsupported hatch style {style}")),
+                };
                 // Boundary paths begin with 92; polyline loops carry 72, 73, 93 then
                 // vertices and optional bulges. Never interpret pattern/seed points as vertices.
                 let mut loops = Vec::new();
@@ -424,7 +442,7 @@ impl Reader<'_> {
                     let mut pairs = boundary.pairs.to_vec();
                     pairs.push(Pair { code: 70, value: "1", line: entity.line });
                     let path = Entity { pairs: &pairs, ..boundary };
-                    if let Some(paths) = self.trace(&path, &[])? {
+                    if let Some((paths, _)) = self.trace(&path, &[])? {
                         loops.extend(paths.into_iter().map(|(points, closed)| (ocs(points), closed)));
                     }
                 }
@@ -434,7 +452,7 @@ impl Reader<'_> {
                 {
                     return Err("hatch requires closed polyline boundaries".into());
                 }
-                loops
+                return Ok(Some((loops.into_iter().filter(|(points, _)| points.len() > 1).collect(), Some(fill_rule))));
             }
             "HATCH" => return Err("patterned hatch fill".into()),
             "DIMENSION" | "LEADER" | "MLEADER" | "TOLERANCE" => return Err("dimension or annotation".into()),
@@ -454,7 +472,7 @@ impl Reader<'_> {
             "IMAGE" | "WIPEOUT" => return Err("raster image".into()),
             other => return Err(format!("{other} entity")),
         };
-        Ok(Some(traced.into_iter().filter(|(points, _)| points.len() > 1).collect()))
+        Ok(Some((traced.into_iter().filter(|(points, _)| points.len() > 1).collect(), None)))
     }
 }
 

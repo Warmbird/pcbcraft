@@ -21,8 +21,9 @@ moved, split, copied to other layers and deleted like other zones, but not
 merged; the zone panel and inspection show them as **Unassigned**. A copper
 import returns the new `track_ids` and `zone_ids`. Closed DXF contours on a
 solder-mask layer create openings rather than strokes; nested contours keep
-their holes. The default chord tolerance is 1 µm. Boards with imported copper
-on a net, unassigned pours or mask openings are saved as board format 96.
+their holes. The default chord tolerance is 1 µm. Boards with persistent track net
+assignments, unassigned pours or filled mask drawings save as board format 96;
+ordinary assigned zones alone do not upgrade the board.
 
 ## Choosing and placing the artwork
 

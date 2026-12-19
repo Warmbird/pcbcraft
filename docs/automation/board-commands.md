@@ -736,15 +736,17 @@ Outline only), `skip_unsupported` and `dry_run`.
 
 For DXF on copper, supply an optional active persistent `net` UUID and `stroke_nm`
 for open tracks. Closed contours become solid zones, with even-odd nesting for
-holes. Without `net`, tracks follow physical contacts and pours stay isolated:
+holes (solid `HATCH` entities honor their DXF hatch style: normal, outer-only or
+ignore islands). Without `net`, tracks follow physical contacts and pours stay isolated:
 each is an unassigned zone whose `net` is its own `id`, reported with
 `net_state` `unassigned`. Such pours can be split, subtracted from and copied
 (every piece stays unassigned) but not merged. On mask, closed contours become
 filled openings; open contours are dropped, and the dialog shows neither Fill
 nor Width for DXF there. DXF ends join within 0.0001 mm in the file (before
 `scale`) on drawing and outline layers, and within 1 nm on the board on copper
-and mask, so `max_error_nm` also bounds the joins. Imported copper on a net,
-unassigned pours and mask openings save as board format 96.
+and mask, so `max_error_nm` also bounds the joins. Boards with persistent track
+net assignments, unassigned pours or filled mask drawings save as board format
+96; ordinary assigned zones alone do not upgrade the board.
 These two destinations choose fill by geometry rather than `fill`. A copper
 preview returns `tracks` (chains), `zones` (including holes) and `conflicts`
 with locations. Resolve any conflicts before applying. Success adds `track_ids`
