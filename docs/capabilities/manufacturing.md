@@ -56,6 +56,10 @@
   **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
   fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
+  thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
+  ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
+  leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
@@ -103,8 +107,13 @@ including text from KiCad import, uses the same strokes in Layout and Gerbers, a
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
-The Gerber profile plots each closed Board Outline path as a separate loop,
-including cutouts. Export omits open outline paths.
+The Gerber profile plots each closed Board Outline contour as a separate loop,
+including cutouts. Without footprint outline paths, Gerber omits open paths and
+plots curved outline edges as native arcs. Any footprint outline path, even a
+closed cutout, rules out curves in open or closed Board Outline drawings. With
+an open footprint outline segment, all open outline paths must join into closed
+loops. Gerber plots those loops, but export fails if even an unrelated outline
+path has an unmatched endpoint. Manufacturing ZIP review displays curves as short strokes.
 For exported pads, Gerber retains C flashes for round pads. R/O flashes require individually quarter-turn library and placement rotations
 and nondegenerate resolved axis rectangles; R also requires a midpoint at the integer pad
 center, and O requires matching width/height parity for integral capsule endpoints. Other
