@@ -806,8 +806,8 @@ remains, in one undo step:
 
 - No pad, via or zone loses its connection, no net is split and no dangling end is left.
 - Locked copper, protected vias and copper touching a pour that may carry the net are kept, as with
-  `remove_loops`. So is a track with a pad sitting on it away from its ends: the loop stays, and
-  the track is listed in `kept_locked`.
+  `remove_loops`. So is a track with a pad sitting on it away from its ends: it stays and is
+  listed in `kept_locked` (keeping the loop if no other side is removable).
 - A ring with no pad, via or branch on it is left as it is.
 
 The reply's `loop_removal.loops` lists each removed chain with its `net`, the `tracks`, `arcs` and

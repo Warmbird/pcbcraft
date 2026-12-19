@@ -224,7 +224,8 @@ fn a_loop_with_a_pad_on_it_is_kept() {
     assert_eq!(all_tracks(&s), tracks);
 }
 
-/// Locked copper is never removed: the loop loses its other side instead.
+/// Locked copper is never removed: the loop loses its other side instead, and the protected IDs
+/// stay listed in `kept_locked` even when the opposite side is peeled.
 #[test]
 fn locked_copper_is_kept_and_the_other_side_goes() {
     let (mut s, upper, lower) = parallel_routes();
@@ -235,7 +236,13 @@ fn locked_copper_is_kept_and_the_other_side_goes() {
     let found = loops(&report);
     assert_eq!(found.len(), 1, "{report}");
     assert_eq!(ids(&found[0]["tracks"]), lower);
+    assert_eq!(ids(&report["kept_locked"]), BTreeSet::from([locked]), "{report}");
     assert_eq!(all_tracks(&s), upper, "the locked side stays whole");
+
+    let again = remove_loops(&mut s, json!({}));
+    assert_eq!(again["changed"], false, "{again}");
+    assert_eq!(again["loops"], json!([]));
+    assert_eq!(again["kept_locked"], json!([]));
 }
 
 /// A dry run reports exactly what the edit removes and changes nothing; the edit is one undo
@@ -530,6 +537,113 @@ fn removed_corner_stub_length_is_included_in_loop_report() {
         let reported_len = found[0]["length_nm"].as_i64().unwrap();
         assert!((reported_len - expected_len).abs() <= 10, "reported {reported_len} nm, expected {expected_len} nm (arc alone is {arc_len} nm)");
         assert_eq!(remove_loops(&mut s, json!({}))["changed"], false);
+    }
+}
+
+/// Two loops that peel separate spans at opposite ends of one shared horizontal track (leaving a
+/// surviving middle span) each attribute only their own collapsed corner stub and its length,
+/// even when the shared horizontal track has the smallest UUID and sits first in both corner
+/// adjacency lists, regardless of peel order.
+#[test]
+fn shared_track_corner_stubs_are_attributed_to_their_own_loops() {
+    let step = DEFAULT_WIDTH_NM / 4;
+    let stub_len = (step as f64).hypot(step as f64).round() as i64;
+
+    for reversed in [false, true] {
+        let (mut s, front) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+
+        let mk = |id: u128, start: Point, end: Point, locked: bool| Track {
+            id: Uuid::from_u128(id),
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            start,
+            end,
+            locked,
+        };
+
+        let shared_horiz = Uuid::from_u128(1);
+        let (left_y, right_y) = if reversed { (16 * MM, 14 * MM) } else { (14 * MM, 16 * MM) };
+        let (left_base, right_base): (u128, u128) = if reversed { (20, 10) } else { (10, 20) };
+
+        let (h_start, h_end) = if reversed { (at(40 * MM - step, 0), at(step, 0)) } else { (at(step, 0), at(40 * MM - step, 0)) };
+        tracks.push(mk(1, h_start, h_end, false));
+
+        // Left corner: horizontal span (step..16mm) + stub + vertical span (step..left_y), bypassed by locked detour.
+        let left_stub = Uuid::from_u128(left_base + 1);
+        let left_leg = Uuid::from_u128(left_base + 2);
+        let left_alt_1 = Uuid::from_u128(left_base + 3);
+        let left_alt_2 = Uuid::from_u128(left_base + 4);
+        tracks.push(mk(left_base + 1, at(step, 0), at(0, step), false));
+        tracks.push(mk(left_base + 2, at(0, step), at(0, 20 * MM), false));
+        tracks.push(mk(left_base + 3, at(16 * MM, 0), at(16 * MM, left_y), true));
+        tracks.push(mk(left_base + 4, at(16 * MM, left_y), at(0, left_y), true));
+
+        // Right corner: horizontal span (24mm..40mm-step) + stub + vertical span (step..right_y), bypassed by locked detour.
+        let right_stub = Uuid::from_u128(right_base + 1);
+        let right_leg = Uuid::from_u128(right_base + 2);
+        let right_alt_1 = Uuid::from_u128(right_base + 3);
+        let right_alt_2 = Uuid::from_u128(right_base + 4);
+        tracks.push(mk(right_base + 1, at(40 * MM - step, 0), at(40 * MM, step), false));
+        tracks.push(mk(right_base + 2, at(40 * MM, step), at(40 * MM, 20 * MM), false));
+        tracks.push(mk(right_base + 3, at(24 * MM, 0), at(24 * MM, right_y), true));
+        tracks.push(mk(right_base + 4, at(24 * MM, right_y), at(40 * MM, right_y), true));
+
+        tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let report = remove_loops(&mut s, json!({}));
+        assert_eq!(report["changed"], true, "reversed={reversed}: {report}");
+        let found = loops(&report);
+        assert_eq!(found.len(), 2, "reversed={reversed}: {report}");
+
+        let left_loop = found.iter().find(|entry| ids(&entry["tracks"]).contains(&left_leg)).expect("left loop missing");
+        let right_loop = found.iter().find(|entry| ids(&entry["tracks"]).contains(&right_leg)).expect("right loop missing");
+
+        assert_eq!(
+            ids(&left_loop["tracks"]),
+            BTreeSet::from([shared_horiz, left_leg, left_stub]),
+            "reversed={reversed}: left loop must get only left_stub: {report}"
+        );
+        assert_eq!(
+            ids(&right_loop["tracks"]),
+            BTreeSet::from([shared_horiz, right_leg, right_stub]),
+            "reversed={reversed}: right loop must get only right_stub: {report}"
+        );
+        assert_eq!(left_loop["arcs"], json!([]));
+        assert_eq!(right_loop["arcs"], json!([]));
+
+        let left_expected = (16 * MM - step) + (left_y - step) + stub_len;
+        let right_expected = (16 * MM - step) + (right_y - step) + stub_len;
+        let left_reported = left_loop["length_nm"].as_i64().unwrap();
+        let right_reported = right_loop["length_nm"].as_i64().unwrap();
+        assert!(
+            (left_reported - left_expected).abs() <= 10,
+            "reversed={reversed}: left reported {left_reported} nm, expected {left_expected} nm (stub={stub_len} nm)"
+        );
+        assert!(
+            (right_reported - right_expected).abs() <= 10,
+            "reversed={reversed}: right reported {right_reported} nm, expected {right_expected} nm (stub={stub_len} nm)"
+        );
+
+        let split_originals: BTreeSet<Uuid> = report["split_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["original"].as_str().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(split_originals, BTreeSet::from([shared_horiz, left_leg, right_leg]), "reversed={reversed}: {report}");
+        assert_eq!(
+            ids(&report["kept_locked"]),
+            BTreeSet::from([left_alt_1, left_alt_2, right_alt_1, right_alt_2]),
+            "reversed={reversed}: both locked bypasses must be reported in kept_locked: {report}"
+        );
+
+        let rerun = remove_loops(&mut s, json!({}));
+        assert_eq!(rerun["changed"], false, "reversed={reversed}: {rerun}");
+        assert_eq!(rerun["loops"], json!([]));
+        assert_eq!(rerun["kept_locked"], json!([]));
     }
 }
 

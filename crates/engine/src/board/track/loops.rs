@@ -106,8 +106,8 @@ pub struct LoopRemovalReport {
     /// locked or protected copper (those paths are reported in `kept_locked` only), in UUID order.
     pub kept_narrower: Vec<Uuid>,
     /// Old loop copper kept by locks, authored via assignments, test-point marks, an island's
-    /// only board-local track assignment, or contact with a copper pour that may carry the
-    /// island's net, in UUID order.
+    /// only board-local track assignment, interior pad contacts in a sweep, or contact with a
+    /// copper pour that may carry the island's net, in UUID order.
     pub kept_locked: Vec<Uuid>,
     /// Internal old vias kept because `remove_vias` was false, in UUID order.
     pub kept_vias: Vec<Uuid>,
@@ -1768,7 +1768,7 @@ impl IslandContext<'_> {
         drop(post_graph);
 
         let mut outcome = IslandOutcome::default();
-        let mut removed_sub_edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut removed_sub_edges: BTreeMap<usize, BTreeMap<usize, Option<usize>>> = BTreeMap::new();
         // The same context, now also protecting the tracks that pads sit on.
         let scoped = IslandContext { pad_tracks: &pad_tracks, ..*self };
 
@@ -1861,7 +1861,7 @@ impl IslandContext<'_> {
                 if finalize_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if removed_subs.contains(&sub_idx) {
+                if removed_subs.contains_key(&sub_idx) {
                     if let (Some(rs), Some(re)) = (run_start.take(), run_end.take())
                         && rs != re
                     {
@@ -1974,7 +1974,7 @@ impl IslandContext<'_> {
         verts: &[Vertex],
         edges: &[Edge],
         adj: &[Vec<(usize, usize)>],
-        removed_sub_edges: &BTreeMap<usize, BTreeSet<usize>>,
+        removed_sub_edges: &BTreeMap<usize, BTreeMap<usize, Option<usize>>>,
         outcome: &mut IslandOutcome,
     ) -> KeptStubs {
         let mut kept = KeptStubs::default();
@@ -1999,7 +1999,7 @@ impl IslandContext<'_> {
                     || edges.get(edge).is_none_or(|edge| {
                         edge.is_added
                             || edge.is_displaced
-                            || !removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index))
+                            || !removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains_key(&edge.sub_index))
                     });
                 if used {
                     break;
@@ -2021,6 +2021,27 @@ impl IslandContext<'_> {
             if used {
                 continue;
             }
+            // A sweep attributes each removed stub to the loop whose removed sub-edge last
+            // cleared this vertex, keyed by the incident `(track_local, sub_index)` rather than
+            // track UUID so separate spans of one split track never cross-attribute stubs.
+            let owning = if self.sweep {
+                let mut best: Option<usize> = None;
+                for &(edge_idx, _) in neighbors {
+                    steps = steps.saturating_add(1);
+                    if steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    if let Some(loop_idx) = edges
+                        .get(edge_idx)
+                        .and_then(|edge| removed_sub_edges.get(&edge.track_local)?.get(&edge.sub_index).copied().flatten())
+                    {
+                        best = Some(best.map_or(loop_idx, |prev| prev.max(loop_idx)));
+                    }
+                }
+                best
+            } else {
+                None
+            };
             for &local in stubs {
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(WORK_CHUNK) {
@@ -2035,16 +2056,9 @@ impl IslandContext<'_> {
                     kept.wider.push(stub.id());
                 } else {
                     outcome.removed_tracks.insert(stub.id());
-                    // A sweep reports the stub and its centerline length with the loop whose chain ran past it.
-                    if self.sweep {
-                        let owning = neighbors.iter().find_map(|&(edge, _)| {
-                            let beside = strand(edges.get(edge)?.track_local)?.id();
-                            outcome.loops.iter().position(|found| found.tracks.contains(&beside))
-                        });
-                        if let Some(found) = owning.and_then(|idx| outcome.loops.get_mut(idx)) {
-                            found.tracks.push(stub.id());
-                            found.length_nm = found.length_nm.saturating_add(u64::try_from(stub.length_nm()).unwrap_or(u64::MAX));
-                        }
+                    if let Some(found) = owning.and_then(|idx| outcome.loops.get_mut(idx)) {
+                        found.tracks.push(stub.id());
+                        found.length_nm = found.length_nm.saturating_add(u64::try_from(stub.length_nm()).unwrap_or(u64::MAX));
                     }
                 }
             }
@@ -2065,7 +2079,7 @@ impl IslandContext<'_> {
         splittable: &[bool],
         track_is_old_bridge: &[bool],
         outcome: &mut IslandOutcome,
-        removed_sub_edges: &mut BTreeMap<usize, BTreeSet<usize>>,
+        removed_sub_edges: &mut BTreeMap<usize, BTreeMap<usize, Option<usize>>>,
     ) {
         let mut block_deg: BTreeMap<usize, usize> = BTreeMap::new();
         let mut block_set: BTreeSet<usize> = BTreeSet::new();
@@ -2715,6 +2729,12 @@ impl IslandContext<'_> {
                 extend_set_async(&mut outcome.kept_vias, blocked_vias).await;
                 break;
             }
+            // In a sweep, peeling an unlocked side can leave the protected side as a bridge so the
+            // next pass exits at `added_blocks.is_empty()`. Preserve protected IDs seen in sweep
+            // blocks so successful cleanup still reports them in `kept_locked`.
+            if self.sweep {
+                extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
+            }
         }
     }
 
@@ -3134,9 +3154,15 @@ impl IslandContext<'_> {
     }
 
     /// Record all removed track sub-edges and internal vias of one removed old chain. A sweep
-    /// also reports the chain as one removed loop.
-    async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome, removed_sub_edges: &mut BTreeMap<usize, BTreeSet<usize>>) {
+    /// also reports the chain as one removed loop and records its loop index per removed sub-edge.
+    async fn record_removed_edge_async(
+        &self,
+        ce: &CompEdge,
+        outcome: &mut IslandOutcome,
+        removed_sub_edges: &mut BTreeMap<usize, BTreeMap<usize, Option<usize>>>,
+    ) {
         let mut steps = 0usize;
+        let loop_index = self.sweep.then_some(outcome.loops.len());
         let mut found = self.sweep.then(|| RemovedLoop {
             net: None,
             tracks: Vec::with_capacity(ce.track_sub_edges.len()),
@@ -3156,7 +3182,7 @@ impl IslandContext<'_> {
                 if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                slot.insert(sub);
+                slot.insert(sub, loop_index);
             }
         }
         for &lv in &ce.via_locals {
