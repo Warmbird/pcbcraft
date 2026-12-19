@@ -40,25 +40,20 @@ fn make_plane(s: &mut Session) -> (Uuid, Uuid) {
 
 /// Add a 0.6 mm via with a 0.3 mm drill on a foreign net, which the plane clears.
 fn via(s: &mut Session, x_nm: i64) {
-    let target = {
+    let (plane_net, target) = {
         let v = view(s);
         let plane_net = v.zones()[0].net;
-        v.ratsnest()
-            .unwrap()
-            .lines
-            .into_iter()
-            .filter_map(|line| {
-                let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
-                v.net_class_target_for_copper(&pad).ok().flatten()
-            })
-            .find(|target| !matches!(target, crate::nets::ClassTarget::Persistent { net, .. } if *net == plane_net))
-            .expect("fixture has a foreign net")
+        let plane_member = v.project().accepted_net_memberships().ids[&plane_net];
+        let line = v.ratsnest().unwrap().lines.into_iter().find(|line| line.net != plane_member).expect("fixture has a foreign net");
+        let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+        (plane_net, v.net_class_target_for_copper(&pad).unwrap().unwrap())
     };
     s.apply(
         ADD_VIA,
         &json!({"at":{"x_nm":x_nm,"y_nm":ROW_Y},"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
     )
     .unwrap();
+    assert_ne!(view(s).vias().last().unwrap().net_assignment.unwrap().net, plane_net);
 }
 
 /// Centre spacing of two vias whose plane openings leave a web of about `web` nanometres:
