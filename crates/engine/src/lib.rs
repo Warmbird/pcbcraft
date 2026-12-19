@@ -610,6 +610,8 @@ enum ParamKind {
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
+    /// Optional section selector for partial electrical-intent updates.
+    IntentSection,
     /// Requested current in exact amperes for the track-capacity analysis.
     CurrentAmpere,
     /// Load pads with currents for the voltage-drop analysis.
@@ -1049,6 +1051,7 @@ impl ParamKind {
             Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
+            Self::IntentSection => nets::intent::section_schema(),
             Self::CurrentAmpere => board::power::current_schema(),
             Self::DropLoads => board::power::loads_schema(),
             Self::DropLimitVolt => board::power::drop_limit_schema(),
@@ -1801,6 +1804,7 @@ impl ParamKind {
             Self::IntentVersion => Err("requires authored electrical intent version 1"),
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::IntentSection => nets::intent::validate_section(value),
             Self::CurrentAmpere => board::power::validate_current(value),
             Self::DropLoads => board::power::validate_loads(value),
             Self::DropLimitVolt => board::power::validate_drop_limit(value),
@@ -7420,7 +7424,13 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "intent",
                 kind: ParamKind::AuthoredIntent,
                 required: true,
-                summary: "Complete replacement; omitted or null fields are unset",
+                summary: "Complete replacement, or the section selected by `only`; omitted or null fields in the updated section are unset",
+            },
+            Param {
+                name: "only",
+                kind: ParamKind::IntentSection,
+                required: false,
+                summary: "Replace only `working_voltage` or `length_limits`, preserving the other section and its split-review baseline",
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate the same edit without publishing it" },
         ],

@@ -682,6 +682,13 @@
             "required": [],
             "type": "object"
           },
+          "only": {
+            "enum": [
+              "working_voltage",
+              "length_limits"
+            ],
+            "type": "string"
+          },
           "target": {
             "oneOf": [
               {

@@ -139,6 +139,8 @@ struct VoltageDraft {
     fields: VoltageFields,
     original: VoltageFields,
     report: Value,
+    /// Review status for working voltage alone, independent of unreviewed length limits.
+    voltage_requirement: Value,
 }
 
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
@@ -411,6 +413,7 @@ impl Edit {
     fn load_voltage(&mut self, index: usize) -> Result<(), String> {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
+        let voltage_requirement = self.project.inspect_working_voltage_requirement(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
         let fields = if saved.is_null() {
             VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
@@ -426,16 +429,16 @@ impl Edit {
                 reference,
             }
         };
-        self.voltage = Some(VoltageDraft { owner: index, original: fields.clone(), fields, report });
+        self.voltage = Some(VoltageDraft { owner: index, original: fields.clone(), fields, report, voltage_requirement });
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears the
-    /// working voltage. The replacement keeps the length limits the draft's inspected report
-    /// lists, because this page does not edit them and the command replaces the whole intent.
+    /// Build the `electrical_intent.set` payload for a `working_voltage`-only update. An
+    /// undeclared requirement clears working voltage while leaving any stored length limits and
+    /// their split-review baseline untouched.
     fn voltage_intent(&self, draft: &VoltageDraft) -> Value {
         let fields = &draft.fields;
-        let mut intent = if fields.declared {
+        if fields.declared {
             let reference = match fields.reference {
                 Reference::Earth => json!({"kind":"earth"}),
                 Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
@@ -443,14 +446,7 @@ impl Edit {
             json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
         } else {
             json!({"working_voltage": null})
-        };
-        for limit in ["min_length_nm", "max_length_nm"] {
-            let saved = &draft.report["intent"][limit];
-            if !saved.is_null() {
-                intent[limit] = saved.clone();
-            }
         }
-        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -778,10 +774,10 @@ fn review_reason(reason: &str) -> &str {
     }
 }
 
-/// Whether every review reason is a split that kept the identities: saving the unchanged
-/// declaration again then records the review and clears the flag.
-fn split_review(report: &Value) -> bool {
-    let reasons = report["requirement"]["reasons"].as_array();
+/// Whether every review reason in `requirement` is a split that kept the identities: saving the
+/// unchanged working voltage again then records its review and clears the flag.
+fn split_review(requirement: &Value) -> bool {
+    let reasons = requirement["reasons"].as_array();
     reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
@@ -820,8 +816,9 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
     let historical = edit.owners.get(draft.owner).is_some_and(|owner| owner.historical);
     form::section(ui, "Requirement", |ui| {
         if historical {
-            let removed =
-                draft.report["requirement"]["reasons"].as_array().is_some_and(|reasons| reasons.iter().any(|reason| reason == "net_retired"));
+            let removed = draft.voltage_requirement["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "net_retired"));
             ui.label(shell::dim(if removed {
                 "This net is no longer in the design. Its declaration can be reviewed or cleared, not changed."
             } else {
@@ -885,7 +882,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         });
     });
     form::section(ui, "Status", |ui| {
-        let requirement = if draft.report["intent"]["working_voltage"].is_null() { &Value::Null } else { &draft.report["requirement"] };
+        let requirement = &draft.voltage_requirement;
         let source = match requirement["source"].as_str() {
             Some("authored_on_net") => "Entered on this net",
             Some("authored_on_net_class") => "Entered on this class",
@@ -905,11 +902,15 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                         ui.label(review_reason(reason));
                     }
                     ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(&draft.report) {
+                    if split_review(requirement) {
                         ui.label("After checking it, choose Save working voltage to record the review.");
                     }
                 });
             }
+        }
+        let has_length_limits = !draft.report["intent"]["min_length_nm"].is_null() || !draft.report["intent"]["max_length_nm"].is_null();
+        if has_length_limits && draft.report["requirement"]["review"] == "needs_review" && requirement["review"] != "needs_review" {
+            ui.label(shell::dim("Authored length limits on this net still need review; saving working voltage leaves them unchanged."));
         }
         if dirty {
             ui.label(shell::dim("Unsaved working voltage"));
@@ -959,7 +960,7 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.report);
+                let confirm = draft.fields.declared && split_review(&draft.voltage_requirement);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }
@@ -1305,8 +1306,13 @@ impl PcbApp {
                 }
                 Page::Voltage => {
                     if let (Some(draft), Some(target)) = (&edit.voltage, &chosen_owner) {
-                        let params = json!({"version":intent::CONTRACT_VERSION,"expected_revision":edit.source.revision,"target":target,
-                            "intent":edit.voltage_intent(draft)});
+                        let params = json!({
+                            "version": intent::CONTRACT_VERSION,
+                            "expected_revision": edit.source.revision,
+                            "target": target,
+                            "only": "working_voltage",
+                            "intent": edit.voltage_intent(draft),
+                        });
                         self.run(intent::SET, &params);
                     }
                 }

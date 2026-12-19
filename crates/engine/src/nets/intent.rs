@@ -177,17 +177,27 @@ struct VoltageInput {
     reference: ReferenceInput,
 }
 
+/// Optional subset of `IntentV1` for `electrical_intent.set`. Omitted replaces the whole
+/// intent; when supplied, only that section is updated and the other section keeps its stored
+/// values and split-review baseline untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IntentSection {
+    WorkingVoltage,
+    LengthLimits,
+}
+
 /// Decoded only through [`named`]; positional arrays are refused. An absent or null working
 /// voltage or length limit is unset; any other field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntentInput {
-    #[serde(default, deserialize_with = "named_or_null")]
-    working_voltage: Option<VoltageInput>,
-    #[serde(default)]
-    min_length_nm: Option<i64>,
-    #[serde(default)]
-    max_length_nm: Option<i64>,
+    #[serde(default, deserialize_with = "present_named_or_null")]
+    working_voltage: Option<Option<VoltageInput>>,
+    #[serde(default, deserialize_with = "present_option")]
+    min_length_nm: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present_option")]
+    max_length_nm: Option<Option<i64>>,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +209,8 @@ struct SetInput {
     target: Target,
     #[serde(deserialize_with = "named")]
     intent: IntentInput,
+    #[serde(default, deserialize_with = "present")]
+    only: Option<IntentSection>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -252,6 +264,18 @@ fn named_address<'de, D: serde::Deserializer<'de>>(de: D) -> Result<NetAddress, 
 /// Decode an optional input record: null means unset, and any other value must be an object.
 fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     Option::<Named<T>>::deserialize(de).map(|value| value.map(|Named(value)| value))
+}
+
+/// Distinguish an omitted scalar/option field (`None`) from an explicit `null` (`Some(None)`) or
+/// value (`Some(Some(T))`).
+fn present_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(de).map(Some)
+}
+
+/// Distinguish an omitted named record (`None`) from an explicit `null` (`Some(None)`) or object
+/// (`Some(Some(T))`).
+fn present_named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<Option<T>>, D::Error> {
+    named_or_null(de).map(Some)
 }
 
 /// Decode an array of named records without permitting positional arrays for its elements.
@@ -329,6 +353,18 @@ pub(crate) fn validate_intent(value: &Value) -> Result<(), &'static str> {
     named::<_, IntentInput>(value.clone())
         .map(|_| ())
         .map_err(|_| "requires an object with only optional working_voltage, min_length_nm and max_length_nm fields")
+}
+
+/// Describe the optional section selector for partial `electrical_intent.set` updates.
+pub(crate) fn section_schema() -> Value {
+    json!({"type": "string", "enum": ["working_voltage", "length_limits"]})
+}
+
+/// Validate the optional section selector independently of any current project.
+pub(crate) fn validate_section(value: &Value) -> Result<(), &'static str> {
+    serde_json::from_value::<IntentSection>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "must be working_voltage or length_limits")
 }
 
 impl ExactDecimal {
@@ -414,21 +450,10 @@ impl IntentV1 {
         Ok(())
     }
 
-    /// Validate local values and foreign scopes before creating a candidate snapshot. The split
-    /// baselines come from the current registry, so saving marks the declaration as reviewed.
-    /// Length limits are refused on a net-class target and outside [`valid_lengths`].
-    fn checked(input: IntentInput, project: &Project, target: Target) -> Result<Self, CommandError> {
-        let (min_length_nm, max_length_nm) = (input.min_length_nm, input.max_length_nm);
-        if (min_length_nm.is_some() || max_length_nm.is_some()) && matches!(target, Target::NetClass { .. }) {
-            return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
-        }
-        valid_lengths(min_length_nm, max_length_nm).map_err(|error| CommandError::InvalidParams(error.into()))?;
-        let length_splits_seen = match target {
-            Target::Net { address } if min_length_nm.is_some() || max_length_nm.is_some() => splits_of(project, address.net),
-            _ => 0,
-        };
-        let voltage = input
-            .working_voltage
+    /// Validate a working-voltage input against the current registry, recording current split
+    /// baselines so saving marks the working voltage as reviewed.
+    fn checked_voltage(input: Option<VoltageInput>, project: &Project, target: Target) -> Result<Option<WorkingVoltage>, CommandError> {
+        input
             .map(|input| {
                 let magnitude_volts = ExactDecimal::checked(input.magnitude, Quantity::Voltage, input.basis == VoltageBasis::Dc)?;
                 let reference = match input.reference {
@@ -443,10 +468,78 @@ impl IntentV1 {
                     Reference::Net { net } => splits_of(project, net),
                     Reference::Earth {} => 0,
                 };
-                Ok::<_, CommandError>(WorkingVoltage { magnitude_volts, basis: input.basis, reference, net_splits_seen, reference_splits_seen })
+                Ok(WorkingVoltage { magnitude_volts, basis: input.basis, reference, net_splits_seen, reference_splits_seen })
             })
-            .transpose()?;
-        Ok(Self { voltage, min_length_nm, max_length_nm, length_splits_seen })
+            .transpose()
+    }
+
+    /// Validate length-limit inputs and compute the current split baseline. Length limits are
+    /// refused on a net class and outside [`valid_lengths`].
+    fn checked_lengths(
+        min_length_nm: Option<i64>,
+        max_length_nm: Option<i64>,
+        project: &Project,
+        target: Target,
+    ) -> Result<(Option<i64>, Option<i64>, u32), CommandError> {
+        if (min_length_nm.is_some() || max_length_nm.is_some()) && matches!(target, Target::NetClass { .. }) {
+            return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
+        }
+        valid_lengths(min_length_nm, max_length_nm).map_err(|error| CommandError::InvalidParams(error.into()))?;
+        let length_splits_seen = match target {
+            Target::Net { address } if min_length_nm.is_some() || max_length_nm.is_some() => splits_of(project, address.net),
+            _ => 0,
+        };
+        Ok((min_length_nm, max_length_nm, length_splits_seen))
+    }
+
+    /// Validate local values and foreign scopes, check target state, and build the candidate
+    /// intent alongside the existing record. When `only` selects one section, fields from the
+    /// other section are refused, the untouched section keeps its stored values and split-review
+    /// baseline verbatim, and clearing the selected section on an inactive net is permitted
+    /// without allowing new historical values.
+    fn prepare_set<'a>(
+        input: IntentInput,
+        only: Option<IntentSection>,
+        project: &'a Project,
+        target: Target,
+    ) -> Result<(&'a Self, Self), CommandError> {
+        match only {
+            None => {
+                let (min_length_nm, max_length_nm, length_splits_seen) =
+                    Self::checked_lengths(input.min_length_nm.flatten(), input.max_length_nm.flatten(), project, target)?;
+                let voltage = Self::checked_voltage(input.working_voltage.flatten(), project, target)?;
+                let intent = Self { voltage, min_length_nm, max_length_nm, length_splits_seen };
+                let before = target.existing(project, !intent.is_empty())?;
+                Ok((before, intent))
+            }
+            Some(IntentSection::WorkingVoltage) => {
+                if input.min_length_nm.is_some() || input.max_length_nm.is_some() {
+                    return Err(CommandError::InvalidParams("A working_voltage-only update cannot include length limits.".into()));
+                }
+                let voltage = Self::checked_voltage(input.working_voltage.flatten(), project, target)?;
+                let before = target.existing(project, voltage.is_some())?;
+                let intent = Self {
+                    voltage,
+                    min_length_nm: before.min_length_nm,
+                    max_length_nm: before.max_length_nm,
+                    length_splits_seen: before.length_splits_seen,
+                };
+                Ok((before, intent))
+            }
+            Some(IntentSection::LengthLimits) => {
+                if input.working_voltage.is_some() {
+                    return Err(CommandError::InvalidParams("A length_limits-only update cannot include working_voltage.".into()));
+                }
+                if matches!(target, Target::NetClass { .. }) {
+                    return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
+                }
+                let (min_length_nm, max_length_nm, length_splits_seen) =
+                    Self::checked_lengths(input.min_length_nm.flatten(), input.max_length_nm.flatten(), project, target)?;
+                let before = target.existing(project, min_length_nm.is_some() || max_length_nm.is_some())?;
+                let intent = Self { voltage: before.voltage.clone(), min_length_nm, max_length_nm, length_splits_seen };
+                Ok((before, intent))
+            }
+        }
     }
 
     /// Read only authored intent. A null working voltage is explicitly unset, including on a
@@ -479,14 +572,6 @@ impl IntentV1 {
             return Value::Null;
         }
         let mut reasons = Vec::new();
-        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
-            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
-            Some(State::Active {}) => {}
-            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
-            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
-            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
-            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
-        };
         let source = match target {
             Target::Net { address } => {
                 let seen = match (&self.voltage, self.length_limits().next().is_some()) {
@@ -495,22 +580,45 @@ impl IntentV1 {
                     (None, true) => self.length_splits_seen,
                     (None, false) => 0,
                 };
-                check(address.net, seen, "net");
+                if let Some(reason) = net_review_reason(project, address.net, seen, "net") {
+                    reasons.push(reason);
+                }
                 "authored_on_net"
             }
             Target::NetClass { .. } => "authored_on_net_class",
         };
         if let Some(voltage) = &self.voltage
             && let Reference::Net { net } = voltage.reference
+            && let Some(reason) = net_review_reason(project, net, voltage.reference_splits_seen, "reference")
         {
-            check(net, voltage.reference_splits_seen, "reference");
+            reasons.push(reason);
         }
-        json!({
-            "source": source,
-            "verification": "unverified",
-            "review": if reasons.is_empty() { "current" } else { "needs_review" },
-            "reasons": reasons,
-        })
+        requirement_json(source, reasons)
+    }
+
+    /// Report review state for working voltage alone, without conflating an unreviewed split
+    /// baseline on length limits. Used by the Working voltage editor so it never prompts to
+    /// reaffirm length limits that it does not edit.
+    fn voltage_requirement(&self, project: &Project, target: Target) -> Value {
+        let Some(voltage) = &self.voltage else {
+            return Value::Null;
+        };
+        let mut reasons = Vec::new();
+        let source = match target {
+            Target::Net { address } => {
+                if let Some(reason) = net_review_reason(project, address.net, voltage.net_splits_seen, "net") {
+                    reasons.push(reason);
+                }
+                "authored_on_net"
+            }
+            Target::NetClass { .. } => "authored_on_net_class",
+        };
+        if let Reference::Net { net } = voltage.reference
+            && let Some(reason) = net_review_reason(project, net, voltage.reference_splits_seen, "reference")
+        {
+            reasons.push(reason);
+        }
+        requirement_json(source, reasons)
     }
 
     /// A selected reference is not inherited or changed when other intent fields change.
@@ -525,6 +633,28 @@ impl IntentV1 {
             Reference::Earth {} => None,
         }
     }
+}
+
+/// Report why one net's current registry state requires review against `seen` prior splits.
+fn net_review_reason(project: &Project, net: Uuid, seen: u32, role: &str) -> Option<String> {
+    match project.net_registry.record(net).map(|record| &record.state) {
+        Some(State::Active {}) if splits_of(project, net) > seen => Some(format!("{role}_split")),
+        Some(State::Active {}) => None,
+        Some(State::Ambiguous { .. }) => Some(format!("{role}_ambiguous")),
+        Some(State::Retired { reason: Retirement::Merged, .. }) => Some(format!("{role}_merged")),
+        Some(State::Retired { reason: Retirement::Resolution, .. }) => Some(format!("{role}_resolved")),
+        Some(State::Retired { reason: Retirement::Removed, .. }) | None => Some(format!("{role}_retired")),
+    }
+}
+
+/// Format one requirement review block with its shared unverified status.
+fn requirement_json(source: &'static str, reasons: Vec<String>) -> Value {
+    json!({
+        "source": source,
+        "verification": "unverified",
+        "review": if reasons.is_empty() { "current" } else { "needs_review" },
+        "reasons": reasons,
+    })
 }
 
 /// Validate a presented net address against the project's current authority, without attaching it.
@@ -623,8 +753,7 @@ impl Session {
         check_version(request.version)?;
         self.check_revision(&json!({"expected_revision": request.expected_revision}))?;
         let project = self.open_project()?;
-        let intent = IntentV1::checked(request.intent, project, request.target)?;
-        let before = request.target.existing(project, !intent.is_empty())?;
+        let (before, intent) = IntentV1::prepare_set(request.intent, request.only, project, request.target)?;
         if before == &intent {
             return Ok(());
         }
@@ -657,6 +786,13 @@ impl Project {
     pub fn inspect_electrical_intent(&self, target: &Value) -> Result<Value, CommandError> {
         let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
         self.electrical_intent(target)
+    }
+
+    /// Read the working-voltage portion of one record's requirement state, independent of
+    /// length-limit split review, for the Working voltage editor.
+    pub fn inspect_working_voltage_requirement(&self, target: &Value) -> Result<Value, CommandError> {
+        let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
+        Ok(target.existing(self, false)?.voltage_requirement(self, target))
     }
 
     /// Share one read path between the command adapter and in-process editors.

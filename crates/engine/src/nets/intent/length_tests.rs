@@ -309,3 +309,121 @@ fn length_limits_follow_split_ambiguous_and_merge_review_rules() {
     session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
     assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
 }
+
+/// Section-scoped updates (`only: "working_voltage"` / `"length_limits"`) preserve the other
+/// section's values and split-review baseline across save/reopen, permit clearing one section on
+/// retired and ambiguous nets without allowing new historical values, and refuse cross-section
+/// or invalid section parameters without mutation.
+#[test]
+fn section_scoped_updates_preserve_review_baselines_and_allow_partial_historical_clears() {
+    let report = |session: &mut Session, target: &Value| session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap();
+    let review = |reasons: Value| json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":reasons});
+    let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
+    let voltage = json!({"magnitude":{"value":"3.3","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+    let only_req = |session: &Session, target: &Value, only: &str, intent: &Value| {
+        json!({"version":1,"expected_revision":session.revision(),"target":target,"only":only,"intent":intent})
+    };
+
+    // 1. Length-only split survivor: adding voltage with `only: "working_voltage"` must preserve
+    //    `length_splits_seen` and keep `net_split` across save/reopen until length limits are
+    //    explicitly reviewed.
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}))).unwrap();
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_split"])));
+
+    let revision = session.revision();
+    let mut preview = only_req(&session, &target, "working_voltage", &json!({"working_voltage":voltage}));
+    preview["dry_run"] = json!(true);
+    assert_eq!(session.apply(SET, &preview).unwrap(), revision);
+    assert_eq!(inspect(&mut session, &target)["working_voltage"], Value::Null);
+
+    assert_eq!(session.apply(SET, &only_req(&session, &target, "working_voltage", &json!({"working_voltage":voltage}))).unwrap(), revision + 1);
+    let after = report(&mut session, &target);
+    assert_eq!(after["intent"], json!({"working_voltage":voltage,"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
+    assert_eq!(after["requirement"], review(json!(["net_split"])), "voltage-only update must not silently reaffirm split length limits");
+    assert_eq!(session.project().unwrap().inspect_working_voltage_requirement(&target).unwrap(), current);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(report(&mut reopened, &target), after);
+
+    // Explicitly reviewing length limits clears `net_split` while keeping working voltage intact.
+    session.apply(SET, &only_req(&session, &target, "length_limits", &json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}))).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], current);
+    assert_eq!(inspect(&mut session, &target)["working_voltage"], voltage);
+
+    // 2. Cross-section keys, class-owned length-only updates, and invalid `only` values are
+    //    refused without changing snapshot or history.
+    apply(&mut session, net_classes::CREATE, json!({"name":"Class","rules":{}}));
+    let project = session.project().unwrap();
+    let class_target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[0].id});
+    let before = session.snapshot().unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    for bad in [
+        only_req(&session, &target, "working_voltage", &json!({"working_voltage":null,"max_length_nm":null})),
+        only_req(&session, &target, "working_voltage", &json!({"max_length_nm":25_000_000})),
+        only_req(&session, &target, "length_limits", &json!({"working_voltage":null,"max_length_nm":25_000_000})),
+        only_req(&session, &target, "length_limits", &json!({"working_voltage":voltage})),
+        only_req(&session, &class_target, "length_limits", &json!({})),
+        json!({"version":1,"expected_revision":session.revision(),"target":target,"only":null,"intent":{}}),
+        json!({"version":1,"expected_revision":session.revision(),"target":target,"only":"all","intent":{}}),
+    ] {
+        assert!(matches!(session.apply(SET, &bad), Err(CommandError::InvalidParams(_))), "{bad}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+
+    // 3. Retired (merged) net with mixed intent: clearing only voltage retains unchanged
+    //    historical length limits and review state; declaring any new value is refused.
+    wire(&mut session, &pins[1], &pins[2]);
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_merged"])));
+    assert!(matches!(
+        session.apply(SET, &only_req(&session, &target, "working_voltage", &json!({"working_voltage":voltage}))),
+        Err(CommandError::Unavailable(_))
+    ));
+    assert!(matches!(
+        session.apply(SET, &only_req(&session, &target, "length_limits", &json!({"max_length_nm":25_000_000}))),
+        Err(CommandError::Unavailable(_))
+    ));
+    let rev = session.revision();
+    assert_eq!(session.apply(SET, &only_req(&session, &target, "working_voltage", &json!({"working_voltage":null}))).unwrap(), rev + 1);
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null,"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_merged"])));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(inspect(&mut session, &target)["working_voltage"], voltage);
+    session.apply(SET, &only_req(&session, &target, "length_limits", &json!({}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":voltage}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_merged"])));
+
+    // 4. Ambiguous net with mixed intent: clearing only voltage retains unchanged historical
+    //    length limits and `net_ambiguous` review state, and Undo restores both.
+    let (mut session, pins) = pin_circuit(6);
+    wire(&mut session, &pins[0], &pins[1]);
+    let target = promoted(&mut session, &pins[0]);
+    wire(&mut session, &pins[0], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    wire(&mut session, &pins[0], &pins[4]);
+    wire(&mut session, &pins[4], &pins[5]);
+    session.apply(SET, &request(&session, &target, &json!({"working_voltage":voltage,"max_length_nm":25_000_000}))).unwrap();
+    let selected = crate::selection::Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    apply(&mut session, crate::DELETE_ITEMS, json!({"items":selected}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_ambiguous"])));
+    assert!(matches!(
+        session.apply(SET, &only_req(&session, &target, "working_voltage", &json!({"working_voltage":voltage}))),
+        Err(CommandError::Unavailable(_))
+    ));
+    let rev = session.revision();
+    assert_eq!(session.apply(SET, &only_req(&session, &target, "working_voltage", &json!({"working_voltage":null}))).unwrap(), rev + 1);
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null,"max_length_nm":25_000_000}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_ambiguous"])));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":voltage,"max_length_nm":25_000_000}));
+}

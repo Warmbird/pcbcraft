@@ -2117,12 +2117,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
-            // Optional net minimum and maximum routed length limits (#306).
+            // Optional net minimum and maximum routed length limits and section-scoped updates (#306).
             crate::nets::intent::SET => {
                 let intent = props["intent"]["properties"].as_object_mut().unwrap();
                 let length = json!({"oneOf":[{"type":"integer","minimum":1,"maximum":crate::nets::intent::MAX_LENGTH_NM},{"type":"null"}]});
                 assert_eq!(intent.remove("min_length_nm"), Some(length.clone()), "{name}");
                 assert_eq!(intent.remove("max_length_nm"), Some(length), "{name}");
+                assert_eq!(props.remove("only"), Some(crate::nets::intent::section_schema()), "{name}");
             }
             _ => {}
         }
