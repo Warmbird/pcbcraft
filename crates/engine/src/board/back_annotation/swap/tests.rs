@@ -703,6 +703,19 @@ fn swap_refusals_preserve_the_exact_authored_snapshot() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// A duplicate displayed designator from an external merge must not reach Apply.
+#[test]
+fn duplicate_references_block_pin_and_gate_reviews() {
+    let (mut s, params) = fixture(true, true);
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    let peer = project.symbols().last().unwrap().component;
+    Arc::make_mut(&mut project.components).get_mut(&peer).unwrap().reference = "U3".into();
+    s.open_snapshot(Arc::new(project));
+    for proposal in [params.clone(), pin_swap_params(params)] {
+        assert_preview_refused(&mut s, proposal, "resolve duplicate references before proposing a swap");
+    }
+}
+
 /// A live generated-leg record cannot be carried through a terminal rewrite.
 #[test]
 fn swap_refuses_to_retarget_a_generated_leg() {

@@ -1,7 +1,7 @@
 //! Review one board-originated terminal exchange against an accepted schematic/PCB pair.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -268,6 +268,14 @@ impl TerminalSwapJob {
         let board = source.target();
         let SwapPreconditions { id, component, part, accepted, package, kind, from, to, swap } = check_swap_preconditions(snapshot, board, &params)?;
         yield_unit().await;
+        // Imported projects can contain duplicate displayed references. They are not
+        // correspondence keys, but must be unambiguous in the review before acceptance.
+        let mut references = BTreeSet::new();
+        for component in snapshot.components.values() {
+            if !references.insert(component.reference()) {
+                return Err(CommandError::Unavailable("resolve duplicate references before proposing a swap".into()));
+            }
+        }
         let choices = Baseline::current_choices(snapshot);
         let before = Baseline::proposed(snapshot, &choices, accepted.source.clone()).map_err(CommandError::InvalidParams)?;
         if !update::preview(accepted, &before).map_err(CommandError::InvalidParams)?.is_noop() {

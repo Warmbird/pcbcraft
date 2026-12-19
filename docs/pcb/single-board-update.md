@@ -427,7 +427,8 @@ read-only session may preview and cancel a swap; Apply is an edit and returns
 `out_of_scope` there. Live MCP declines an Apply canceled before authorization
 without consuming the reviewed token.
 
-This workflow requires a synchronized accepted board without tracks, vias,
+Resolve duplicate part references before previewing a swap. This workflow
+requires a synchronized accepted board without tracks, vias,
 arcs, teardrops or copper zones. It does not reroute copper or run DRC. Each exchanged terminal
 must map to one physical pad. Both gate drawings must be placed, with matching
 attachment positions for equivalent roles. The engine refuses exchanges that
