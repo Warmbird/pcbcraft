@@ -2141,6 +2141,17 @@ impl Catalog {
         self.exact(&Reference { library: key.library.clone(), id: key.id.clone(), revision: key.revision }, key.kind)
     }
 
+    /// Read the publisher's note from the registered record at an exact, unambiguous address.
+    /// A project overlay also indexes the project's own copies, which carry no note; whichever
+    /// source id sorts first, such a copy never stands in for the registration's note.
+    fn publisher_change(&self, key: &Key) -> Option<&super::revision_change::Change> {
+        if self.conflicts.contains(key) {
+            return None;
+        }
+        let (source, index) = self.registered_index.as_ref().unwrap_or(&self.index).get(key)?;
+        self.sources.get(source)?.items.get(*index)?.change()
+    }
+
     /// Resolve an exact unambiguous symbol for placement; a stale catalog selection fails explicitly.
     pub fn symbol(&self, library: &str, id: &str, revision: u32) -> Option<Arc<SymbolDefinition>> {
         let conflicts = &self.conflicts;

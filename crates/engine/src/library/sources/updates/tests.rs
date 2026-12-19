@@ -2040,3 +2040,85 @@ fn noted_revision_pins_match_their_source_in_a_project_overlay() {
     assert!(overlay.conflicting(&latest_key));
     assert!(!overlay.conflicting(&middle_key));
 }
+
+/// In a project overlay, the project's own unnoted copy of a pinned revision may come first at
+/// its address (here "project:..." sorts before "vendor"). Notes are still read from the
+/// registration: through skipped revisions, on each row and beside a refusal.
+#[test]
+fn publisher_notes_come_from_registrations_when_project_copies_sort_first() {
+    use crate::library::revision_change::{Change, Reason};
+    let noted = |revision: u32| Change { reason: Reason::ErrorFix, note: format!("Correction {revision}") };
+    for refused in [false, true] {
+        let (mut documents, key) = symbols(3);
+        let latest = documents.remove("symbols/later-r3.json").unwrap();
+        let mut middle: Value = serde_json::from_str(&latest).unwrap();
+        middle["revision"] = json!(2);
+        let mut last: Value = serde_json::from_str(&latest).unwrap();
+        if refused {
+            last["reference_prefix"] = json!("ZZ");
+        }
+        documents.insert("symbols/release-r2.pcrelease.json".into(), noted(2).encode_record(&middle.to_string()).unwrap());
+        documents.insert("symbols/later-r3.pcrelease.json".into(), noted(3).encode_record(&last.to_string()).unwrap());
+        let project = crate::kicad_import::import(
+            r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+                (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+            "Mixed",
+        )
+        .unwrap()
+        .project;
+        let mut session = Session::default();
+        session.open_snapshot(project.clone());
+        session.execute(LOAD, &json!({"source":"vendor","documents":documents})).unwrap();
+        let middle_key = Key { revision: 2, ..key.clone() };
+        let latest_key = Key { revision: 3, ..key.clone() };
+        // The r3 instance pins the target, so the project also holds a copy of it.
+        let placed = if refused { vec![&key, &latest_key] } else { vec![&key, &middle_key, &latest_key] };
+        for pinned in &placed {
+            place(&mut session, pinned);
+        }
+        let imported = Inventory::from_project(&project).unwrap();
+        let symbol = &imported.entries().next().unwrap().item.key;
+        let draft =
+            crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+                .unwrap();
+        session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+        let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+        // The overlay's exact lookup reaches the project's unnoted copy, not the registration.
+        assert!(overlay.item(&latest_key).unwrap().change().is_none());
+        assert!(!overlay.conflicting(&latest_key));
+
+        let snapshot = session.snapshot().unwrap();
+        let older: Vec<_> = snapshot
+            .components()
+            .filter(|component| component.definition.library == key.library && component.definition.revision() < 3)
+            .map(|component| component.id())
+            .collect();
+        assert_eq!(older.len(), placed.len() - 1);
+        let mut params = json!({"instances":older,"expected_revision":session.revision()});
+        let result = session.execute(PREVIEW_ADOPTION, &params);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        if refused {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("changes the reference prefix"), "{message}");
+            assert!(message.contains("Publisher note r3 — Error fix: Correction 3"), "{message}");
+            continue;
+        }
+        let preview = result.unwrap();
+        assert_eq!(
+            preview["publisher_notes"],
+            json!([[{"revision":2,"reason":"error_fix","note":"Correction 2"},{"revision":3,"reason":"error_fix","note":"Correction 3"}]])
+        );
+        let rows = preview["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["history"], 0);
+            assert_eq!(row["change"], json!(noted(3)));
+        }
+        params["preview"] = preview["preview"].clone();
+        let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+        assert_eq!(applied["publisher_notes"], preview["publisher_notes"]);
+        assert_eq!(applied["changes"], preview["changes"]);
+    }
+}
