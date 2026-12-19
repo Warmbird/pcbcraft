@@ -611,6 +611,17 @@ fn hatch_style_controls_nested_copper_and_mask_regions() {
         let hatch = nested_hatch(style);
         let text = dxf_text(&[&hatch], Some("4"));
 
+        // Mask destination first (before adding unpoured copper zones): check filled area and Gerber openings.
+        let mask_reply = import(&mut s, json!({"format":"dxf","layer":mask,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap();
+        assert_eq!(mask_reply["artwork_import"]["entities"][0]["status"], "exact");
+        let drawings = drawings_on(&s, mask);
+        assert!(drawings.iter().all(|d| d.filled && d.stroke_nm.is_none()));
+        let mask_area: i128 = drawings.iter().map(|d| twice_area(&d.points).abs()).sum();
+        assert_eq!(mask_area, 2 * expected_mask_mm2 * 1_000_000_000_000, "mask area style {style}");
+        let output = view(&s).fabrication_outputs().unwrap();
+        let gerber = output.iter().find(|file| file.name.ends_with("-Mask_Top.gbr")).unwrap();
+        assert_eq!(gerber.contents.matches("G36*").count(), drawings.len(), "gerber style {style}");
+
         // Copper destination: check zone count, hole count, and filled copper at all 3 probes.
         let copper_reply = import(&mut s, json!({"format":"dxf","layer":top,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap();
         assert_eq!(copper_reply["artwork_import"]["entities"][0]["status"], "exact");
@@ -620,16 +631,6 @@ fn hatch_style_controls_nested_copper_and_mask_regions() {
         let has_copper = |p: [i64; 2]| poured.zones.iter().flat_map(|z| &z.islands).any(|i| i.region.contains(p).unwrap() == Some(true));
         let actual = probes.map(has_copper);
         assert_eq!(actual, expected_copper, "copper probes for style {style}");
-
-        // Mask destination: check filled area and Gerber mask openings.
-        let mask_reply = import(&mut s, json!({"format":"dxf","layer":mask,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap();
-        assert_eq!(mask_reply["artwork_import"]["entities"][0]["status"], "exact");
-        let drawings = drawings_on(&s, mask);
-        assert!(drawings.iter().all(|d| d.filled && d.stroke_nm.is_none()));
-        assert_eq!(drawings.iter().map(|d| twice_area(&d.points).abs()).sum::<i128>(), 2 * expected_mask_mm2 * 1_000_000_000_000, "mask area style {style}");
-        let output = view(&s).fabrication_outputs().unwrap();
-        let gerber = output.iter().find(|file| file.name.ends_with("-Mask_Top.gbr")).unwrap();
-        assert_eq!(gerber.contents.matches("G36*").count(), drawings.len(), "gerber style {style}");
     }
 
     // Unknown hatch style refuses by default and drops with a reason when skip_unsupported is set.
