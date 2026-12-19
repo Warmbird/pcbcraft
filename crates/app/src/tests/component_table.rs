@@ -810,7 +810,8 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
     let revision = h.state().session.revision();
     open(&mut h);
 
-    // Stage a new Value on R2 alone (R2 and R3 start identical at 1k).
+    // Stage a new Value on R2 alone; R3 must keep the fixture's original value.
+    let original = h.state().session.project().unwrap().components().find(|p| p.reference() == "R3").unwrap().value().to_owned();
     row(&mut h, "R2", Modifiers::NONE);
     h.key_press(Key::ArrowRight);
     h.run();
@@ -829,6 +830,12 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
     h.get_by_label("R2, R3");
     h.get_by_label("(varies)");
 
+    // Losing focus without typing must also leave the per-member staging intact.
+    click(&mut h, "(varies)");
+    click(&mut h, "(varies)");
+    row(&mut h, "R1", Modifiers::NONE);
+    h.get_by_label("Preview 1 cell edit");
+
     // Open the mixed Value cell and immediately press Tab without typing.
     click(&mut h, "(varies)");
     click(&mut h, "(varies)");
@@ -846,7 +853,7 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let project = h.state().session.project().unwrap();
     assert_eq!(project.components().find(|p| p.reference() == "R2").unwrap().value(), "2.2k");
-    assert_eq!(project.components().find(|p| p.reference() == "R3").unwrap().value(), "1k");
+    assert_eq!(project.components().find(|p| p.reference() == "R3").unwrap().value(), original);
 }
 
 /// F3: If the active cell's row is hidden by a filter, pasting must be refused visibly rather

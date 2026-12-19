@@ -125,7 +125,8 @@ fn query_predicate_propagates_net_class_projection_errors() {
         object: 999_999,
         terminal: "1".into(),
     };
-    std::sync::Arc::make_mut(&mut project.net_registry).records.push(Record {
+    let registry = std::sync::Arc::make_mut(&mut project.net_registry);
+    std::sync::Arc::make_mut(&mut registry.records).push(Record {
         id: net_id,
         generated_number: None,
         primary,

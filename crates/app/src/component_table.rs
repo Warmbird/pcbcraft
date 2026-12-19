@@ -539,10 +539,7 @@ impl Table {
     /// Leaving a mixed grouped cell untouched preserves its existing per-member staged edits.
     fn commit_inline_edit(&mut self, displayed: &[DisplayRow<'_>], cols: &[Column]) {
         let Some(edit) = self.editing.take() else { return };
-        if edit.mixed && !edit.touched && edit.draft == edit.initial_draft {
-            return;
-        }
-        if !edit.mixed && edit.draft == edit.initial_draft {
+        if edit.draft == edit.initial_draft && !(edit.mixed && edit.touched) {
             return;
         }
         if let Some(row) = displayed.iter().find(|r| r.key == edit.row_key)
@@ -814,11 +811,15 @@ fn footprint_edit_value(project: &Project, row: &ComponentRow, definition: &pcbc
     })
 }
 
-/// Whether any shown cell contains every space-separated word of `filter`, ignoring case.
-fn matches_text(row: &ComponentRow, columns: &[Column], filter: &str) -> bool {
+/// Each word must occur in a displayed value. Absent columns cannot match a nonempty word,
+/// so search the component's own fields rather than the project-wide union of column names.
+fn matches_text(row: &ComponentRow, filter: &str) -> bool {
     filter.split_whitespace().all(|word| {
         let word = word.to_lowercase();
-        columns.iter().any(|column| column.cell(row).to_lowercase().contains(&word))
+        [row.reference.as_str(), row.value.as_str(), Column::Footprint.cell(row)]
+            .into_iter()
+            .chain(row.fields.values().map(|field| field.value.as_str()))
+            .any(|value| value.to_lowercase().contains(&word))
     })
 }
 
@@ -976,7 +977,7 @@ impl PcbApp {
             rows.iter().collect()
         } else {
             match table.filter_mode {
-                FilterMode::Text => rows.iter().filter(|row| matches_text(row, &data_cols, &table.filter)).collect(),
+                FilterMode::Text => rows.iter().filter(|row| matches_text(row, &table.filter)).collect(),
                 FilterMode::Query => match project.filter_component_rows(&rows, &table.filter) {
                     Ok(indices) => {
                         active_query_filter = true;
@@ -996,7 +997,7 @@ impl PcbApp {
                         active_query_filter = true;
                         indices.into_iter().filter_map(|i| rows.get(i)).collect()
                     }
-                    Err(ComponentFilterError::Parse(_)) => rows.iter().filter(|row| matches_text(row, &data_cols, &table.filter)).collect(),
+                    Err(ComponentFilterError::Parse(_)) => rows.iter().filter(|row| matches_text(row, &table.filter)).collect(),
                     Err(ComponentFilterError::Unavailable(err)) => {
                         query_error = Some(format!("Query unavailable ({err})"));
                         Vec::new()
