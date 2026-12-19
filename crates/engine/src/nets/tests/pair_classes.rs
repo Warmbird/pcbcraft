@@ -827,7 +827,12 @@ fn pair_classes_and_review_comments_round_trip_together() {
     assert!(entry_of(&classes_only).get("comments").is_none());
     assert!(!crate::persistence::project_owns_comments(&classes_only[ENTRY_POINT]));
 
-    let comment = apply(&mut session, crate::review_comments::ADD, json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada"}))["comment"]
+    let comment = session
+        .apply(
+            crate::review_comments::ADD,
+            &json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap()["comment"]
         .as_str()
         .unwrap()
         .to_owned();
