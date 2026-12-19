@@ -94,11 +94,7 @@ impl Project {
         let parsed = query::parse(query_text.trim())?;
         let needs = QueryNeeds::from_expression(&parsed.expression);
         let index = ComponentQueryIndex::build(self, needs);
-        Ok(rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| index.matches_expression(row, &parsed.expression).then_some(i))
-            .collect())
+        Ok(rows.iter().enumerate().filter_map(|(i, row)| index.matches_expression(row, &parsed.expression).then_some(i)).collect())
     }
 }
 
@@ -334,10 +330,8 @@ impl<'a> ComponentQueryIndex<'a> {
         } else if property.eq_ignore_ascii_case("alternates") {
             owned = row.alternates.len().to_string();
             owned.as_str()
-        } else if let Some((_, field)) = row
-            .fields
-            .iter()
-            .find(|(id, field)| id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property))
+        } else if let Some((_, field)) =
+            row.fields.iter().find(|(id, field)| id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property))
         {
             field.value.trim().strip_suffix('%').unwrap_or(field.value.as_str())
         } else if property.eq_ignore_ascii_case("tolerance")

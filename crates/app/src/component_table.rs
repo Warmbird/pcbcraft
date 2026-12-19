@@ -184,7 +184,10 @@ fn display_columns(data: &[Column], grouped: bool) -> Vec<Column> {
 enum PendingValue {
     Text(String),
     /// Footprint catalog key (`library/definition/revision`) and display label.
-    Footprint { key: String, label: String },
+    Footprint {
+        key: String,
+        label: String,
+    },
 }
 
 /// What a preview was made from so any change to targets, fields, or staged cell edits drops a
@@ -260,11 +263,7 @@ impl<'a> DisplayRow<'a> {
                     }
                 }
                 let first = values.first().cloned().unwrap_or_default();
-                if values.iter().all(|v| v == &first) {
-                    (first, modified)
-                } else {
-                    ("(varies)".into(), modified)
-                }
+                if values.iter().all(|v| v == &first) { (first, modified) } else { ("(varies)".into(), modified) }
             }
         }
     }
@@ -303,12 +302,7 @@ fn build_display_rows<'a>(filtered: &[&'a ComponentRow], data_cols: &[Column], g
     if !grouped {
         return filtered
             .iter()
-            .map(|&row| DisplayRow {
-                key: row.component.clone(),
-                members: vec![row],
-                references: row.reference.clone(),
-                quantity: "1".into(),
-            })
+            .map(|&row| DisplayRow { key: row.component.clone(), members: vec![row], references: row.reference.clone(), quantity: "1".into() })
             .collect();
     }
     let mut order: Vec<Vec<String>> = Vec::new();
@@ -496,10 +490,7 @@ impl Table {
 
     /// The inputs a staged cell-edits preview is made from now.
     fn cell_inputs(&self, visible_components: &[&ComponentRow]) -> PreviewInputs {
-        PreviewInputs::Cells {
-            pending: self.pending.clone(),
-            visible_components: visible_components.iter().map(|r| r.component.clone()).collect(),
-        }
+        PreviewInputs::Cells { pending: self.pending.clone(), visible_components: visible_components.iter().map(|r| r.component.clone()).collect() }
     }
 
     /// Stage one text or footprint edit onto every member of `row`, reverting the pending entry
@@ -544,12 +535,7 @@ impl Table {
         let (current, _) = row.cell_text(col, &self.pending);
         let original = if current == "(varies)" { row.base_cell_text(col) } else { current };
         self.active_cell = Some((row.key.clone(), col.key()));
-        self.editing = Some(InlineEdit {
-            row_key: row.key.clone(),
-            col_key: col.key(),
-            draft: original,
-            just_opened: true,
-        });
+        self.editing = Some(InlineEdit { row_key: row.key.clone(), col_key: col.key(), draft: original, just_opened: true });
         self.reveal_active = true;
         self.error = None;
     }
@@ -692,12 +678,7 @@ impl Table {
             return Err("Clipboard has no cells to paste.".into());
         }
         if start_row + grid.len() > displayed.len() {
-            return Err(format!(
-                "Pasted range ({} rows) does not fit from row {} ({} shown rows).",
-                grid.len(),
-                start_row + 1,
-                displayed.len()
-            ));
+            return Err(format!("Pasted range ({} rows) does not fit from row {} ({} shown rows).", grid.len(), start_row + 1, displayed.len()));
         }
         if start_col + max_cols > cols.len() {
             return Err(format!(
@@ -739,10 +720,7 @@ impl Table {
                                     || footprint_key(&d.library, &d.id, d.revision).eq_ignore_ascii_case(needle)
                             })
                             .ok_or_else(|| format!("Row {}: unknown footprint `{needle}`.", row.references))?;
-                        PendingValue::Footprint {
-                            key: footprint_key(&found.library, &found.id, found.revision),
-                            label: found.name.clone(),
-                        }
+                        PendingValue::Footprint { key: footprint_key(&found.library, &found.id, found.revision), label: found.name.clone() }
                     }
                     _ => PendingValue::Text(raw_cell.clone()),
                 };
@@ -979,20 +957,15 @@ impl PcbApp {
 
         // Physical components currently shown (used to scope both selection targets and pending edits).
         let visible_components: Vec<&ComponentRow> = displayed.iter().flat_map(|row| row.members.iter().copied()).collect();
-        let targets: Vec<&ComponentRow> = displayed
-            .iter()
-            .filter(|row| table.selected.contains(&row.key))
-            .flat_map(|row| row.members.iter().copied())
-            .collect();
+        let targets: Vec<&ComponentRow> =
+            displayed.iter().filter(|row| table.selected.contains(&row.key)).flat_map(|row| row.members.iter().copied()).collect();
         let selected_rows_count = displayed.iter().filter(|row| table.selected.contains(&row.key)).count();
 
         // Keyboard and multi-cell clipboard paste handling run before `shell::dialog_width` so
         // inline Escape/Tab/Enter stay inside the table instead of dismissing the dialog.
         let mut auto_preview_cells = false;
-        let filter_or_bulk_focused = ctx.memory(|m| {
-            table.filter_widget_id.is_some_and(|id| m.has_focus(id))
-                || table.bulk_value_widget_id.is_some_and(|id| m.has_focus(id))
-        });
+        let filter_or_bulk_focused =
+            ctx.memory(|m| table.filter_widget_id.is_some_and(|id| m.has_focus(id)) || table.bulk_value_widget_id.is_some_and(|id| m.has_focus(id)));
 
         // Replay deferred table keys in event order; if typing precedes Enter/Tab in the same
         // frame while editing a cell, let the cell editor absorb the text first.
@@ -1007,9 +980,7 @@ impl PcbApp {
             if !inline_editing_now {
                 return None;
             }
-            let at = input.events.iter().position(|e| {
-                matches!(e, Event::Key { key: Key::Enter | Key::Tab, pressed: true, .. })
-            })?;
+            let at = input.events.iter().position(|e| matches!(e, Event::Key { key: Key::Enter | Key::Tab, pressed: true, .. }))?;
             let has_prior_text = input.events[..at].iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)));
             has_prior_text.then(|| input.events.split_off(at))
         });
@@ -1048,11 +1019,8 @@ impl PcbApp {
                             .or_else(|| displayed.iter().position(|r| table.selected.contains(&r.key)))
                             .unwrap_or(0);
                         let default_col = cols.iter().position(|c| *c == Column::Value).unwrap_or(0);
-                        let start_col = table
-                            .active_cell
-                            .as_ref()
-                            .and_then(|(_, ck)| cols.iter().position(|c| c.key() == *ck))
-                            .unwrap_or(default_col);
+                        let start_col =
+                            table.active_cell.as_ref().and_then(|(_, ck)| cols.iter().position(|c| c.key() == *ck)).unwrap_or(default_col);
                         if displayed.is_empty() {
                             table.error = Some("No matching components to paste into.".into());
                         } else {
@@ -1097,10 +1065,7 @@ impl PcbApp {
                 }
             });
             if let Some(action) = key_action {
-                let pos = displayed
-                    .iter()
-                    .position(|r| r.key == active.row_key)
-                    .zip(cols.iter().position(|c| c.key() == active.col_key));
+                let pos = displayed.iter().position(|r| r.key == active.row_key).zip(cols.iter().position(|c| c.key() == active.col_key));
                 match action {
                     InlineKey::Cancel => {
                         table.editing = None;
@@ -1123,7 +1088,9 @@ impl PcbApp {
                     }
                 }
             }
-        } else if !filter_or_bulk_focused && !ctx.egui_wants_keyboard_input() && let Some((rk, ck)) = table.active_cell.clone()
+        } else if !filter_or_bulk_focused
+            && !ctx.egui_wants_keyboard_input()
+            && let Some((rk, ck)) = table.active_cell.clone()
             && let Some(r) = displayed.iter().position(|row| row.key == rk)
             && let Some(c) = cols.iter().position(|col| col.key() == ck)
         {
@@ -1180,11 +1147,7 @@ impl PcbApp {
         let fp_keys: Vec<String> = catalog.iter().map(|d| footprint_key(&d.library, &d.id, d.revision)).collect();
         let fp_labels: Vec<String> = catalog.iter().map(|d| format!("{} · {} / {} r{}", d.name, d.library, d.id, d.revision)).collect();
 
-        let pending_visible_count = table
-            .pending
-            .keys()
-            .filter(|(comp_id, _)| visible_components.iter().any(|r| r.component == *comp_id))
-            .count();
+        let pending_visible_count = table.pending.keys().filter(|(comp_id, _)| visible_components.iter().any(|r| r.component == *comp_id)).count();
 
         let (mut preview_bulk, mut preview_cells, mut discard_cells, mut apply, mut cancel, mut close, mut reveal_component) =
             (false, auto_preview_cells, false, false, false, false, false);
@@ -1213,11 +1176,7 @@ impl PcbApp {
                     next_filter_widget_id = Some(resp.id);
                 });
                 let mut mode_key = table.filter_mode.key().to_owned();
-                let mode_options = [
-                    ("text", "Text".to_owned()),
-                    ("query", "Query".to_owned()),
-                    ("auto", "Auto".to_owned()),
-                ];
+                let mode_options = [("text", "Text".to_owned()), ("query", "Query".to_owned()), ("auto", "Auto".to_owned())];
                 properties::choice(ui, "Filter mode", "component_table_filter_mode", &mut mode_key, &mode_options);
                 table.filter_mode = FilterMode::from_key(&mode_key);
                 controls::named_checkbox(
@@ -1231,12 +1190,7 @@ impl PcbApp {
             // Explicit status & counts line (preserves exact wording in default ungrouped mode).
             ui.horizontal_wrapped(|ui| {
                 if table.grouped {
-                    ui.label(format!(
-                        "{} components · {} groups shown · {} selected",
-                        rows.len(),
-                        displayed.len(),
-                        targets.len()
-                    ));
+                    ui.label(format!("{} components · {} groups shown · {} selected", rows.len(), displayed.len(), targets.len()));
                 } else {
                     ui.label(format!("{} components · {} shown · {} selected", rows.len(), displayed.len(), targets.len()));
                 }
@@ -1251,8 +1205,7 @@ impl PcbApp {
                     )));
                 }
                 if selected_rows_count == 1 && !targets.is_empty() {
-                    reveal_component =
-                        controls::named_button(ui, true, "Locate", crate::dialog_target!("component_table", "locate")).clicked();
+                    reveal_component = controls::named_button(ui, true, "Locate", crate::dialog_target!("component_table", "locate")).clicked();
                 }
             });
 
@@ -1282,22 +1235,15 @@ impl PcbApp {
                     if is_editing {
                         let opened = table.editing.as_mut().is_some_and(|e| std::mem::take(&mut e.just_opened));
                         if *col == Column::Footprint {
-                            let current_key = table
-                                .pending
-                                .get(&(row.representative().component.clone(), col_key.clone()))
-                                .and_then(|v| match v {
-                                    PendingValue::Footprint { key, .. } => Some(key.as_str()),
-                                    PendingValue::Text(_) => None,
-                                });
-                            let base_key = row
-                                .representative()
-                                .footprint
-                                .as_ref()
-                                .map(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision));
+                            let current_key = table.pending.get(&(row.representative().component.clone(), col_key.clone())).and_then(|v| match v {
+                                PendingValue::Footprint { key, .. } => Some(key.as_str()),
+                                PendingValue::Text(_) => None,
+                            });
+                            let base_key =
+                                row.representative().footprint.as_ref().map(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision));
                             let active_key = current_key.or(base_key.as_deref()).unwrap_or("");
                             let mut idx = fp_keys.iter().position(|k| k == active_key).unwrap_or(0);
-                            let options: Vec<(&str, &str)> =
-                                fp_keys.iter().zip(&fp_labels).map(|(k, l)| (k.as_str(), l.as_str())).collect();
+                            let options: Vec<(&str, &str)> = fp_keys.iter().zip(&fp_labels).map(|(k, l)| (k.as_str(), l.as_str())).collect();
                             if options.is_empty() {
                                 inline_finished = true;
                             } else {
@@ -1341,11 +1287,7 @@ impl PcbApp {
             // Pending inline/pasted cell edit controls when staged cell edits exist.
             if pending_visible_count > 0 {
                 ui.horizontal_wrapped(|ui| {
-                    let label = format!(
-                        "Preview {} cell edit{}",
-                        pending_visible_count,
-                        if pending_visible_count == 1 { "" } else { "s" }
-                    );
+                    let label = format!("Preview {} cell edit{}", pending_visible_count, if pending_visible_count == 1 { "" } else { "s" });
                     preview_cells |= controls::named_button(ui, true, &label, crate::dialog_target!("component_table", "preview_cells")).clicked();
                     discard_cells =
                         controls::named_button(ui, true, "Discard cell edits", crate::dialog_target!("component_table", "discard_cells")).clicked();
