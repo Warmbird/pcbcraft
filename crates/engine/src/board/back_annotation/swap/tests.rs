@@ -293,8 +293,8 @@ fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
         let mut drawing = template.clone();
         drawing.component = component;
         drawing.ordinal = component + 1;
-        drawing.position.x_nm = (index % 40) as i64 * 20 * GRID_NM;
-        drawing.position.y_nm = (index / 40 + 2) as i64 * 20 * GRID_NM;
+        drawing.position.x_nm = ((index % 40) as i64 - 20) * 10 * GRID_NM;
+        drawing.position.y_nm = (50 + (index / 40) as i64 * 8) * GRID_NM;
         Arc::make_mut(&mut large.units).insert((component, drawing.unit.clone()), drawing.ordinal);
         Arc::make_mut(&mut Arc::make_mut(&mut large.sheets)[0].symbols).push(drawing);
         let mut placement = footprint.clone();
@@ -385,8 +385,17 @@ fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports
     unsaved.numeric_id_high_water = None;
     unsaved.net_registry = Arc::default();
     unsaved.net_records_proof = Default::default();
+    unsaved.named_graph = Arc::default();
     for sheet in Arc::make_mut(&mut unsaved.sheets) {
         sheet.occurrence_id = None;
+        sheet.connectivity = Arc::default();
+    }
+    let source = update::capture_source(&unsaved).unwrap();
+    let choices = update::Baseline::current_choices(&unsaved);
+    let baseline = update::Baseline::proposed(&unsaved, &choices, source).unwrap();
+    Arc::make_mut(&mut unsaved.board).baseline = Some(Arc::new(baseline));
+    unsaved.named_graph = Arc::default();
+    for sheet in Arc::make_mut(&mut unsaved.sheets) {
         sheet.connectivity = Arc::default();
     }
     let base = Arc::new(unsaved);
@@ -534,7 +543,7 @@ fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
         parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
     };
     run(&mut s, teardrop::EDIT_TEARDROPS, json!({"board":params["board"],"edits":{"add":[record],"remove":[]}}));
-    assert_refused_immediately(&mut s, params.clone(), "terminal swaps require a board without tracks, vias or copper zones");
+    assert_refused_immediately(&mut s, params.clone(), teardrop::UNSUPPORTED);
 
     let mut teardrop_only = s.snapshot().unwrap().as_ref().clone();
     Arc::make_mut(&mut teardrop_only.board).tracks.clear();
