@@ -122,10 +122,14 @@ fn placement_world_pose(position: Point, rotation: u16, bottom: bool, thickness_
 /// Metadata-only binding classification reported during ordinary inspection (no STEP I/O),
 /// published as `binding`. It is not the contract's model state: it never says `bound`, because
 /// `bound` needs the bytes read and the STEP reader run. `pcb.inspect_model_states` reports the
-/// verified state. The values it shares with the contract (`no_body`, `unbound`,
-/// `record_missing`, `geometry_unavailable`, `hash_mismatch`) mean the same and come from the
-/// same metadata checks; `resolved` means the binding and its record resolve and any embedded
-/// payload is carried with the record's size, but the bytes were not read.
+/// verified state. For package bindings and linked footprint defaults, the values it shares
+/// with the contract (`no_body`, `unbound`, `record_missing`, `geometry_unavailable`,
+/// `hash_mismatch`) mean the same and come from the same metadata checks; `resolved` means the
+/// binding and its record resolve and any embedded payload is carried with the record's size,
+/// but the bytes were not read. `imported` means the footprint shows visible imported (KiCad)
+/// STEP bodies whose bytes the project carries; it is not a contract state, because imported
+/// bodies are not a package or default-STEP binding, so `pcb.inspect_model_states` lists such a
+/// footprint as `unbound`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBindingStatus {
@@ -135,6 +139,7 @@ pub enum ModelBindingStatus {
     GeometryUnavailable,
     HashMismatch,
     Resolved,
+    Imported,
 }
 
 impl ModelBindingStatus {
@@ -146,6 +151,7 @@ impl ModelBindingStatus {
             Self::GeometryUnavailable => "geometry_unavailable",
             Self::HashMismatch => "hash_mismatch",
             Self::Resolved => "resolved",
+            Self::Imported => "imported",
         }
     }
 
@@ -157,6 +163,7 @@ impl ModelBindingStatus {
             Self::GeometryUnavailable => "Geometry unavailable",
             Self::HashMismatch => "Hash mismatch",
             Self::Resolved => "Resolved (not verified)",
+            Self::Imported => "Imported STEP bodies (not verified)",
         }
     }
 }
@@ -568,7 +575,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     position,
                     rotation: footprint.rotation,
                     bottom: footprint.bottom,
-                    status: ModelBindingStatus::Resolved,
+                    status: ModelBindingStatus::Imported,
                     definition: Some(first.definition.clone()),
                     record: Some(Arc::clone(&first.record)),
                     storage: Some(first.storage),
@@ -590,7 +597,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
                     position,
                     rotation: footprint.rotation,
                     bottom: footprint.bottom,
-                    status: ModelBindingStatus::Resolved,
+                    status: ModelBindingStatus::Imported,
                     definition: None,
                     record: None,
                     storage: uniform_storage,

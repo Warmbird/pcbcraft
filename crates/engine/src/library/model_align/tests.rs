@@ -874,7 +874,12 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
     // Top side: both visible bodies reported, hidden body omitted.
     let top_inspect = session.inspect();
     let top_model = &top_inspect["project"]["board"]["footprints"][0]["model"];
-    assert_eq!(top_model["binding"], "resolved");
+    // Imported bodies are not a package or default-STEP binding: inspection says `imported`,
+    // and pcb.inspect_model_states lists the same footprint as `unbound`, as documented.
+    assert_eq!(top_model["binding"], "imported");
+    let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({})).unwrap();
+    let row = report["model_states"]["footprints"].as_array().unwrap().iter().find(|row| row["footprint"] == fp_id).unwrap().clone();
+    assert_eq!(row["state"], "unbound", "{row}");
     let bodies = top_model["bodies"].as_array().unwrap();
     assert_eq!(bodies.len(), 2, "hidden imported body must be omitted");
     assert_eq!(bodies[0]["storage"], "embed");
@@ -920,6 +925,7 @@ fn imported_step_bodies_expose_per_body_poses_matching_renderer_without_reading_
 
     let board_target = session.project().unwrap().resolve_board(None).unwrap();
     let view_model = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
+    assert_eq!(view_model.status, crate::board::model_pose::ModelBindingStatus::Imported, "Properties reads the same status");
     assert_eq!(view_model.bodies.len(), 2);
     // Body 2 has offset (-0.5, 0, 0.25) mm on bottom at (10, 20) rotated 270° -> eff_rot = 90°.
     // Rz(90°) · Ry(180°) · (-0.5, 0, 0.25) = (0, 0.5, -0.25), plus (10, -20, -1.6) = (10, -19.5, -1.85) mm.
@@ -2050,6 +2056,11 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
         session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_embedded, Some(session.libraries())).unwrap();
     assert_eq!(properties_model.status, crate::board::model_pose::ModelBindingStatus::HashMismatch, "Properties reads the same status");
     assert_eq!(reads.load(Ordering::SeqCst), 0, "inspecting a corrupt embedded payload must not read STEP bytes");
+    let contract_state = |session: &mut Session, fp: &str| -> Value {
+        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({})).unwrap();
+        report["model_states"]["footprints"].as_array().unwrap().iter().find(|row| row["footprint"] == fp).unwrap()["state"].clone()
+    };
+    assert_eq!(contract_state(&mut session, &fp_embedded), corrupt_model["binding"], "inspection agrees with pcb.inspect_model_states");
 
     // 6. Missing embedded payload must also be refused without falling back to installed library bytes,
     // while ordinary inspection still performs zero STEP reads.
@@ -2072,10 +2083,6 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
     assert_eq!(reads.load(Ordering::SeqCst), 0, "missing embedded payload and inspection must never read library");
     assert_eq!(missing_model["binding"], "geometry_unavailable", "{missing_model}");
     assert!(missing_model["reason"].as_str().unwrap().contains(&asset_path), "{missing_model}");
-    let contract_state = |session: &mut Session, fp: &str| -> Value {
-        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({})).unwrap();
-        report["model_states"]["footprints"].as_array().unwrap().iter().find(|row| row["footprint"] == fp).unwrap()["state"].clone()
-    };
     assert_eq!(contract_state(&mut session, &fp_embedded), missing_model["binding"], "inspection agrees with pcb.inspect_model_states");
 
     // 7. A payload rejected on open (absent, path listed as rejected) is a hash mismatch in both reports.

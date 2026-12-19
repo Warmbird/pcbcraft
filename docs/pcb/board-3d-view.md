@@ -30,13 +30,20 @@ geometry bytes during ordinary inspection.
 
 Because inspection does not read the model, `model.binding` (the **Model
 binding** row in Properties) is not the verified [model state](../design/3d-model-records.md#model-states).
-It is `no_body`, `unbound`, `record_missing`, `geometry_unavailable` or
-`hash_mismatch` when metadata alone already decides that state, with the same
-meaning and reason as `pcb.inspect_model_states`. An embedded model the project
-does not carry, carries with the wrong size, or rejected on open is reported that
-way. Otherwise it is `resolved`: the binding and record resolve, but the bytes
-were not read. Run `pcb.inspect_model_states` for the verified state, including
+For package bindings and linked footprint defaults, it is `no_body`, `unbound`,
+`record_missing`, `geometry_unavailable` or `hash_mismatch` when metadata alone
+already decides that state, with the same meaning and reason as
+`pcb.inspect_model_states`. An embedded package model the project does not
+carry, carries with the wrong size, or rejected on open is reported that way.
+Otherwise it is `resolved`: the binding and record resolve, but the bytes were
+not read. Run `pcb.inspect_model_states` for the verified state, including
 `bound`.
+
+Visible imported (KiCad) STEP bodies are reported as `imported`, which is not a
+model state. Inspection lists each body whose bytes the project carries and
+leaves out a body whose bytes it does not carry (`unbound` when none remain).
+`pcb.inspect_model_states` checks only package bindings and linked footprint
+defaults, so it lists such a footprint as `unbound`.
 
 Authoring sessions also expose three commands that calculate an alignment
 and, unless `dry_run: true`, apply it to a **returned editor draft**:
