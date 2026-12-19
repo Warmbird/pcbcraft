@@ -183,6 +183,21 @@ fn stack_and_profile_edits_invalidate_matching_trials_without_changing_solver_st
 }
 
 #[test]
+fn cover_change_only_flags_the_exposed_signal_and_round_trips_without_class_bindings() {
+    let (mut s, _, records) = fixture();
+    set(&mut s, &records).unwrap();
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    setup["stackup"]["front_solder_mask"] = json!({"thickness_nm":15000,"dk_millionths":3800000});
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    let profiles = s.project().unwrap().impedance_profiles();
+    assert!(profiles[0].is_stale());
+    assert!(!profiles[1].is_stale());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+#[test]
 fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();

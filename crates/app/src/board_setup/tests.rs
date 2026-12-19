@@ -84,7 +84,7 @@ fn profile_editor_preserves_stale_warning_when_renaming() {
     let mut h = harness(1200.0);
     click(&mut h, "Board setup");
     click(&mut h, "Apply board setup");
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     click(&mut h, "Add profile");
     click(&mut h, "Add signal layer");
     click(&mut h, "Apply profiles");
@@ -94,11 +94,12 @@ fn profile_editor_preserves_stale_warning_when_renaming() {
     let revision = h.state().session.revision();
     h.state_mut().run(SET_BOARD_SETUP, &json!({"expected_revision":revision,"setup":setup}));
     h.run();
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     h.get_by_label("Stale: stack or profile inputs changed. Review this profile's declared dimensions.");
     replace(&mut h, "Profile name", "Updated target");
     click(&mut h, "Preview");
     h.run();
+    h.run_steps(3);
     h.get_by_label("Preview valid. Apply profiles to save this draft.");
     click(&mut h, "Apply profiles");
     h.run();
