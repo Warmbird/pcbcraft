@@ -23,7 +23,7 @@ use super::super::{
 use crate::{
     CommandError, Project, Session,
     persistence::DocumentsEncoder,
-    schematic::{Terminal, WireEndpoint},
+    schematic::WireEndpoint,
 };
 
 /// Preview an explicit pin or gate exchange for one placed footprint.

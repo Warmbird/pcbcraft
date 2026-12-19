@@ -185,7 +185,7 @@ impl SerializeRequest {
 
 enum CaptureState {
     Idle,
-    Encoding(DocumentsEncoder),
+    Encoding(Box<DocumentsEncoder>),
     Serializing(SerializeRequest),
 }
 
@@ -217,7 +217,7 @@ impl TerminalSwapJob {
         // Do not run the native candidate continuation on the browser editor thread.
         self.candidate = None;
         if matches!(self.browser.capture, CaptureState::Idle) {
-            self.browser.capture = CaptureState::Encoding(DocumentsEncoder::new(self.source.snapshot.clone()));
+            self.browser.capture = CaptureState::Encoding(Box::new(DocumentsEncoder::new(self.source.snapshot.clone())));
         }
         if let CaptureState::Encoding(encoder) = &mut self.browser.capture {
             let Some(documents) = encoder.step(budget)? else { return Ok(None) };
