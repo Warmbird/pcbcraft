@@ -9,6 +9,9 @@
   Rules → Board defaults and shared GUI/live/headless MCP.
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
+- Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
+  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
+  updated, removed and inspected through shared commands with undo and save/reopen.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -37,7 +40,7 @@
   shared commands and undo/save/reopen.
 - [Split, subtract from, merge and copy zones](../pcb/copper-zone-outlines.md#splitting-merging-and-copying)
   from the canvas menu or shared commands, keeping net and settings.
-- Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
+- Cancellable derived copper pours, solid or [hatched](../pcb/copper-zone-outlines.md#hatched-fill), and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
 - Schematic-only projects and explicit creation of the first board, with optional board targets and

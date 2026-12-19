@@ -1880,6 +1880,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
     // the check command's exclusive-selection oneOf raised it again to 4.
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // Assembly is absent from the frozen base. Check both current output contracts directly.
+    let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
+    let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
+    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
@@ -2097,6 +2101,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::zones::ADD_ZONE | board::zones::SET_ZONE => {
                 let options = props["options"]["properties"].as_object_mut().unwrap();
                 assert!(options.remove("min_width_nm").is_some());
+                // An optional hatch (#1378); omission keeps the fill solid.
+                assert!(options.remove("hatch").is_some());
                 let limit = json!({"type": "integer", "minimum": 0, "maximum": board::zones::MAX_ISLAND_AREA_NM2});
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
