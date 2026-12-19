@@ -17,7 +17,7 @@ pub fn minimum_groove_width_nm(degree: PollutionDegree, required_clearance_nm: i
     };
     match required_clearance_nm {
         ..=0 => None,
-        1..3_000_000 => Some(table_nm.min(required_clearance_nm.div_ceil(3))),
+        1..3_000_000 => Some(table_nm.min((required_clearance_nm + 2) / 3)),
         _ => Some(table_nm),
     }
 }
