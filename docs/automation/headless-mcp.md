@@ -364,6 +364,25 @@ Circular tracks participate in cleanup but can only be removed whole;
 `removed_arcs` lists their UUIDs.
 Do not combine `remove_loops: true` with `corner_radius_nm` on the new route.
 
+`pcb.remove_loops` runs the same cleanup over copper already on the board, without
+routing anything. It takes optional `board`, the required `expected_revision`,
+optional `nets` (1 to 64 distinct net class targets; omit it for every net) and
+optional `dry_run`. On each island of those nets, every closed path loses its
+longest removable chain, with the chain's internal vias and teardrops, until none
+remains, all in one undo step. No pad, via or zone loses its connection, no net is
+split and no dangling end is left. Copper protected as for `pcb.add_tracks` loop
+removal (locked copper, vias with an explicit or board-local net assignment or a
+test-point mark, copper touching a pour that may carry the net) is kept and listed
+in `kept_locked`, as is a track with a pad sitting on it away from its ends,
+because removing it would cut that pad off. The response is `revision` plus
+`loop_removal`: `board`, `loops` (one entry per removed chain, ordered by net and
+first UUID, each with `net` (the island's pad net name, or null), `tracks`,
+`arcs`, `vias` and the centreline `length_nm`), `removed_tracks`, `removed_arcs`,
+`removed_vias`, `removed_teardrops`, `split_tracks`, `kept_locked`, `kept_vias`,
+`changed` and `dry_run`. A dry run, or a board without loops, changes neither
+revision nor history, so a second run reports no loops. A ring with no pad, via or
+branch on it is left as it is.
+
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
 meander, or a run can be rerouted, without leaving the net open between a delete and

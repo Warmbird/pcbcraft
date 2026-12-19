@@ -601,21 +601,41 @@ fn addressed(
             Ok(chains.tracks.iter().filter(|(_, track)| listed.contains(&track.id)).map(|(&index, _)| index).collect())
         }
         (None, Some(target)) => {
-            let target = ClassTarget::parse(target)?;
-            let resolved = crate::board::power::resolve_net_membership(project, view, &target);
-            let memberships = match &target {
-                ClassTarget::Persistent { project: owner, scope, net } if *owner == project.id && *scope == project.net_scope() => {
-                    // Includes the resolved membership when the net resolves.
-                    let accepted = accepted.of(project, view, *net);
-                    if accepted.is_empty() { vec![resolved?.0] } else { accepted }
-                }
-                _ => vec![resolved?.0],
-            };
+            let memberships = target_memberships(project, view, accepted, &ClassTarget::parse(target)?)?;
             let on_net = |index: &usize| query.objects()[*index].intended_nets.iter().any(|net| memberships.contains(net));
             Ok(chains.tracks.keys().copied().filter(on_net).collect())
         }
         _ => Err(CommandError::InvalidParams("give either tracks or target".into())),
     }
+}
+
+/// The accepted board nets of one net `target`. A persistent net of this project takes every
+/// board net accepted for it; any other target, or a net without accepted copper, resolves as
+/// [`crate::board::power::resolve_net_membership`] does and fails like it.
+fn target_memberships(project: &Project, view: BoardView<'_>, accepted: &Accepted, target: &ClassTarget) -> Result<Vec<usize>, CommandError> {
+    let resolved = crate::board::power::resolve_net_membership(project, view, target);
+    Ok(match target {
+        ClassTarget::Persistent { project: owner, scope, net } if *owner == project.id && *scope == project.net_scope() => {
+            // Includes the resolved membership when the net resolves.
+            let accepted = accepted.of(project, view, *net);
+            if accepted.is_empty() { vec![resolved?.0] } else { accepted }
+        }
+        _ => vec![resolved?.0],
+    })
+}
+
+/// The accepted board nets of `pcb.remove_loops`' `nets` list, resolved like a straightening
+/// `target`; `None` without a list, which cleans every net.
+pub(super) fn loop_nets(project: &Project, view: BoardView<'_>, params: &Value) -> Result<Option<BTreeSet<usize>>, CommandError> {
+    let Some(targets) = params.get("nets").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let accepted = Accepted::new(project)?;
+    let mut nets = BTreeSet::new();
+    for target in targets {
+        nets.extend(target_memberships(project, view, &accepted, &ClassTarget::parse(target)?)?);
+    }
+    Ok(Some(nets))
 }
 
 /// The segments of one net's straightened routes. They are measured as they are stored, so one

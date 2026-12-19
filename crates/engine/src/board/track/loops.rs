@@ -17,6 +17,11 @@
 //! delete an island's only board-local assignment whole, are cancelled for the island.
 //!
 //! Circular tracks take part like straight ones, with their exact sweep, but are never split.
+//!
+//! `pcb.remove_loops` runs the same cleanup over copper that is already on the board, without a
+//! new route: on every island of the requested nets, each closed path is broken by removing its
+//! longest removable chain until no removable chain closes a cycle. A track with a pad sitting
+//! on its interior is never removed, so the pad keeps its connection.
 use super::*;
 use crate::board::{
     arc::{ArcTrack, Direction, geometry::ArcGeometry},
@@ -65,7 +70,22 @@ thread_local! {
     pub(super) static INDEXED_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Result of loop removal for one `pcb.add_tracks` edit.
+/// One redundant chain removed by `pcb.remove_loops`: the copper that closed a loop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RemovedLoop {
+    /// Net name of the pads on the island, when they all name the same net.
+    pub net: Option<String>,
+    /// Straight track segments removed or split for this loop, in UUID order.
+    pub tracks: Vec<Uuid>,
+    /// Circular tracks removed for this loop, in UUID order.
+    pub arcs: Vec<Uuid>,
+    /// Vias removed with this loop, in UUID order.
+    pub vias: Vec<Uuid>,
+    /// Centerline length of the removed chain in nanometres.
+    pub length_nm: u64,
+}
+
+/// Result of loop removal for one `pcb.add_tracks` or `pcb.remove_loops` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
     /// Track segments added by this route, in UUID order.
@@ -91,6 +111,9 @@ pub struct LoopRemovalReport {
     pub kept_locked: Vec<Uuid>,
     /// Internal old vias kept because `remove_vias` was false, in UUID order.
     pub kept_vias: Vec<Uuid>,
+    /// Each loop removed by `pcb.remove_loops`, ordered by net and first segment; `None` for
+    /// `pcb.add_tracks`, whose report lists the added copper instead.
+    pub loops: Option<Vec<RemovedLoop>>,
 }
 
 impl LoopRemovalReport {
@@ -99,9 +122,10 @@ impl LoopRemovalReport {
         !self.removed_tracks.is_empty() || !self.removed_arcs.is_empty() || !self.removed_vias.is_empty() || !self.removed_teardrops.is_empty()
     }
 
-    /// JSON diff returned to command and MCP callers.
+    /// JSON diff returned to command and MCP callers. A `pcb.remove_loops` report lists its
+    /// `loops` in place of the added copper and the narrower-route retention.
     pub fn report(&self, board: Uuid, dry_run: bool) -> Value {
-        json!({
+        let mut report = json!({
             "board": board,
             "added_tracks": self.added_tracks,
             "added_vias": self.added_vias,
@@ -115,8 +139,22 @@ impl LoopRemovalReport {
             "kept_vias": self.kept_vias,
             "changed": self.changed(),
             "dry_run": dry_run,
-        })
+        });
+        if let (Some(loops), Some(fields)) = (&self.loops, report.as_object_mut()) {
+            fields.remove("added_tracks");
+            fields.remove("added_vias");
+            fields.remove("kept_narrower");
+            fields.insert("loops".into(), json!(loops));
+        }
+        report
     }
+}
+
+/// Scope of a `pcb.remove_loops` sweep over existing copper.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sweep {
+    /// Accepted net memberships to clean; `None` cleans every island.
+    pub(super) nets: Option<BTreeSet<usize>>,
 }
 
 /// Resumable planner future returning the updated candidate and report or a command
@@ -143,7 +181,18 @@ impl Planner {
         remove_vias: bool,
     ) -> Self {
         Self {
-            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias).await }),
+            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias, None).await }),
+            completed: 0,
+        }
+    }
+
+    /// Sweep the redundant loops of existing copper on the islands of `sweep`, adding nothing.
+    /// Removed vias go with their loops, as with a route's default `remove_vias`.
+    pub(super) fn sweep(source: Arc<Project>, candidate: Arc<Project>, lands: Arc<Vec<Land>>, members: Vec<Vec<usize>>, sweep: Sweep) -> Self {
+        Self {
+            work: Box::pin(
+                async move { remove_redundant_loops_async(source, candidate, lands, members, BTreeSet::new(), None, true, Some(sweep)).await },
+            ),
             completed: 0,
         }
     }
@@ -177,6 +226,10 @@ impl Planner {
 /// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
 /// fail the edit. Yield cooperatively so dropping the planner cancels the work without
 /// changing the session.
+///
+/// With `sweep`, nothing was added: every island of the swept nets that holds a cycle of old
+/// copper is cleaned, and the report lists each removed loop.
+#[allow(clippy::too_many_arguments)]
 async fn remove_redundant_loops_async(
     source: Arc<Project>,
     candidate: Arc<Project>,
@@ -185,6 +238,7 @@ async fn remove_redundant_loops_async(
     added: BTreeSet<Uuid>,
     displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
+    sweep: Option<Sweep>,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let compound = displaced.is_some();
     let displaced = displaced.unwrap_or_default();
@@ -217,12 +271,14 @@ async fn remove_redundant_loops_async(
     let mut report = LoopRemovalReport {
         added_tracks: collect_set_async(&added_tracks).await,
         added_vias: collect_set_async(&added_vias).await,
+        loops: sweep.as_ref().map(|_| Vec::new()),
         ..LoopRemovalReport::default()
     };
-    if added_tracks.is_empty() {
+    if added_tracks.is_empty() && sweep.is_none() {
         return Ok((candidate, report));
     }
-    let new_width_nm = new_width_nm.unwrap_or(0);
+    // A sweep has no new route to compare widths with, so no chain is kept for being wider.
+    let new_width_nm = if sweep.is_some() { i64::MAX } else { new_width_nm.unwrap_or(0) };
     let direct_pad_ties =
         candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
@@ -241,6 +297,7 @@ async fn remove_redundant_loops_async(
     let mut pours = PourScan::new(candidate.board.zones.len());
     let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
     let mut projected_track_count = n_tracks;
+    let mut loops: Vec<RemovedLoop> = Vec::new();
 
     for (island_idx, island) in members.iter().enumerate() {
         member_steps = member_steps.saturating_add(1);
@@ -258,6 +315,8 @@ async fn remove_redundant_loops_async(
         // address shadows that row (`node_membership_with_arcs`), even when the address is inactive.
         let local_nets = &candidate.board.local_nets;
         let mut safe_local_nets = BTreeSet::new();
+        // Accepted and board-local net memberships seen on the island, for a sweep's net scope.
+        let mut island_nets = BTreeSet::new();
 
         for &node in island {
             member_steps = member_steps.saturating_add(1);
@@ -268,12 +327,14 @@ async fn remove_redundant_loops_async(
                 island_lands.push(node);
                 if let Some(member) = lands.get(node).and_then(|land| land.role_membership) {
                     safe_local_nets.insert(member);
+                    island_nets.insert(member);
                 }
             } else if let Some(ti) = node.checked_sub(n_lands) {
                 // The nodes follow as tracks, vias, then arcs; a strand index skips the vias.
                 let strand = if ti < n_tracks { Some(ti) } else { ti.checked_sub(n_vias).filter(|strand| *strand >= n_tracks) };
                 if let Some((index, strand)) = strand.and_then(|index| Some((index, strands.get(index)?))) {
                     island_tracks.push(index);
+                    island_nets.extend(local_nets.copper(strand.id()));
                     if added_tracks.contains(&strand.id()) {
                         has_added = true;
                         safe_local_nets.extend(local_nets.copper(strand.id()));
@@ -288,6 +349,7 @@ async fn remove_redundant_loops_async(
                     && let Some(via) = candidate.board.vias.get(vi)
                 {
                     island_vias.push(vi);
+                    island_nets.extend(local_nets.copper(via.id));
                     if via.net_assignment.is_none() {
                         safe_local_nets.extend(local_nets.copper(via.id));
                     }
@@ -298,7 +360,12 @@ async fn remove_redundant_loops_async(
             }
         }
 
-        if !has_added || !has_old_track {
+        if !has_old_track || (sweep.is_none() && !has_added) {
+            continue;
+        }
+        if let Some(Sweep { nets: Some(nets) }) = &sweep
+            && island_nets.is_disjoint(nets)
+        {
             continue;
         }
 
@@ -332,8 +399,10 @@ async fn remove_redundant_loops_async(
             compound,
             new_width_nm,
             remove_vias,
+            sweep: sweep.is_some(),
+            pad_tracks: &BTreeSet::new(),
         };
-        let outcome = ctx.solve_async().await?;
+        let mut outcome = ctx.solve_async().await?;
         // Reserve the entire island before publishing any tails or dependent removals. Whole
         // deletions free slots; each split reuses its original slot for the first tail.
         let mut island_count = projected_track_count;
@@ -386,6 +455,13 @@ async fn remove_redundant_loops_async(
         extend_set_async(&mut kept_narrower, outcome.kept_narrower).await;
         extend_set_async(&mut kept_locked, outcome.kept_locked).await;
         extend_set_async(&mut kept_vias, outcome.kept_vias).await;
+        if !outcome.loops.is_empty() {
+            let net = island_net_name(&lands, &island_lands);
+            for found in &mut outcome.loops {
+                found.net.clone_from(&net);
+            }
+            extend_vec_async(&mut loops, outcome.loops).await;
+        }
     }
 
     let mut added_split_tracks: Vec<Track> = Vec::new();
@@ -532,7 +608,53 @@ async fn remove_redundant_loops_async(
     report.kept_narrower = into_vec_async(kept_narrower, kept_narrower_len).await;
     report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
     report.kept_vias = into_vec_async(kept_vias, kept_vias_len).await;
+    if let Some(found) = &mut report.loops {
+        *found = sorted_loops_async(loops, &report.removed_arcs).await;
+    }
     Ok((Arc::new(project), report))
+}
+
+/// The net name of an island's pads when they all name one net; `None` when none names a net
+/// or two disagree.
+fn island_net_name(lands: &[Land], island_lands: &[usize]) -> Option<String> {
+    let mut names = island_lands.iter().filter_map(|&land| lands.get(land)?.net.as_deref());
+    let first = names.next()?;
+    names.all(|name| name == first).then(|| first.to_owned())
+}
+
+/// Move the circular tracks of each removed loop from `tracks` to `arcs`, sort each loop's
+/// IDs, and order the loops by net and first removed ID so repeated runs report alike.
+async fn sorted_loops_async(mut loops: Vec<RemovedLoop>, removed_arcs: &[Uuid]) -> Vec<RemovedLoop> {
+    let mut steps = 0usize;
+    for found in &mut loops {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let strands = std::mem::take(&mut found.tracks);
+        for id in strands {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if removed_arcs.binary_search(&id).is_ok() {
+                found.arcs.push(id);
+            } else {
+                found.tracks.push(id);
+            }
+        }
+        sort_uuids_async(&mut found.tracks, &mut steps).await;
+        sort_uuids_async(&mut found.arcs, &mut steps).await;
+        sort_uuids_async(&mut found.vias, &mut steps).await;
+        found.tracks.dedup();
+        found.arcs.dedup();
+        found.vias.dedup();
+    }
+    loops.sort_by(|a, b| {
+        let first = |found: &RemovedLoop| found.tracks.first().or(found.arcs.first()).or(found.vias.first()).copied();
+        (&a.net, first(a)).cmp(&(&b.net, first(b)))
+    });
+    loops
 }
 
 /// Compare only split tails with their pre-edit tracks, yielding between chunks.
@@ -599,6 +721,8 @@ struct IslandOutcome {
     initial_kept_narrower: BTreeSet<Uuid>,
     initial_kept_locked: BTreeSet<Uuid>,
     initial_kept_vias: BTreeSet<Uuid>,
+    /// A sweep's removed chains, one loop each; the island fills in the net.
+    loops: Vec<RemovedLoop>,
 }
 
 /// One routed segment on a copper layer: a straight track, or a circular one with its sweep.
@@ -1164,6 +1288,12 @@ struct IslandContext<'a> {
     compound: bool,
     new_width_nm: i64,
     remove_vias: bool,
+    /// `pcb.remove_loops`: no copper was added, so every block holding a cycle is cleaned and
+    /// each removed chain is reported as a loop.
+    sweep: bool,
+    /// In a sweep, old tracks with a pad sitting on their interior. They are kept so the pad
+    /// keeps its connection.
+    pad_tracks: &'a BTreeSet<Uuid>,
 }
 
 impl IslandContext<'_> {
@@ -1443,6 +1573,8 @@ impl IslandContext<'_> {
         // nothing, so they are in no chain. An arc around most of a circle is no such stub: it is
         // copper of its own, and the connectivity check below keeps what it hangs on.
         let mut stubs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        // A sweep keeps every old track that a pad touches away from its ends.
+        let mut pad_tracks: BTreeSet<Uuid> = BTreeSet::new();
         let mut split_steps = 0usize;
         for (local_ti, &is_added) in track_is_added.iter().enumerate() {
             split_steps = split_steps.saturating_add(1);
@@ -1461,6 +1593,10 @@ impl IslandContext<'_> {
                     split_steps = split_steps.saturating_add(1);
                     if split_steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
+                    }
+                    // Ports below `n_pads` are pads; vias, track tips and crossings follow.
+                    if self.sweep && port < n_pads && !is_added && !is_displaced {
+                        pad_tracks.insert(track.id());
                     }
                     let vm = vert_of(port, &mut post_graph.uf, &mut verts);
                     if is_added && let Some(vert) = verts.get_mut(vm) {
@@ -1545,6 +1681,8 @@ impl IslandContext<'_> {
 
         let mut outcome = IslandOutcome::default();
         let mut removed_sub_edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        // The same context, now also protecting the tracks that pads sit on.
+        let scoped = IslandContext { pad_tracks: &pad_tracks, ..*self };
 
         // Build the full-island adjacency and run biconnected blocks ONCE on the full island.
         // Non-`added` blocks can never enter an `added`-containing block after removals, and
@@ -1580,21 +1718,23 @@ impl IslandContext<'_> {
                     break;
                 }
             }
-            if !has_added {
+            // A sweep cleans every block that holds a cycle; a single edge is a bridge.
+            if !has_added && !(self.sweep && block.len() > 1) {
                 continue;
             }
-            self.solve_block_async(
-                &block,
-                &verts,
-                &edges,
-                &adj,
-                &sub_edge_count,
-                &splittable,
-                &track_is_old_bridge,
-                &mut outcome,
-                &mut removed_sub_edges,
-            )
-            .await;
+            scoped
+                .solve_block_async(
+                    &block,
+                    &verts,
+                    &edges,
+                    &adj,
+                    &sub_edge_count,
+                    &splittable,
+                    &track_is_old_bridge,
+                    &mut outcome,
+                    &mut removed_sub_edges,
+                )
+                .await;
         }
 
         // Resolve removed sub-edges into whole-track deletions vs physical mid-segment splits.
@@ -1675,7 +1815,7 @@ impl IslandContext<'_> {
             return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
 
-        let kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
+        let kept_stubs = scoped.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
 
         // Verify exact surviving-copper connectivity and split-tail isolation before publishing
         // removals: if deleting the planned old chains or split spans would split any surviving
@@ -1807,6 +1947,13 @@ impl IslandContext<'_> {
                     kept.wider.push(stub.id());
                 } else {
                     outcome.removed_tracks.insert(stub.id());
+                    // A sweep reports the stub with the loop whose chain ran past it.
+                    if self.sweep {
+                        let beside = neighbors.iter().find_map(|&(edge, _)| strand(edges.get(edge)?.track_local)).map(|track| track.id());
+                        if let Some(found) = beside.and_then(|beside| outcome.loops.iter_mut().find(|found| found.tracks.contains(&beside))) {
+                            found.tracks.push(stub.id());
+                        }
+                    }
                 }
             }
         }
@@ -2036,7 +2183,7 @@ impl IslandContext<'_> {
                         break;
                     }
                 }
-                if !has_added {
+                if !has_added && !(self.sweep && cblock.len() > 1) {
                     continue;
                 }
                 for &ci in &cblock {
@@ -2170,7 +2317,8 @@ impl IslandContext<'_> {
                 // vertex carries a protected via, and the `added` edges already connect every
                 // pinned vertex in the block, every old chain and unpinned internal via is
                 // provably redundant in one O(|cblock|) pass.
-                let mut can_remove_all = has_old && all_old_eligible;
+                // A sweep has no added edges to connect the pinned vertices, so it always peels.
+                let mut can_remove_all = !self.sweep && has_old && all_old_eligible;
                 if can_remove_all {
                     let mut pinned_root: Option<usize> = None;
                     'check_all: for (l_idx, &cv) in local_verts.iter().enumerate() {
@@ -2292,7 +2440,7 @@ impl IslandContext<'_> {
                         elig_heap.push(key);
                         continue;
                     }
-                    if !atomic || u == v || !all_old_bridges || has_displaced {
+                    if !atomic || u == v || (!all_old_bridges && !self.sweep) || has_displaced {
                         continue;
                     }
                     if let Some(ce) = comp_edges.get(ci) {
@@ -2847,11 +2995,12 @@ impl IslandContext<'_> {
         ce
     }
 
-    /// Whether an old compressed chain is eligible for removal under current rules.
+    /// Whether an old compressed chain is eligible for removal under current rules. A sweep
+    /// removes old cycles too, so its chains need not be bridges of the old copper.
     fn is_chain_eligible(&self, ce: &CompEdge) -> bool {
         ce.atomic
             && ce.u != ce.v
-            && ce.all_old_bridges
+            && (self.sweep || ce.all_old_bridges)
             && !ce.has_displaced
             && ce.locked_ids.is_empty()
             && (self.remove_vias || ce.via_locals.is_empty())
@@ -2866,8 +3015,12 @@ impl IslandContext<'_> {
     /// deleted object and does not move it to replacement copper). `partial` marks a splittable
     /// track of which the chain holds only some sub-spans: removing that chain splits the track
     /// and its surviving tails inherit the assignment, so only a lock or pour contact protects it.
+    /// In a sweep, a track that a pad sits on is kept whole or in part, like a locked one.
     fn is_protected_track(&self, track: &Strand<'_>, partial: bool) -> bool {
-        track.locked() || self.pour_items.contains(&track.id()) || (!partial && self.holds_unsafe_local_net(track))
+        track.locked()
+            || self.pour_items.contains(&track.id())
+            || self.pad_tracks.contains(&track.id())
+            || (!partial && self.holds_unsafe_local_net(track))
     }
 
     /// Whether an old track holds a board-local net assignment that no always-surviving island
@@ -2888,10 +3041,23 @@ impl IslandContext<'_> {
         })
     }
 
-    /// Record all removed track sub-edges and internal vias of one removed old chain.
+    /// Record all removed track sub-edges and internal vias of one removed old chain. A sweep
+    /// also reports the chain as one removed loop.
     async fn record_removed_edge_async(&self, ce: &CompEdge, outcome: &mut IslandOutcome, removed_sub_edges: &mut BTreeMap<usize, BTreeSet<usize>>) {
         let mut steps = 0usize;
+        let mut found = self.sweep.then(|| RemovedLoop {
+            net: None,
+            tracks: Vec::with_capacity(ce.track_sub_edges.len()),
+            arcs: Vec::new(),
+            vias: Vec::with_capacity(ce.via_locals.len()),
+            length_nm: u64::try_from(ce.length_nm).unwrap_or(u64::MAX),
+        });
         for (&lt, subs) in &ce.track_sub_edges {
+            if let Some(found) = &mut found
+                && let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti))
+            {
+                found.tracks.push(track.id());
+            }
             let slot = removed_sub_edges.entry(lt).or_default();
             for &sub in subs {
                 steps = steps.saturating_add(1);
@@ -2908,8 +3074,12 @@ impl IslandContext<'_> {
             }
             if let Some(via) = self.island_vias.get(lv).and_then(|&vi| self.vias.get(vi)) {
                 outcome.removed_vias.insert(via.id);
+                if let Some(found) = &mut found {
+                    found.vias.push(via.id);
+                }
             }
         }
+        outcome.loops.extend(found);
     }
 }
 

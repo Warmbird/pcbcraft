@@ -79,8 +79,9 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REMOVE_LOOPS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
+    UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -5813,6 +5814,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: REMOVE_LOOPS,
+        title: "Remove Loops",
+        summary: "Remove redundant closed paths of existing tracks, on every net or the listed ones, in one undo step. Each loop loses its longest removable chain until none remains; every pad, via and zone keeps its connection, no net is split and no dangling end is left. Locked copper and tracks a pad sits on are kept and listed in kept_locked. Returns each removed loop with its net, segment IDs and length; dry_run changes nothing, and a second run finds no loops.",
+        params: &[
+            BOARD,
+            Param { required: true, ..EXPECTED_REVISION },
+            Param {
+                name: "nets",
+                required: false,
+                summary: "Distinct scoped nets whose loops are removed; omit for every net",
+                kind: ParamKind::NetPropertyTargets,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the loops without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -8842,6 +8859,7 @@ impl Session {
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
+            | REMOVE_LOOPS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
@@ -9118,6 +9136,9 @@ impl Session {
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == REMOVE_LOOPS {
+            return self.remove_loops_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -9700,6 +9721,9 @@ impl Session {
         {
             return self.add_tracks_with_report(params);
         }
+        if id == REMOVE_LOOPS {
+            return self.remove_loops_with_report(params);
+        }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
         }
@@ -10279,6 +10303,7 @@ impl Session {
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
+                | REMOVE_LOOPS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
@@ -10952,6 +10977,9 @@ impl Session {
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
+            }
+            REMOVE_LOOPS => {
+                self.remove_loops_with_report(params)?;
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,

@@ -41,6 +41,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | MERGE_TRACKS
+            | REMOVE_LOOPS
             | unroute::UNROUTE_CONNECTION
             | fanout::FANOUT_PADS
     )
@@ -302,6 +303,8 @@ pub struct CopperEditJob {
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
     loop_members: Option<Vec<Vec<usize>>>,
+    /// The nets a `pcb.remove_loops` sweep cleans, resolved on the snapshot before contacts.
+    loop_scope: Option<loops::Sweep>,
     loop_planner: Option<loops::Planner>,
     loop_removal: Option<LoopRemovalReport>,
     regeneration: Option<PendingRegeneration>,
@@ -511,6 +514,7 @@ impl Session {
             result: None,
             class_islands: None,
             loop_members: None,
+            loop_scope: None,
             loop_planner: None,
             loop_removal: None,
             regeneration: None,
@@ -1028,6 +1032,14 @@ impl CopperEditJob {
                 None
             }
         });
+        // A sweep adds no copper and always lists its loops, none when nothing was removed.
+        if self.command == REMOVE_LOOPS
+            && let Some(report) = &mut loop_removal
+        {
+            report.added_tracks.clear();
+            report.added_vias.clear();
+            report.loops.get_or_insert_with(Vec::new);
+        }
         if let (Some(report), Some(project)) = (&mut loop_removal, candidate)
             && !self.context.source.snapshot.board.teardrops.is_empty()
         {
@@ -1100,7 +1112,8 @@ impl CopperEditJob {
         self.work = 0;
         Ok(())
     }
-    /// Whether `pcb.add_tracks` asked for `remove_loops: true` and the planner has not run yet.
+    /// Whether `pcb.add_tracks` asked for `remove_loops: true`, or this is `pcb.remove_loops`,
+    /// and the planner has not run yet.
     fn needs_loop_removal(&self) -> bool {
         loop_flags(self.command, &self.params).0 && self.loop_removal.is_none()
     }
@@ -1118,8 +1131,32 @@ impl CopperEditJob {
         // `replacements: []` also requests compound clearance, without displacing any IDs.
         let displaced = self.displacements.as_ref().map(|_| self.displaced.clone());
         let source = self.context.source.snapshot.clone();
-        self.loop_planner = Some(loops::Planner::new(source, candidate, lands, members, self.added.clone(), displaced, remove_vias));
+        self.loop_planner = Some(if self.command == REMOVE_LOOPS {
+            loops::Planner::sweep(source, candidate, lands, members, self.loop_scope.take().unwrap_or_default())
+        } else {
+            loops::Planner::new(source, candidate, lands, members, self.added.clone(), displaced, remove_vias)
+        });
         true
+    }
+
+    /// Resolve the nets a `pcb.remove_loops` sweep cleans on the unchanged snapshot, then hand
+    /// that snapshot to the shared contact phases, which build the islands the sweep reads. A
+    /// board without tracks finishes at once with an empty report and publishes nothing.
+    fn begin_loop_sweep(&mut self) -> Result<bool, CommandError> {
+        let source = &self.context.source;
+        let snapshot = source.snapshot.clone();
+        let view = snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let nets = super::straighten::loop_nets(&snapshot, view, &self.params)?;
+        if view.tracks().is_empty() && view.arc_tracks().is_empty() {
+            self.loop_removal = Some(LoopRemovalReport { loops: Some(Vec::new()), ..LoopRemovalReport::default() });
+            self.finish_prepared()?;
+            return Ok(true);
+        }
+        self.loop_scope = Some(loops::Sweep { nets });
+        self.candidate = Some(snapshot.clone());
+        self.phase = 1;
+        self.work = 0;
+        Ok(false)
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
     fn advance_loop_removal(&mut self, budget: usize) -> Result<bool, CommandError> {
@@ -1134,6 +1171,12 @@ impl CopperEditJob {
         };
         self.loop_planner = None;
         let (candidate, report) = prepared?;
+        // A sweep that found nothing to remove keeps the board as it is: no revision or undo step.
+        if self.command == REMOVE_LOOPS && !report.changed() {
+            self.loop_removal = Some(report);
+            self.finish_prepared()?;
+            return Ok(true);
+        }
         if report.changed() {
             self.relation_groups = None;
             self.via_inspection = None;
@@ -1244,6 +1287,7 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | REMOVE_LOOPS
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
@@ -1497,6 +1541,9 @@ impl CopperEditJob {
         }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
+        }
+        if self.command == REMOVE_LOOPS && self.phase == 0 {
+            return self.begin_loop_sweep();
         }
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
             return self.advance_merge(budget);
@@ -2198,8 +2245,12 @@ impl CopperEditJob {
 
 /// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`
 /// edits. `remove_vias` defaults to `true` when omitted so loop removal removes redundant
-/// internal vias unless the caller opts out with `remove_vias: false`.
+/// internal vias unless the caller opts out with `remove_vias: false`. `pcb.remove_loops`
+/// always removes loops, with their vias, and reads only `dry_run`.
 fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
+    if command == REMOVE_LOOPS {
+        return (true, params.get("dry_run").and_then(Value::as_bool) == Some(true), true);
+    }
     if command != ADD_TRACKS {
         return (false, false, true);
     }

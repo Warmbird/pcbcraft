@@ -47,6 +47,8 @@ pub(crate) use unroute::{pad_address, pad_address_schema};
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
 pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
+/// Remove redundant closed paths of existing copper, on every net or the listed ones, in one undo step.
+pub const REMOVE_LOOPS: &str = "pcb.remove_loops";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
@@ -158,7 +160,7 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 }
 
 pub(crate) use locks::protect_locked;
-pub use loops::LoopRemovalReport;
+pub use loops::{LoopRemovalReport, RemovedLoop};
 #[cfg(test)]
 pub(crate) mod capacity_tests;
 #[cfg(test)]
@@ -167,6 +169,8 @@ mod lock_tests;
 mod loop_tests;
 #[cfg(test)]
 mod merge_tests;
+#[cfg(test)]
+mod remove_loops_tests;
 
 /// The width the PCB route tool starts with, 0.25 mm.
 pub const DEFAULT_WIDTH_NM: i64 = 250_000;
@@ -2098,6 +2102,23 @@ impl Session {
             fields.extend(created);
         }
         Ok(result)
+    }
+
+    /// Run `pcb.remove_loops` through the shared copper-preparation pipeline and return the
+    /// revision with its `loop_removal` report: each removed loop with its net, segment IDs and
+    /// length. A dry run or a board without loops changes nothing and leaves undo untouched.
+    pub(crate) fn remove_loops_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(REMOVE_LOOPS, params)?;
+        while !job.step(usize::MAX) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let board = prepared.source().target().board;
+        let dry_run = prepared.dry_run();
+        let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
+        self.commit_copper_edit(prepared)?;
+        Ok(match report {
+            Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
+            None => json!({"revision": self.revision()}),
+        })
     }
 }
 
