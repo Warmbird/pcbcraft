@@ -1117,6 +1117,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    // Check the original envelope, before variant and model headers are normalized below.
+    // Every feature envelope selected by project_write_format_for inherits the base rule record.
+    let supports_rules = project.format == CURRENT_PROJECT_FORMAT || variant_format || model_format;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.
@@ -1145,9 +1148,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
-    // Design rules are an optional record of the current envelope; earlier headers refuse them.
-    if !current_format && project.design_rules.is_some() {
-        return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
+    if !supports_rules && project.design_rules.is_some() {
+        return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT} or a supported extension of it"));
     }
     let design_rules = project.design_rules.take().map(crate::design_rules::decode).transpose()?.unwrap_or_default();
     let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
@@ -3341,6 +3343,38 @@ pub(super) fn refuse_newer_format(path: &str, format: &str, newest: &str) -> Res
     }
 }
 
+/// The exact `design_rules` entry the native writer adds to `project.json`; empty without rules or
+/// named sets. Encoding does not check scopes or set references against the project's catalogs.
+pub(crate) fn design_rules_entry(catalog: &crate::design_rules::Catalog) -> Result<String, String> {
+    if catalog.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(catalog)?))
+}
+
+/// Apply the native writer's project-document and folder-total limits to `documents` plus
+/// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
+/// writes there. Model assets count against their own total, as in [`check_documents`].
+pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
+    let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
+    if entry.saturating_add(omitted) > MAX_DOCUMENT_BYTES {
+        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
+    }
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    let total = documents.values().map(Vec::len).sum::<usize>() - models;
+    if total.saturating_add(omitted) > MAX_DOCUMENTS_BYTES {
+        return Err("project exceeds the document count or total size limit".to_owned());
+    }
+    Ok(())
+}
+
+/// Encode `project` as [`encode_documents`] does and apply [`check_omitted_entry_bytes`] with
+/// `omitted` bytes. Like Save, the encoding restarts at most once with compact memberships; see
+/// [`DocumentsEncoder::finish_with_omitted_entry_bytes`].
+pub(crate) fn encode_documents_with_omitted_entry_bytes(project: Arc<Project>, omitted: usize) -> Result<Documents, String> {
+    DocumentsEncoder::new(project).finish_with_omitted_entry_bytes(omitted)
+}
+
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
 pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     let mut encoder = DocumentsEncoder::new(project);
@@ -3621,20 +3655,53 @@ impl DocumentsEncoder {
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
     pub fn step(&mut self, records: usize) -> Result<Option<Documents>, String> {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
-            Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
-                let project = self.project.clone();
-                let registry_check = self.registry_check;
-                let borrow_assets = self.borrow_assets;
-                let work_done = self.work_done;
-                *self = Self::new(project);
-                self.work_done = work_done;
-                self.registry_check = registry_check;
-                self.borrow_assets = borrow_assets;
-                self.use_compact_memberships = true;
+            Err(_) if self.size_limit_exceeded && self.can_restart_compact() => {
+                self.restart_compact();
                 Ok(None)
             }
             result => result,
         }
+    }
+
+    /// Whether this encoding uses expanded memberships and so still has its one compact restart.
+    fn can_restart_compact(&self) -> bool {
+        !self.use_compact_memberships && !self.project.part_group_memberships.is_empty()
+    }
+
+    /// Start the same encoding again with compact membership records, keeping the work count
+    /// and the registry and asset modes.
+    fn restart_compact(&mut self) {
+        let project = self.project.clone();
+        let registry_check = self.registry_check;
+        let borrow_assets = self.borrow_assets;
+        let work_done = self.work_done;
+        *self = Self::new(project);
+        self.work_done = work_done;
+        self.registry_check = registry_check;
+        self.borrow_assets = borrow_assets;
+        self.use_compact_memberships = true;
+    }
+
+    /// Finish the encoding and apply [`check_omitted_entry_bytes`] with `omitted` bytes that the
+    /// encoded project leaves out of `project.json`. When those bytes overflow a limit, an expanded
+    /// membership encoding restarts with compact memberships, as Save does when they overflow its
+    /// own encoding. The restart happens at most once in total: an encoding that is already compact,
+    /// because the project prefers it or because the encoder restarted on its own, is refused
+    /// without being encoded again.
+    pub(crate) fn finish_with_omitted_entry_bytes(&mut self, omitted: usize) -> Result<Documents, String> {
+        loop {
+            let Some(documents) = self.step(256)? else { continue };
+            match check_omitted_entry_bytes(&documents, omitted) {
+                Err(_) if self.can_restart_compact() => self.restart_compact(),
+                result => return result.map(|()| documents),
+            }
+        }
+    }
+
+    /// Completed encoding units, including work in a discarded expanded encoding.
+    #[cfg(test)]
+    pub(crate) fn work_done(&self) -> usize {
+        self.work_done
     }
 
     /// Number of grouped rows checked before writing the first component.
@@ -3916,7 +3983,7 @@ impl DocumentsEncoder {
                     }
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.
-                        writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(design_rules_entry(&p.design_rules)?.as_bytes());
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
