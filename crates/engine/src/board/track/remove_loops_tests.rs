@@ -759,12 +759,8 @@ fn protected_via_absorbed_during_contraction_is_reported_in_kept_locked() {
     let a = at(0, 0);
     let b = at(20 * MM, 0);
     let w = at(10 * MM, 10 * MM);
-    let mut connected_pads: Vec<Point> = tests::view(&s)
-        .footprints()
-        .flat_map(|footprint| footprint.pads.into_iter())
-        .filter(|pad| pad.net.is_some())
-        .map(|pad| pad.center)
-        .collect();
+    let mut connected_pads: Vec<Point> =
+        tests::view(&s).footprints().flat_map(|footprint| footprint.pads.into_iter()).filter(|pad| pad.net.is_some()).map(|pad| pad.center).collect();
     connected_pads.sort_by_key(|pad| (pad.x_nm, pad.y_nm));
     assert_eq!(connected_pads, vec![a, b], "two connected pads at A(0,0) and B(20mm,0)");
 
