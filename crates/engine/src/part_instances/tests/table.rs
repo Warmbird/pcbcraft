@@ -79,7 +79,7 @@ fn query_predicate_filters_component_rows_read_only() {
     assert_eq!(refs(r#"not (value = "10k") and field("manufacturer") = "Yageo""#), ["R3"]);
     assert_eq!(refs(r#"property("units") >= 2"#), ["U1"]);
     assert_eq!(refs(r#"property("Tolerance") = 1"#), ["R1"]);
-    assert_eq!(refs(r#"part_reference = "U1A""#), ["U1"]);
+    assert_eq!(refs(r#"part_reference = "U1 A""#), ["U1"]);
     assert_eq!(refs(r#"sheet = "Main""#).len(), 6);
     assert_eq!(refs("true").len(), 6);
     assert!(refs("false").is_empty());
