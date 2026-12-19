@@ -480,7 +480,7 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
 /// without checking their scopes against the project's catalogs.
 fn wide_rule(id: u128) -> Arc<Rule> {
     let ids: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
-    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids), class_pair: None };
+    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids), ..Scope::default() };
     let enabled = Enabled { live: true, full: true };
     let draft = Draft { name: "Wide".into(), kind: Property::ClearanceNm, scope, value_nm: Some(0), rule_set: None, priority: 0, enabled };
     Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
