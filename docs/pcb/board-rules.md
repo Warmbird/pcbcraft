@@ -107,10 +107,10 @@ where two openings in a reference plane leave a strip of poured copper narrower 
   opening and leave no strip to measure; a gap of less than one nanometre counts as touching.
 - Only zones whose net is the plane default of the layer are checked, one finding per narrow
   strip on each layer. A zone on several layers is checked on each layer that names its net.
-- The middle of a reported strip, halfway between the closest points of the two openings,
-  must lie in the poured copper; a strip whose middle is outside the fill (for example,
-  across a notch in the outline) is not reported. Nor is a strip whose middle lies within a
-  thermal relief of a pad on the plane's own net: the gaps between its spokes are intended.
+- The entire straight strip between the closest points of the two openings must stay inside
+  the poured copper; a candidate whose witness segment crosses another opening or an outline
+  notch is not reported. Nor is a strip whose middle lies within a thermal relief of a pad on
+  the plane's own net: the gaps between its spokes are intended.
 - Each finding names the zone, gives the layer, the narrowest strip and the limit, and marks
   the middle of that strip. Equality passes.
 - A plane whose fill is not current (pours removed, or not yet refilled), a

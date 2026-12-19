@@ -160,6 +160,63 @@ impl Regions {
         })
     }
 
+    /// Whether the entire open segment from `a_nm` to `b_nm` lies in the strict interior of
+    /// this material, without meeting any outer or hole boundary between the endpoints.
+    /// A zero-length segment has no interior.
+    pub fn contains_open_segment(&self, a_nm: [f64; 2], b_nm: [f64; 2]) -> Result<bool> {
+        let a = fractional_point_mm(a_nm)?;
+        let b = fractional_point_mm(b_nm)?;
+        if a == b || self.is_empty() {
+            return Ok(false);
+        }
+        guard("planar open segment containment", || {
+            let edges = self.boundary_edges()?;
+            let delta = b - a;
+            let length = norm(delta);
+            if length == 0.0 {
+                return Ok(false);
+            }
+            let unit = delta / length;
+            let tolerance = roundoff(edges, &[BoundaryEdge::Line(a, b)]);
+            let inside_open = |t: f64| t > tolerance && t < length - tolerance;
+            for &edge in edges {
+                match edge {
+                    BoundaryEdge::Line(c, d) => {
+                        let (hc, hd) = (cross(unit, c - a), cross(unit, d - a));
+                        let (tc, td) = (dot(unit, c - a), dot(unit, d - a));
+                        let hit = if hc.abs() <= tolerance && hd.abs() <= tolerance {
+                            tc.max(td) > tolerance && tc.min(td) < length - tolerance
+                        } else if hc.abs() <= tolerance {
+                            inside_open(tc)
+                        } else if hd.abs() <= tolerance {
+                            inside_open(td)
+                        } else if (hc < 0.0) != (hd < 0.0) {
+                            inside_open((hd * tc - hc * td) / (hd - hc))
+                        } else {
+                            false
+                        };
+                        if hit {
+                            return Ok(false);
+                        }
+                    }
+                    BoundaryEdge::Arc(arc) => {
+                        for endpoint in edge.endpoints() {
+                            if cross(unit, endpoint - a).abs() <= tolerance && inside_open(dot(unit, endpoint - a)) {
+                                return Ok(false);
+                            }
+                        }
+                        let offset = arc.center - a;
+                        let contacts = line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, tolerance);
+                        if contacts.into_iter().flatten().any(inside_open) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Ok(strictly_contains(self, a + unit * (length * 0.5)))
+        })
+    }
+
     /// Return the closed circular arc's closest separation from material in nanometres.
     /// Contact and overlap return zero, and empty material returns `None`.
     pub fn arc_gap_nm(&self, center_nm: [f64; 2], radius_nm: f64, start: f64, sweep: f64) -> Result<Option<f64>> {

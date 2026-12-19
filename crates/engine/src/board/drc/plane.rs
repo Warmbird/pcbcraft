@@ -7,9 +7,10 @@
 //!
 //! The openings are the holes of the plane's current fill, as poured, so clearances that
 //! overlap are already one opening and leave no web. Openings that touch are one opening too.
-//! A web whose middle is not in the poured copper, or lies inside a thermal relief of the
-//! plane's own net (where the narrow copper is the relief's intended spokes), is not reported.
-//! Candidates come from a per-island bounds index, never an all-pairs scan.
+//! A candidate whose open witness segment leaves the island's poured copper (for example, by
+//! crossing another opening or an outline notch), or whose middle lies inside a thermal relief
+//! of the plane's own net (where the narrow copper is the relief's intended spokes), is not
+//! reported. Candidates come from a per-island bounds index, never an all-pairs scan.
 use super::{Findings, Kind, Point, Violation, mask::TOUCH_NM, mm};
 use crate::board::{
     clearance::{BoardGeometry, index::Tree},
@@ -196,8 +197,8 @@ fn island_openings(island: &Regions) -> Result<Openings, String> {
 }
 
 /// Measure the web between openings `a < b` of one island. Openings that overlap or touch, a
-/// web at or above the limit, a web whose middle is not in the island's copper and a web
-/// inside one of the plane's own thermal reliefs are not reported. The middle is halfway
+/// web at or above the limit, a witness segment that leaves the island's poured copper and a
+/// web inside one of the plane's own thermal reliefs are not reported. The middle is halfway
 /// between the closest boundary points of the two openings. A pair that cannot be measured is
 /// reported as unchecked.
 fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2], limit: f64) -> Option<Violation> {
@@ -223,8 +224,10 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
     if plane.reliefs.iter().any(|&[left, bottom, right, top]| (left..=right).contains(&x) && (bottom..=top).contains(&y)) {
         return None;
     }
-    if !matches!(island.contains([at.x_nm, at.y_nm]), Ok(Some(true))) {
-        return None;
+    match island.contains_open_segment([x0, y0], [x1, y1]) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return unmeasured(error.to_string()),
     }
     Some(Violation {
         kind: Kind::PlanePerforation,

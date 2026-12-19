@@ -128,3 +128,56 @@ fn nearest_boundary_points_need_separated_material() {
         assert_eq!(other.nearest_boundary_points_nm(&stock).unwrap(), None);
     }
 }
+
+/// An open witness segment stays inside material only when it crosses neither another hole nor
+/// an outline notch and does not touch a boundary between its endpoints.
+#[test]
+fn open_segment_containment_rejects_intervening_holes_notches_and_tangencies() {
+    let plate = rectangle(0, 0, 20 * MM, 10 * MM);
+    let centers = [3_000_000, 4_100_000, 5_200_000, 6_300_000];
+    let perforated = centers.iter().fold(plate.clone(), |region, &x| {
+        region.boolean(&Regions::circle([x, 5 * MM], MM).unwrap(), super::super::Operation::Difference).unwrap()
+    });
+    // Adjacent 0.1 mm webs stay in copper; outer pair (0, 3) passes through holes 1 and 2 even
+    // though its midpoint (4.65 mm, 5 mm) lies in the middle web.
+    for x in [3_500_000.0, 4_600_000.0, 5_700_000.0] {
+        assert!(perforated.contains_open_segment([x, 5e6], [x + 100_000.0, 5e6]).unwrap());
+    }
+    assert!(!perforated.contains_open_segment([3_500_000.0, 5e6], [5_800_000.0, 5e6]).unwrap());
+    assert!(!perforated.contains_open_segment([3_500_000.0, 5e6], [4_700_000.0, 5e6]).unwrap());
+
+    // An off-midpoint outline notch splits the witness segment even while the midpoint is in copper.
+    let notched = Regions::polygon(&[
+        [0, 0],
+        [20 * MM, 0],
+        [20 * MM, 10 * MM],
+        [11_500_000, 10 * MM],
+        [11_500_000, 4 * MM],
+        [11_000_000, 4 * MM],
+        [11_000_000, 10 * MM],
+        [0, 10 * MM],
+    ])
+    .unwrap();
+    let with_holes = [10 * MM, 14 * MM].iter().fold(notched, |region, &x| {
+        region.boolean(&Regions::circle([x, 5 * MM], MM).unwrap(), super::super::Operation::Difference).unwrap()
+    });
+    assert_eq!(with_holes.contains([12 * MM, 5 * MM]).unwrap(), Some(true));
+    assert!(!with_holes.contains_open_segment([10_500_000.0, 5e6], [13_500_000.0, 5e6]).unwrap());
+
+    // A circular hole tangent to the open segment from one side also breaks strict interior containment.
+    let tangent = plate.boolean(&Regions::circle([10 * MM, 5_500_000], MM).unwrap(), super::super::Operation::Difference).unwrap();
+    assert!(!tangent.contains_open_segment([8e6, 5e6], [12e6, 5e6]).unwrap());
+    assert!(tangent.contains_open_segment([8e6, 4_999_000.0], [12e6, 4_999_000.0]).unwrap());
+
+    // Boundary runs, zero-length segments, empty material and out-of-range coordinates.
+    assert!(!plate.contains_open_segment([1e6, 0.0], [5e6, 0.0]).unwrap());
+    assert!(!plate.contains_open_segment([2e6, 2e6], [2e6, 2e6]).unwrap());
+    assert!(!Regions::default().contains_open_segment([0.0, 0.0], [1e6, 0.0]).unwrap());
+    assert!(plate.contains_open_segment([0.0, 0.0], [pcbcraft_units::MAX_LENGTH_NM as f64 + 1.0, 0.0]).is_err());
+
+    // A 2 nm web stays strictly inside material.
+    let narrow = [3_000_000, 4_000_002].iter().fold(plate, |region, &x| {
+        region.boolean(&Regions::circle([x, 5 * MM], MM).unwrap(), super::super::Operation::Difference).unwrap()
+    });
+    assert!(narrow.contains_open_segment([3_500_000.0, 5e6], [3_500_002.0, 5e6]).unwrap());
+}

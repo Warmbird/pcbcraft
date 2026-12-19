@@ -1,6 +1,6 @@
 //! Optional minimum plane web: narrow copper between openings in a reference plane's fill,
-//! touch and midpoint exclusions, the plane's own thermal spokes, an unpoured plane, parity
-//! with the resumable job, and unchanged reports and bytes while unset.
+//! touch and continuous-web exclusions, the plane's own thermal spokes, an unpoured plane,
+//! parity with the resumable job, and unchanged reports and bytes while unset.
 use super::*;
 use crate::board::{
     fill::UNFILL_ZONES,
@@ -170,20 +170,61 @@ fn overlapping_openings_leave_no_web() {
     assert!(row(&s.check_design(&json!({"min_plane_web_nm":1_000_000})).unwrap()).is_empty());
 }
 
-/// Three openings in a row give one finding for each neighbouring pair. The outer pair's
-/// shortest strip crosses the middle opening, not copper, so it is not a web.
+/// Four equally spaced openings in a row give one finding for each neighbouring pair. The
+/// outer pair's midpoint lies in the middle copper web, yet its witness segment passes through
+/// both inner openings; under a rule wider than the outer-pair gap only the three adjacent
+/// webs are reported, and the resumable job agrees.
 #[test]
 fn a_row_of_openings_reports_each_neighbouring_web() {
     let (mut s, _, _) = plane(Connection::Solid);
     let pitch = pitch(&s, 100_000);
-    for index in 0..3 {
+    for index in 0..4 {
         via(&mut s, 10 * MM + index * pitch);
     }
-    let report = s.check_design(&json!({"min_plane_web_nm":1_500_000})).unwrap();
+    let params = json!({"min_plane_web_nm":2_500_000});
+    let report = s.check_design(&params).unwrap();
     let found = row(&report);
-    assert_eq!(found.len(), 2, "{report}");
-    assert!(found.iter().all(|finding| web_mm(finding) <= 0.1), "{report}");
-    assert_job_matches(&s, &json!({"min_plane_web_nm":1_500_000}));
+    assert_eq!(found.len(), 3, "{report}");
+    assert!(found.iter().all(|finding| (0.09..=0.1).contains(&web_mm(finding))), "{report}");
+    let mut xs: Vec<i64> = found.iter().map(|finding| finding["at"]["x_nm"].as_i64().unwrap()).collect();
+    xs.sort_unstable();
+    for (index, x) in xs.into_iter().enumerate() {
+        let expected = 10 * MM + index as i64 * pitch + pitch / 2;
+        assert!((x - expected).abs() <= 50_000, "index={index}: got {x}, expected ~{expected}, {report}");
+    }
+    assert!(findings(&report, "plane_perforation_unavailable").is_empty(), "{report}");
+    assert_job_matches(&s, &params);
+}
+
+/// An outline notch cutting across the witness segment between two openings excludes the pair
+/// even when the segment's midpoint still lies in poured copper.
+#[test]
+fn an_outline_notch_across_the_witness_segment_excludes_the_web() {
+    let (mut s, zone, _) = plane(Connection::Solid);
+    via(&mut s, 10 * MM);
+    via(&mut s, 14 * MM);
+    let params = json!({"min_plane_web_nm":3_500_000});
+    let unnotched = s.check_design(&params).unwrap();
+    let found = row(&unnotched);
+    assert_eq!(found.len(), 1, "{unnotched}");
+    assert!((2.9..=3.05).contains(&web_mm(found[0])), "{unnotched}");
+
+    let points = [
+        [-5 * MM, -5 * MM],
+        [25 * MM, -5 * MM],
+        [25 * MM, 35 * MM],
+        [11_500_000, 35 * MM],
+        [11_500_000, 19 * MM],
+        [11 * MM, 19 * MM],
+        [11 * MM, 35 * MM],
+        [-5 * MM, 35 * MM],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(SET_ZONE, &json!({"zone":zone,"points":points,"expected_revision":s.revision()})).unwrap();
+    let notched = s.check_design(&params).unwrap();
+    assert!(row(&notched).is_empty(), "{notched}");
+    assert!(findings(&notched, "plane_perforation_unavailable").is_empty(), "{notched}");
+    assert_job_matches(&s, &params);
 }
 
 /// Unset, the check reports nothing and the report carries no `planes` key.
