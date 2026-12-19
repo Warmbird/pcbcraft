@@ -241,7 +241,7 @@ impl History {
         // Defer UUID adoption until restore can compare a legacy version with the live project.
         // Opening the same pre-UUID files twice would otherwise invent two different identities.
         crate::read_project_with(&path, |root| Ok((crate::folder::preview(root)?, ())))
-            .and_then(|(project, ())| pcbcraft_engine::persistence::migrate_bundled_libraries(project))
+            .and_then(|(project, _)| pcbcraft_engine::persistence::migrate_bundled_libraries(project))
             .map(pcbcraft_engine::persistence::adopt_paper)
             .map_err(|error| format!("Could not open this version: {error}"))
     }
