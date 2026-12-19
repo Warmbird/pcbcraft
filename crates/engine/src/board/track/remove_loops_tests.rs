@@ -711,3 +711,129 @@ fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
     assert_eq!(rerun["removed_tracks"], json!([]));
     assert_eq!(s.revision(), revision + 1);
 }
+
+/// Peeling one side of a nested loop can drop an unpinned degree-3 junction holding a protected
+/// via to degree 2 during Pass 1 contraction. Even when the opposite unlocked side is peeled in
+/// the same pass, the absorbed protected via stays reported in `kept_locked`, and a second run
+/// reports nothing.
+#[test]
+fn protected_via_absorbed_during_contraction_is_reported_in_kept_locked() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    for index in 0..2 {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": index * 10 * MM, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for ((_, component), x_nm) in symbols.iter().zip([-525_000, 20 * MM + 525_000]) {
+        let component = format!("component-{component}");
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": component,
+                "library": definition.library,
+                "definition": definition.id,
+                "definition_revision": definition.revision,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": x_nm, "y_nm": 0, "expected_revision": s.revision()}))
+            .unwrap();
+    }
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({
+            "from": {"symbol": symbols[0].0, "terminal": "2"},
+            "to": {"symbol": symbols[1].0, "terminal": "1"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let front = tests::copper_layers(&s)[0];
+    let a = at(0, 0);
+    let b = at(20 * MM, 0);
+    let w = at(10 * MM, 10 * MM);
+    let mut connected_pads: Vec<Point> = tests::view(&s)
+        .footprints()
+        .flat_map(|footprint| footprint.pads.into_iter())
+        .filter(|pad| pad.net.is_some())
+        .map(|pad| pad.center)
+        .collect();
+    connected_pads.sort_by_key(|pad| (pad.x_nm, pad.y_nm));
+    assert_eq!(connected_pads, vec![a, b], "two connected pads at A(0,0) and B(20mm,0)");
+
+    let t1 = add(&mut s, front, &[a, w]);
+    let t2 = add(&mut s, front, &[w, b]);
+    let t3 = add(&mut s, front, &[w, at(20 * MM, 30 * MM), b]);
+    let t4 = add(&mut s, front, &[a, b]);
+    s.apply(ADD_VIA, &json!({"board": board(&s), "at": w, "expected_revision": s.revision()})).unwrap();
+    let locked_via = *all_vias(&s).iter().next().unwrap();
+    s.apply(SET_COPPER_LOCKED, &json!({"board": board(&s), "vias": [locked_via], "locked": true, "expected_revision": s.revision()})).unwrap();
+    let groups = pad_groups(&s);
+
+    let preview = remove_loops(&mut s, json!({"dry_run": true}));
+    assert_eq!(preview["changed"], true, "{preview}");
+    assert_eq!(ids(&preview["kept_locked"]), BTreeSet::from([locked_via]), "{preview}");
+
+    let report = remove_loops(&mut s, json!({}));
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(loops(&report).len(), 2, "{report}");
+    assert_eq!(ids(&report["removed_tracks"]), &t3 | &t4, "{report}");
+    assert_eq!(ids(&report["kept_locked"]), BTreeSet::from([locked_via]), "{report}");
+    assert_eq!(all_tracks(&s), &t1 | &t2, "T1 and T2 must survive");
+    assert_eq!(all_vias(&s), BTreeSet::from([locked_via]), "locked via must survive");
+    assert_eq!(pad_groups(&s), groups);
+
+    let rerun = remove_loops(&mut s, json!({}));
+    assert_eq!(rerun["changed"], false, "{rerun}");
+    assert_eq!(rerun["loops"], json!([]));
+    assert_eq!(rerun["kept_locked"], json!([]));
+}
+
+/// Peeling a branch off an unpinned interior junction of a splittable track that holds an
+/// island's only board-local net assignment merges its sub-edges back into a full protected
+/// track during Pass 1 contraction. Even when the opposite side is peeled in the same pass, the
+/// track stays reported in `kept_locked`, and a second run reports nothing.
+#[test]
+fn completed_unsafe_local_net_track_during_contraction_is_reported_in_kept_locked() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let (mut s, front) = blank_two_layer_board();
+    let a = at(0, 0);
+    let b = at(20 * MM, 0);
+    let w = at(10 * MM, 0);
+    let spur_left = add(&mut s, front, &[at(-2 * MM, 0), a]);
+    let spur_right = add(&mut s, front, &[b, at(22 * MM, 0)]);
+    let base = add(&mut s, front, &[a, b]);
+    let base_id = *base.iter().next().unwrap();
+    let t3 = add(&mut s, front, &[w, at(10 * MM, 30 * MM), at(20 * MM, 30 * MM), b]);
+    let t4 = add(&mut s, front, &[a, at(0, -5 * MM), at(20 * MM, -5 * MM), b]);
+
+    {
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        board_data.local_nets = std::sync::Arc::new(
+            LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_ONLY".into() }, Row::Copper { object: base_id, net: 1 }], board_data).unwrap(),
+        );
+        s.open_snapshot(std::sync::Arc::new(project));
+    }
+
+    let report = remove_loops(&mut s, json!({}));
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(loops(&report).len(), 2, "{report}");
+    assert_eq!(ids(&report["removed_tracks"]), &t3 | &t4, "{report}");
+    assert_eq!(ids(&report["kept_locked"]), BTreeSet::from([base_id]), "{report}");
+    let kept: BTreeSet<Uuid> = spur_left.into_iter().chain(spur_right).chain(base).collect();
+    assert_eq!(all_tracks(&s), kept);
+
+    let rerun = remove_loops(&mut s, json!({}));
+    assert_eq!(rerun["changed"], false, "{rerun}");
+    assert_eq!(rerun["loops"], json!([]));
+    assert_eq!(rerun["kept_locked"], json!([]));
+}

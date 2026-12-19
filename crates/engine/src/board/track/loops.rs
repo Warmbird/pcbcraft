@@ -982,6 +982,8 @@ struct CompEdge {
     length_nm: u128,
     min_id: Uuid,
     locked_ids: Vec<Uuid>,
+    /// Number of leading entries in `locked_ids` already reported in the current pass.
+    reported_locked: usize,
     has_displaced: bool,
     atomic: bool,
     all_old_bridges: bool,
@@ -1006,6 +1008,7 @@ impl CompEdge {
             length_nm: 0,
             min_id: Uuid::from_u128(u128::MAX),
             locked_ids: Vec::new(),
+            reported_locked: 0,
             has_displaced: false,
             atomic: false,
             all_old_bridges: false,
@@ -2143,6 +2146,7 @@ impl IslandContext<'_> {
                     length_nm: 0,
                     min_id: Uuid::from_u128(u128::MAX),
                     locked_ids: Vec::new(),
+                    reported_locked: 0,
                     has_displaced: false,
                     atomic: false,
                     all_old_bridges: false,
@@ -2338,6 +2342,7 @@ impl IslandContext<'_> {
 
             let mut any_removed = false;
             let mut blocked_locked: Vec<Uuid> = Vec::new();
+            let mut merged_blocked_locked: Vec<Uuid> = Vec::new();
             let mut blocked_narrower: Vec<Uuid> = Vec::new();
             let mut blocked_vias: Vec<Uuid> = Vec::new();
             let mut added_block_steps = 0usize;
@@ -2519,6 +2524,7 @@ impl IslandContext<'_> {
                         comp_edges.get_mut(ci).map(|ce| {
                             ce.rep_base_edge = base_idx;
                             ce.known_bridge = false;
+                            ce.reported_locked = 0;
                             (
                                 ce.u,
                                 ce.v,
@@ -2548,7 +2554,7 @@ impl IslandContext<'_> {
                     if !atomic || u == v || (!all_old_bridges && !self.sweep) || has_displaced {
                         continue;
                     }
-                    if let Some(ce) = comp_edges.get(ci) {
+                    if let Some(ce) = comp_edges.get_mut(ci) {
                         if !ce.locked_ids.is_empty() {
                             for &id in &ce.locked_ids {
                                 added_block_steps = added_block_steps.saturating_add(1);
@@ -2557,6 +2563,7 @@ impl IslandContext<'_> {
                                 }
                                 blocked_locked.push(id);
                             }
+                            ce.reported_locked = ce.locked_ids.len();
                         } else {
                             if self.new_width_nm < max_width_nm {
                                 for &lt in ce.track_sub_edges.keys() {
@@ -2686,7 +2693,7 @@ impl IslandContext<'_> {
                         let a = comp_edges.get_mut(c1).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let b = comp_edges.get_mut(c2).map_or_else(CompEdge::tombstone, |ce| std::mem::replace(ce, CompEdge::tombstone()));
                         let mid_ov = orig_v.get(w_cv).copied().unwrap_or(usize::MAX);
-                        let merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count, splittable).await;
+                        let mut merged = self.merge_two_comp_edges_async(a, b, x_cv, y_cv, mid_ov, verts, sub_edge_count, splittable).await;
 
                         let new_ci = comp_edges.len();
                         if let Some(d) = local_deg.get_mut(lw) {
@@ -2701,6 +2708,23 @@ impl IslandContext<'_> {
                             && let Some(list) = local_adj.get_mut(ly)
                         {
                             list.push(new_ci);
+                        }
+
+                        if self.sweep
+                            && !merged.eligible
+                            && merged.atomic
+                            && merged.u != merged.v
+                            && !merged.has_displaced
+                            && merged.reported_locked < merged.locked_ids.len()
+                        {
+                            for &id in merged.locked_ids.get(merged.reported_locked..).unwrap_or(&[]) {
+                                peel_steps += 1;
+                                if peel_steps.is_multiple_of(WORK_CHUNK) {
+                                    yield_unit().await;
+                                }
+                                merged_blocked_locked.push(id);
+                            }
+                            merged.reported_locked = merged.locked_ids.len();
                         }
 
                         let push_key = (merged.eligible && !merged.known_bridge).then(|| RemoveKey::of(new_ci, &merged));
@@ -2730,9 +2754,11 @@ impl IslandContext<'_> {
             }
             // In a sweep, peeling an unlocked side can leave the protected side as a bridge so the
             // next pass exits at `added_blocks.is_empty()`. Preserve protected IDs seen in sweep
-            // blocks so successful cleanup still reports them in `kept_locked`.
+            // blocks (including ones absorbed by degree-2 contractions) so successful cleanup
+            // still reports them in `kept_locked`.
             if self.sweep {
                 extend_set_async(&mut outcome.kept_locked, blocked_locked).await;
+                extend_set_async(&mut outcome.kept_locked, merged_blocked_locked).await;
             }
         }
     }
@@ -3097,6 +3123,7 @@ impl IslandContext<'_> {
             length_nm,
             min_id,
             locked_ids,
+            reported_locked: 0,
             has_displaced,
             atomic,
             all_old_bridges,
