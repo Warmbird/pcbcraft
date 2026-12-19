@@ -421,7 +421,7 @@ impl Server {
     ) -> std::io::Result<()> {
         let write_shared = |bytes: &[u8]| -> std::io::Result<()> {
             let mut guard = shared_out.lock().map_err(|_| std::io::Error::other("stdout lock poisoned"))?;
-            write_frame(&mut **guard, bytes)
+            write_frame(&mut *guard, bytes)
         };
         let line = match frame {
             Frame::Oversized => {
@@ -489,7 +489,7 @@ impl Server {
                 })
                 .to_string();
                 if let Ok(mut guard) = out.lock() {
-                    let _ = write_frame(&mut **guard, frame.as_bytes());
+                    let _ = write_frame(&mut *guard, frame.as_bytes());
                 }
             });
             cb

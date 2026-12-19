@@ -5,12 +5,11 @@ use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "plugins"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_control::loopback::{AUTH_LIMIT, Connection, Token};
