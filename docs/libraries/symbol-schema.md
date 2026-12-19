@@ -18,7 +18,8 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/7` | [Version 7](../schemas/symbol-v7.schema.json) | Distinct terminals can share an electrical contact within a unit |
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
 | `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
-| `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | Optional explicit differential polarity on logical terminals; retains version-9 provenance and version-8 reach |
+| `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
+| `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -40,9 +41,17 @@ library revision do not determine the pinned identity.
 
 `format` versions the readable contract. `revision` versions immutable content.
 The symbol editor's native export and publication write `pcbcraft-symbol/5`
-for new unmarked definitions, with either one or several units. Editing or copying
-an unmarked version-6, version-7, version-8 or version-9 definition retains its format. Export uses
-version 10 if any terminal declares differential polarity. The schema supports optional category,
+for new definitions, with either one or several units. Editing or copying a
+version-6, version-7, version-8 or version-9 definition retains its format. When an edit
+puts a pin, lead end or drawing beyond what the draft's format allows, the
+draft moves to the smallest format that holds it, in the same Undo step:
+version 6 for a pin off the 1.27 mm grid or beyond 12.7 mm, or for more
+primitives than version 5 allows, and version 8 for anything beyond 100 mm. The
+move never adds version 7's shared contacts: a draft moved to version 8 from
+version 5 or 6 keeps refusing coincident pins for the rest of the editing
+session, and reopening it applies version 8's rules. A version-7 draft moves to
+version 8 with its shared contacts. A draft that still fits keeps its format,
+and anything beyond 500 mm is refused. The schema supports optional category,
 electrical behavior, instance defaults and alternate pin functions. Published
 files stay byte-for-byte intact, and project pins retain the original schema and
 revision address.
@@ -53,7 +62,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–10 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–9 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -64,7 +73,10 @@ Version 7 lets distinct terminals in one unit share a pin position. They form a
 single electrical contact and keep their own terminal IDs for footprint mapping.
 The contact moves with the unit, and its terminals are connected even without an
 attached wire. Coincidence between different placed symbols alone leaves their
-terminals separate.
+terminals separate. `library.check` warns when a shared position joins terminals
+with different names or different electrical types; terminals with the same name and
+type, such as GND pins 1, 2 and 3, stay silent
+([Check library items](native-library-sources.md#check-library-items)).
 
 Version 8 keeps version 7 and widens the reach of a symbol from ±100 mm to
 ±500 mm of its origin on each axis. The wider range applies to pin positions,
@@ -129,28 +141,13 @@ Alternates and their order belong to the shared terminal, not its individual uni
 Formats 1–4 refuse the field. Adding an alternate adopts the
 `pcbcraft-library-item/5` draft envelope, which that editor item retains after
 the last alternate is removed. Editing a version-6 definition uses
-`pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
-editing version 8 uses `pcbcraft-library-item/8`, and editing version 9 uses
-`pcbcraft-library-item/12`. All four retain alternate functions.
+`pcbcraft-library-item/6`. Editing versions 7, 8, 9, and 10 uses draft formats
+7, 8, 12, and 14 respectively. Each retains alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).
 The current project format stores alternate choices and designator locks
 independently. Project/56 remains readable for older projects that combine them.
-
-## Differential polarity
-
-A version-10 terminal can declare `"differential_polarity": "positive"` or
-`"differential_polarity": "negative"`. Omit the field for an unmarked terminal;
-`null` is not valid, and versions 1–9 refuse the field. All appearances of a
-logical terminal share the same declaration, including in inactive units.
-
-Polarity is preserved in pinned project copies and in editable
-`pcbcraft-library-item/13` drafts. Marked editor exports use symbol version 10.
-Projects and symbols that do not use the field are not migrated. ERC uses the
-declaration only for explicitly recorded differential pairs; pin names alone do
-not specify polarity. See the [symbol library guide](symbol-library.md) and the
-[ERC command documentation](../automation/board-commands.md).
 
 ## Explicit category defaults
 
@@ -229,9 +226,9 @@ a hierarchy subtree, allocates that part only once.
 
 The symbol editor can add and select units through the shared authoring actions.
 It retains source unit order, inactive drawings and globally unique primitive IDs in
-the editable library item. Shared terminal name, type, differential polarity and alternate-list edits
-propagate to other appearances. Native export for a new unmarked definition
-uses format 5 for any unit count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
+the editable library item. Shared terminal name, type and alternate-list edits
+propagate to other appearances, and native export uses format 5 for any unit
+count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
 changes only the authored definition, including its shared terminal appearances;
 it adds no saved fields. It does not swap terminals/gates in placed instances or
 update their native package mappings. Alternative symbol definitions for a part,
@@ -249,8 +246,8 @@ stable part order. It never moves a part that already holds several units.
 
 The pinned symbol, Value, reusable part/manufacturer selection, package
 assignment, authored fields and part groups must match. A spare slot needs
-the same drawing and an unambiguous match for each pin's role, position,
-differential polarity and alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
+the same drawing and an unambiguous match for each pin's role, position and
+alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
 reassignment changes which pins are connected or joins or splits a net.
 If a transfer would change net anchors, every meaningful net in the project
 must already have an active identity record with a saved net number. This
@@ -267,3 +264,38 @@ accepted board footprints and copper are unchanged until reviewed through
 [Update PCB](../pcb/single-board-update.md#preview-and-apply). The operation adds no
 saved format and Undo restores the previous grouping in one step. See the
 [MCP parameters and report](../automation/part-commands.md#native-part-definitions-and-quantities).
+
+
+## Simulation bindings
+
+A symbol can declare a primitive model in its native file. For
+example, a symbol with logical terminals `HI` and `LO` can use:
+
+```json
+{"simulation": {"model": "voltage_source", "terminals": ["HI", "LO"]}}
+```
+
+The first terminal is the positive voltage or the input for positive model
+current. The second is the return. Both terminal IDs must exist on the symbol
+and be distinct. The two-terminal models are `voltage_source`, `current_source`,
+`resistor`, and `capacitor`. Source values are edited on placed components.
+Resistors and capacitors use the schematic component's Value.
+
+Version 11 adds `diode` with anode and cathode in that order, and `npn` and
+`pnp` with collector, base and emitter in that order. This example maps a
+three-pin package and gives the model its ideal forward current gain and
+transport saturation current:
+
+```json
+{"simulation": {"model": "npn", "terminals": ["3", "1", "2"], "parameters": {"BF": "100", "IS": "10f"}}}
+```
+
+A semiconductor binding can use the normal symbol and package of a physical
+part. Its `parameters` map accepts finite SPICE scalars as strings. PCBcraft
+pins the model along with the symbol and keeps it in Symbol Editor drafts
+(`pcbcraft-library-item/14` for version 10 and `/15` for version 11). **Library → Simulation model** in the
+Symbol Editor edits the parameter set of an existing semiconductor binding in
+one Undo step. For a BJT, the current probe on the
+symbol body reads collector current. Click a pin to measure its current or use
+an expression such as `I(Q1.1)` with the symbol's logical terminal ID. Positive
+pin current enters the device.

@@ -32,6 +32,7 @@ FORMATS = {
     "pcbcraft-symbol/8": "urn:pcbcraft:schema:symbol:8",
     "pcbcraft-symbol/9": "urn:pcbcraft:schema:symbol:9",
     "pcbcraft-symbol/10": "urn:pcbcraft:schema:symbol:10",
+    "pcbcraft-symbol/11": "urn:pcbcraft:schema:symbol:11",
     "pcbcraft-symbol/3": "urn:pcbcraft:schema:symbol:3",
     "pcbcraft-footprint/1": "urn:pcbcraft:schema:footprint:1",
     "pcbcraft-footprint/4": "urn:pcbcraft:schema:footprint:4",
@@ -44,12 +45,17 @@ FORMATS = {
     "pcbcraft-footprint/14": "urn:pcbcraft:schema:footprint:14",
     "pcbcraft-footprint/15": "urn:pcbcraft:schema:footprint:15",
     "pcbcraft-footprint/21": "urn:pcbcraft:schema:footprint:21",
+    "pcbcraft-footprint/22": "urn:pcbcraft:schema:footprint:22",
+    "pcbcraft-footprint/23": "urn:pcbcraft:schema:footprint:23",
+    "pcbcraft-footprint/24": "urn:pcbcraft:schema:footprint:24",
+    "pcbcraft-footprint/25": "urn:pcbcraft:schema:footprint:25",
     "pcbcraft-category/1": "urn:pcbcraft:schema:category:1",
     "pcbcraft-part/1": "urn:pcbcraft:schema:part:1",
     "pcbcraft-part/2": "urn:pcbcraft:schema:part:2",
     "pcbcraft-part/4": "urn:pcbcraft:schema:part:4",
     "pcbcraft-part/5": "urn:pcbcraft:schema:part:5",
     "pcbcraft-part/6": "urn:pcbcraft:schema:part:6",
+    "pcbcraft-part/7": "urn:pcbcraft:schema:part:7",
     "pcbcraft-manufacturer-part/1": "urn:pcbcraft:schema:manufacturer-part:1",
     "pcbcraft-model/1": "urn:pcbcraft:schema:model:1",
     "pcbcraft-lifecycle-assertion/1": "urn:pcbcraft:schema:lifecycle:1",
@@ -99,32 +105,6 @@ def validators():
     return {schema["$id"]: Draft202012Validator(schema, registry=registry) for schema in schemas}
 
 
-def check_symbol_polarity(checks):
-    """Check that the version-specific schemas and the dispatcher agree about polarity."""
-    terminal = {"id": "1", "electrical_type": "bidirectional"}
-    symbol = {
-        "id": "polarity-check", "revision": 1, "name": "Polarity check",
-        "reference_prefix": "U", "default_value": "Pair", "terminals": [terminal],
-        "units": [{"id": "main", "drawing": [], "pins": [{"terminal": "1", "at_nm": [0, 0]}]}],
-    }
-    dispatcher = checks["urn:pcbcraft:schema:symbol"]
-    for revision in range(1, 11):
-        tag = f"pcbcraft-symbol/{revision}"
-        symbol["format"] = tag
-        if revision == 3:
-            symbol["category"] = {"definition": {"library": "demo", "id": "connector", "revision": 1}}
-        else:
-            symbol.pop("category", None)
-        for validator in (checks[FORMATS[tag]], dispatcher):
-            validator.validate(symbol)
-            for polarity in ("positive", "negative", "neutral", None):
-                terminal["differential_polarity"] = polarity
-                expected = revision == 10 and polarity in ("positive", "negative")
-                if validator.is_valid(symbol) != expected:
-                    raise ValueError(f"{validator.schema['$id']} disagrees on {tag} polarity {polarity!r}")
-            terminal.pop("differential_polarity")
-
-
 def records(root):
     """Discover flat native item directories; manifests are validated by the source loader."""
     return [path for name in CHECKED_DIRECTORIES for path in sorted((root / name).glob("*.json"))]
@@ -133,7 +113,6 @@ def records(root):
 def validate(paths, sources):
     """Check discovered records against their directory kind; explicit files use their own formats."""
     checks = validators()
-    check_symbol_polarity(checks)
     bundled = [path for library in sorted((ROOT / "libraries").iterdir()) if library.is_dir() for path in records(library)]
     examples = records(ROOT / "examples/native-library") + records(ROOT / "examples/native-parts") + records(ROOT / "examples/sensor-node-library")
     discovered = bundled + examples + [path for source in sources for path in records(source)]

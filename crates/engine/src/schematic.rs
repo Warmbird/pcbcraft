@@ -6,9 +6,16 @@ mod capacity_tests;
 mod designator_tests;
 pub(crate) mod wiring;
 
+pub mod align;
+mod connections;
 pub mod fields;
+pub mod label_pins;
+pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
+pub mod place_fields;
+pub mod sheet_inspect;
+pub mod source;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
@@ -116,30 +123,36 @@ pub enum TextAlign {
     End,
 }
 
+impl TextAlign {
+    /// Swap the leading and trailing edges; a centered anchor stays.
+    pub(crate) fn reversed(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::End => Self::Start,
+            Self::Middle => Self::Middle,
+        }
+    }
+
+    /// How a symbol's [`Shape::Text`] sits on its anchor once the symbol is mirrored and turned.
+    /// The text stays upright: a mirror or a half turn swaps start and end, so a label inside a
+    /// body edge stays inside, and the two together cancel out. A quarter turn centers it,
+    /// mirrored or not.
+    #[must_use]
+    pub fn in_pose(self, turns: u8, mirrored: bool) -> Self {
+        match (turns % 4, mirrored) {
+            (1 | 3, _) => Self::Middle,
+            (0, true) | (2, false) => self.reversed(),
+            _ => self,
+        }
+    }
+}
+
 /// An alternate logical function uses the existing pin electrical-type vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlternatePinFunction {
     pub name: String,
     pub electrical_type: ElectricalType,
-}
-
-/// Explicit differential-pair side on a symbol terminal; never inferred from pin names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DifferentialPolarity {
-    Positive,
-    Negative,
-}
-
-impl DifferentialPolarity {
-    /// Canonical schema and inspection token for this differential polarity.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Positive => "positive",
-            Self::Negative => "negative",
-        }
-    }
 }
 
 /// One pin of a symbol: its number, geometry, primary function and declared alternatives.
@@ -150,8 +163,6 @@ pub struct PinDefinition {
     pub offset: Point,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
-    /// Explicit differential polarity for `pcbcraft-symbol/10` terminals; never inferred from names.
-    pub differential_polarity: Option<DifferentialPolarity>,
     /// Declared alternatives, shared across every appearance of this terminal.
     pub alternates: Vec<AlternatePinFunction>,
     /// None preserves legacy definitions whose pin leads are separate drawing strokes.
@@ -159,12 +170,6 @@ pub struct PinDefinition {
 }
 
 impl PinDefinition {
-    /// Absolute position of this unit pin after mirroring and rotation about the placement center.
-    pub(crate) fn placed_position(&self, center: Point, turns: u8, mirrored: bool) -> Point {
-        let (x, y) = place(self.offset.x_nm, self.offset.y_nm, turns, mirrored);
-        Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y }
-    }
-
     /// Look up an alternate by its exact name, never by its presentation order.
     pub fn alternate(&self, name: &str) -> Option<&AlternatePinFunction> {
         self.alternates.iter().find(|function| function.name == name)
@@ -193,8 +198,10 @@ pub struct SymbolDefinition {
     /// Explicit default category for symbol-only workflows; never inferred from names or drawings.
     pub category: Option<crate::library::parts::CategoryBinding>,
     /// Where the drawing came from, such as a datasheet or another library. Only
-    /// `pcbcraft-symbol/9` carries it; it is descriptive and never fetched.
+    /// `pcbcraft-symbol/9` and later carry it; it is descriptive and never fetched.
     pub source: Option<crate::board::definition::Source>,
+    /// Electrical behavior used by a simulator, explicitly mapped to logical terminal identities.
+    pub simulation: Option<crate::library::SimulationBinding>,
     pub(crate) reference_prefix: String,
     pub(crate) value: String,
     /// Logical terminals in native terminal order; geometry is the first appearance only.
@@ -241,8 +248,14 @@ impl SymbolUnit {
     }
     /// Transform this unit's pin anchors into absolute schematic coordinates. A mirrored unit is
     /// reflected left-to-right about its center before it is turned.
-    pub fn pin_positions(&self, center: Point, turns: u8, mirrored: bool) -> Vec<Point> {
-        self.pins.iter().map(|pin| pin.placed_position(center, turns, mirrored)).collect()
+    pub fn pin_positions(&self, Point { x_nm, y_nm }: Point, turns: u8, mirrored: bool) -> Vec<Point> {
+        self.pins
+            .iter()
+            .map(|pin| {
+                let (x, y) = place(pin.offset.x_nm, pin.offset.y_nm, turns, mirrored);
+                Point { x_nm: x_nm + x, y_nm: y_nm + y }
+            })
+            .collect()
     }
 }
 
@@ -257,6 +270,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
             9 => crate::library::SYMBOL_FORMAT_V9,
             8 => crate::library::SYMBOL_FORMAT_V8,
@@ -394,10 +408,15 @@ pub struct PartInstance {
     pub(crate) value: String,
     pub(crate) designator_locked: bool,
     pub metadata: fields::Metadata,
+    /// An explicit simulation source configuration for this placed component.
+    pub simulation_source: Option<source::SourceSettings>,
     /// Optional reusable part and manufacturer selection, shared by every schematic unit.
     pub part: Option<crate::part_instances::Selection>,
     /// Sparse authored terminal intent; captured pin types expose later incompatible edits.
     pub no_connects: std::collections::BTreeMap<String, ElectricalType>,
+    /// Ranked alternate manufacturer parts after the first choice in the Manufacturer and MPN
+    /// fields. They add BOM columns only; the symbol, footprint and other outputs never read them.
+    pub alternates: Vec<crate::part_instances::alternates::Alternate>,
 }
 
 impl PartInstance {
@@ -441,11 +460,17 @@ impl PartInstance {
     pub(crate) fn inspect(&self) -> Value {
         let mut value = json!({"id": self.id(), "definition": self.definition.id, "definition_revision": self.definition.revision(),
             "reference": self.reference, "value": self.value, "display_value": self.display_value(),"designator_locked": self.designator_locked, "metadata": self.metadata});
+        if let Some(settings) = self.simulation_source {
+            value["simulation_source"] = json!(settings);
+        }
         if let Some(part) = &self.part {
             value["part"] = part.inspect();
         }
         if !self.no_connects.is_empty() {
             value["no_connects"] = json!(crate::no_connect::write_intents(&self.no_connects));
+        }
+        if !self.alternates.is_empty() {
+            value["alternates"] = json!(self.alternates);
         }
         value
     }
@@ -647,9 +672,6 @@ impl SymbolPlacement {
                 });
                 if let Some(name) = name {
                     pin["name"] = json!(name);
-                }
-                if let Some(polarity) = definition.differential_polarity {
-                    pin["differential_polarity"] = json!(polarity.as_str());
                 }
                 if !definition.alternates.is_empty() {
                     pin["alternates"] = json!(definition.alternates);

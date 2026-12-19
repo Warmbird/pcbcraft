@@ -22,9 +22,12 @@ use crate::schematic::{ElectricalType, PinDefinition, Point, Shape, SymbolDefini
 #[cfg(test)]
 mod bundled_tests;
 pub mod check;
+#[cfg(test)]
+mod compare_tests;
 pub(crate) mod compatibility;
 pub mod file_names;
 pub mod filter;
+pub mod model_import;
 pub mod parts;
 pub mod sources;
 #[cfg(test)]
@@ -51,6 +54,21 @@ mod bundled_files {
     include!(concat!(env!("OUT_DIR"), "/bundled_libraries.rs"));
 }
 
+/// Only compiled assets whose digest and size match the supplied record.
+pub fn bundled_model_bytes(record: &parts::ModelRecord) -> Option<std::sync::Arc<[u8]>> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, LazyLock};
+    type Assets = std::collections::BTreeMap<(&'static str, &'static str), Arc<[u8]>>;
+    static ASSETS: LazyLock<Assets> = LazyLock::new(|| {
+        bundled_files::MODELS
+            .iter()
+            .filter(|(_, hash, bytes)| format!("{:x}", Sha256::digest(bytes)) == *hash)
+            .map(|(library, hash, bytes)| ((*library, *hash), Arc::from(*bytes)))
+            .collect()
+    });
+    ASSETS.get(&(record.library.as_str(), record.geometry.sha256.as_str())).filter(|b| b.len() as u64 == record.geometry.size_bytes).cloned()
+}
+
 /// Embedded delivery only: each registration uses the same documents as a native folder.
 pub fn bundled_documents() -> impl Iterator<Item = (&'static str, sources::Documents)> {
     bundled_files::LIBRARIES.iter().map(|(id, files)| (*id, files.iter().map(|(path, text)| ((*path).into(), (*text).into())).collect()))
@@ -75,8 +93,81 @@ pub const SYMBOL_FORMAT_V7: &str = "pcbcraft-symbol/7";
 pub const SYMBOL_FORMAT_V8: &str = "pcbcraft-symbol/8";
 /// Format 8 plus an optional per-symbol `source` provenance record, as footprints and parts carry.
 pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
-/// Native symbols whose logical terminals may declare explicit differential-pair polarity (retaining format 9's optional `source`).
+/// Native symbol definitions with an optional explicit simulation model binding.
 pub const SYMBOL_FORMAT_V10: &str = "pcbcraft-symbol/10";
+/// Native symbol definitions with semiconductor models and ordered terminal mappings.
+pub const SYMBOL_FORMAT_V11: &str = "pcbcraft-symbol/11";
+
+/// Solver-independent identity of a supported schematic primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimulationModel {
+    VoltageSource,
+    CurrentSource,
+    Resistor,
+    Capacitor,
+    Diode,
+    Npn,
+    Pnp,
+}
+
+impl SimulationModel {
+    /// Whether this primitive has instance-authored independent source settings.
+    pub fn is_source(self) -> bool {
+        matches!(self, Self::VoltageSource | Self::CurrentSource)
+    }
+
+    /// Number of logical terminals in model order.
+    pub fn terminal_count(self) -> usize {
+        match self {
+            Self::Npn | Self::Pnp => 3,
+            _ => 2,
+        }
+    }
+
+    /// The SPICE element prefix and .MODEL type for semiconductor devices.
+    pub fn semiconductor(self) -> Option<(char, &'static str)> {
+        match self {
+            Self::Diode => Some(('D', "D")),
+            Self::Npn => Some(('Q', "NPN")),
+            Self::Pnp => Some(('Q', "PNP")),
+            _ => None,
+        }
+    }
+}
+
+/// Ordered logical terminal IDs and reusable device parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationBinding {
+    pub model: SimulationModel,
+    pub terminals: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<String, String>,
+}
+
+pub const MAX_SIMULATION_PARAMETERS: usize = 128;
+
+/// Model parameters admit only names and finite SPICE scalars.
+pub fn validate_simulation_parameters(parameters: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    if parameters.len() > MAX_SIMULATION_PARAMETERS {
+        return Err(format!("A semiconductor model supports at most {MAX_SIMULATION_PARAMETERS} parameters."));
+    }
+    for (name, value) in parameters {
+        if name.len() > 32
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err(format!("Invalid or repeated simulation model parameter {name:?}."));
+        }
+        if value.len() > 64 || crate::schematic::source::scalar(value).is_err() {
+            return Err(format!("Simulation model parameter {name} needs a finite SPICE scalar."));
+        }
+    }
+    Ok(())
+}
 
 /// Electrical roles survive copying and never follow from an item or library name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +331,8 @@ struct SymbolFile {
     category: Option<parts::CategoryBinding>,
     #[serde(default)]
     source: Option<crate::board::definition::Source>,
+    #[serde(default, deserialize_with = "crate::persistence::present")]
+    simulation: Option<SimulationBinding>,
     terminals: Vec<TerminalFile>,
     units: Vec<UnitFile>,
 }
@@ -251,17 +344,8 @@ struct TerminalFile {
     #[serde(default)]
     name: Option<String>,
     electrical_type: ElectricalType,
-    #[serde(default, deserialize_with = "authored_differential_polarity")]
-    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
     #[serde(default, deserialize_with = "alternate_list")]
     alternates: Option<Vec<crate::schematic::AlternatePinFunction>>,
-}
-
-/// Reject explicit null or invalid differential-polarity spellings on library terminals.
-pub(crate) fn authored_differential_polarity<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<crate::schematic::DifferentialPolarity>, D::Error> {
-    crate::schematic::DifferentialPolarity::deserialize(d).map(Some)
 }
 
 /// Preserve omission so older symbol envelopes can reject a present list.
@@ -312,10 +396,10 @@ struct PinFile {
 
 /// Parse and check one symbol file.
 ///
-/// The file must use one of formats 1–10 with no unknown fields.
+/// The file must use one of formats 1–11 with no unknown fields.
 /// Version 2 validates explicit electrical roles and instance defaults; version 3 adds an explicit category binding.
 /// A symbol has up to 1,024 logical terminals, each with a unique ID of 1 to 8 letters, digits, `+`, `-` or `_`.
-/// Formats 1–3 contain one unit; formats 4–10 support up to 32 units sharing the logical terminal table.
+/// Formats 1–3 contain one unit; formats 4–11 support up to 32 units sharing the logical terminal table.
 /// Format 5 adds alternate functions. Each unit has at most one appearance per terminal.
 /// Formats 1–5 require a nonempty unit and pins on the 1.27 mm grid within 12.7 mm of the origin.
 /// Format 6 permits pinless units and exact pin coordinates within 100 mm of the origin.
@@ -323,7 +407,6 @@ struct PinFile {
 /// Format 8 widens the reach of pins, lead ends and drawings from 100 mm to 500 mm.
 /// Format 9 keeps format 8 and adds an optional `source` provenance record, validated as a
 /// footprint's; earlier formats refuse the field.
-/// Format 10 keeps format 9 and adds optional explicit `differential_polarity` (`positive` or `negative`) on logical terminals.
 /// Drawings have at most 256 strokes within
 /// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
@@ -349,8 +432,9 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V6) => 6,
         Some(SYMBOL_FORMAT_V7) => 7,
         Some(SYMBOL_FORMAT_V8) => 8,
-        Some(SYMBOL_FORMAT_V9) => 9,
         Some(SYMBOL_FORMAT_V10) => 10,
+        Some(SYMBOL_FORMAT_V11) => 11,
+        Some(SYMBOL_FORMAT_V9) => 9,
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -367,10 +451,11 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
             return Err("Omit source provenance when a symbol has no source.".into());
         }
     }
-    if format_version < 10
-        && value["terminals"].as_array().is_some_and(|terminals| terminals.iter().any(|pin| pin.get("differential_polarity").is_some()))
-    {
-        return Err(format!("`differential_polarity` requires {SYMBOL_FORMAT_V10}."));
+    if format_version < 10 && value.get("simulation").is_some() {
+        return Err("simulation bindings require pcbcraft-symbol/10".into());
+    }
+    if format_version < 11 && value["simulation"].get("parameters").is_some() {
+        return Err("Simulation model parameters require pcbcraft-symbol/11.".into());
     }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == 3 && file.category.is_none() {
@@ -407,6 +492,25 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 5 && file.terminals.iter().any(|terminal| terminal.alternates.is_some()) {
         return Err("Alternate pin functions require pcbcraft-symbol/5 or later.".into());
     }
+    if let Some(binding) = &file.simulation {
+        let count = binding.model.terminal_count();
+        if file.behavior.is_some()
+            || file.terminals.len() != count
+            || binding.terminals.len() != count
+            || binding.terminals.iter().collect::<BTreeSet<_>>().len() != count
+            || !binding.terminals.iter().all(|id| file.terminals.iter().any(|pin| &pin.id == id))
+        {
+            return Err(format!("This simulation model must map {count} distinct logical terminals on an ordinary symbol."));
+        }
+        if binding.model.semiconductor().is_some() {
+            if format_version < 11 {
+                return Err("Semiconductor models require pcbcraft-symbol/11.".into());
+            }
+            validate_simulation_parameters(&binding.parameters)?;
+        } else if !binding.parameters.is_empty() {
+            return Err("Model parameters are supported on semiconductor bindings.".into());
+        }
+    }
     let mut numbers = BTreeSet::new();
     for terminal in &file.terminals {
         check_pin_number(&terminal.id)?;
@@ -421,7 +525,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–10 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–11 support 1 to 32 units".into());
     }
     let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
@@ -469,7 +573,6 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
                 offset: Point { x_nm, y_nm },
                 name: terminal.name.clone(),
                 electrical_type: terminal.electrical_type,
-                differential_polarity: terminal.differential_polarity,
                 alternates: terminal.alternates.clone().unwrap_or_default(),
             });
         }
@@ -503,6 +606,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         defaults: file.defaults,
         category: file.category,
         source: file.source,
+        simulation: file.simulation,
         provenance: None,
         library: String::new(),
         id: file.id,
@@ -575,6 +679,7 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         defaults,
         category,
         source,
+        simulation,
         terminals,
         units,
     } = saved_copy(definition);
@@ -591,6 +696,7 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         defaults,
         category,
         source,
+        simulation,
     })?;
     // The header object stays open so the lists below continue it.
     let header = header.strip_suffix('}').unwrap_or(&header);
@@ -641,6 +747,8 @@ struct SavedHeader<'a> {
     category: Option<&'a parts::CategoryBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a crate::board::definition::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<&'a SimulationBinding>,
 }
 
 /// The saved form of a symbol in a project: its library ID, then the same fields as its
@@ -652,6 +760,7 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
         defaults: definition.defaults.as_ref(),
         category: definition.category.as_ref(),
         source: definition.source.as_ref(),
+        simulation: definition.simulation.as_ref(),
         provenance: definition.provenance.as_ref(),
         library: &definition.library,
         format: definition.format(),
@@ -667,7 +776,6 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
                 id: &pin.number,
                 name: pin.name.as_deref(),
                 electrical_type: pin.electrical_type,
-                differential_polarity: pin.differential_polarity,
                 alternates: &pin.alternates,
             })
             .collect(),
@@ -715,9 +823,11 @@ pub(crate) struct SavedSymbol<'a> {
     defaults: Option<&'a Defaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'a parts::CategoryBinding>,
-    /// Per-symbol provenance; only `pcbcraft-symbol/9` and `pcbcraft-symbol/10` carry it, so older copies keep their bytes.
+    /// Per-symbol provenance; `pcbcraft-symbol/9` and later carry it, so older copies keep their bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a crate::board::definition::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<&'a SimulationBinding>,
     terminals: Vec<SavedTerminal<'a>>,
     units: Vec<SavedUnit<'a>>,
 }
@@ -728,8 +838,6 @@ struct SavedTerminal<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
     electrical_type: ElectricalType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
     #[serde(skip_serializing_if = "<[crate::schematic::AlternatePinFunction]>::is_empty")]
     alternates: &'a [crate::schematic::AlternatePinFunction],
 }

@@ -541,6 +541,20 @@ impl Registry {
         Ok(())
     }
 
+    /// [`Self::validate`] against `graph`, which must be built from this `project`'s current
+    /// sheets, occurrences and scope. Repeats no graph work.
+    pub(super) fn validate_with_graph(&self, project: &Project, graph: &Graph) -> Result<(), String> {
+        let mut validation = RegistryValidation::default();
+        while !validation.step_with_graph(self, project, Some(graph))? {}
+        Ok(())
+    }
+
+    /// Validate the registry an edit starts from. An unchanged snapshot that was validated
+    /// before only has its pairs checked; anything else is validated in full.
+    pub(super) fn validate_source(&self, project: &Project) -> Result<(), String> {
+        if self.has_records_proof(project) { self.validate_pairs() } else { self.validate(project) }
+    }
+
     /// Refresh the records proof against a graph already built by the transaction, without
     /// repeating byte metering when the candidate has unchanged registry bytes.
     pub(super) fn validate_records_against(&self, project: &Project, graph: &Graph) -> Result<(), String> {
@@ -678,7 +692,7 @@ impl Project {
     /// Return the active persistent ID of each row of [`Project::electrical_connectivity`], by
     /// row index; rows without one are `None`. Reads only, like [`Self::inspect_net_registry`].
     pub(crate) fn persistent_net_ids(&self) -> Result<Vec<Option<uuid::Uuid>>, String> {
-        let electrical = self.electrical_connectivity();
+        let electrical = self.borrowed_electrical_connectivity();
         let mut ids = vec![None; electrical.nets.len()];
         if self.net_registry.records.is_empty() {
             return Ok(ids);
@@ -689,7 +703,7 @@ impl Project {
                 continue;
             }
             let Some(network) = graph.network(&record.primary) else { continue };
-            let row = graph.networks[network].anchors.iter().find_map(|anchor| electrical.net_index_for_endpoint(self.anchor_endpoint(anchor)?));
+            let row = graph.networks[network].anchors.iter().find_map(|anchor| electrical.overview_net_index(self.anchor_endpoint(anchor)?));
             if let Some(slot) = row.and_then(|row| ids.get_mut(row)) {
                 slot.get_or_insert(record.id);
             }
@@ -790,6 +804,8 @@ mod tests {
                 name: format!("Class{index}"),
                 rules: Default::default(),
                 authored_intent: Default::default(),
+                clearance_to: Default::default(),
+                thermal: Default::default(),
             })
             .collect();
 

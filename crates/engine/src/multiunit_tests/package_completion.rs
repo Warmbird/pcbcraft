@@ -103,104 +103,24 @@ fn package_completion_matches_the_declared_alternate_functions() {
     }
 }
 
-/// Build a symbol-format-10 quad with optional explicit differential polarity on named terminals.
-fn quad_with_polarities(polarities: &[(&str, &str)]) -> Session {
-    let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
-    symbol["format"] = json!(library::SYMBOL_FORMAT_V10);
-    symbol["name"] = json!("Illustrative quad amplifier");
-    symbol["default_value"] = json!("Quad amplifier");
-    let template = symbol["units"][0].clone();
-    let mut units = Vec::new();
-    let mut terminals = vec![symbol["terminals"][2].clone(), symbol["terminals"][3].clone()];
-    for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
-        let mut unit = template.clone();
-        unit["id"] = json!(id);
-        for (pin, name, kind) in [(0, "IN", "input"), (1, "OUT", "output")] {
-            let number = (5 + index * 2 + pin).to_string();
-            unit["pins"][pin]["terminal"] = json!(number);
-            let mut terminal = json!({"id":number,"name":name,"electrical_type":kind});
-            if let Some(&(_, polarity)) = polarities.iter().find(|&&(target, _)| target == number) {
-                terminal["differential_polarity"] = json!(polarity);
-            }
-            terminals.push(terminal);
-        }
-        units.push(unit);
-    }
-    symbol["terminals"] = json!(terminals);
-    symbol["units"] = json!(units);
-    session_with_symbol(&symbol.to_string())
-}
-
-/// Opposite or unmarked differential polarity blocks a transfer; matching polarities still merge.
+/// Ranked alternate parts belong to the package: a loose owner with a different list stays, one
+/// with the same ordered list merges.
 #[test]
-fn package_completion_matches_declared_differential_polarity() {
-    for polarities in [&[("5", "positive")][..], &[("5", "positive"), ("7", "negative"), ("9", "negative"), ("11", "negative")][..]] {
-        let mut session = quad_with_polarities(polarities);
+fn package_completion_matches_ranked_alternate_parts() {
+    let vishay = json!({"manufacturer":"Vishay","mpn":"QUAD-1"});
+    let yageo = json!({"manufacturer":"Yageo","mpn":"QUAD-2"});
+    for (first, second, can_merge) in [
+        (json!([]), json!([vishay]), false),
+        (json!([vishay, yageo]), json!([yageo, vishay]), false),
+        (json!([vishay, yageo]), json!([vishay, yageo]), true),
+    ] {
+        let mut session = quad();
         place_loose(&mut session, 1, None);
-        let before = session.snapshot().unwrap();
-        let revision = session.revision();
-        let history = (session.undo.len(), session.redo.len());
-        for dry_run in [true, false] {
-            let report = complete(&mut session, Some("project"), dry_run).unwrap();
-            assert_eq!(report["changes"], json!([]));
-            assert_eq!(report["skipped"], json!([]));
-            assert_eq!(session.revision(), revision);
-            assert_eq!((session.undo.len(), session.redo.len()), history);
-            assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
-        }
-    }
-
-    let mut session = quad_with_polarities(&[
-        ("5", "positive"),
-        ("6", "negative"),
-        ("7", "positive"),
-        ("8", "negative"),
-        ("9", "negative"),
-        ("10", "positive"),
-        ("11", "negative"),
-        ("12", "positive"),
-    ]);
-    place_loose(&mut session, 1, None);
-    let before = session.snapshot().unwrap();
-    let saved_before = encode_documents(before.clone()).unwrap();
-    let preview = complete(&mut session, Some("project"), true).unwrap();
-    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(preview["changes"][0]["to_unit"], "b");
-    assert_eq!(preview["changes"][0]["remapped_terminals"], json!({"5":"7","6":"8"}));
-    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
-
-    let applied = complete(&mut session, Some("project"), false).unwrap();
-    assert_eq!(applied["changes"], preview["changes"]);
-    let after = session.snapshot().unwrap();
-    let saved_after = encode_documents(after.clone()).unwrap();
-    assert_eq!(after.components().count(), 1);
-    let moved_pins = after.symbols()[1].unit_definition().pins();
-    assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "7").unwrap().differential_polarity,
-        Some(crate::schematic::DifferentialPolarity::Positive)
-    );
-    assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "8").unwrap().differential_polarity,
-        Some(crate::schematic::DifferentialPolarity::Negative)
-    );
-
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved_before);
-    session.apply("edit.redo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved_after);
-
-    // Remaining slots c and d carry opposite polarity, so a third loose unit a stays separate.
-    place_loose(&mut session, 2, None);
-    let before_third = session.snapshot().unwrap();
-    let revision = session.revision();
-    let history = (session.undo.len(), session.redo.len());
-    for dry_run in [true, false] {
-        let report = complete(&mut session, Some("project"), dry_run).unwrap();
-        assert_eq!(report["changes"], json!([]));
-        assert_eq!(report["skipped"], json!([]));
-        assert_eq!(session.revision(), revision);
-        assert_eq!((session.undo.len(), session.redo.len()), history);
-        assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before_third));
+        let owners: Vec<_> = session.project().unwrap().symbols().iter().map(SymbolPlacement::component_id).collect();
+        let edits = json!([{"component":owners[0],"alternates":first},{"component":owners[1],"alternates":second}]);
+        session.execute("part.set_fields", &json!({"edits":edits,"expected_revision":session.revision()})).unwrap();
+        let report = complete(&mut session, Some("project"), true).unwrap();
+        assert_eq!(report["changes"].as_array().unwrap().len(), usize::from(can_merge), "{first} and {second}");
     }
 }
 

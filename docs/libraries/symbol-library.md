@@ -8,13 +8,14 @@ links the two later, by assigning a footprint and a pin-to-pad mapping (issue
 
 ## Bundled libraries
 
-PCBcraft ships **Basic components** (`libraries/basic-components`, ID `basic-components`)
-and **Power** (`libraries/power`). Both use the native source loader, catalog and
+PCBcraft ships **Basic components** (`libraries/basic-components`, ID `basic-components`),
+**Power** (`libraries/power`), and [**Simulation**](../../libraries/simulation/README.md).
+They use the native source loader, catalog and
 ordinary symbol instances. Build-time embedding supplies their native documents
 to desktop and browser; folder and portable-bundle loading use the same parser.
 The definitions are original work under MIT OR Apache-2.0.
 
-The default set contains 30 basic symbols and 11 power symbols:
+The default set contains 30 basic symbols, 11 power symbols, and two simulation symbols:
 
 | Group | Symbols |
 | --- | --- |
@@ -24,6 +25,7 @@ The default set contains 30 basic symbols and 11 power symbols:
 | Connectors | 1×2, 1×3, 1×4, 1×6, 1×8 and 2×3 headers |
 | Amplifiers | Generic operational amplifier with explicit positive/negative supply pins |
 | Power | GND, GNDA, earth (PE), chassis, +3V3, +5V, +12V, VCC, VCC bar, VDD and VSS |
+| Simulation | Independent voltage source, independent current source, diode, NPN transistor, and PNP transistor |
 
 Single-row connectors have left-side attachment points, top-to-bottom pin
 numbering and 2.54 mm row spacing, except the six-pin header, which uses
@@ -115,7 +117,7 @@ downward, before any rotation. The schematic grid is 1.27 mm (1,270,000 nm).
 | `name` | Shown in the parts browser, 1 to 64 characters. |
 | `reference_prefix` | 1 to 4 capital letters that start automatic references, such as `R`. |
 | `default_value` | The value a newly placed symbol shows, 1 to 64 characters. |
-| `terminals` | 1 to 1,024 logical connections, each with a stable `id` (the pin number: 1 to 8 letters, digits, `+`, `-` or `_`, unique in the symbol), an optional `name` up to 32 characters, an `electrical_type` (`passive`, `input`, `output`, `bidirectional`, `power_in`, `power_out`, `tri_state`, `open_collector`, `open_emitter`, `no_connect` or `unspecified`) and, in [symbol format 10](symbol-schema.md#differential-polarity), an optional explicit `differential_polarity` (`positive` or `negative`; omitted when unset and never inferred from pin names). Wires and footprints refer to a pin by its `id`. |
+| `terminals` | 1 to 1,024 logical connections, each with a stable `id` (the pin number: 1 to 8 letters, digits, `+`, `-` or `_`, unique in the symbol), an optional `name` up to 32 characters and an `electrical_type`: `passive`, `input`, `output`, `bidirectional`, `power_in`, `power_out`, `tri_state`, `open_collector`, `open_emitter`, `no_connect` or `unspecified`. Wires and footprints refer to a pin by its `id`. |
 | `units` | Drawn sections of the symbol. Each has an `id`, a `drawing` and `pins` that place each terminal. |
 
 Drawing strokes are `line` (`from_nm`, `to_nm`), `polyline` (`points_nm`, 2 to
@@ -152,24 +154,22 @@ the file and the reason; the rest of the library still loads.
 
 The native parser and placement commands support:
 
-- **Up to 1,024 logical terminals**, each appearing in at least one unit. Formats 6–10 also allow zero terminals. The
+- **Up to 1,024 logical terminals**, each appearing in at least one unit. Version 6 also allows zero terminals. The
   legacy two-pad footprint only maps symbols with exactly pins `"1"` and `"2"`.
   [Physical footprints](footprint-library.md) validate complete terminal and pad coverage
   with exclusive pad ownership. Multiple pads may map to one terminal, and other
   pads can be explicitly unconnected;
   the starter NPN uses three SOT-23 pads.
-- **1 to 32 units in formats 4–10**, including shared supply-terminal appearances.
+- **1 to 32 units in formats 4–8**, including shared supply-terminal appearances.
   Each unit is placed once per part, and units on different sheets retain one
   reference, Value and physical package. Formats 1–3 retain one unit and therefore hold at most 441 terminals. See the
   [multi-unit contract](symbol-schema.md#multiple-schematic-units).
 - **Pin positions.** Formats 1–5 use the 1.27 mm grid within 12.7 mm of the
   symbol origin on each axis. Formats 6 and 7 store exact nanometer coordinates
   within 100 mm of the origin. Format 7 allows distinct terminals to share a
-  contact in the same unit. Formats 8–10 extend the range of pins, pin leads
-  and drawings to 500 mm, with format 10 retaining exact coordinates, shared
-  contacts and format 9's optional `source` provenance while adding optional
-  explicit differential polarity. A placement must keep its pins within the
-  sheet bounds.
+  contact in the same unit. Format 8 extends the range of pins, pin leads and
+  drawings to 500 mm. The Symbol Editor moves a draft to format 6 or 8 when an
+  edit needs it. A placement must keep its pins within the sheet bounds.
 
 ## Native sources
 
