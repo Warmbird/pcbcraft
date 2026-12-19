@@ -363,7 +363,9 @@ impl NetRules {
                 by_membership.entry(membership).or_default().insert(id);
             }
         }
-        let intent = project.board_intent_memberships();
+        // The caller can supply the first assignment before the board contains any vias.
+        // Resolve its synthetic membership exactly as the candidate geometry will.
+        let intent = if assigned.peek().is_some() || !tracks.is_empty() { project.accepted_net_memberships() } else { Default::default() };
         for net in tracks.values() {
             if let Some(&member) = intent.ids.get(net) {
                 by_membership.entry(member).or_default().insert(*net);
