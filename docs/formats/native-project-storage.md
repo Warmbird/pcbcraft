@@ -387,7 +387,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72`–`/76`, `/78` or `/79`:
+`project.json` under `pcbcraft-project/72`–`/76` or `/78`–`/80`:
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -1290,7 +1290,7 @@ desktop byte reuse. Removing the last adopted assessment (for example by undoing
 the first adoption) omits `library/lifecycle.json` and restores the exact prior
 documents.
 
-A lifecycle document is accepted with `pcbcraft-project/68`–`/76`, `/78` and `/79`;
+A lifecycle document is accepted with `pcbcraft-project/68`–`/76` and `/78`–`/80`;
 every earlier project header refuses it, and an empty document (no assessment or policy) is
 refused. Older builds do not know the document and refuse it as an unexpected
 project document rather than discarding it. Alternate pin functions, designator
@@ -2895,6 +2895,6 @@ placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
 model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project formats 75, 76, 78 and 79 accept the same document and set `"simulation_setup": true` in
+format. Project formats 75, 76, 78, 79 and 80 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.
