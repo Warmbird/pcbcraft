@@ -907,40 +907,54 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
     }
 
     // (b) 0.400 mm pour joined to a 0.150 mm x 0.150 mm RoundedRectangle pad (25% corner radius):
-    // 0.150 mm track passes with 0 findings; 0.100 mm track flags 1 finding (and 0 at 0.100 mm).
-    for (track_width, expected_at_150) in [(150_000_i64, 0_usize), (100_000_i64, 1_usize)] {
-        let (mut s, target) = board_with_net();
-        let top = copper_layers(&s)[0];
-        let mut definition = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
-        definition.library = "drc-copper-features".into();
-        definition.id = "small-rounded-pad".into();
-        definition.graphics.clear();
-        definition.artwork.clear();
-        definition.silkscreen.clear();
-        definition.pads[0].center = Point { x_nm: 0, y_nm: 0 };
-        definition.pads[0].width_nm = 150_000;
-        definition.pads[0].height_nm = 150_000;
-        definition.pads[0].shape = PadShape::RoundedRectangle;
-        definition.pads[0].corner_radius_nm = 37_500;
-        definition.pads[1].center = Point { x_nm: 4 * MM, y_nm: 0 };
-        definition.pads[1].width_nm = 400_000;
-        definition.pads[1].height_nm = 400_000;
-        definition.pads[1].shape = PadShape::Rectangle;
-        definition.pads[1].corner_radius_nm = 0;
-        definition.validate().unwrap();
+    // 0.150 mm track passes with 0 findings; 0.100 mm track (and a 0.150 -> 0.100 mm stepped pinch)
+    // each flag 1 finding (and 0 at 0.100 mm).
+    for (entry_width, neck_width, expected_at_150) in [(150_000_i64, 150_000_i64, 0_usize), (100_000, 100_000, 1), (150_000, 100_000, 1)] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+        let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let pts = [[0, 0], [40 * MM, 0], [40 * MM, 40 * MM], [0, 40 * MM]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":pts,"closed":true,"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":10 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+        s.apply(
+            crate::CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+
+        let mut rounded_def = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
+        rounded_def.library = "drc-copper-features".into();
+        rounded_def.id = "small-rounded-pad".into();
+        rounded_def.graphics.clear();
+        rounded_def.artwork.clear();
+        rounded_def.silkscreen.clear();
+        rounded_def.pads[0].center = Point { x_nm: 0, y_nm: 0 };
+        rounded_def.pads[0].width_nm = 150_000;
+        rounded_def.pads[0].height_nm = 150_000;
+        rounded_def.pads[0].shape = PadShape::RoundedRectangle;
+        rounded_def.pads[0].corner_radius_nm = 37_500;
+        rounded_def.pads[1].center = Point { x_nm: 4 * MM, y_nm: 0 };
+        rounded_def.pads[1].width_nm = 400_000;
+        rounded_def.pads[1].height_nm = 400_000;
+        rounded_def.pads[1].shape = PadShape::Rectangle;
+        rounded_def.pads[1].corner_radius_nm = 0;
+        rounded_def.validate().unwrap();
         let mut project = s.project().unwrap().clone();
-        std::sync::Arc::make_mut(&mut project.board).definitions.insert(definition.key(), std::sync::Arc::new(definition.clone()));
+        std::sync::Arc::make_mut(&mut project.board).definitions.insert(rounded_def.key(), std::sync::Arc::new(rounded_def.clone()));
         s.open_snapshot(std::sync::Arc::new(project));
 
-        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":20 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-        let component = s.project().unwrap().components().last().unwrap().id();
+        let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+        let std_def = crate::board::definition::basic_components("resistor-0603").unwrap();
         s.apply(
             crate::ASSIGN_FOOTPRINT,
             &json!({
-                "component":component,
-                "library":definition.library,
-                "definition":definition.id,
-                "definition_revision":definition.revision,
+                "component":components[0],
+                "library":std_def.library,
+                "definition":std_def.id,
+                "definition_revision":std_def.revision,
                 "mapping":{"1":"1","2":"2"},
                 "expected_revision":s.revision()
             }),
@@ -948,27 +962,71 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
         .unwrap();
         s.apply(
             crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":component,"x_nm":7 * MM,"y_nm":5 * MM,"expected_revision":s.revision()}),
+            &json!({"component":components[0],"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}),
         )
         .unwrap();
-
-        let pour = [[5 * MM, 4_800_000], [6 * MM, 4_800_000], [6 * MM, 5_200_000], [5 * MM, 5_200_000]];
-        add_zone(&mut s, top, &target, &pour, &[], solid());
         s.apply(
-            ADD_TRACKS,
+            crate::ASSIGN_FOOTPRINT,
             &json!({
-                "layer":top,
-                "width_nm":track_width,
-                "points":[{"x_nm":6 * MM,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                "component":components[1],
+                "library":rounded_def.library,
+                "definition":rounded_def.id,
+                "definition_revision":rounded_def.revision,
+                "mapping":{"1":"1","2":"2"},
                 "expected_revision":s.revision()
             }),
         )
         .unwrap();
+        s.apply(
+            crate::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":components[1],"x_nm":7 * MM,"y_nm":5 * MM,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+        let fp = view(&s).footprints().next().unwrap().id;
+        let target = json!(view(&s).net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap());
+        let top = copper_layers(&s)[0];
+
+        let pour = [[5 * MM, 4_800_000], [6 * MM, 4_800_000], [6 * MM, 5_200_000], [5 * MM, 5_200_000]];
+        add_zone(&mut s, top, &target, &pour, &[], solid());
+        if entry_width == neck_width {
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":neck_width,
+                    "points":[{"x_nm":6 * MM,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+        } else {
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":entry_width,
+                    "points":[{"x_nm":6 * MM,"y_nm":5 * MM},{"x_nm":6_300_000,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":neck_width,
+                    "points":[{"x_nm":6_300_000,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+        }
 
         let params = json!({"min_connection_width_nm":150_000});
         let report = check(&s, params.clone());
         let found = findings(&report, "connection_width");
-        assert_eq!(found.len(), expected_at_150, "track_width={track_width}: {report:#}");
+        assert_eq!(found.len(), expected_at_150, "entry={entry_width}, neck={neck_width}: {report:#}");
         if let Some(v) = found.first() {
             assert_eq!(v["message"], "Copper connection width 0.100 mm on Top is below the 0.150 mm rule");
         }
@@ -1018,50 +1076,55 @@ fn near_limit_bridge_between_l_bent_tracks_flags_connection_width() {
 }
 
 /// A primary diff branch that already reports a Case-2 detached-via neck must still trigger
-/// near-limit bridge recovery for a separate 149000 nm neck on the same branch.
+/// near-limit bridge recovery (both inner opening and `straight_necks`) for a separate
+/// 149000 nm or 149999 nm neck on the same branch.
 #[test]
 fn primary_diff_with_detached_via_still_recovers_near_limit_bridge() {
-    let (mut s, target) = board_with_net();
-    let top = copper_layers(&s)[0];
-    let solid = Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
-    // Wide 0.400 mm lobe [5..6] mm -> 0.100 mm neck [6..7] mm -> 0.150 mm lobe [7..8] mm
-    // -> 0.149 mm bridge [8..9] mm -> 0.150 mm lobe [9..10] mm, plus a detached 0.140 mm via
-    // sitting on the [7..8] mm lobe so primary diff is one single-contact branch with a via.
-    let outline = [
-        [5 * MM, 4_800_000],
-        [6 * MM, 4_800_000],
-        [6 * MM, 4_950_000],
-        [7 * MM, 4_950_000],
-        [7 * MM, 4_925_000],
-        [8 * MM, 4_925_000],
-        [8 * MM, 4_925_500],
-        [9 * MM, 4_925_500],
-        [9 * MM, 4_925_000],
-        [10 * MM, 4_925_000],
-        [10 * MM, 5_075_000],
-        [9 * MM, 5_075_000],
-        [9 * MM, 5_074_500],
-        [8 * MM, 5_074_500],
-        [8 * MM, 5_075_000],
-        [7 * MM, 5_075_000],
-        [7 * MM, 5_050_000],
-        [6 * MM, 5_050_000],
-        [6 * MM, 5_200_000],
-        [5 * MM, 5_200_000],
-    ];
-    add_zone(&mut s, top, &target, &outline, &[], solid);
-    s.apply(
-        ADD_VIA,
-        &json!({"at":{"x_nm":7_500_000,"y_nm":5 * MM},"via_diameter_nm":140_000,"via_drill_nm":50_000,"expected_revision":s.revision()}),
-    )
-    .unwrap();
-    let params = json!({"min_connection_width_nm":150_000});
-    let report = check(&s, params.clone());
-    let found = findings(&report, "connection_width");
-    assert_eq!(found.len(), 2, "expected both 0.100 mm and 0.149 mm necks: {report:#}");
-    assert!(found.iter().any(|v| v["message"].as_str().unwrap().contains("0.100 mm")), "{found:?}");
-    assert!(found.iter().any(|v| v["message"].as_str().unwrap().contains("0.149 mm")), "{found:?}");
-    let mut job = s.design_check_job(&params).unwrap();
-    while !job.step(1) {}
-    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    for near_width in [149_000_i64, 149_999_i64] {
+        let (mut s, target) = board_with_net();
+        let top = copper_layers(&s)[0];
+        let solid = Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() };
+        let y_bot = 5_000_000 - near_width / 2;
+        let y_top = y_bot + near_width;
+        // Wide 0.400 mm lobe [5..6] mm -> 0.100 mm neck [6..7] mm -> 0.150 mm lobe [7..8] mm
+        // -> near-limit bridge [8..9] mm -> 0.150 mm lobe [9..10] mm, plus a detached 0.140 mm via
+        // sitting on the [7..8] mm lobe so primary diff is one single-contact branch with a via.
+        let outline = [
+            [5 * MM, 4_800_000],
+            [6 * MM, 4_800_000],
+            [6 * MM, 4_950_000],
+            [7 * MM, 4_950_000],
+            [7 * MM, 4_925_000],
+            [8 * MM, 4_925_000],
+            [8 * MM, y_bot],
+            [9 * MM, y_bot],
+            [9 * MM, 4_925_000],
+            [10 * MM, 4_925_000],
+            [10 * MM, 5_075_000],
+            [9 * MM, 5_075_000],
+            [9 * MM, y_top],
+            [8 * MM, y_top],
+            [8 * MM, 5_075_000],
+            [7 * MM, 5_075_000],
+            [7 * MM, 5_050_000],
+            [6 * MM, 5_050_000],
+            [6 * MM, 5_200_000],
+            [5 * MM, 5_200_000],
+        ];
+        add_zone(&mut s, top, &target, &outline, &[], solid);
+        s.apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":7_500_000,"y_nm":5 * MM},"via_diameter_nm":140_000,"via_drill_nm":50_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), 2, "near_width={near_width}: expected both 0.100 mm and near-limit necks: {report:#}");
+        assert!(found.iter().any(|v| v["at"]["x_nm"] == 6_500_000), "{found:?}");
+        assert!(found.iter().any(|v| v["at"]["x_nm"] == 8_500_000), "{found:?}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
 }

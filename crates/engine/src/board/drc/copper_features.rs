@@ -342,10 +342,9 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
             for d in &result.diff {
                 yield_unit().await;
                 let candidate = &d.component;
-                if !recover_contacts
-                    && !conn_primary_large_diff
-                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
-                {
+                let is_large_diff = !recover_contacts
+                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64);
+                if is_large_diff {
                     conn_primary_large_diff = true;
                 }
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
@@ -354,7 +353,13 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         continue;
                     }
                     markers.push(pt);
-                    reported_regions.push(candidate.clone());
+                    // A large primary diff component (`radius > limit / 2`) can absorb erased
+                    // legal-width lobes and multiple distinct necks; keep its marker, not the
+                    // composite region, so later smaller openings and `straight_necks` still
+                    // recover other necks on that branch.
+                    if !is_large_diff {
+                        reported_regions.push(candidate.clone());
+                    }
                     let items = attribute_items(candidate, members).await;
                     publish(
                         found,
@@ -697,9 +702,7 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
         }
         if s_hit.is_none_or(|h| s < h - 1e-6) {
             let wp = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
-            if segment_inside_island(island, boundaries, probe.end, wp).await
-                && segment_inside_island(island, boundaries, wp, center).await
-            {
+            if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
                 return true;
             }
         }
@@ -707,9 +710,7 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
             && h > 1e-6
         {
             let wp = [probe.end[0] + probe.dir[0] * (h * 0.5), probe.end[1] + probe.dir[1] * (h * 0.5)];
-            if segment_inside_island(island, boundaries, probe.end, wp).await
-                && segment_inside_island(island, boundaries, wp, center).await
-            {
+            if segment_inside_island(island, boundaries, probe.end, wp).await && segment_inside_island(island, boundaries, wp, center).await {
                 return true;
             }
         }
@@ -1530,7 +1531,7 @@ async fn neck_width(
             yield_unit().await;
             for j in (i + 1)..part.free_walls.len() {
                 yield_unit().await;
-                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent, candidate).await
+                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent, candidate, false).await
                     && best.is_none_or(|(best_d, _)| d < best_d)
                 {
                     best = Some((d, mid));
@@ -1546,10 +1547,7 @@ async fn neck_width(
 
     // Case 2: A narrow pad or via (whose own body is narrower than `limit_nm`, so it vanished
     // from `O`) connected to a wider copper body `O` through `candidate`.
-    if part.contact_runs == 1
-        && part.contact_endpoints.len() == 2
-        && let Some(detached) = detached_pad_or_via(candidate, opened, members).await
-    {
+    if part.contact_runs == 1 && part.contact_endpoints.len() == 2 && contains_detached_pad_or_via(candidate, opened, members).await {
         let entry_a = part.contact_endpoints[0];
         let entry_b = part.contact_endpoints[1];
         let entry_width = dist(entry_a, entry_b);
@@ -1559,7 +1557,7 @@ async fn neck_width(
         let mut best_w = entry_width;
         let mut best_pt = entry_mid;
         if let Some(wall) = part.free_walls.first()
-            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, detached, parent, candidate).await
+            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_mid, opened, members, parent, candidate).await
             && pinch_w < best_w
         {
             best_w = pinch_w;
@@ -1574,12 +1572,8 @@ async fn neck_width(
 
 /// Whether `candidate` contains the anchor of a pad or via that does not itself survive in `O`.
 async fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: &[MemberRegion]) -> bool {
-    detached_pad_or_via(candidate, opened, members).await.is_some()
-}
-
-async fn detached_pad_or_via<'a>(candidate: &Regions, opened: &Regions, members: &'a [MemberRegion]) -> Option<&'a MemberRegion> {
     yield_unit().await;
-    let c_bounds = candidate.bounds_nm()?;
+    let Some(c_bounds) = candidate.bounds_nm() else { return false };
     for member in members {
         yield_unit().await;
         let Some(anchor) = member.pad_or_via_anchor else { continue };
@@ -1593,27 +1587,55 @@ async fn detached_pad_or_via<'a>(candidate: &Regions, opened: &Regions, members:
         yield_unit().await;
         let in_opened = opened.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
         if !in_opened {
-            return Some(member);
+            return true;
         }
     }
-    None
+    false
+}
+
+/// Whether `pt` lies on any detached pad or via inside `candidate`.
+async fn point_on_detached_pad_or_via(pt: [f64; 2], candidate: &Regions, opened: &Regions, members: &[MemberRegion]) -> bool {
+    yield_unit().await;
+    let Some(c_bounds) = candidate.bounds_nm() else { return false };
+    for member in members {
+        yield_unit().await;
+        let Some(anchor) = member.pad_or_via_anchor else { continue };
+        if !point_in_bounds(pt, member.bounds, CONTACT_TOL_NM) || !point_in_bounds(anchor, c_bounds, 100.0) {
+            continue;
+        }
+        let on_member = member.region.signed_point_margin_nm(pt).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+        if !on_member {
+            continue;
+        }
+        yield_unit().await;
+        let in_candidate = candidate.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+        if !in_candidate {
+            continue;
+        }
+        yield_unit().await;
+        let in_opened = opened.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+        if !in_opened {
+            return true;
+        }
+    }
+    false
 }
 
 /// For a single-contact peninsula containing a detached pad/via, find any throat narrower than
-/// the contact chord by splitting the free wall at its far cap and excluding the contiguous
-/// boundary edges of the detached pad/via around that far end.
+/// the contact chord by splitting the free wall at its far cap, excluding contiguous cap edges
+/// on detached pads/vias, and requiring the throat disk to fit inside `parent` (rejecting
+/// chords across rounded, chamfered, or split-arc outer rims).
 async fn narrowest_peninsula_throat(
     wall: &[GeomEdge],
-    entry_a: [f64; 2],
-    entry_b: [f64; 2],
-    detached: &MemberRegion,
+    entry_mid: [f64; 2],
+    opened: &Regions,
+    members: &[MemberRegion],
     parent: &Regions,
     candidate: &Regions,
 ) -> Option<(f64, [f64; 2])> {
     if wall.len() < 3 {
         return None;
     }
-    let entry_mid = [(entry_a[0] + entry_b[0]) * 0.5, (entry_a[1] + entry_b[1]) * 0.5];
     let mut far_idx = 0;
     let mut far_dist = 0.;
     for (i, e) in wall.iter().enumerate() {
@@ -1624,30 +1646,18 @@ async fn narrowest_peninsula_throat(
             far_dist = d;
         }
     }
-    // Exclude the far edge and any contiguous cap edges belonging to the detached pad/via so
-    // rounded-rectangle, chamfered, or multi-arc pad/via ends are never measured as a throat.
     let mut lo = far_idx;
     let mut hi = far_idx + 1;
-    while lo > 0 {
-        yield_unit().await;
-        if detached.region.signed_point_margin_nm(wall[lo - 1].sample(0.5)).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
-            lo -= 1;
-        } else {
-            break;
-        }
+    while lo > 0 && point_on_detached_pad_or_via(wall[lo - 1].sample(0.5), candidate, opened, members).await {
+        lo -= 1;
     }
-    while hi < wall.len() {
-        yield_unit().await;
-        if detached.region.signed_point_margin_nm(wall[hi].sample(0.5)).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
-            hi += 1;
-        } else {
-            break;
-        }
+    while hi < wall.len() && point_on_detached_pad_or_via(wall[hi].sample(0.5), candidate, opened, members).await {
+        hi += 1;
     }
     if lo == 0 || hi >= wall.len() {
         return None;
     }
-    wall_pair_closest(&wall[..lo], &wall[hi..], parent, candidate).await
+    wall_pair_closest(&wall[..lo], &wall[hi..], parent, candidate, true).await
 }
 
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
@@ -1851,9 +1861,11 @@ fn horizontal_crossings(edge: GeomEdge, y: f64, out: &mut Vec<f64>) {
 
 /// Closest pair across two free copper walls, returning `(distance_nm, midpoint_nm)`.
 /// Candidate pairs whose midpoint falls strictly outside the parent copper `parent` are skipped.
+/// When `require_medial` is set, the inscribed disk of diameter `d` around `mid` must fit inside
+/// `parent` so chords across convex far caps (rounded, chamfered, or split-arc ends) are skipped.
 /// When pairs tie within sub-nanometre boolean roundoff (`0.05 nm`), prefer midpoints inside
 /// `candidate` and farthest from edge ends so uniform necks stay centered.
-async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions, candidate: &Regions) -> Option<(f64, [f64; 2])> {
+async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions, candidate: &Regions, require_medial: bool) -> Option<(f64, [f64; 2])> {
     let mut best: Option<(f64, [f64; 2])> = None;
     let mut best_in_candidate = false;
     let mut best_inset = -1.0;
@@ -1875,7 +1887,11 @@ async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions, can
                 continue;
             }
             yield_unit().await;
-            let inside = in_candidate || parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+            let inside = if require_medial {
+                parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| -m + 1.0 >= d * 0.5)
+            } else {
+                in_candidate || parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM)
+            };
             if inside {
                 best_in_candidate = in_candidate;
                 best_inset = inset;
