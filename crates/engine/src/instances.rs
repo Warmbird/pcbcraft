@@ -58,18 +58,27 @@ pub struct Instances {
 
 impl Instances {
     /// Each occurrence's ID path from its root down to itself. Paths follow the stored parent
-    /// records, never names, display paths or record order. An occurrence whose parent chain
-    /// reaches an unknown occurrence, or revisits one, has no path.
+    /// records, never names, display paths or record order. A missing, duplicated or cyclic
+    /// ID invalidates any path through it. Models over the sheet limit yield no paths.
     pub fn occurrence_paths(&self) -> BTreeMap<Uuid, Vec<Uuid>> {
-        let parents: BTreeMap<_, _> = self.sheet_occurrences.iter().map(|record| (record.id, record.parent)).collect();
-        let mut paths = BTreeMap::new();
+        if self.sheet_occurrences.len() > crate::sheets::MAX_SHEETS {
+            return BTreeMap::new();
+        }
+        let mut parents = BTreeMap::new();
+        let mut duplicates = BTreeSet::new();
         for record in &self.sheet_occurrences {
-            let mut path = vec![record.id];
-            let mut next = record.parent;
+            if parents.insert(record.id, record.parent).is_some() {
+                duplicates.insert(record.id);
+            }
+        }
+        parents.retain(|id, _| !duplicates.contains(id));
+        let mut paths = BTreeMap::new();
+        for (&id, &parent) in &parents {
+            let mut path = vec![id];
+            let mut next = parent;
             let rooted = loop {
                 let Some(parent) = next else { break true };
-                // A chain longer than the record count must revisit an occurrence.
-                if path.len() >= parents.len() {
+                if path.contains(&parent) {
                     break false;
                 }
                 let Some(&grandparent) = parents.get(&parent) else { break false };
@@ -78,7 +87,7 @@ impl Instances {
             };
             if rooted {
                 path.reverse();
-                paths.insert(record.id, path);
+                paths.insert(id, path);
             }
         }
         paths

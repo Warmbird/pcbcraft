@@ -247,6 +247,43 @@ fn occurrence_paths_are_root_first_and_bounded() {
     assert_eq!(orphan.keys().copied().collect::<Vec<_>>(), [main_id]);
 }
 
+#[test]
+fn occurrence_paths_omit_duplicate_ids_and_their_descendants_in_either_order() {
+    let mut records = legacy_folder().sheet_instances();
+    let template = records.sheet_occurrences[0].clone();
+    let occurrence = |id, parent| SheetOccurrence { id, parent, ..template.clone() };
+    let [root, other, child, leaf, missing] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
+    let expected = BTreeMap::from([(root, vec![root]), (other, vec![other])]);
+    for parent in [None, Some(root), Some(other), Some(child), Some(missing)] {
+        records.sheet_occurrences = vec![
+            occurrence(root, None),
+            occurrence(other, None),
+            occurrence(child, Some(root)),
+            occurrence(child, parent),
+            occurrence(leaf, Some(child)),
+        ];
+        assert_eq!(records.occurrence_paths(), expected);
+        records.sheet_occurrences.reverse();
+        assert_eq!(records.occurrence_paths(), expected);
+    }
+}
+
+#[test]
+fn occurrence_paths_enforce_the_sheet_limit_before_walking() {
+    let mut records = legacy_folder().sheet_instances();
+    let template = records.sheet_occurrences[0].clone();
+    records.sheet_occurrences.clear();
+    for index in 0..crate::sheets::MAX_SHEETS {
+        let id = Uuid::from_u128(index as u128 + 1);
+        let parent = records.sheet_occurrences.last().map(|record| record.id);
+        records.sheet_occurrences.push(SheetOccurrence { id, parent, ..template.clone() });
+    }
+    let last = records.sheet_occurrences.last().unwrap().id;
+    assert_eq!(records.occurrence_paths()[&last].len(), crate::sheets::MAX_SHEETS);
+    records.sheet_occurrences.push(template);
+    assert!(records.occurrence_paths().is_empty());
+}
+
 /// Incompatible, malformed and extra records are rejected before an existing session changes.
 #[test]
 fn instance_codec_refuses_foreign_owners_duplicates_and_invalid_relationships() {
