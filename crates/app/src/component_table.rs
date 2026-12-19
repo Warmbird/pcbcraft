@@ -768,18 +768,20 @@ impl Table {
 /// Prefers an exact immutable `library/id/revision` key; otherwise requires a unique match across
 /// `library/id`, `id`, or `name` and rejects ambiguous aliases with a qualification hint.
 fn resolve_footprint_paste<'a>(
-    catalog: &'a [pcbcraft_engine::board::definition::FootprintDefinition],
+    catalog: &'a [std::sync::Arc<pcbcraft_engine::board::definition::FootprintDefinition>],
     needle: &str,
     row_label: &str,
 ) -> Result<&'a pcbcraft_engine::board::definition::FootprintDefinition, String> {
-    let exact: Vec<_> = catalog.iter().filter(|d| footprint_key(&d.library, &d.id, d.revision).eq_ignore_ascii_case(needle)).collect();
-    if exact.len() == 1 {
-        return Ok(exact[0]);
+    if let Some(exact) = catalog.iter().find(|d| footprint_key(&d.library, &d.id, d.revision) == needle) {
+        return Ok(exact);
     }
     let matches: Vec<_> = catalog
         .iter()
         .filter(|d| {
-            d.name.eq_ignore_ascii_case(needle) || d.id.eq_ignore_ascii_case(needle) || format!("{}/{}", d.library, d.id).eq_ignore_ascii_case(needle)
+            d.name.eq_ignore_ascii_case(needle)
+                || d.id.eq_ignore_ascii_case(needle)
+                || format!("{}/{}", d.library, d.id).eq_ignore_ascii_case(needle)
+                || footprint_key(&d.library, &d.id, d.revision).eq_ignore_ascii_case(needle)
         })
         .collect();
     match matches.as_slice() {
@@ -1548,47 +1550,20 @@ impl PcbApp {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use pcbcraft_engine::board::definition::{FootprintDefinition, Source};
-
-    fn stub_footprint(library: &str, id: &str, revision: u32, name: &str) -> FootprintDefinition {
-        FootprintDefinition {
-            format: "pcbcraft-footprint/26".into(),
-            library: library.into(),
-            id: id.into(),
-            revision,
-            name: name.into(),
-            license: "CC0-1.0".into(),
-            source: Source { origin: String::new(), datasheet: None, note: None },
-            pads: Vec::new(),
-            non_plated_holes: Vec::new(),
-            mechanical_slots: Vec::new(),
-            user_layers: Vec::new(),
-            layer_artwork: Vec::new(),
-            fields: Vec::new(),
-            process: None,
-            net_ties: Vec::new(),
-            jumper_groups: Vec::new(),
-            rule_areas: Vec::new(),
-            assets: Vec::new(),
-            imported_body_models: Vec::new(),
-            reference_images: Vec::new(),
-            cutouts: Vec::new(),
-            courtyard: None,
-            silkscreen: Vec::new(),
-            fabrication: Vec::new(),
-            model: None,
-            models: Vec::new(),
-        }
-    }
+    use std::sync::Arc;
 
     /// F4: Ambiguous footprint aliases across two revisions sharing one name are rejected with
     /// a qualification hint, while an exact `library/id/revision` key resolves uniquely.
     #[test]
     fn resolve_footprint_paste_rejects_ambiguous_revisions_and_accepts_exact_key() {
-        let catalog = vec![
-            stub_footprint("basic-components", "resistor-0402", 3, "0402 Resistor"),
-            stub_footprint("basic-components", "resistor-0402", 4, "0402 Resistor"),
-        ];
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &json!({})).unwrap();
+        let mut package = session.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+        Arc::make_mut(&mut package).name = "0402 Resistor".into();
+        Arc::make_mut(&mut package).revision = 3;
+        let mut newer = package.clone();
+        Arc::make_mut(&mut newer).revision = 4;
+        let catalog = [package, newer];
         let err = resolve_footprint_paste(&catalog, "0402 Resistor", "R1").unwrap_err();
         assert!(err.contains("ambiguous footprint"), "{err}");
         assert!(err.contains("basic-components/resistor-0402/3"), "{err}");

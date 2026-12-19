@@ -780,6 +780,7 @@ fn grouped_mode_separates_distinct_definitions_with_equal_display_fields() {
     let mut h = editor();
     let ids: Vec<String> = h.state().session.project().unwrap().components().map(|p| p.id()).collect();
     // Give R4 (resistor) and U1 (dual-amplifier) the exact same Value and no footprint/fields.
+    let revision = h.state().session.revision();
     h.state_mut().run(
         "part.set_fields",
         &json!({
@@ -787,7 +788,7 @@ fn grouped_mode_separates_distinct_definitions_with_equal_display_fields() {
                 {"component": ids[3], "value": "SAME"},
                 {"component": ids[4], "value": "SAME"},
             ],
-            "expected_revision": h.state().session.revision(),
+            "expected_revision": revision,
         }),
     );
     assert!(h.state().message.is_none(), "{:?}", h.state().message);

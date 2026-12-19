@@ -98,7 +98,8 @@ fn query_predicate_filters_component_rows_read_only() {
 #[test]
 fn query_predicate_propagates_net_class_projection_errors() {
     use crate::{
-        nets::{Anchor, AnchorKind, ClassBinding, ClassDefinition, NetRecord, State},
+        net_classes::Definition,
+        nets::{Anchor, AnchorKind, ClassBinding, Record, State},
         part_instances::ComponentFilterError,
     };
     use uuid::Uuid;
@@ -106,24 +107,34 @@ fn query_predicate_propagates_net_class_projection_errors() {
     let s = fixture();
     let mut project = (*s.snapshot().unwrap()).clone();
     let class_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
-    std::sync::Arc::make_mut(&mut project.net_classes).definitions.push(ClassDefinition {
+    std::sync::Arc::make_mut(&mut project.net_classes).definitions.push(Definition {
         id: class_id,
+        revision: 1,
         name: "Power".into(),
-        description: String::new(),
-        clearance_nm: None,
-        track_width_nm: None,
-        via_drill_nm: None,
-        via_diameter_nm: None,
-        diff_pair_gap_nm: None,
-        thermal: None,
+        rules: Default::default(),
+        authored_intent: Default::default(),
+        clearance_to: Default::default(),
+        thermal: Default::default(),
     });
     let net_id = Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
-    std::sync::Arc::make_mut(&mut project.net_registry).records.push(NetRecord {
+    let primary = Anchor {
+        project: project.id(),
+        scope: project.net_scope(),
+        occurrence: Uuid::nil(),
+        kind: AnchorKind::Terminal,
+        object: 999_999,
+        terminal: "1".into(),
+    };
+    std::sync::Arc::make_mut(&mut project.net_registry).records.push(Record {
         id: net_id,
-        name: "VCC".into(),
-        primary: Anchor { project: project.id(), scope: project.net_scope(), kind: AnchorKind::Terminal, object: 999_999, terminal: "1".into() },
+        generated_number: None,
+        primary,
+        fallbacks: Vec::new(),
+        lineage: Vec::new(),
         state: State::Active {},
-        class_bindings: vec![ClassBinding { class: class_id }],
+        class_bindings: vec![ClassBinding { class: class_id, origin: net_id }],
+        authored_intent: Default::default(),
+        appearance: None,
     });
 
     let rows = project.component_rows();
