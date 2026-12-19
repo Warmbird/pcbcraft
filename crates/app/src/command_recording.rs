@@ -248,9 +248,9 @@ mod tests {
         let revision = h.state().session.revision();
         h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": revision}));
         let symbol = h.state().session.project().unwrap().symbols()[0].id();
-        let revision = h.state().session.revision();
-        let footprint = json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":revision});
-        h.state_mut().run(PLACE_FOOTPRINT, &footprint);
+        let rev = h.state().session.revision();
+        let place = json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":rev});
+        h.state_mut().run(PLACE_FOOTPRINT, &place);
         assert_eq!(h.state().message, None);
         h.run();
         press(&mut h, "Choose workspace");
