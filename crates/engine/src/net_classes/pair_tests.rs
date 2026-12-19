@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     CommandError, Session,
-    persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
+    persistence::{Documents, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -606,16 +606,10 @@ fn class_to_class_clearance_boundaries_accept_limits_and_preserve_history_on_ref
     assert_eq!(session.project().unwrap().net_classes(), &at_max);
 }
 
-/// A class creation or update that would push `project.json` past the native 16 MiB document
-/// limit is refused before publication through both `execute` and `apply`. Snapshot, revision,
-/// Undo/Redo history, and saved bytes remain unchanged.
-#[test]
-fn class_to_class_edits_refuse_native_project_overflow_without_publishing() {
+/// Reopen a valid native project with just one byte left in its entry point.
+fn fill_entry_point(session: &mut Session) -> Documents {
     use crate::{persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
 
-    let mut session = schematic();
-    let mains = create(&mut session, "Mains", json!({"clearance_nm":1_500_000}));
-    let selv = create(&mut session, "SELV", json!({"clearance_nm":200_000}));
     for index in 0..140 {
         let position = json!({"definition":"resistor","x_nm":(index % 16) * 10 * crate::schematic::GRID_NM,
             "y_nm":(index / 16) * 10 * crate::schematic::GRID_NM,"expected_revision":session.revision()});
@@ -643,9 +637,45 @@ fn class_to_class_edits_refuse_native_project_overflow_without_publishing() {
     let saved = encode_documents(Arc::new(project)).unwrap();
     assert_eq!(saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - 1);
     session.open_snapshot(decode_documents(&saved).unwrap());
-    let before = session.snapshot().unwrap();
+    saved
+}
+
+/// A rebind replaces fixed-length UUIDs but bumps 256 revisions from 9 to 10. Those extra
+/// digits cost more than the small ordinary class definition that disappears.
+#[test]
+fn pair_class_rebind_refuses_native_project_overflow_without_publishing() {
+    let mut session = schematic();
+    let old = create(&mut session, "A", json!({}));
+    let new = create(&mut session, "B", json!({}));
+    let mut project = crate::Project::clone(session.project().unwrap());
+    let catalog = Arc::make_mut(&mut project.net_classes);
+    catalog.pair_classes = (1..=MAX_CLASSES)
+        .map(|index| {
+            serde_json::from_value(json!({
+                "id":Uuid::from_u128(index as u128), "revision":9, "name":format!("Pair {index}"),
+                "priority":1, "net_class":old, "pairs":[]
+            }))
+            .unwrap()
+        })
+        .collect();
+    catalog.select_pair_format();
+    session.change(project).unwrap();
+    let saved = fill_entry_point(&mut session);
     let revision = session.revision();
-    let history = (session.undo.len(), session.redo.len());
+    let request = json!({"class":old,"rebind":new,"expected_revision":revision});
+    assert_overflow_refused(&mut session, &saved, [(REMOVE, request)]);
+}
+
+/// Class creation and update must also respect the native document limit.
+#[test]
+fn class_to_class_edits_refuse_native_project_overflow_without_publishing() {
+    use crate::persistence::MAX_DOCUMENT_BYTES;
+
+    let mut session = schematic();
+    let mains = create(&mut session, "Mains", json!({"clearance_nm":1_500_000}));
+    let selv = create(&mut session, "SELV", json!({"clearance_nm":200_000}));
+    let saved = fill_entry_point(&mut session);
+    let revision = session.revision();
     let requests = [
         (CREATE, json!({"name":"Isolation","rules":{"clearance_nm":1_500_000},"clearance_to":to(selv, 6_000_000),"expected_revision":revision})),
         (
@@ -653,6 +683,18 @@ fn class_to_class_edits_refuse_native_project_overflow_without_publishing() {
             json!({"class":mains,"name":"Mains","rules":{"clearance_nm":1_500_000},"clearance_to":to(selv, 6_000_000),"expected_revision":revision}),
         ),
     ];
+    assert_overflow_refused(&mut session, &saved, requests);
+    // Removing an unreferenced class shrinks project.json and still succeeds at the boundary.
+    edit(&mut session, REMOVE, json!({"class":mains})).unwrap();
+    assert!(encode_documents(session.snapshot().unwrap()).unwrap()[ENTRY_POINT].len() < MAX_DOCUMENT_BYTES - 1);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+fn assert_overflow_refused(session: &mut Session, saved: &Documents, requests: impl IntoIterator<Item = (&'static str, Value)>) {
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
     for (command, request) in requests {
         for execute in [true, false] {
             let error = if execute { session.execute(command, &request).unwrap_err() } else { session.apply(command, &request).unwrap_err() };
@@ -660,12 +702,7 @@ fn class_to_class_edits_refuse_native_project_overflow_without_publishing() {
             assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
             assert_eq!(session.revision(), revision);
             assert_eq!((session.undo.len(), session.redo.len()), history);
-            assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+            assert_eq!(&encode_documents(session.snapshot().unwrap()).unwrap(), saved);
         }
     }
-    // Removing an unreferenced class shrinks project.json and still succeeds at the boundary.
-    edit(&mut session, REMOVE, json!({"class":mains})).unwrap();
-    assert!(encode_documents(session.snapshot().unwrap()).unwrap()[ENTRY_POINT].len() < MAX_DOCUMENT_BYTES - 1);
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
