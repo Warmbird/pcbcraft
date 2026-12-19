@@ -424,7 +424,7 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
 /// Reusable per-board copper lookup tables shared across multiple net topologies without holding
 /// any borrow of [`BoardView`] or [`BoardGeometry`]. Zone outlines are built on first use, once
 /// per preparation.
-pub(crate) struct BoardCopperIndex {
+pub(in crate::board) struct BoardCopperIndex {
     tracks: BTreeMap<Uuid, usize>,
     arcs: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
@@ -437,7 +437,7 @@ pub(crate) struct BoardCopperIndex {
 
 impl BoardCopperIndex {
     /// Index the board's tracks, arcs, vias and non-mechanical geometry items by membership once.
-    pub(crate) fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
+    pub(in crate::board) fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
         let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
             for &net in &item.intended_nets {
@@ -511,7 +511,7 @@ impl<'a> BoardCopper<'a> {
 
     /// Reuse an already-built [`BoardGeometry`], captured zone fill and [`BoardCopperIndex`]
     /// without rebuilding board geometry or reading live zone fill state.
-    pub(crate) fn from_prepared(
+    pub(in crate::board) fn from_prepared(
         view: BoardView<'a>,
         geometry: &'a BoardGeometry,
         fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
