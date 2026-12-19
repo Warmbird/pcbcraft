@@ -119,7 +119,7 @@ impl Recorder {
 mod tests {
     use super::Recorder;
     use crate::tests::{canvas_center, harness, resistor_at_origin};
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use pcbcraft_engine::{
         MAX_PROJECT_NAME_CHARS, Session,
         persistence::{encode_documents, encode_packed},
@@ -233,6 +233,80 @@ mod tests {
         let app = h.state_mut();
         app.command_recording.stop(&mut app.session)?;
         assert_replay(app, dir.path(), &base, 10)
+    }
+
+    /// Holding an arrow key on a selected footprint reference text during recording must keep
+    /// live Undo/Redo aligned with headless replay, while non-recording bursts still coalesce.
+    #[test]
+    fn held_arrow_reference_nudge_undo_redo_replays_to_same_archive() -> Result<(), Box<dyn std::error::Error>> {
+        use pcbcraft_engine::{PLACE_FOOTPRINT, PLACE_SYMBOL, schematic::Point};
+        use serde_json::{Value, json};
+
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"name": "Nudge Fixture", "create_board": true}));
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": revision}));
+        let symbol = h.state().session.project().unwrap().symbols()[0].id();
+        let revision = h.state().session.revision();
+        let footprint = json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":revision});
+        h.state_mut().run(PLACE_FOOTPRINT, &footprint);
+        assert_eq!(h.state().message, None);
+        h.run();
+        press(&mut h, "Choose workspace");
+        press(&mut h, "PCB Layout");
+
+        let footprint_id = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id.clone();
+        let offset_of = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+            h.state().session.project().unwrap().boards().next().unwrap().footprint(&footprint_id).unwrap().reference_offset
+        };
+        let app = h.state_mut();
+        app.views.select_board_reference(footprint_id.clone(), &app.session, app.preferences.selection_follow);
+        let center = h.get_by_label("PCB canvas").rect().center();
+        h.hover_at(center);
+        h.run();
+
+        let dir = tempfile::tempdir()?;
+        let base = encode_packed(h.state().session.snapshot().unwrap())?;
+        let initial = offset_of(&h);
+        let step = h.state().views.active.camera.snap_nm();
+        let before = h.state().session.revision();
+
+        let app = h.state_mut();
+        app.command_recording.start(&mut app.session);
+        for count in 1..=3 {
+            h.key_down(egui::Key::ArrowRight);
+            h.run();
+            assert_eq!(offset_of(&h), Point { x_nm: initial.x_nm + count * step, y_nm: initial.y_nm });
+        }
+        h.key_up(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(h.state().session.revision(), before + 3);
+
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert_eq!(offset_of(&h), Point { x_nm: initial.x_nm + 2 * step, y_nm: initial.y_nm });
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert_eq!(offset_of(&h), Point { x_nm: initial.x_nm + step, y_nm: initial.y_nm });
+        h.state_mut().run("edit.redo", &Value::Null);
+        assert_eq!(offset_of(&h), Point { x_nm: initial.x_nm + 2 * step, y_nm: initial.y_nm });
+        assert_eq!(h.state().session.revision(), before + 6);
+
+        let app = h.state_mut();
+        app.command_recording.stop(&mut app.session)?;
+        assert_replay(app, dir.path(), &base, 6)?;
+
+        // After stopping recording, a held arrow burst on the same reference text coalesces again.
+        let after_stop = offset_of(&h);
+        h.key_down(egui::Key::ArrowRight);
+        h.run();
+        h.key_down(egui::Key::ArrowRight);
+        h.run();
+        h.key_up(egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(offset_of(&h), Point { x_nm: after_stop.x_nm + 2 * step, y_nm: after_stop.y_nm });
+        h.state_mut().run("edit.undo", &Value::Null);
+        assert_eq!(offset_of(&h), after_stop, "non-recording held arrow burst must coalesce into one Undo step");
+        Ok(())
     }
 
     /// The exported sequence must traverse its own history and reproduce the packed archive.

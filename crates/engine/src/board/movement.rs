@@ -217,9 +217,15 @@ pub struct NudgeBurst {
 impl NudgeBurst {
     /// Apply the ordinary board move (or reference-offset) command, extending only this burst's
     /// exact undo tip. Keep the original below the history bound, even when a repeat is refused.
+    /// While command recording is active, leave each committed step as its own undo entry so
+    /// live Undo/Redo matches headless replay step-for-step.
     pub fn step(state: &mut Option<Self>, session: &mut Session, command: &str, params: &Value) -> Result<u64, CommandError> {
         if !matches!(command, MOVE_ITEMS | crate::SET_FOOTPRINT_REFERENCE_OFFSET) {
             return Err(invalid("Not a board nudge command."));
+        }
+        if session.recording_observer.is_some() {
+            *state = None;
+            return session.apply(command, params);
         }
         let before = session.revision();
         let origin = if let Some(burst) = state.take()
