@@ -122,6 +122,34 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
     }
 }
 
+/// Zone connection rows author sparse class thermal settings through the same update command
+/// MCP uses: an unchecked row has no class opinion, and an out-of-range length cannot be saved.
+#[test]
+fn class_thermal_rows_author_sparse_zone_connection_settings() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "Power");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Thermal spoke width value").value().as_deref(), Some("Not specified"));
+    click(&mut h, "Pad connection");
+    click(&mut h, "Thermal spoke width");
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions.first().unwrap().clone();
+    assert_eq!(class.thermal, Thermal { connection: Some(zones::Connection::Thermal), thermal_gap_nm: None, spoke_width_nm: Some(250_000) });
+    assert_eq!(h.state().session.project().unwrap().net_classes().format, net_classes::THERMAL_FORMAT);
+    replace(&mut h, "Thermal spoke width value", "0.001 mm");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save class").accesskit_node().is_disabled());
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Thermal spoke width");
+    click(&mut h, "Pad connection");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().get(class.id).unwrap();
+    assert!(class.thermal.is_empty());
+    assert_eq!(class.revision, 2);
+}
+
 /// A selected wire enters the same page as the global chooser. Assignment is one undoable
 /// transaction, and Apply retains a manually chosen target after the source selection clears.
 #[test]
@@ -626,7 +654,7 @@ fn working_voltage_page_distinguishes_resolved_owner_from_removal() {
         symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
         ..Default::default()
     };
-    app.run(DELETE_ITEMS, &json!({"items":items,"expected_revision":app.session.revision()}));
+    app.run(DELETE_ITEMS, &json!({"items":items,"keep_wires":false,"expected_revision":app.session.revision()}));
     app.run(nets::PROMOTE, &json!({"anchor":pins[2],"expected_revision":app.session.revision()}));
     let project = app.session.project().unwrap();
     let symbol = project.symbols().iter().find(|part| part.id() == pins[2]["symbol"].as_str().unwrap()).unwrap();
@@ -704,4 +732,204 @@ fn working_voltage_references_offer_only_named_nets() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
+}
+
+/// The Insulation requirements tab authors, inspects, clears and undoes pairwise class
+/// declarations through `creepage.set_requirement`, keeps omitted fields missing, and displays
+/// explicit target-only unverified status.
+#[test]
+fn insulation_requirements_page_authors_inspects_and_round_trips() {
+    use pcbcraft_engine::creepage;
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_classes::CREATE, &json!({"name": "MAINS_L1", "rules": {}, "expected_revision": app.session.revision()}));
+    app.run(net_classes::CREATE, &json!({"name": "MAINS_L2", "rules": {}, "expected_revision": app.session.revision()}));
+    assert!(app.message.is_none());
+    let defs = &app.session.project().unwrap().net_classes().definitions;
+    let l1 = defs.iter().find(|c| c.name == "MAINS_L1").unwrap().id;
+    let l2 = defs.iter().find(|c| c.name == "MAINS_L2").unwrap().id;
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+    h.run();
+    click(&mut h, "MAINS_L1");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "MAINS_L2");
+
+    assert!(h.query_by_label("Not declared").is_some());
+    assert!(h.query_by_label("Target only (declaration)").is_some());
+    assert!(h.query_by_label("Unverified: no clearance, creepage or standard table check runs yet").is_some());
+
+    // Declare basic insulation with omitted pollution_degree, material_group, and OVC.
+    click(&mut h, "Declare insulation requirement");
+    let rev = h.state().session.revision();
+    click(&mut h, "Save insulation requirement");
+    assert_eq!(h.state().session.revision(), rev + 1);
+
+    let report = h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap();
+    assert_eq!(report["requirement"]["insulation"], "basic");
+    assert_eq!(report["requirement"]["pollution_degree"], Value::Null);
+    assert_eq!(report["provenance"]["insulation"], "declared");
+    assert_eq!(report["provenance"]["pollution_degree"], "missing");
+    assert_eq!(report["provenance"]["material_group"], "missing");
+    assert_eq!(report["provenance"]["overvoltage_category"], "missing");
+    assert!(h.query_by_label("Entered on this class pair").is_some());
+
+    // Set PD2, material group IIIb, and OVC III through the UI.
+    h.get_by_role_and_label(egui::Role::ComboBox, "Pollution degree").click();
+    h.run();
+    click(&mut h, "PD2");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Material group").click();
+    h.run();
+    click(&mut h, "IIIb");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Overvoltage category").click();
+    h.run();
+    click(&mut h, "III");
+    click(&mut h, "Save insulation requirement");
+
+    let full = h.state().session.project().unwrap().inspect_insulation_requirement(l2, l1).unwrap();
+    assert_eq!(full["requirement"]["insulation"], "basic");
+    assert_eq!(full["requirement"]["pollution_degree"], 2);
+    assert_eq!(full["requirement"]["material_group"], "IIIb");
+    assert_eq!(full["requirement"]["overvoltage_category"], "III");
+    assert_eq!(full["provenance"]["pollution_degree"], "declared");
+    assert_eq!(full["provenance"]["material_group"], "declared");
+    assert_eq!(full["provenance"]["overvoltage_category"], "declared");
+
+    // Native save/reopen and MCP inspect match identically.
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.inspect_insulation_requirement(l1, l2).unwrap(), full);
+    let mut canonical = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    use pcbcraft_mcp::Backend;
+    let mcp_report = canonical
+        .call("engine.execute", json!({"command": creepage::INSPECT_REQUIREMENTS, "inspect": false, "params": {"class_a": l1, "class_b": l2}}))
+        .unwrap();
+    assert_eq!(mcp_report["requirement"], full["requirement"]);
+    assert_eq!(mcp_report["provenance"], full["provenance"]);
+
+    // Clear via checkbox and undo restores.
+    click(&mut h, "Declare insulation requirement");
+    click(&mut h, "Save insulation requirement");
+    assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap()["requirement"], Value::Null);
+    click(&mut h, "Cancel");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().inspect_insulation_requirement(l1, l2).unwrap(), full);
+}
+
+/// The Insulation page measures a saved pair's single-face surface paths on demand through the
+/// project measurement MCP uses: each face row matches the MCP report, and nothing is edited.
+#[test]
+fn insulation_page_measures_surface_paths_like_mcp() {
+    use pcbcraft_engine::{ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, board::setup::LayerPurpose, creepage};
+    let mut h = harness(1400.);
+    let app = h.state_mut();
+    app.run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for index in 0..2 {
+        app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+        app.run(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index*10_160_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        symbols.push(symbol);
+    }
+    for pin in ["1", "2"] {
+        app.run(CONNECT_PINS, &json!({"from":{"symbol":symbols[0],"terminal":pin},"to":{"symbol":symbols[1],"terminal":pin},"expected_revision":app.session.revision()}));
+    }
+    app.run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":app.session.revision()}));
+    for name in ["MAINS", "SELV"] {
+        app.run(net_classes::CREATE, &json!({"name": name, "rules": {}, "expected_revision": app.session.revision()}));
+    }
+    assert_eq!(app.message, None);
+    let defs = &app.session.project().unwrap().net_classes().definitions;
+    let mains = defs.iter().find(|c| c.name == "MAINS").unwrap().id;
+    let selv = defs.iter().find(|c| c.name == "SELV").unwrap().id;
+    let wires: Vec<_> = app.session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    h.run();
+    for (index, name) in ["MAINS", "SELV"].into_iter().enumerate() {
+        h.state_mut().views.active.schematic.selection.wires = BTreeSet::from([wires[index].clone()]);
+        h.state_mut().begin_net_rules();
+        h.run();
+        h.get_by_role_and_label(egui::Role::CheckBox, name).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(egui::Role::CheckBox, name).click();
+        h.run();
+        click(&mut h, "Assign classes");
+        click(&mut h, "Cancel");
+    }
+    let app = h.state_mut();
+    app.run(
+        creepage::SET_REQUIREMENT,
+        &json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"},"expected_revision":app.session.revision()}),
+    );
+    let project = app.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let outline = project.board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [(-10, -10), (25, -10), (25, 10), (-10, 10)].map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000}));
+    app.run(ADD_DRAWING, &json!({"layer":outline,"closed":true,"points":points,"expected_revision":app.session.revision()}));
+    assert_eq!(app.message, None);
+
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+    h.run();
+    click(&mut h, "MAINS");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "SELV");
+    let revision = h.state().session.revision();
+    click(&mut h, "Measure surface paths");
+    assert_eq!(h.state().session.revision(), revision, "measuring edits nothing");
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    use pcbcraft_mcp::Backend;
+    let params = json!({"command": creepage::MEASURE_SURFACE_PATHS, "inspect": false, "params": {"class_a": selv, "class_b": mains}});
+    let report = headless.call("engine.execute", params).unwrap()["surface_paths"].clone();
+    let faces = report["pairs"][0]["faces"].as_array().unwrap();
+    assert_eq!(faces.len(), 2);
+    assert_eq!(faces[0]["state"], "measured", "{report}");
+    assert!(faces[0]["distance_nm"].as_i64().unwrap() > 0);
+    for face in faces {
+        let layer = face["layer_name"].as_str().unwrap();
+        assert!(status_shown(&h, &format!("Surface path on {layer}: {}", surface_path_text(face))), "{face}");
+    }
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
+    assert_eq!(shown, report, "the desktop and MCP read the same measurement");
+    assert!(report["findings"].as_array().unwrap().is_empty(), "no required creepage, no finding");
+
+    // A typed required creepage is the pair's `limits` entry: the page shows MCP's findings.
+    replace(&mut h, "Required creepage", "999 mm");
+    click(&mut h, "Measure surface paths");
+    assert_eq!(h.state().session.revision(), revision, "measuring edits nothing");
+    let limits = json!([{"class_a": selv, "class_b": mains, "required_creepage_nm": 999_000_000}]);
+    let params =
+        json!({"command": creepage::MEASURE_SURFACE_PATHS, "inspect": false, "params": {"class_a": selv, "class_b": mains, "limits": limits}});
+    let limited = headless.call("engine.execute", params).unwrap()["surface_paths"].clone();
+    let findings = limited["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), faces.iter().filter(|face| face["state"] == "measured").count(), "{limited}");
+    assert_eq!(findings[0]["kind"], "below_required_creepage");
+    assert_eq!(findings[0]["distance_nm"], faces[0]["distance_nm"]);
+    for finding in findings {
+        let message = finding["message"].as_str().unwrap();
+        assert!(message.ends_with("of 999 mm required creepage"), "{message}");
+        assert!(status_shown(&h, &format!("Surface path finding: {message}")), "{message}");
+    }
+    assert!(status_shown(&h, "Surface paths measured against required creepage 999 mm"));
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
+    assert_eq!(shown, limited, "the desktop and MCP give the same finding");
+
+    // A required creepage that is not a positive length is refused before measuring.
+    replace(&mut h, "Required creepage", "0 mm");
+    click(&mut h, "Measure surface paths");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let refused = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap_err();
+    assert!(refused.starts_with("Required creepage:"), "{refused}");
+    assert_eq!(h.state().session.revision(), revision);
 }
