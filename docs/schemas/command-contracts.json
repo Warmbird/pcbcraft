@@ -478,6 +478,29 @@
         "type": "object"
       }
     },
+    "library.apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -1684,6 +1707,28 @@
         "required": [
           "board",
           "part_instance"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item"
         ],
         "type": "object"
       }
@@ -10532,6 +10577,15 @@
             "type": "array",
             "uniqueItems": true
           },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -10717,6 +10771,26 @@
           "mapping",
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.board_statistics": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -21443,6 +21517,15 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array",
+            "uniqueItems": true
           },
           "expected_revision": {
             "minimum": 0,
@@ -39730,6 +39813,27 @@
         "required": [
           "path",
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
         ],
         "type": "object"
       },
