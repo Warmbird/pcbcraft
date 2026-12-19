@@ -342,17 +342,12 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
             for d in &result.diff {
                 yield_unit().await;
                 let candidate = &d.component;
-                if !recover_contacts
-                    && !conn_primary_large_diff
-                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
-                {
-                    conn_primary_large_diff = true;
-                }
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
-                    if is_duplicate_marker(candidate, &markers).await {
+                    let pt = [at.x_nm as f64, at.y_nm as f64];
+                    if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
                         continue;
                     }
-                    markers.push([at.x_nm as f64, at.y_nm as f64]);
+                    markers.push(pt);
                     reported_regions.push(candidate.clone());
                     let items = attribute_items(candidate, members).await;
                     publish(
@@ -366,6 +361,11 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         },
                     )
                     .await;
+                } else if !recover_contacts
+                    && !conn_primary_large_diff
+                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
+                {
+                    conn_primary_large_diff = true;
                 }
             }
         }
@@ -404,14 +404,14 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
     if let Some(limit) = conn {
         let primary_radius = opening_radius(limit);
         let fallback_radius = primary_radius - OPENING_RETRY_STEP_NM.min(primary_radius / 2);
-        let max_inner = (limit - 1) / 2;
-        // Near-limit bridges (>= 2 nm below limit) between legal-width shoulders of any shape
-        // (circular pads/vias, 45° tracks, beveled/stepped pours) separate cleanly under whole-nm
-        // openings strictly between bridge half-width and limit / 2.
-        if conn_fallback_non_empty && (conn_primary_empty || conn_primary_large_diff) && max_inner > fallback_radius {
+        let safe_max_inner = (limit - 1) / 2 - 49;
+        // Near-limit bridges between legal-width shoulders of any shape (circular pads/vias,
+        // 45° tracks, beveled/stepped pours) separate cleanly under whole-nm openings well inside
+        // kernel tolerance; closer shortfalls are handled directly on opposing straight walls.
+        if conn_fallback_non_empty && (conn_primary_empty || conn_primary_large_diff) && safe_max_inner > fallback_radius {
             let mut prev = i64::MAX;
-            for offset in [0_i64, 9, 49, 249] {
-                let radius = max_inner - offset;
+            for offset in [0_i64, 200] {
+                let radius = safe_max_inner - offset;
                 if radius <= fallback_radius || radius >= prev {
                     continue;
                 }
@@ -426,10 +426,11 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                     yield_unit().await;
                     let candidate = &d.component;
                     if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
-                        if is_duplicate_marker(candidate, &markers).await {
+                        let pt = [at.x_nm as f64, at.y_nm as f64];
+                        if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
                             continue;
                         }
-                        markers.push([at.x_nm as f64, at.y_nm as f64]);
+                        markers.push(pt);
                         reported_regions.push(candidate.clone());
                         let items = attribute_items(candidate, members).await;
                         publish(
@@ -472,10 +473,16 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
     }
 }
 
-async fn is_duplicate_marker(candidate: &Regions, markers: &[[f64; 2]]) -> bool {
+async fn is_duplicate_neck(candidate: &Regions, at: [f64; 2], markers: &[[f64; 2]], reported_regions: &[Regions]) -> bool {
     for &marker in markers {
         yield_unit().await;
-        if candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+        if dist(marker, at) <= CONTACT_TOL_NM || candidate.signed_point_margin_nm(marker).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            return true;
+        }
+    }
+    for region in reported_regions {
+        yield_unit().await;
+        if region.signed_point_margin_nm(at).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
             return true;
         }
     }
