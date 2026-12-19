@@ -471,10 +471,7 @@ fn collapsed_segment_in_joined_chain_is_reported_dropped() {
 
     // Exact F1 pair: 1 mm LINE followed by a 0.1 nm LINE that joins and collapses on nm rounding.
     let pair = dxf_text(
-        &[
-            &[(0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0")],
-            &[(0, "LINE"), (10, "1"), (20, "0"), (11, "1.0000001"), (21, "0")],
-        ],
+        &[&[(0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "0")], &[(0, "LINE"), (10, "1"), (20, "0"), (11, "1.0000001"), (21, "0")]],
         Some("4"),
     );
     let mut params = json!({"format":"dxf","layer":top,"net":net,"text":pair,"stroke_nm":150_000,"origin":pt(0,20_000_000),"dry_run":true});
@@ -501,12 +498,10 @@ fn collapsed_segment_in_joined_chain_is_reported_dropped() {
         ],
         Some("4"),
     );
-    let mid_report = import(
-        &mut s,
-        json!({"format":"dxf","layer":top,"net":net,"text":middle,"stroke_nm":150_000,"origin":pt(0,22_000_000),"dry_run":true}),
-    )
-    .unwrap()["artwork_import"]
-        .clone();
+    let mid_report =
+        import(&mut s, json!({"format":"dxf","layer":top,"net":net,"text":middle,"stroke_nm":150_000,"origin":pt(0,22_000_000),"dry_run":true}))
+            .unwrap()["artwork_import"]
+            .clone();
     let mid_rows = mid_report["entities"].as_array().unwrap();
     assert_eq!(mid_rows.len(), 3, "{mid_rows:?}");
     assert_eq!(mid_rows[0]["status"], "exact");
@@ -598,11 +593,9 @@ fn hatch_style_controls_nested_copper_and_mask_regions() {
     // Place at origin (10 mm, 25 mm): DXF (x, y) -> board (10 + x, 25 - y) mm.
     // Probes: outer ring (11, 24) mm, middle ring (13, 22) mm, inner center (15, 20) mm.
     let probes = [[11_000_000, 24_000_000], [13_000_000, 22_000_000], [15_000_000, 20_000_000]];
-    for (style, expected_zones, expected_holes, expected_copper, expected_mask_mm2) in [
-        ("0", 2usize, 1usize, [true, false, true], 68i128),
-        ("1", 1, 1, [true, false, false], 64),
-        ("2", 1, 0, [true, true, true], 100),
-    ] {
+    for (style, expected_zones, expected_holes, expected_copper, expected_mask_mm2) in
+        [("0", 2usize, 1usize, [true, false, true], 68i128), ("1", 1, 1, [true, false, false], 64), ("2", 1, 0, [true, true, true], 100)]
+    {
         let mut s = session();
         drc::tests::outline(&mut s);
         let top = copper_layers(&s)[0];
