@@ -85,14 +85,14 @@ impl Review {
         let Some(preview) = &mut self.preview else {
             ui.label("Sketch accepted airwires in board order, including hidden nets. Top copper, 0.25 mm wide. No obstacle search.");
             ui.horizontal(|ui| {
-                ui.label("First airwire");
-                ui.add(egui::DragValue::new(&mut self.first).range(1..=1_000_000));
-                ui.label("Count");
-                ui.add(egui::DragValue::new(&mut self.count).range(1..=16));
+                let first = ui.label("First airwire");
+                ui.add(egui::DragValue::new(&mut self.first).range(1..=1_000_000)).labelled_by(first.id);
+                let count = ui.label("Count");
+                ui.add(egui::DragValue::new(&mut self.count).range(1..=16)).labelled_by(count.id);
             });
             ui.horizontal(|ui| {
-                ui.label("Alternating offset");
-                ui.add(egui::DragValue::new(&mut self.offset_mm).speed(0.1).range(-100.0..=100.0).suffix(" mm"));
+                let offset = ui.label("Alternating offset");
+                ui.add(egui::DragValue::new(&mut self.offset_mm).speed(0.1).range(-100.0..=100.0).suffix(" mm")).labelled_by(offset.id);
             });
             ui.checkbox(&mut self.bridge, "Bottom bridge with two through vias per airwire");
             if ui.add_enabled(!self.queue.busy(), egui::Button::new("Preview copper")).clicked() {
