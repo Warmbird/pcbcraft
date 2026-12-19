@@ -32,6 +32,10 @@ fn pt(x_nm: i64, y_nm: i64) -> Point {
 }
 
 fn four_layer_fixture() -> Session {
+    multilayer_fixture(4)
+}
+
+fn multilayer_fixture(copper_layers: usize) -> Session {
     let mut session = crate::board::ratsnest::tests::fixture();
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
     session
@@ -45,7 +49,10 @@ fn four_layer_fixture() -> Session {
         )
         .unwrap();
     session
-        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}))
+        .apply(
+            INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers": copper_layers, "resolve_existing_footprints": true, "expected_revision": session.revision()}),
+        )
         .unwrap();
     session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
     outline(&mut session);
@@ -72,6 +79,43 @@ fn layer_entry(inspected: &Value, layer: Uuid) -> &Value {
         .iter()
         .find(|entry| entry["layer"] == json!(layer))
         .expect("layer entry present")
+}
+
+#[test]
+fn six_layer_via_restores_only_routed_inner_land_until_keep() {
+    let mut session = multilayer_fixture(6);
+    let order = view(&session).copper_order();
+    assert_eq!(order.len(), 6);
+    let at = pt(20_000_000, 20_000_000);
+    add_via(&mut session, at, Some(json!({"unconnected_lands": "remove"})));
+    let via = view(&session).vias()[0].id;
+    for layer in [order[0], order[2]] {
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer": layer, "width_nm": 200_000, "points": [pt(16_000_000, 20_000_000), at],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    let check = |s: &Session, keep: bool| {
+        let board = view(s);
+        let files = board.fabrication_outputs().unwrap();
+        for (index, &layer) in order.iter().enumerate() {
+            let expected = keep || matches!(index, 0 | 2 | 5);
+            let marker = format!("Copper,L{},", index + 1);
+            let plot = files.iter().find(|file| file.contents.contains(&marker)).unwrap();
+            assert_eq!(plot.contents.contains("ViaPad"), expected, "{marker}");
+            assert_eq!(board.resolve_all_via_display_diameters(Some(layer))[&via], if expected { 600_000 } else { 300_000 });
+        }
+    };
+    check(&session, false);
+    session
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via], "pad_stack": {"unconnected_lands": "keep"}, "expected_revision": session.revision()}))
+        .unwrap();
+    check(&session, true);
 }
 
 /// Done test: 4-layer board with a via whose `unconnected_inner` is `none`.
@@ -2367,6 +2411,8 @@ fn capability_drc_checks_resolved_via_copper_lands() {
         }
     });
     let profile = FabricationProfile::decode(&serde_json::to_vec(&profile_doc).unwrap()).unwrap();
+    let ring = |s: &Session| s.board_statistics(view(s).target).unwrap().smallest.annular_ring.value.unwrap().value_nm;
+    assert_eq!(ring(&session), 75_000.);
     let report = view(&session).check_capability(&profile);
     let verdict = |limit: Limit| report.rows.iter().find(|r| r.limit == limit).unwrap().verdict.clone();
     assert!(matches!(verdict(Limit::ViaLand), Verdict::Failed { .. }), "sub-limit unconnected circle must fail ViaLand: {report:?}");
@@ -2380,6 +2426,7 @@ fn capability_drc_checks_resolved_via_copper_lands() {
     session
         .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}))
         .unwrap();
+    assert_eq!(ring(&session), 250_000.);
     let report_remove = view(&session).check_capability(&profile);
     for limit in [Limit::ViaLand, Limit::ThroughLand, Limit::ThroughRing] {
         assert_eq!(
@@ -2682,6 +2729,21 @@ fn choose_test_points_uses_resolved_via_mask_and_outer_copper() {
     let chosen = query(&mut session);
     assert!(has_via(&chosen), "via opened by pad_stack.back_mask must be selectable: {chosen}");
 
+    let set_opening = |s: &mut Session, diameter_nm: i64| {
+        s.apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id], "pad_stack": {"back_mask": {"kind": "circle", "diameter_nm": diameter_nm}},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    };
+    for diameter in [200_000, 300_000, 400_000] {
+        set_opening(&mut session, diameter);
+        assert_eq!(has_via(&query(&mut session)), diameter > 300_000, "aperture {diameter}");
+    }
+
     // via_protection open + pad_stack.back_mask omitted -> covered -> not chosen.
     session
         .apply(
@@ -2711,4 +2773,20 @@ fn choose_test_points_uses_resolved_via_mask_and_outer_copper() {
         .unwrap();
     let no_copper = query(&mut session);
     assert!(!has_via(&no_copper), "via with omitted back copper must not be chosen: {no_copper}");
+
+    set_opening(&mut session, 400_000);
+    session
+        .apply(
+            crate::SET_TEST_POINT,
+            &json!({
+                "board": target.board, "target": {"kind": "via", "via": via_id}, "purpose": "fabrication",
+                "sides": "bottom", "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(query(&mut session)["test_points"]["kept"], 1);
+    for diameter in [300_000, 200_000] {
+        set_opening(&mut session, diameter);
+        assert_eq!(query(&mut session)["test_points"]["kept"], 0, "aperture {diameter}");
+    }
 }

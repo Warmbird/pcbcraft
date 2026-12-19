@@ -402,8 +402,17 @@ impl BoardView<'_> {
     /// board is not set up, and the plated recess census's reason when it fails.
     fn smallest_ring(self) -> Result<Option<Feature>, String> {
         let mut best = None;
+        let order = self.copper_order();
+        let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(self);
         for via in self.vias() {
-            offer(&mut best, (via.diameter_nm - via.drill_nm) as f64 / 2., via.at, || vec![via.id.to_string()]);
+            let smallest = if via.has_pad_stack() && !order.is_empty() {
+                resolved.via_grouped_copper_lands(via, &order).into_iter().map(|(diameter, _)| diameter).min()
+            } else {
+                Some(via.diameter_nm)
+            };
+            if let Some(diameter) = smallest {
+                offer(&mut best, (diameter - via.drill_nm) as f64 / 2., via.at, || vec![via.id.to_string()]);
+            }
         }
         for footprint in self.footprints() {
             for pad in footprint.pads {

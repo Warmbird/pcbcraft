@@ -265,7 +265,10 @@ impl Survey {
                 Some(layer) => via.copper_diameter_on(&order, layer),
                 None => Some(via.diameter_nm),
             };
-            let open = |side: Side| view.via_solder_mask_diameter_nm(via, side).zip(outer_copper(side));
+            // Concentric openings ending at or inside the hole expose no annular copper.
+            let open = |side: Side| {
+                view.via_solder_mask_diameter_nm(via, side).zip(outer_copper(side)).filter(|&(opening, copper)| opening.min(copper) > via.drill_nm)
+            };
             if mark.is_some_and(|sides| [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side).is_some())) {
                 net.kept += 1;
                 continue;
