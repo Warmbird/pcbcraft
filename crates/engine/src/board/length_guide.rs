@@ -367,7 +367,7 @@ fn resolve_authored_limits(
             if !near_pads.contains_key(&membership) {
                 continue;
             }
-            far_pads.entry(membership).or_default().push((fp.id.clone(), Some(fp.reference.into_owned()), pad.number.clone(), pad.center));
+            far_pads.entry(membership).or_default().push((fp.id.clone(), Some(fp.reference.as_ref().to_owned()), pad.number.clone(), pad.center));
         }
     }
 
