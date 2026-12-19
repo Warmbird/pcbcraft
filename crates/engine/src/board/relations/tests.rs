@@ -2108,6 +2108,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
+            // Optional polarity-inversion policy on a differential pair (Part of #921).
+            crate::nets::CREATE_PAIR | crate::nets::UPDATE_PAIR => {
+                assert_eq!(props.remove("inversion"), Some(json!({"enum": ["allowed", "waived", null]})), "{name}");
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");
