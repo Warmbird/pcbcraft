@@ -3309,7 +3309,7 @@ mod tests {
             let saved = Keymap::load(&json!({ id: chord }));
             assert_eq!(saved.keys(id), [chord], "{id} keeps its saved chord");
             assert!(saved.keys(SCHEMATIC_SEARCH).is_empty(), "{id}: Find in schematic starts unbound");
-            assert!(saved.first_conflict().is_none());
+            assert!(saved.first_conflict(false).is_none());
         }
         assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_SEARCH), ["Ctrl+F"]);
         assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_SEARCH), ["Ctrl+F"]);

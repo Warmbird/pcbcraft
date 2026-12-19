@@ -15,7 +15,6 @@ use pcbcraft_engine::{
     library::parts::PadIds,
     part_instances::{ComponentRow, SET_FIELDS},
     schematic::{
-        MAX_SYMBOLS,
         fields::{self, STANDARD},
         navigation,
     },
@@ -29,7 +28,7 @@ const FIXED_FIELDS: [(&str, &str); 3] = [("manufacturer", "Manufacturer"), ("man
 /// Maximum clipboard bytes parsed for a multi-cell spreadsheet paste (1 MiB).
 pub(crate) const MAX_PASTE_BYTES: usize = 1_048_576;
 /// Maximum rows accepted in one pasted spreadsheet range (matches `part.set_fields`'s 4,096 cap).
-pub(crate) const MAX_PASTE_ROWS: usize = MAX_SYMBOLS;
+pub(crate) const MAX_PASTE_ROWS: usize = 4096;
 /// Maximum columns accepted in one pasted spreadsheet range.
 pub(crate) const MAX_PASTE_COLS: usize = 128;
 /// Maximum total cells accepted in one pasted spreadsheet range.
@@ -572,8 +571,8 @@ impl Table {
         if per_component.is_empty() {
             return Err("No pending cell edits on shown components.".into());
         }
-        if per_component.len() > MAX_SYMBOLS {
-            return Err(format!("At most {MAX_SYMBOLS} components can be edited in one batch."));
+        if per_component.len() > MAX_PASTE_ROWS {
+            return Err(format!("At most {MAX_PASTE_ROWS} components can be edited in one batch."));
         }
 
         // Preserve visible row order for deterministic previews.
@@ -966,11 +965,15 @@ impl PcbApp {
         {
             let col = &cols[sort_col];
             let pending = &table.pending;
-            let sort_keys: Vec<String> = displayed.iter().map(|row| row.cell_text(col, pending).0).collect();
-            let mut order: Vec<usize> = (0..displayed.len()).collect();
-            table.sort.apply(&mut order, |&index, _| sort_keys[index].as_str());
-            let mut slots: Vec<Option<DisplayRow<'_>>> = displayed.into_iter().map(Some).collect();
-            displayed = order.into_iter().filter_map(|index| slots[index].take()).collect();
+            let mut keyed: Vec<(DisplayRow<'_>, String)> = displayed
+                .into_iter()
+                .map(|row| {
+                    let key = row.cell_text(col, pending).0;
+                    (row, key)
+                })
+                .collect();
+            table.sort.apply(&mut keyed, |(_, key), _| key.as_str());
+            displayed = keyed.into_iter().map(|(row, _)| row).collect();
         }
 
         // Physical components currently shown (used to scope both selection targets and pending edits).
@@ -985,8 +988,6 @@ impl PcbApp {
         // Keyboard and multi-cell clipboard paste handling run before `shell::dialog_width` so
         // inline Escape/Tab/Enter stay inside the table instead of dismissing the dialog.
         let mut auto_preview_cells = false;
-        let filter_id = egui::Id::new("component_table_filter_input");
-        let bulk_value_id = egui::Id::new("component_table_bulk_value");
         let filter_or_bulk_focused = ctx.memory(|m| {
             table.filter_widget_id.is_some_and(|id| m.has_focus(id))
                 || table.bulk_value_widget_id.is_some_and(|id| m.has_focus(id))
@@ -1205,7 +1206,8 @@ impl PcbApp {
             ui.horizontal_wrapped(|ui| {
                 let search_width = 380.0_f32.min(ui.available_width().max(180.0));
                 ui.allocate_ui(egui::vec2(search_width, pcbcraft_chrome::Tokens::get().control_height), |ui| {
-                    let resp = controls::search(ui, filter_id, &mut table.filter, "Filter components", "Filter components");
+                    let resp =
+                        controls::search(ui, ui.scope_id().with("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
                     next_filter_widget_id = Some(resp.id);
                 });
                 let mut mode_key = table.filter_mode.key().to_owned();
@@ -1357,7 +1359,7 @@ impl PcbApp {
             } else {
                 ui.horizontal(|ui| {
                     let label = ui.label("New value");
-                    ui.push_id(bulk_value_id, |ui| {
+                    ui.push_id("component_table_bulk_value", |ui| {
                         let resp = controls::text(ui, &mut table.value).labelled_by(label.id);
                         next_bulk_value_widget_id = Some(resp.id);
                     });
