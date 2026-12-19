@@ -249,7 +249,7 @@ pub(crate) fn validate_limits(value: &Value) -> Result<(), &'static str> {
         let Some(near_pad) = object.get("near_pad").and_then(Value::as_str) else {
             return Err("near_pad must be a valid pad number");
         };
-        if PinNumber::parse(near_pad).is_none() {
+        if PinNumber::new(near_pad).is_none() {
             return Err("near_pad must be a valid pad number");
         }
         let Some(far) = object.get("far") else {
@@ -343,7 +343,7 @@ fn resolve_authored_limits(
         if !by_membership.contains_key(&membership) {
             continue;
         }
-        let Some(pin) = PinNumber::parse(&pad.number) else {
+        let Some(pin) = PinNumber::new(&pad.number) else {
             continue;
         };
         let Some(local) = target_placement.pad_local_position(pin, &project.board) else {
@@ -367,7 +367,7 @@ fn resolve_authored_limits(
             if !near_pads.contains_key(&membership) {
                 continue;
             }
-            far_pads.entry(membership).or_default().push((fp.id.clone(), Some(fp.reference.clone()), pad.number.clone(), pad.center));
+            far_pads.entry(membership).or_default().push((fp.id.clone(), Some(fp.reference.into_owned()), pad.number.clone(), pad.center));
         }
     }
 
@@ -430,7 +430,7 @@ fn resolve_explicit_limits(
     let mut resolved = Vec::with_capacity(raw_limits.len());
     for item in raw_limits {
         let near_pad_str = item["near_pad"].as_str().ok_or_else(|| CommandError::InvalidParams("near_pad must be a pad number".into()))?;
-        let near_pin = PinNumber::parse(near_pad_str).ok_or_else(|| CommandError::InvalidParams(format!("invalid near_pad `{near_pad_str}`")))?;
+        let near_pin = PinNumber::new(near_pad_str).ok_or_else(|| CommandError::InvalidParams(format!("invalid near_pad `{near_pad_str}`")))?;
         let near_local = target_placement
             .pad_local_position(near_pin, &project.board)
             .ok_or_else(|| CommandError::NotFound(format!("unknown pad `{near_pad_str}` on `{target_id}`")))?;
@@ -453,7 +453,7 @@ fn resolve_explicit_limits(
             near_pad: near_pad_str.to_owned(),
             near_local,
             far_footprint: far_fp_id,
-            far_reference: Some(far_view.reference.clone()),
+            far_reference: Some(far_view.reference.into_owned()),
             far_pad: far_pad_str.to_owned(),
             far_position: far_pad_view.center,
             max_length_nm,
@@ -701,7 +701,7 @@ impl BoardView<'_> {
         let placement = self.placement(footprint).ok_or_else(|| CommandError::NotFound(format!("unknown footprint `{footprint}`")))?;
         let pose =
             pose.unwrap_or_else(|| Pose::from_placement(Point { x_nm: placement.x_nm, y_nm: placement.y_nm }, placement.rotation, placement.bottom));
-        let reference = self.footprint(footprint).map(|fp| fp.reference);
+        let reference = self.footprint(footprint).map(|fp| fp.reference.into_owned());
         let (constraints, warnings) = resolve_authored_limits(self.project(), self, placement, footprint);
         Ok(evaluate_report(self.target.board, footprint.to_owned(), reference, metric, pose, constraints, warnings))
     }
@@ -720,7 +720,7 @@ impl Session {
             Some(text) => Metric::parse(text).ok_or_else(|| CommandError::InvalidParams("metric must be manhattan or octilinear".into()))?,
         };
         let pose = parse_pose(placement, params.get("pose"))?;
-        let reference = view.footprint(footprint).map(|fp| fp.reference);
+        let reference = view.footprint(footprint).map(|fp| fp.reference.into_owned());
         let (constraints, warnings) = match params.get("limits").and_then(Value::as_array) {
             Some(raw_limits) => (resolve_explicit_limits(project, view, placement, footprint, raw_limits)?, Vec::new()),
             None => resolve_authored_limits(project, view, placement, footprint),

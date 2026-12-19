@@ -3,7 +3,7 @@
 
 use super::{ESTIMATED_BASIS, GuideStatus, MAX_LIMITS, Metric, PLACEMENT_LENGTH_GUIDE, Pose, REPORT_VERSION, metric_distance_nm};
 use crate::{
-    CONNECT_PINS, CommandError, ErrorCode, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
+    CONNECT_PINS, CommandError, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         power::resolve_net_membership,
@@ -11,6 +11,7 @@ use crate::{
         track::tests::view,
         update::INITIALIZE_BASELINE,
     },
+    error_codes::ErrorCode,
     nets::{ClassTarget, NetAddress, State, intent},
     persistence::encode_documents,
     schematic::Point,
@@ -207,7 +208,7 @@ fn rotation_and_bottom_side_shift_feasible_region() {
 /// `status: "unreachable"` with `region: null` and `pass: false`.
 #[test]
 fn multiple_limits_intersect_and_contradictory_limits_are_unreachable() {
-    let (session, r1, r2, _) = two_resistors();
+    let (mut session, r1, r2, _) = two_resistors();
     let rev_before = session.revision();
     let bytes_before = encode_documents(session.snapshot().unwrap()).unwrap();
 
@@ -261,7 +262,7 @@ fn multiple_limits_intersect_and_contradictory_limits_are_unreachable() {
 /// Without authored max_length_nm, the command returns `no_limits` with `region: null`.
 #[test]
 fn footprint_without_limits_reports_no_limits() {
-    let (session, _, r2, _) = two_resistors();
+    let (mut session, _, r2, _) = two_resistors();
     let result = session.execute(PLACEMENT_LENGTH_GUIDE, &json!({"footprint": r2})).unwrap();
     let guide = &result["placement_length_guide"];
     assert_eq!(guide["status"], "no_limits");
@@ -273,7 +274,7 @@ fn footprint_without_limits_reports_no_limits() {
 /// Invalid footprints, self-referencing far pads, unknown pads, and oversized limit arrays are refused.
 #[test]
 fn refusals_for_invalid_inputs() {
-    let (session, r1, r2, _) = two_resistors();
+    let (mut session, r1, r2, _) = two_resistors();
 
     let unknown_fp = session.execute(PLACEMENT_LENGTH_GUIDE, &json!({"footprint": "footprint-999"})).unwrap_err();
     assert_eq!(unknown_fp.code(), ErrorCode::NotFound);
