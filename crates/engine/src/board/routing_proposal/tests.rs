@@ -1445,7 +1445,7 @@ fn unavailable_plane_perforation_prevents_publication() {
     assert!(unpoured_report.introduces_no_new_findings());
     for result in [&unpoured_report.baseline, &unpoured_report.candidate] {
         assert_eq!(result.counts.get(&Kind::PlanePerforationUnavailable), Some(&1));
-        assert!(!result.counts.contains_key(&Kind::ZoneFillUnavailable));
+        assert_eq!(result.counts.get(&Kind::ZoneFillUnavailable), Some(&1));
     }
     assert!(matches!(session.apply_routing_proposal(&unpoured), Err(CommandError::Unavailable(_))));
 
@@ -1454,5 +1454,7 @@ fn unavailable_plane_perforation_prevents_publication() {
     let resolved_report = resolved.check_drc().unwrap();
     assert!(!resolved_report.baseline.counts.contains_key(&Kind::PlanePerforationUnavailable));
     assert!(!resolved_report.candidate.counts.contains_key(&Kind::PlanePerforationUnavailable));
+    assert!(!resolved_report.baseline.counts.contains_key(&Kind::ZoneFillUnavailable));
+    assert!(!resolved_report.candidate.counts.contains_key(&Kind::ZoneFillUnavailable));
     session.apply_routing_proposal(&resolved).unwrap();
 }
