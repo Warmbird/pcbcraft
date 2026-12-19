@@ -4656,6 +4656,7 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
         .iter()
         .map(|symbol| erc::multi_unit::Appearance {
             part: symbol.component_id(),
+            occurrence: None,
             sheet: main,
             symbol: symbol.id(),
             unit: symbol.unit_id().to_owned(),
