@@ -828,7 +828,7 @@ fn pair_classes_and_review_comments_round_trip_together() {
     assert!(!crate::persistence::project_owns_comments(&classes_only[ENTRY_POINT]));
 
     let comment = session
-        .apply(
+        .execute(
             crate::review_comments::ADD,
             &json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada","expected_revision":session.revision()}),
         )

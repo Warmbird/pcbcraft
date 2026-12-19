@@ -1057,7 +1057,7 @@ mod tests {
         assert_eq!(preview(&root).unwrap(), classes);
 
         let reply = session
-            .apply(ADD, &json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada","expected_revision":session.revision()}))
+            .execute(ADD, &json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada","expected_revision":session.revision()}))
             .unwrap();
         let comment_id = reply["comment"].as_str().unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
