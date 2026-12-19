@@ -2044,9 +2044,9 @@ impl IslandContext<'_> {
                     if self.sweep {
                         let owning = neighbors.iter().find_map(|&(edge, _)| {
                             let beside = strand(edges.get(edge)?.track_local)?.id();
-                            outcome.loops.iter_mut().find(|found| found.tracks.contains(&beside))
+                            outcome.loops.iter().position(|found| found.tracks.contains(&beside))
                         });
-                        if let Some(found) = owning {
+                        if let Some(found) = owning.and_then(|idx| outcome.loops.get_mut(idx)) {
                             found.tracks.push(stub.id());
                             found.length_nm = found.length_nm.saturating_add(u64::try_from(stub.length_nm()).unwrap_or(u64::MAX));
                         }
