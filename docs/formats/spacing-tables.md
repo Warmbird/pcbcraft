@@ -51,6 +51,17 @@ and completeness of the series. The report identifies the input, checksum, synth
 and bounding rows; it neither measures a surface path nor verifies compliance or changes
 stored intent.
 
+### Minimum groove width (dimension X)
+
+`pcbcraft_engine::board::creepage::minimum_groove_width_nm` computes the IEC 60664-1:2007
+§6.2 minimum groove width `X` from `PollutionDegree` (`PD1`: 0.25 mm, `PD2`: 1.0 mm, `PD3`:
+1.5 mm) and the pair's positive `required_clearance_nm` (not measured copper spacing).
+Strictly below 3 mm, `X` is reduced to `ceil(required_clearance_nm / 3)` when smaller,
+rounded up to whole nanometres so a narrower groove never qualifies. `PollutionDegree::Four`
+and nonpositive clearances return `None` rather than substituting a default or zero. This
+helper supplies the groove-width threshold only; bridging narrow slots during surface-path
+measurement remains separate follow-up work.
+
 ## Top-level structure and limits
 
 A spacing table document is a UTF-8 JSON object with:
