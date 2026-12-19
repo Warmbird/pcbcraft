@@ -1112,6 +1112,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     while !job.step(1) {}
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*report).unwrap());
 
+    let part = s.project().unwrap().components().next().unwrap().id();
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.project, before.id());
     assert_eq!(dp.revision, revision);
@@ -1121,7 +1122,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert!(dp.findings.is_empty());
     assert_eq!(dp.polarity_findings.len(), 1);
     let finding = &dp.polarity_findings[0];
-    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
     assert_eq!(finding.rule, "polarity_swapped");
     assert_eq!(finding.severity, "error");
     assert_eq!(finding.target.pair, pair.id);
@@ -1129,7 +1130,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.target.net, pair.positive);
     assert_eq!(finding.target.net_name, "USB_P");
     assert_eq!(finding.target.net_polarity, MemberPolarity::Positive);
-    assert_eq!(finding.target.part, "component-1");
+    assert_eq!(finding.target.part, part);
     assert_eq!(finding.target.part_reference, "U1");
     assert_eq!(finding.target.terminal, "2");
     assert_eq!(finding.target.pin_name.as_deref(), Some("D-"));
@@ -1188,8 +1189,9 @@ fn pair_inversion_turns_the_polarity_error_into_a_note_that_can_be_waived() {
     assert_eq!((dp.total_findings, dp.total_errors, dp.waived_findings), (1, 0, 0));
     assert_eq!(report.rules[5].rule, "differential_pair");
     assert_eq!(report.rules[5].result.total_errors(), 0);
+    let part = s.project().unwrap().components().next().unwrap().id();
     let finding = &dp.polarity_findings[0];
-    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
     assert_eq!(finding.severity, "note");
     assert_eq!(
         finding.message,
@@ -1229,14 +1231,15 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     let neg_label = s.project().unwrap().net_labels()[1].object_id();
     let pair = declare_pair(&mut s, 9101, "USB", "USB_P", "USB_N");
 
+    let part = s.project().unwrap().components().next().unwrap().id();
     let report = run(s.project().unwrap(), s.revision());
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.total_findings, 2);
     assert_eq!(dp.polarity_findings.len(), 2);
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
     assert_eq!(dp.polarity_findings[0].target.net_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[0].target.pin_polarity, MemberPolarity::Negative);
-    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/component-1/1", pair.id));
+    assert_eq!(dp.polarity_findings[1].key, format!("polarity_swapped/{}/negative/{part}/1", pair.id));
     assert_eq!(dp.polarity_findings[1].target.net_polarity, MemberPolarity::Negative);
     assert_eq!(dp.polarity_findings[1].target.pin_polarity, MemberPolarity::Positive);
     assert_eq!(dp.polarity_findings[1].message, "Differential pair USB polarity swapped: negative net USB_N connects to positive pin 1 (D+) of U1.");
@@ -1453,8 +1456,9 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     assert_eq!(dp.findings.len(), MAX_FINDINGS - 1);
     assert_eq!(dp.polarity_findings.len(), 1);
     assert_eq!(dp.findings.len() + dp.polarity_findings.len(), MAX_FINDINGS);
+    let part = next.components().next().unwrap().id();
     assert_eq!(dp.findings[0].key, format!("missing_negative_net/{}", pair.id));
-    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
+    assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
     assert!(dp.truncated);
     assert!(dp.findings.windows(2).all(|w| { (w[0].target.pair, w[0].target.missing_polarity) < (w[1].target.pair, w[1].target.missing_polarity) }));
 }
