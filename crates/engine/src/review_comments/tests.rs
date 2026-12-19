@@ -379,7 +379,8 @@ fn a_net_with_only_a_label_is_not_on_the_board() {
     let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
     run(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"target":target})).unwrap();
     let project = session.snapshot().unwrap();
-    let (promoted, label_net) = project.with_promoted_net(&crate::nets::ClassTarget::parse(&ground).unwrap()).unwrap();
+    let target = crate::nets::ClassTarget::from_command_value(&project, &ground).unwrap();
+    let (promoted, label_net) = project.with_promoted_net(&target).unwrap();
     assert!(promoted.net_is_on_board(net) && !promoted.net_is_on_board(label_net));
     run(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":-40_000_000,"y_nm":-30_000_000},"target":ground})).unwrap();
     let project = session.snapshot().unwrap();

@@ -238,7 +238,12 @@ impl History {
             Stored::Folder => copy.path().to_path_buf(),
             Stored::Archive(_) => copy.path().join(ARCHIVE_COPY),
         };
-        crate::preview(&path).map_err(|error| format!("Could not open this version: {error}"))
+        // Defer UUID adoption until restore can compare a legacy version with the live project.
+        // Opening the same pre-UUID files twice would otherwise invent two different identities.
+        crate::read_project_with(&path, |root| Ok((crate::folder::preview(root)?, ())))
+            .and_then(|(project, ())| pcbcraft_engine::persistence::migrate_bundled_libraries(project))
+            .map(pcbcraft_engine::persistence::adopt_paper)
+            .map_err(|error| format!("Could not open this version: {error}"))
     }
 
     /// Whether the checked-out branch has no commit yet, as in a new repository: `HEAD` names a

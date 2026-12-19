@@ -47,7 +47,18 @@ impl PreparedRestore {
         let next = Project::with_allocation_watermark(Arc::new(next), current.numeric_id_high_water);
         let next = Project::with_assembly_profile_watermarks(next, &current);
         let encode = |project: &Arc<Project>| encode_documents(project.clone()).map_err(CommandError::InvalidParams);
-        let candidate = (encode(&next)? != encode(&current)?).then_some(next);
+        let current_bytes = encode(&current)?;
+        if !next.saves_object_ids() && current.saves_object_ids() && next.object_keys().eq(current.object_keys()) {
+            // Compare a pre-UUID version without counting freshly allocated IDs as an edit.
+            // Never transfer live identities to a different document state by ordinal alone.
+            let mut comparable = Project::clone(&next);
+            comparable.object_ids = current.object_ids.clone();
+            if encode(&Arc::new(comparable))? == current_bytes {
+                return Ok(Self { source: current, candidate: None });
+            }
+        }
+        let next = crate::persistence::adopt_object_ids(next).map_err(CommandError::InvalidParams)?;
+        let candidate = (encode(&next)? != current_bytes).then_some(next);
         Ok(Self { source: current, candidate })
     }
 
@@ -125,6 +136,24 @@ mod tests {
         place(&mut session, 30_480_000);
         let added = symbols(session.project().unwrap());
         assert_eq!(added.intersection(&before).count(), 1, "{added:?} repeats a number of {before:?}");
+    }
+
+    #[test]
+    fn legacy_history_does_not_replace_ids_on_a_no_op_or_ignore_saved_ids() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        place(&mut session, 0);
+        let current = session.snapshot().unwrap();
+        let legacy = current.without_held_ids();
+        assert!(!PreparedRestore::new(current.clone(), &legacy).unwrap().is_effectful());
+        assert!(PreparedRestore::new(current, &legacy.holding_ids()).unwrap().is_effectful());
+
+        place(&mut session, 10_160_000);
+        restore(&mut session, &legacy).unwrap();
+        let restored = session.snapshot().unwrap();
+        assert!(restored.saves_object_ids());
+        assert_eq!(restored.symbols.len(), 1);
+        assert!(!PreparedRestore::new(restored, &legacy).unwrap().is_effectful());
     }
 
     /// Another project, a project that changed meanwhile and a read-only session are refused
