@@ -83,6 +83,12 @@ impl PreparedPairEdit {
     pub fn is_effectful(&self) -> bool {
         self.params["dry_run"].as_bool() != Some(true) && self.edit.replacement.is_some()
     }
+
+    /// Only a candidate that leaves every non-pair document section identical to its preview
+    /// source proves a reusable pair-row budget for that unchanged source snapshot.
+    fn source_budget(&self) -> Option<PairDocumentBudget> {
+        self.edit.affected_pair_classes.is_empty().then_some(self.budget).flatten()
+    }
 }
 
 /// Disposable draft and preview records shared by both clients, including the classes whose
@@ -121,6 +127,8 @@ fn is_active_net(registry: &Registry, id: Uuid) -> bool {
 }
 
 /// Resolve the one record that changes without copying or validating the pair collection.
+/// Creation refuses a UUID that is in use, nil, a net identity, or still listed by a matching
+/// group after its pair was removed.
 fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, Option<PairDraft>), CommandError> {
     let pair_id = id(params, "pair")?;
     let registry = &project.net_registry;
@@ -129,6 +137,9 @@ fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, 
     if command == CREATE_PAIR {
         if index.is_ok() || pair_id.is_nil() || contains_net(registry, pair_id) {
             return Err(CommandError::InvalidParams("Choose an unused, non-nil pair UUID distinct from net identities.".into()));
+        }
+        if crate::board::matching_groups::references_pair(&project.board.matching_groups, pair_id) {
+            return Err(CommandError::InvalidParams("A matching group still lists a removed pair with this UUID; choose a new pair UUID.".into()));
         }
         if registry.pairs.len() >= MAX_PAIRS {
             return Err(CommandError::CapExceeded("Differential pair registry is full.".into()));
@@ -209,7 +220,7 @@ impl PairDraft {
             && !edit.affected_pair_classes.is_empty()
         {
             // Removal drops the pair's class memberships in the same measured candidate.
-            candidate.forget_pair_class_membership(pair.id, &edit.affected_pair_classes);
+            candidate.forget_pair_class_membership(pair.id, &edit.affected_pair_classes)?;
             candidate.carry_net_proof_after_pair_class_edit(original);
         }
         edit.replacement = Some(Arc::new(candidate));
@@ -465,6 +476,18 @@ impl Session {
         inspect: bool,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        self.complete_pair_edit_with_reply_check_and_inspector(prepared, inspect, check_reply, Self::inspect)
+    }
+
+    /// Like [`Self::complete_pair_edit_with_reply_check`], building any post-edit project
+    /// inspection through `inspect_fn` so callers can time post-edit inspection separately.
+    pub fn complete_pair_edit_with_reply_check_and_inspector<E: From<CommandError>>(
+        &mut self,
+        prepared: PreparedPairEdit,
+        inspect: bool,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+        mut inspect_fn: impl FnMut(&Self) -> Value,
+    ) -> Result<Value, E> {
         self.authorize_command(prepared.command)?;
         if !prepared.source.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() }.into());
@@ -472,7 +495,7 @@ impl Session {
         if prepared.params["dry_run"].as_bool() == Some(true) {
             let preview = prepared.edit.preview(self.revision());
             check_reply(&preview)?;
-            self.remember_pair_budget(prepared.budget);
+            self.remember_pair_budget(prepared.source_budget());
             return Ok(preview);
         }
         let revision = self.revision();
@@ -482,7 +505,7 @@ impl Session {
         let created = if prepared.command == CREATE_PAIR && !inspect { prepared.edit.after.clone() } else { None };
         let check = |session: &Self| -> Result<(), E> {
             let value = if inspect {
-                session.inspect()
+                inspect_fn(session)
             } else if let Some(pair) = &created {
                 json!({"revision":session.revision(),"pair":pair})
             } else {
@@ -516,7 +539,7 @@ impl Session {
     /// Describe an edit without publishing it or changing the revision, including no-op updates.
     pub(crate) fn preview_pair_edit(&self, command: &str, params: &Value) -> Result<Value, CommandError> {
         let prepared = self.prepare_pair_edit(command, params)?.finish()?;
-        self.remember_pair_budget(prepared.budget);
+        self.remember_pair_budget(prepared.source_budget());
         Ok(prepared.edit.preview(self.revision()))
     }
 
@@ -528,8 +551,10 @@ impl Session {
             // The source check compared the exact Arc. A pair-only edit changes neither the
             // numeric identities nor their watermark, so there is nothing to recalculate.
             self.publish_validated_snapshot(candidate.clone(), self.revision());
+            self.remember_pair_budget(prepared.budget);
+        } else {
+            self.remember_pair_budget(prepared.source_budget());
         }
-        self.remember_pair_budget(prepared.budget);
     }
 
     /// Preserve the ordinary synchronous headless API and its observer owned by `Session::apply`.

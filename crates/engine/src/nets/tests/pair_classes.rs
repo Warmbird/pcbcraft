@@ -15,13 +15,14 @@ fn pair_layer_override_wins() {
     apply(
         &mut s,
         SET_PAIR_CLASS,
-        json!({"class":class,"name":"Lane","priority":1,"pairs":[pair],"gap_nm":150000,
-        "layers":{(layers[2].to_string()):{"gap_nm":200000}}}),
+        json!({"class":class,"name":"Lane","priority":1,"pairs":[pair],"gap_nm":250000,
+        "layers":{(layers[2].to_string()):{"gap_nm":300000}}}),
     );
-    for (layer, value, source) in [(layers[0], 150000, "class/default"), (layers[2], 200000, "class/layer")] {
+    for (layer, value, source) in [(layers[0], 250000, "class/default"), (layers[2], 300000, "class/layer")] {
         let result = resolve(&mut s, pair, json!({"layer":layer}));
         assert_eq!(result["gap_nm"]["value_nm"], value);
         assert_eq!(result["gap_nm"]["source"], source);
+        assert_eq!(result["gap_nm"]["conflict"], false);
     }
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
@@ -79,6 +80,152 @@ fn stored_pair_class_layers_refuse_ambiguous_rows() {
     assert!(decode_documents(&docs).is_err());
 }
 
+/// Native `/79` pair-class definitions and layer dimension rows must be keyed JSON objects,
+/// never positional arrays, while preserving original-stream duplicate detection, keyed sparse
+/// rows, and deterministic save/reopen round trips.
+#[test]
+fn stored_pair_classes_require_keyed_objects_and_preserve_stream_checks() {
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    let (l0, l1) = (layers[0], layers[1]);
+    let class = Uuid::from_u128(1);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class,
+            "name": "Lane",
+            "priority": 2,
+            "gap_nm": 220_000,
+            "layers": {
+                (l0.to_string()): {"gap_nm": 180_000},
+                (l1.to_string()): {
+                    "gap_nm": 250_000,
+                    "width_nm": 180_000,
+                    "neck_gap_nm": 200_000,
+                    "neck_width_nm": 150_000,
+                    "neck_max_length_nm": 500_000
+                }
+            },
+            "pairs": [pair]
+        }),
+    );
+
+    // Valid controls: keyed sparse row, keyed full row, empty keyed row, and exact round trip.
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/79");
+    assert_eq!(entry["net_classes"]["format"], "pcbcraft-net-classes/5");
+    let decoded = decode_documents(&docs).unwrap();
+    let stored = &decoded.net_classes().pair_classes[0];
+    assert_eq!(stored.layers[&l0], PairDimensions { gap_nm: Some(180_000), ..Default::default() });
+    assert_eq!(
+        stored.layers[&l1],
+        PairDimensions {
+            gap_nm: Some(250_000),
+            width_nm: Some(180_000),
+            neck_gap_nm: Some(200_000),
+            neck_width_nm: Some(150_000),
+            neck_max_length_nm: Some(500_000),
+        }
+    );
+    assert_eq!(encode_documents(decoded).unwrap(), docs);
+
+    let mut sparse_docs = docs.clone();
+    let mut sparse_entry = entry.clone();
+    sparse_entry["net_classes"]["pair_classes"][0]["layers"][l0.to_string()] = json!({});
+    sparse_docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&sparse_entry).unwrap());
+    assert_eq!(decode_documents(&sparse_docs).unwrap().net_classes().pair_classes[0].layers[&l0], PairDimensions::default());
+
+    // Negative controls: positional layer dimensions and ambiguous or unknown fields must fail.
+    let mut row_template_entry = entry.clone();
+    row_template_entry["net_classes"]["pair_classes"][0]["layers"][l1.to_string()] = json!("ROW_TOKEN");
+    let row_template = row_template_entry.to_string();
+    for bad_row in
+        ["[250000,180000,200000,150000,500000]", "[180000]", "[]", r#"{"gap_nm":180000,"gap_nm":250000}"#, r#"{"gap_nm":180000,"extra":1}"#]
+    {
+        let mut bad_docs = docs.clone();
+        bad_docs.insert(ENTRY_POINT.into(), row_template.replace(r#""ROW_TOKEN""#, bad_row).into_bytes());
+        assert!(decode_documents(&bad_docs).is_err(), "accepted layer row {bad_row}");
+    }
+    assert!(serde_json::from_str::<PairDimensions>("[250000,180000,200000,150000,500000]").is_err());
+
+    let mut class_template_entry = entry.clone();
+    class_template_entry["net_classes"]["pair_classes"] = json!(["CLASS_TOKEN"]);
+    let class_template = class_template_entry.to_string();
+    let duplicate_class_gap =
+        format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"gap_nm":250000,"pairs":["{pair}"]}}"#);
+    let duplicate_class_pairs =
+        format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"gap_nm":220000,"pairs":["{pair}"],"pairs":[]}}"#);
+    let duplicate_class_layers = format!(
+        r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"layers":{{"{l0}":{{"gap_nm":180000}},"{l0}":{{"gap_nm":250000}}}},"pairs":["{pair}"]}}"#
+    );
+    let unknown_class_field = format!(r#"{{"id":"{class}","revision":1,"name":"Lane","priority":2,"extra":1,"pairs":["{pair}"]}}"#);
+    for bad_class in [duplicate_class_gap, duplicate_class_pairs, duplicate_class_layers, unknown_class_field] {
+        let mut bad_docs = docs.clone();
+        bad_docs.insert(ENTRY_POINT.into(), class_template.replace(r#""CLASS_TOKEN""#, &bad_class).into_bytes());
+        assert!(decode_documents(&bad_docs).is_err(), "accepted class record {bad_class}");
+    }
+}
+
+#[test]
+fn stored_pair_class_rejects_equivalent_positional_record() {
+    let (mut session, pair) = fixture(true);
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(&mut session, net_classes::CREATE, json!({"name":"Signals","rules":{"clearance_nm":120000}}));
+    let net_class = session.project().unwrap().net_classes().definitions[0].id;
+    let layers: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+    assert_eq!(layers.len(), 2);
+    for layer in layers {
+        apply(
+            &mut session,
+            SET_PAIR_CLASS,
+            json!({
+                "class": Uuid::from_u128(1), "name": "Lane", "priority": 2, "net_class": net_class,
+                "gap_nm": 250_000, "width_nm": 180_000, "neck_gap_nm": 150_000,
+                "neck_width_nm": 120_000, "neck_max_length_nm": 500_000,
+                "layers": {(layer.to_string()): {"gap_nm": 220_000}},
+                "max_uncoupled_nm": 800_000, "max_skew_nm": 100_000, "pairs": [pair]
+            }),
+        );
+        let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], "pcbcraft-project/79");
+        let keyed = &mut entry["net_classes"]["pair_classes"][0];
+        let direct: net_classes::PairClass = serde_json::from_value(keyed.clone()).unwrap();
+        let reopened = decode_documents(&docs).unwrap();
+        assert_eq!(direct, reopened.net_classes().pair_classes[0]);
+        assert_eq!(encode_documents(reopened).unwrap(), docs);
+
+        // The old derived sequence visitor read all fields in declaration order, including
+        // present optionals and a nonempty layer map. Only the outer record shape changes.
+        let fields = [
+            "id",
+            "revision",
+            "name",
+            "priority",
+            "net_class",
+            "gap_nm",
+            "width_nm",
+            "neck_gap_nm",
+            "neck_width_nm",
+            "neck_max_length_nm",
+            "layers",
+            "max_uncoupled_nm",
+            "max_skew_nm",
+            "pairs",
+        ];
+        assert_eq!(keyed.as_object().unwrap().len(), fields.len());
+        let positional = fields.map(|field| keyed[field].clone());
+        assert!(positional.iter().all(|value| !value.is_null()));
+        *keyed = Value::Array(positional.into());
+        assert!(serde_json::from_value::<net_classes::PairClass>(keyed.clone()).is_err());
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&docs).is_err());
+    }
+}
+
 /// A catalog-only change preserves a proven multi-sheet project's electrical inputs and never
 /// enters full change preparation (the path that invalidates caches and reconciles both graphs).
 #[test]
@@ -121,19 +268,19 @@ fn pair_layer_authoring_matches_query_integer_and_target_semantics() {
     let technical = setup.layers().iter().find(|l| l.purpose != crate::board::setup::LayerPurpose::Copper).unwrap().id;
     let class = Uuid::from_u128(1);
     let draft = |layer: Uuid, gap: Value, rev: u64| json!({"class":class,"name":"Signal","priority":0,"pairs":[pair],"expected_revision":rev,"layers":{(layer.to_string()):{"gap_nm":gap}}});
-    let mut valid = draft(copper, json!(1.0), session.revision());
+    let mut valid = draft(copper, json!(250001.0), session.revision());
     valid["priority"] = json!(3.0);
-    valid["width_nm"] = json!(120000.0);
+    valid["width_nm"] = json!(180000.0);
     valid["dry_run"] = json!(true);
     let preview = session.execute(SET_PAIR_CLASS, &valid).unwrap();
-    assert_eq!(preview["pair_class_change"]["after"]["layers"][copper.to_string()]["gap_nm"].as_i64(), Some(1));
+    assert_eq!(preview["pair_class_change"]["after"]["layers"][copper.to_string()]["gap_nm"].as_i64(), Some(250001));
     valid["dry_run"] = json!(false);
     session.apply(SET_PAIR_CLASS, &valid).unwrap();
     let rules = resolve(&mut session, pair, json!({"layer":copper,"from_endpoint_nm":0.0}));
-    assert_eq!(rules["gap_nm"]["value_nm"], 1);
-    assert_eq!(rules["width_nm"]["value_nm"], 120000);
+    assert_eq!(rules["gap_nm"]["value_nm"], 250001);
+    assert_eq!(rules["width_nm"]["value_nm"], 180000);
     assert_eq!(rules["classes"][0]["priority"], 3);
-    assert_eq!(resolve(&mut session, pair, json!({"pair_override":{"gap_nm":2.0}}))["gap_nm"]["value_nm"], 2);
+    assert_eq!(resolve(&mut session, pair, json!({"pair_override":{"gap_nm":250002.0}}))["gap_nm"]["value_nm"], 250002);
     let rev = session.revision();
     let source = session.snapshot().unwrap();
     let history = [session.undo.len(), session.redo.len()];
@@ -474,7 +621,7 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
 
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/79");
         assert_eq!(entry["net_classes"]["format"], "pcbcraft-net-classes/5");
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
         let mut malformed = saved.clone();
@@ -485,7 +632,7 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
         bad = entry;
         bad["format"] = json!("pcbcraft-project/68");
         malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&bad).unwrap());
-        assert!(decode_documents(&malformed).unwrap_err().contains("pcbcraft-project/70 and a nonempty pair-class catalog require each other."));
+        assert!(decode_documents(&malformed).unwrap_err().contains("pcbcraft-project/79 and a nonempty pair-class catalog require each other."));
 
         let revision = session.revision();
         let mut preview = params;
@@ -506,8 +653,8 @@ fn pair_classes_resolve_conflicting_gaps_without_replacing_pairs() {
     }
 }
 
-/// A pair class beside an active designator lock selects project/70 in both instance homes.
-/// Reopening keeps both records, retired draft headers are refused, and clearing the lock keeps /70.
+/// A pair class beside an active designator lock selects project/79 in both instance homes.
+/// Reopening keeps both records, retired draft headers are refused, and clearing the lock keeps /79.
 #[test]
 fn pair_classes_and_designator_locks_round_trip_together() {
     for board in [false, true] {
@@ -520,7 +667,7 @@ fn pair_classes_and_designator_locks_round_trip_together() {
         apply(&mut session, crate::SET_SYMBOL_FIELDS, locked_fields);
         let both = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/79");
         assert_eq!(entry["net_classes"]["pair_classes"][0]["pairs"][0], json!(pair));
         let reopened = decode_documents(&both).unwrap();
         assert_eq!(reopened.net_classes.pair_classes.len(), 1);
@@ -533,7 +680,7 @@ fn pair_classes_and_designator_locks_round_trip_together() {
             malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&bad).unwrap());
             let error = decode_documents(&malformed).unwrap_err();
             if format == "pcbcraft-project/68" {
-                assert!(error.contains("pcbcraft-project/70 and a nonempty pair-class catalog require each other."), "{error}");
+                assert!(error.contains("pcbcraft-project/79 and a nonempty pair-class catalog require each other."), "{error}");
             }
         }
         session.open_snapshot(reopened);
@@ -542,16 +689,16 @@ fn pair_classes_and_designator_locks_round_trip_together() {
         apply(&mut session, crate::SET_SYMBOL_FIELDS, unlocked_fields);
         let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&classes_only[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/79");
         assert!(entry["components"].as_array().unwrap().iter().all(|part| part.get("designator_locked").is_none()));
         assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
         assert_eq!(entry["net_classes"]["pair_classes"][0]["pairs"][0], json!(pair));
     }
 }
 
-/// Pair classes and assembly variants share project/70: variants stay optional there, the
+/// Pair classes and assembly variants share project/79: variants stay optional there, the
 /// last pair class falls back to project/69 while a variant remains, and the last variant
-/// keeps project/70 while a pair class remains. An empty variant registry is refused.
+/// keeps project/79 while a pair class remains. An empty variant registry is refused.
 #[test]
 fn pair_classes_and_assembly_variants_select_one_entry_format() {
     for board in [false, true] {
@@ -565,7 +712,7 @@ fn pair_classes_and_assembly_variants_select_one_entry_format() {
         apply(&mut session, crate::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
         let both = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/70");
+        assert_eq!(entry["format"], "pcbcraft-project/79");
         assert_eq!(entry["assembly_variants"], json!([variant]));
         assert!(both.contains_key(&format!("variants/{variant}.json")));
         let reopened = decode_documents(&both).unwrap();
@@ -587,11 +734,82 @@ fn pair_classes_and_assembly_variants_select_one_entry_format() {
         apply(&mut session, "edit.undo", json!({}));
         apply(&mut session, crate::DELETE_VARIANT, json!({"variant":variant}));
         let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(format_of(&classes_only), "pcbcraft-project/70");
+        assert_eq!(format_of(&classes_only), "pcbcraft-project/79");
         assert!(serde_json::from_slice::<Value>(&classes_only[ENTRY_POINT]).unwrap().get("assembly_variants").is_none());
         assert!(!classes_only.keys().any(|path| path.starts_with("variants/")));
         assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
     }
+}
+
+/// Pair classes, class thermal settings and saved Simulation setups combine in project/79:
+/// `simulation_setup: true` and `simulation.json` require each other, removing the last pair
+/// class falls back to project/75 while class thermal settings remain (or project/74 for a setup
+/// alone), and removing the setup clears `simulation_setup` while keeping project/79.
+#[test]
+fn pair_classes_and_simulation_setups_round_trip_together() {
+    let (mut session, pair) = fixture(false);
+    let class = Uuid::from_u128(1);
+    let sheet = session.project().unwrap().sheet_target().id();
+    let entry_of = |documents: &crate::persistence::Documents| -> Value { serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap() };
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Wide","priority":1,"pairs":[pair]}));
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let both_entry = entry_of(&both);
+    assert_eq!(both_entry["format"], "pcbcraft-project/79");
+    assert_eq!(both_entry["simulation_setup"], json!(true));
+    assert!(crate::persistence::project_owns_simulation_setup(&both[ENTRY_POINT]));
+    assert!(both.contains_key(crate::persistence::SIMULATION_SETUP_PATH));
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.net_classes.pair_classes.len(), 1);
+    assert_eq!(reopened.simulation_setups.len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    let mut missing_setup = both.clone();
+    missing_setup.remove(crate::persistence::SIMULATION_SETUP_PATH);
+    assert!(decode_documents(&missing_setup).unwrap_err().contains("require each other"));
+
+    for (flag, expected) in [(json!(false), "simulation_setup is true or omitted"), (json!(null), "null")] {
+        let mut bad_flag = both.clone();
+        let mut entry = both_entry.clone();
+        entry["simulation_setup"] = flag;
+        bad_flag.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&bad_flag).unwrap_err().contains(expected));
+    }
+
+    // Class thermal settings also combine cleanly under project/79 + net-classes/5,
+    // and removing the last pair class falls back to project/75 + net-classes/2.
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":{},"thermal":{"connection":"solid"}}));
+    let with_thermal = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(entry_of(&with_thermal)["format"], "pcbcraft-project/79");
+    assert_eq!(entry_of(&with_thermal)["net_classes"]["format"], "pcbcraft-net-classes/5");
+    assert_eq!(entry_of(&with_thermal)["simulation_setup"], json!(true));
+    let reopened = decode_documents(&with_thermal).unwrap();
+    assert!(reopened.net_classes.has_thermal() && !reopened.net_classes.pair_classes.is_empty() && !reopened.simulation_setups.is_empty());
+    assert_eq!(encode_documents(reopened).unwrap(), with_thermal);
+
+    apply(&mut session, REMOVE_PAIR_CLASS, json!({"class":class}));
+    let thermal_and_setup = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(entry_of(&thermal_and_setup)["format"], "pcbcraft-project/75");
+    assert_eq!(entry_of(&thermal_and_setup)["net_classes"]["format"], "pcbcraft-net-classes/2");
+    assert_eq!(entry_of(&thermal_and_setup)["simulation_setup"], json!(true));
+    assert_eq!(encode_documents(decode_documents(&thermal_and_setup).unwrap()).unwrap(), thermal_and_setup);
+
+    apply(&mut session, "edit.undo", json!({}));
+    apply(&mut session, "edit.undo", json!({}));
+    apply(&mut session, REMOVE_PAIR_CLASS, json!({"class":class}));
+    let setup_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(entry_of(&setup_only)["format"], "pcbcraft-project/74");
+    assert!(entry_of(&setup_only).get("simulation_setup").is_none());
+    assert_eq!(encode_documents(decode_documents(&setup_only).unwrap()).unwrap(), setup_only);
+
+    apply(&mut session, "edit.undo", json!({}));
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{}}));
+    let classes_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(entry_of(&classes_only)["format"], "pcbcraft-project/79");
+    assert!(entry_of(&classes_only).get("simulation_setup").is_none());
+    assert!(!crate::persistence::project_owns_simulation_setup(&classes_only[ENTRY_POINT]));
+    assert!(!classes_only.contains_key(crate::persistence::SIMULATION_SETUP_PATH));
+    assert_eq!(encode_documents(decode_documents(&classes_only).unwrap()).unwrap(), classes_only);
 }
 
 /// Actual schematic copy serializes and reopens without project-owned pairs/classes, whether
@@ -680,6 +898,7 @@ fn pair_removal_prunes_memberships_without_removing_class() {
         for class in &mut expected {
             if affected.contains(&class.id) {
                 class.pairs.clear();
+                class.revision += 1;
             }
         }
         assert_eq!(actual, &expected);
@@ -998,8 +1217,483 @@ fn net_class_remove_rebind_updates_pair_class_reference_and_undoes() {
 
     apply(&mut session, "edit.undo", json!({}));
     assert_eq!(session.project().unwrap().net_classes().pair_classes[0].net_class, Some(old_class));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
     let undone_res = resolve(&mut session, pair, json!({}));
     assert_eq!(undone_res["width_nm"]["value_nm"], 160_000);
     assert_eq!(undone_res["width_nm"]["winner"], json!(old_class));
+    assert_eq!(undone_res["width_nm"]["rule"], json!(old_class));
+    assert_eq!(undone_res["width_nm"]["revision"], 1);
+}
+
+/// Board minimum clearance and track width act as hard floors for gap, width, neck gap and
+/// neck width: a class or override below the floor cannot weaken it and surfaces a conflict.
+#[test]
+fn pair_board_minimum_floor_prevents_silent_weakening() {
+    let (mut session, pair) = fixture(true);
+    let class = Uuid::from_u128(1);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class,
+            "name": "Narrow",
+            "priority": 5,
+            "pairs": [pair],
+            "gap_nm": 120_000,
+            "width_nm": 100_000,
+            "neck_gap_nm": 100_000,
+            "neck_width_nm": 90_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    let inside = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    for field in ["gap_nm", "neck_gap_nm", "effective_gap_nm"] {
+        assert_eq!(inside[field]["value_nm"], crate::board::drc::DEFAULT_CLEARANCE_NM, "{field}");
+        assert_eq!(inside[field]["source"], "board_minimum", "{field}");
+        assert_eq!(inside[field]["conflict"], true, "{field}");
+    }
+    assert!(inside["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "class/default" && o["value_nm"] == 120_000));
+    assert!(inside["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "board_minimum" && o["value_nm"] == 200_000));
+    for field in ["width_nm", "neck_width_nm", "effective_width_nm"] {
+        assert_eq!(inside[field]["value_nm"], crate::board::drc::DEFAULT_MIN_TRACK_WIDTH_NM, "{field}");
+        assert_eq!(inside[field]["source"], "board_minimum", "{field}");
+        assert_eq!(inside[field]["conflict"], true, "{field}");
+    }
+    assert!(inside["width_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "class/default" && o["value_nm"] == 100_000));
+    assert!(inside["width_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "board_minimum" && o["value_nm"] == 150_000));
+
+    let override_res = resolve(&mut session, pair, json!({"pair_override": {"gap_nm": 80_000}}));
+    assert_eq!(override_res["gap_nm"]["value_nm"], crate::board::drc::DEFAULT_CLEARANCE_NM);
+    assert_eq!(override_res["gap_nm"]["source"], "board_minimum");
+    assert_eq!(override_res["gap_nm"]["conflict"], true);
+    assert!(override_res["gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["source"] == "pair_override" && o["value_nm"] == 80_000));
+}
+
+/// A cross-source neck dimension that exceeds the resolved ordinary dimension exposes a
+/// conflict with both contributing sources rather than silently falling back.
+#[test]
+fn pair_cross_source_neck_contradiction_exposes_conflict() {
+    let (mut session, pair) = fixture(false);
+    let neck_class = Uuid::from_u128(1);
+    let ordinary_class = Uuid::from_u128(2);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": neck_class,
+            "name": "NeckOnly",
+            "priority": 1,
+            "pairs": [pair],
+            "neck_gap_nm": 200_000,
+            "neck_width_nm": 220_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": ordinary_class,
+            "name": "OrdinaryOnly",
+            "priority": 2,
+            "pairs": [pair],
+            "gap_nm": 100_000,
+            "width_nm": 150_000
+        }),
+    );
+    let inside = resolve(&mut session, pair, json!({"from_endpoint_nm": 200_000}));
+    assert_eq!(inside["neck_gap_nm"]["conflict"], true);
+    assert_eq!(inside["neck_gap_nm"]["opinions"].as_array().unwrap().len(), 2);
+    assert_eq!(inside["effective_gap_nm"]["value_nm"], 100_000);
+    assert_eq!(inside["effective_gap_nm"]["conflict"], true);
+    assert!(inside["effective_gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["rule"] == json!(neck_class)));
+    assert!(inside["effective_gap_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["rule"] == json!(ordinary_class)));
+    assert_eq!(inside["neck_width_nm"]["conflict"], true);
+    assert_eq!(inside["effective_width_nm"]["value_nm"], 150_000);
+    assert_eq!(inside["effective_width_nm"]["conflict"], true);
+
+    let outside = resolve(&mut session, pair, json!({"from_endpoint_nm": 600_000}));
+    assert_eq!(outside["neck_gap_nm"]["conflict"], true);
+    assert_eq!(outside["neck_width_nm"]["conflict"], true);
+    assert_eq!(outside["effective_gap_nm"]["value_nm"], 100_000);
+    assert_eq!(outside["effective_gap_nm"]["conflict"], false);
+}
+
+fn resolve_neck_against_widths(widths: &[i64], neck: i64, floor: Option<i64>) -> Value {
+    let (mut session, pair) = fixture(false);
+    for (index, width) in widths.iter().enumerate() {
+        apply(
+            &mut session,
+            SET_PAIR_CLASS,
+            json!({"class":Uuid::from_u128(index as u128 + 1),"name":format!("Width {index}"),"priority":1,"pairs":[pair],"width_nm":width}),
+        );
+    }
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({"class":Uuid::from_u128(10),"name":"Neck","priority":1,"pairs":[pair],"neck_width_nm":neck,"neck_max_length_nm":500_000}),
+    );
+    let catalog = session.project().unwrap().net_classes();
+    let ctx =
+        PairResolutionContext { board_min_width_nm: floor, board_rule: Some(Uuid::from_u128(20)), from_endpoint_nm: Some(0), ..Default::default() };
+    resolve_dimensions(&catalog.pair_classes.iter().collect::<Vec<_>>(), catalog, &ctx)
+}
+
+#[test]
+fn neck_conflict_reports_only_constraining_width_sources() {
+    let tied = resolve_neck_against_widths(&[250_000, 150_000, 175_000], 200_000, None);
+    let neck = &tied["neck_width_nm"];
+    assert_eq!(neck["conflict"], true);
+    assert_eq!(neck["opinions"].as_array().unwrap().len(), 3);
+    assert_eq!(neck["opinions"][1]["rule"], json!(Uuid::from_u128(2)));
+    assert_eq!(neck["opinions"][2]["rule"], json!(Uuid::from_u128(3)));
+    assert_eq!(tied["effective_width_nm"]["opinions"][3]["rule"], json!(Uuid::from_u128(10)));
+
+    let clamped = resolve_neck_against_widths(&[100_000], 200_000, Some(150_000));
+    let neck = &clamped["neck_width_nm"];
+    assert_eq!(neck["conflict"], true);
+    assert_eq!(neck["opinions"][1]["source"], "board_minimum");
+    assert_eq!(neck["opinions"][1]["rule"], json!(Uuid::from_u128(20)));
+    assert_eq!(clamped["effective_width_nm"]["value_nm"], 150_000);
+}
+
+#[test]
+fn preference_ties_respect_board_floor_before_neck_comparison() {
+    let mixed = resolve_neck_against_widths(&[100_000, 250_000], 150_000, Some(150_000));
+    assert_eq!(mixed["width_nm"]["value_nm"], Value::Null);
+    assert_eq!(mixed["width_nm"]["conflict"], true);
+    assert_eq!(mixed["neck_width_nm"]["conflict"], false);
+    assert_eq!(mixed["effective_width_nm"]["value_nm"], 150_000);
+
+    let below = resolve_neck_against_widths(&[100_000, 120_000], 150_000, Some(150_000));
+    let width = &below["width_nm"];
+    assert_eq!(width["value_nm"], 150_000);
+    assert_eq!(width["source"], "board_minimum");
+    assert_eq!(width["rule"], json!(Uuid::from_u128(20)));
+    assert_eq!(width["conflict"], true);
+    assert_eq!(width["opinions"].as_array().unwrap().len(), 3);
+    assert_eq!(below["neck_width_nm"]["conflict"], false);
+}
+
+/// Pair width and neck width resolve as routing preferences: equal-priority ties stay
+/// unresolved (`value_nm: null`, `conflict: true`) instead of picking the larger value.
+#[test]
+fn pair_width_resolves_as_preference_without_larger_winning_ties() {
+    let (mut session, pair) = fixture(false);
+    let narrow = Uuid::from_u128(1);
+    let wide = Uuid::from_u128(2);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": narrow,
+            "name": "Narrow",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 180_000,
+            "neck_width_nm": 120_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": wide,
+            "name": "Wide",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 260_000,
+            "neck_width_nm": 160_000,
+            "neck_max_length_nm": 300_000
+        }),
+    );
+    let tied = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    assert_eq!(tied["width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["width_nm"]["winner"], Value::Null);
+    assert_eq!(tied["width_nm"]["source"], Value::Null);
+    assert_eq!(tied["width_nm"]["conflict"], true);
+    assert_eq!(tied["width_nm"]["opinions"].as_array().unwrap().len(), 2);
+    assert_eq!(tied["neck_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["neck_width_nm"]["conflict"], true);
+    assert_eq!(tied["effective_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(tied["effective_width_nm"]["conflict"], true);
+
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":narrow,"name":"Narrow","priority":2,"pairs":[pair],"width_nm":180_000}));
+    let resolved = resolve(&mut session, pair, json!({}));
+    assert_eq!(resolved["width_nm"]["value_nm"], 180_000);
+    assert_eq!(resolved["width_nm"]["winner"], json!(narrow));
+    assert_eq!(resolved["width_nm"]["revision"], 2);
+    assert_eq!(resolved["width_nm"]["conflict"], false);
+}
+
+/// Resolution reports evaluation status (`unverified` / `unsupported`), per-record rule
+/// revisions (including referenced net-class revisions), sources on `max_uncoupled_nm` and
+/// `max_skew_nm`, and the pair's `NeedsReview` state after a topology change without blanket
+/// class inheritance onto newly split branches.
+#[test]
+fn pair_resolution_reports_status_revisions_and_needs_review_after_topology_change() {
+    let (mut session, pins) = circuit(6, false);
+    connect(&mut session, &pins[0], &pins[1]);
+    connect(&mut session, &pins[2], &pins[3]);
+    let positive = promote(&mut session, &pins[0]);
+    let negative = promote(&mut session, &pins[2]);
+    let pair = new_pair_id().unwrap();
+    apply(&mut session, CREATE_PAIR, json!({"pair":pair,"name":"Signal","positive":positive,"negative":negative}));
+
+    apply(&mut session, net_classes::CREATE, json!({"name":"Signals","rules":{"preferred_track_width_nm":170_000}}));
+    let net_class = session.project().unwrap().net_classes().definitions[0].id;
+    apply(&mut session, net_classes::UPDATE, json!({"class":net_class,"name":"Signals","rules":{"preferred_track_width_nm":190_000}}));
+    assert_eq!(session.project().unwrap().net_classes().get(net_class).unwrap().revision, 2);
+
+    let pair_class = Uuid::from_u128(1);
+    let base_args = json!({
+        "class": pair_class,
+        "name": "HighSpeed",
+        "priority": 1,
+        "net_class": net_class,
+        "gap_nm": 220_000,
+        "neck_gap_nm": 180_000,
+        "neck_max_length_nm": 400_000,
+        "max_uncoupled_nm": 500_000,
+        "max_skew_nm": 300_000,
+        "pairs": [pair]
+    });
+    apply(&mut session, SET_PAIR_CLASS, base_args.clone());
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
+    // No-op edit keeps revision 1.
+    apply(&mut session, SET_PAIR_CLASS, base_args.clone());
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 1);
+    // Real edit increments revision to 2.
+    let mut edited = base_args;
+    edited["gap_nm"] = json!(240_000);
+    apply(&mut session, SET_PAIR_CLASS, edited);
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].revision, 2);
+
+    // Stored revision 0 or missing revision is rejected on load.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    for mutate in [
+        Box::new(|obj: &mut serde_json::Map<String, Value>| {
+            obj.insert("revision".into(), json!(0));
+        }) as Box<dyn FnOnce(&mut serde_json::Map<String, Value>)>,
+        Box::new(|obj: &mut serde_json::Map<String, Value>| {
+            obj.remove("revision");
+        }),
+    ] {
+        let mut docs = saved.clone();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        mutate(entry["net_classes"]["pair_classes"][0].as_object_mut().unwrap());
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        assert!(decode_documents(&docs).is_err());
+    }
+
+    let report = resolve(&mut session, pair, json!({}));
+    assert_eq!(report["pair_state"], json!({"kind": "active"}));
+    assert_eq!(report["needs_review"], false);
+    assert_eq!(report["verification"], "unverified");
+    assert_eq!(report["unsupported_requirements"], json!(["neck_gap_nm", "neck_max_length_nm", "max_uncoupled_nm", "max_skew_nm"]));
+    assert_eq!(report["gap_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["gap_nm"]["revision"], 2);
+    assert_eq!(report["gap_nm"]["verification"], "unverified");
+    assert_eq!(report["width_nm"]["source"], "net_class");
+    assert_eq!(report["width_nm"]["rule"], json!(net_class));
+    assert_eq!(report["width_nm"]["revision"], 2);
+    assert_eq!(report["width_nm"]["verification"], "unverified");
+    assert_eq!(report["neck_gap_nm"]["verification"], "unsupported");
+    assert_eq!(report["max_uncoupled_nm"]["source"], "class/default");
+    assert_eq!(report["max_uncoupled_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["max_uncoupled_nm"]["revision"], 2);
+    assert_eq!(report["max_uncoupled_nm"]["verification"], "unsupported");
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["source"], "class/default");
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["rule"], json!(pair_class));
+    assert_eq!(report["max_uncoupled_nm"]["opinions"][0]["revision"], 2);
+    assert_eq!(report["max_skew_nm"]["source"], "class/default");
+    assert_eq!(report["max_skew_nm"]["rule"], json!(pair_class));
+    assert_eq!(report["max_skew_nm"]["revision"], 2);
+    assert_eq!(report["max_skew_nm"]["verification"], "unsupported");
+
+    // Mutate topology of the positive member net (connect a new pin to it): the net ID survives,
+    // the pair becomes NeedsReview, membership stays strictly on that pair, and resolve surfaces it.
+    connect(&mut session, &pins[0], &pins[4]);
+    let after_topology = resolve(&mut session, pair, json!({}));
+    assert_eq!(after_topology["needs_review"], true);
+    assert_eq!(after_topology["pair_state"]["kind"], "needs_review");
+    assert!(after_topology["pair_state"]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+    assert_eq!(session.project().unwrap().net_classes().pair_classes[0].pairs, vec![pair]);
+
+    // Explicit review clears NeedsReview in resolve as well.
+    apply(&mut session, UPDATE_PAIR, json!({"pair":pair,"name":"Signal","positive":positive,"negative":negative,"reviewed":true}));
+    let reviewed = resolve(&mut session, pair, json!({}));
+    assert_eq!(reviewed["needs_review"], false);
+    assert_eq!(reviewed["pair_state"], json!({"kind": "active"}));
+}
+
+/// Previewing a differential-pair removal that prunes pair-class membership shrinks non-pair
+/// bytes in the candidate. Neither synchronous nor prepared preview completion may cache that
+/// pruned candidate's inflated pair-row budget onto the unchanged source snapshot.
+#[test]
+fn pair_removal_preview_pruning_class_membership_does_not_inflate_folder_budget() {
+    use crate::{
+        CommandError,
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES},
+        schematic::{Point, TextAlign, fields::Field},
+        sheet_text::{DEFAULT_HEIGHT_NM, MAX_TEXTS, Text},
+        sheets::CREATE_SHEET,
+    };
+
+    let (mut session, pins) = circuit(36, true);
+    connect(&mut session, &pins[0], &pins[1]);
+    connect(&mut session, &pins[2], &pins[3]);
+    connect(&mut session, &pins[4], &pins[5]);
+    connect(&mut session, &pins[6], &pins[7]);
+    let p1_pos = promote(&mut session, &pins[0]);
+    let p1_neg = promote(&mut session, &pins[2]);
+    let p2_pos = promote(&mut session, &pins[4]);
+    let p2_neg = promote(&mut session, &pins[6]);
+    let first = Uuid::from_u128(0x101);
+    let second = Uuid::from_u128(0x102);
+    apply(&mut session, CREATE_PAIR, json!({"pair":first,"name":"First","positive":p1_pos,"negative":p1_neg}));
+    apply(&mut session, CREATE_PAIR, json!({"pair":second,"name":"Second","positive":p2_pos,"negative":p2_neg}));
+    let class = Uuid::from_u128(0x201);
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class,"name":"Lane","priority":1,"pairs":[first]}));
+    for number in 2..=18 {
+        apply(&mut session, CREATE_SHEET, json!({"name":format!("Sheet {number}")}));
+    }
+    apply(&mut session, "project.rename", json!({"name":"PairCapA"}));
+
+    let mut project = session.project().unwrap().clone();
+    let line = "😀".repeat(127);
+    let note_text = vec![line.as_str(); 16].join("\n");
+    let mut next_id = project.numeric_id_high_water.unwrap_or(0).max(10_000);
+    for sheet in Arc::make_mut(&mut project.sheets).iter_mut().skip(1) {
+        let mut texts = Vec::with_capacity(MAX_TEXTS);
+        for _ in 0..MAX_TEXTS {
+            next_id += 1;
+            texts.push(Text {
+                id: next_id,
+                text: note_text.clone(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                rotation: 0,
+                height_nm: DEFAULT_HEIGHT_NM,
+                align: TextAlign::Start,
+            });
+        }
+        sheet.texts = Arc::new(texts);
+    }
+    project.numeric_id_high_water = Some(next_id);
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        component.metadata.fields =
+            (1..=64).map(|i| (Uuid::from_u128(i).to_string(), Field { name: format!("Test field {i}"), value: String::new() })).collect();
+    }
+    let base = encode_documents(Arc::new(project.clone())).unwrap();
+    let base_total: usize = base.values().map(Vec::len).sum();
+    assert!(base_total + 8 < MAX_DOCUMENTS_BYTES, "base folder too large: {base_total}");
+    let mut padding = MAX_DOCUMENTS_BYTES - base_total - 8;
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        for field in component.metadata.fields.values_mut() {
+            let chunk = padding.min(2048 * 4);
+            field.value = "😀".repeat(chunk / 4);
+            field.value.push_str(["", "x", "λ", "界"][chunk % 4]);
+            padding -= chunk;
+        }
+        component.metadata.validate().unwrap();
+    }
+    assert_eq!(padding, 0);
+    let docs = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(MAX_DOCUMENTS_BYTES - docs.values().map(Vec::len).sum::<usize>(), 8);
+    let reopened = decode_documents(&docs).unwrap();
+    let instances_path = reopened.instances_document_path().expect("adopted instances document");
+    assert!(reopened.part_group_memberships.is_empty());
+    assert!(MAX_DOCUMENT_BYTES - docs[&instances_path].len() > 1024 * 1024);
+    assert!(MAX_DOCUMENT_BYTES - docs[ENTRY_POINT].len() > 1024 * 1024);
+    assert_eq!(reopened.differential_pairs().len(), 2);
+    assert_eq!(reopened.net_classes().pair_classes[0].revision, 1);
+    assert_eq!(reopened.net_classes().pair_classes[0].pairs, vec![first]);
+
+    let cold_session = || {
+        let mut s = Session::default();
+        s.open_snapshot(reopened.clone());
+        apply(&mut s, "project.rename", json!({"name":"PairCapB"}));
+        apply(&mut s, "project.rename", json!({"name":"PairCapC"}));
+        apply(&mut s, "edit.undo", json!({}));
+        assert!(!s.undo.is_empty() && !s.redo.is_empty());
+        s
+    };
+    let grow_params = |rev: u64, dry_run: bool| {
+        let mut params = json!({
+            "pair": second,
+            "name": "Second0123456789abcdef",
+            "positive": p2_pos,
+            "negative": p2_neg,
+            "expected_revision": rev,
+        });
+        if dry_run {
+            params["dry_run"] = json!(true);
+        }
+        params
+    };
+    let run_prepared_err = |s: &Session, command: &str, params: &Value| -> CommandError {
+        let mut job = s.prepare_pair_edit(command, params).unwrap();
+        while !job.step(256) {}
+        match job.take_result() {
+            Err(err) => err,
+            Ok(_) => panic!("expected {command} preparation to fail"),
+        }
+    };
+
+    // Baseline without any prior preview: growing the second pair by 16 ASCII bytes exceeds
+    // the remaining 8 bytes of the 48 MiB folder cap in both synchronous and prepared paths.
+    let mut control = cold_session();
+    let control_rev = control.revision();
+    let control_snap = control.snapshot().unwrap();
+    let control_saved = encode_documents(control_snap.clone()).unwrap();
+    assert_eq!(MAX_DOCUMENTS_BYTES - control_saved.values().map(Vec::len).sum::<usize>(), 8);
+    let control_history = [control.undo.len(), control.redo.len()];
+    let expected_err = control.apply(UPDATE_PAIR, &grow_params(control_rev, false)).unwrap_err();
+    assert!(matches!(&expected_err, CommandError::CapExceeded(msg) if msg.contains("size limit")), "{expected_err:?}");
+    assert_eq!(run_prepared_err(&control, UPDATE_PAIR, &grow_params(control_rev, false)), expected_err);
+    assert_eq!(control.revision(), control_rev);
+    assert!(Arc::ptr_eq(&control.snapshot().unwrap(), &control_snap));
+    assert_eq!([control.undo.len(), control.redo.len()], control_history);
+    assert_eq!(encode_documents(control.snapshot().unwrap()).unwrap(), control_saved);
+
+    // Cold synchronous removal preview prunes class membership while keeping has_pairs=true.
+    // The over-limit rename must still fail identically in synchronous and prepared paths.
+    let mut sync_session = cold_session();
+    let rev = sync_session.revision();
+    let snap = sync_session.snapshot().unwrap();
+    let saved = encode_documents(snap.clone()).unwrap();
+    let history = [sync_session.undo.len(), sync_session.redo.len()];
+    let preview = sync_session.execute(REMOVE_PAIR, &json!({"pair":first,"expected_revision":rev,"dry_run":true})).unwrap();
+    assert_eq!(preview["pair_change"]["changed"], true);
+    assert_eq!(preview["pair_change"]["affected_pair_classes"], json!([class]));
+    assert_eq!(sync_session.apply(UPDATE_PAIR, &grow_params(rev, false)).unwrap_err(), expected_err);
+    assert_eq!(sync_session.execute(UPDATE_PAIR, &grow_params(rev, true)).unwrap_err(), expected_err);
+    assert_eq!(run_prepared_err(&sync_session, UPDATE_PAIR, &grow_params(rev, false)), expected_err);
+    assert_eq!(sync_session.revision(), rev);
+    assert!(Arc::ptr_eq(&sync_session.snapshot().unwrap(), &snap));
+    assert_eq!([sync_session.undo.len(), sync_session.redo.len()], history);
+    assert_eq!(encode_documents(sync_session.snapshot().unwrap()).unwrap(), saved);
+
+    // Cold prepared removal preview (`prepare_pair_edit` + `complete_pair_edit`) must likewise
+    // leave the unpruned source uncached so both prepared and synchronous renames refuse it.
+    let mut prep_session = cold_session();
+    let rev = prep_session.revision();
+    let snap = prep_session.snapshot().unwrap();
+    let saved = encode_documents(snap.clone()).unwrap();
+    let history = [prep_session.undo.len(), prep_session.redo.len()];
+    let mut preview_job = prep_session.prepare_pair_edit(REMOVE_PAIR, &json!({"pair":first,"expected_revision":rev,"dry_run":true})).unwrap();
+    while !preview_job.step(256) {}
+    let prepared_preview = preview_job.take_result().unwrap().unwrap();
+    assert!(!prepared_preview.is_effectful());
+    let preview = prep_session.complete_pair_edit(prepared_preview, false).unwrap();
+    assert_eq!(preview["pair_change"]["changed"], true);
+    assert_eq!(preview["pair_change"]["affected_pair_classes"], json!([class]));
+    assert_eq!(run_prepared_err(&prep_session, UPDATE_PAIR, &grow_params(rev, false)), expected_err);
+    assert_eq!(prep_session.apply(UPDATE_PAIR, &grow_params(rev, false)).unwrap_err(), expected_err);
+    assert_eq!(prep_session.revision(), rev);
+    assert!(Arc::ptr_eq(&prep_session.snapshot().unwrap(), &snap));
+    assert_eq!([prep_session.undo.len(), prep_session.redo.len()], history);
+    assert_eq!(encode_documents(prep_session.snapshot().unwrap()).unwrap(), saved);
 }

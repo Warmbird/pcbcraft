@@ -125,10 +125,11 @@ fn pair_member_label_rename_records_both_split_and_merge() {
     assert_eq!(**by_id(session.project().unwrap(), pair), expected);
 }
 
-/// A label rename and attaching or detaching a bare terminal are not meaningful splits or
-/// merges. The pair list itself remains shared across these edits.
+/// A label rename keeps active intent and shares the pair list. Attaching a bare terminal is
+/// no split or merge, but the member's endpoints changed while its ID survived, so the pair needs
+/// review; detaching it again keeps that reason, and Undo/Redo and save/reopen restore both.
 #[test]
-fn pair_member_rename_and_bare_terminal_edits_keep_active_intent() {
+fn pair_member_rename_keeps_intent_and_endpoint_edits_need_review() {
     let (mut session, pins) = circuit(5, false);
     connect(&mut session, &pins[0], &pins[1]);
     connect(&mut session, &pins[2], &pins[3]);
@@ -140,11 +141,24 @@ fn pair_member_rename_and_bare_terminal_edits_keep_active_intent() {
     apply(&mut session, crate::net_labels::SET, json!({"id":label,"name":"Renamed","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     assert_eq!(id_for(&session, &pins[2]), by_id(&before, id).negative);
     assert!(Arc::ptr_eq(&session.project().unwrap().net_registry.pairs, &before.net_registry.pairs));
+    let renamed = session.snapshot().unwrap();
+
     let stub = connect(&mut session, &pins[3], &pins[4]);
-    assert!(Arc::ptr_eq(&session.project().unwrap().net_registry.pairs, &before.net_registry.pairs));
-    apply(&mut session, crate::DELETE_WIRE, json!({"wire":stub}));
-    assert!(Arc::ptr_eq(&session.project().unwrap().net_registry.pairs, &before.net_registry.pairs));
+    assert_eq!(id_for(&session, &pins[4]), by_id(&before, id).negative);
+    let mut expected = (**by_id(&before, id)).clone();
+    expected.state = PairState::NeedsReview { reason: "Member net endpoints changed; review endpoints.".into() };
+    assert_eq!(**by_id(session.project().unwrap(), id), expected);
+    let attached = session.snapshot().unwrap();
+    round_trip(&session);
+    apply(&mut session, "edit.undo", json!({}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(renamed).unwrap());
     assert_eq!(by_id(session.project().unwrap(), id).state, PairState::Active {});
+    apply(&mut session, "edit.redo", json!({}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(attached.clone()).unwrap());
+
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":stub}));
+    assert_eq!(id_for(&session, &pins[3]), expected.negative);
+    assert!(Arc::ptr_eq(by_id(session.project().unwrap(), id), by_id(&attached, id)));
 }
 
 /// Resolving an ambiguous net onto a provisional branch preserves an existing review reason

@@ -60,11 +60,12 @@ and the writer omits it. `{"kind":"needs_review","reason":"Member endpoints requ
 retains review context, with the same text bounds as `name`. Unknown fields and
 states, explicit nulls and missing required fields are refused. Active intent
 is not an electrical or routing qualification. When a topology change splits,
-merges, or retires a member net, the stored relationship keeps its original pair
-and member UUIDs without following successors and transitions to `needs_review`
-with a review reason; bare-terminal attach/detach and connectivity-preserving
-renames keep active intent. Creating a pair or changing its endpoints requires
-active (live) member nets.
+merges, or retires a member net, or changes the terminals or ports of a member
+net whose UUID survives, the stored relationship keeps its original pair and
+member UUIDs without following successors and transitions to `needs_review`
+with a review reason. Connectivity-preserving renames keep active intent, and
+an existing review reason is never overwritten by a later change. Creating a
+pair or changing its endpoints requires active (live) member nets.
 
 The current project and instance formats accept optional pairs. Historical
 project/45 and instances/8 require pairs. A present `pairs` array must be
@@ -91,11 +92,17 @@ they do not change layer connectivity, pair identity or routing.
 
 ## Differential pair classes
 
-A nonempty `net_classes.pair_classes` array uses `pcbcraft-net-classes/5` in
-`pcbcraft-project/70`. It may accompany an empty ordinary `definitions` array.
-Class and member UUID lists are sorted by UUID; both classes and memberships
-have fixed caps. When present, `layers` maps 1–64 distinct lowercase hyphenated,
-non-nil layer UUIDs to sparse rows. New or changed rows must address current copper.
+A nonempty `net_classes.pair_classes` array requires `pcbcraft-project/79`.
+Its catalog uses `pcbcraft-net-classes/5` or, with class-to-class clearances,
+`pcbcraft-net-classes/6`. It may accompany an empty ordinary `definitions` array,
+as well as optional class thermal settings and optional saved Simulation setups
+(`"simulation_setup": true` with `simulation.json`).
+Each pair class is a keyed JSON object carrying a non-nil UUID `id` and a
+positive `revision` that starts at 1 and increments on each edit, net-class
+rebind or pair-removal prune. Class and member UUID lists are sorted by UUID;
+both classes and memberships have fixed caps. When present, `layers` maps 1–64
+distinct lowercase hyphenated, non-nil layer UUIDs to keyed sparse objects. New
+or changed rows must address current copper.
 A saved row whose layer no longer exists keeps its UUID: it may be retained unchanged
 or removed, but cannot resolve on a different layer. Omit unspecified dimensions rather
 than writing `null`, and omit the map when there are no overrides. Default and
@@ -109,9 +116,23 @@ For a dimension the resolver checks the selected region, pair-specific query
 override, pair-class layer row, pair-class default row, referenced net-class
 preferred width (for width), then the board baseline. A class layer row beats
 class defaults for values it supplies; higher priority wins within the same
-level. Equal-priority disagreement is reported and gap uses the stricter larger
-minimum. A result includes its revision, the winner and all contributing
-values. Region selection is a separate caller responsibility; the public
+level. Hard minimums (`gap_nm`, `neck_gap_nm`) tighten on equal-priority ties
+and never undercut the board's minimum clearance (`board_minimum` wins with
+`conflict: true`); maximums (`neck_max_length_nm`, `max_uncoupled_nm`,
+`max_skew_nm`) take the stricter smaller value on equal-priority ties; width
+preferences (`width_nm`, `neck_width_nm`) follow precedence without treating
+larger widths as stricter, leave equal-priority disagreements unresolved
+(`value_nm: null`, `conflict: true`), and never undercut the board's minimum
+track width. If all winning preferences fall below that floor, `board_minimum`
+wins with `conflict: true` even on a tie. Mixed ties stay unresolved; the neck
+comparison uses the floor in place of sub-minimum preferences. A cross-source neck
+dimension above the resolved ordinary dimension flags `conflict: true` with both
+sources and falls back to the ordinary dimension in `effective_*`. Every result
+reports its `rule_revision`, `pair_state` and `needs_review` flag, `verification`
+(`unverified`) and `unsupported_requirements` (for neck, uncoupled and skew
+rules that have no checker yet), and for each dimension its winner, `source`,
+contributing `rule` ID and `revision`, `verification`, and all competing
+opinions. Region selection is a separate caller responsibility; the public
 query does not infer a region.
 
 ## Transactions and reconciliation
@@ -132,9 +153,13 @@ or a canonical replacement on the unique meaningful continuation.
 
 An anchored split keeps the source UUID on its selected continuation and gives
 other meaningful branches fresh UUIDs. Missing/distributed anchor evidence records
-an ambiguity. A merge of meaningful networks receives a fresh UUID, with lineage
-to persistent or snapshot-qualified derived sources. A bare new pin is not a
-second source. No remaining meaningful network retires the identity without
+an ambiguity. Wholly joining unnamed networks (none of which splits across multiple results)
+without authored net intent, class bindings, appearance overrides or external
+pair, ambiguity, voltage or board references into a single named net whose chosen
+continuation is the resulting network keeps the named net's UUID and retires the
+absorbed records as merged into it. Any other merge of meaningful
+networks receives a fresh UUID, with lineage to persistent or snapshot-qualified
+derived sources. A bare new pin is not a second source. No remaining meaningful network retires the identity without
 promoting orphan geometry. Later edits keep ambiguity branch references current;
 resolving an ambiguity is explicit stored state.
 
