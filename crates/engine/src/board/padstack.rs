@@ -182,11 +182,28 @@ impl ViaPadStack {
             })
             && self.unconnected_inner.is_none_or(|policy| match policy {
                 ViaUnconnectedInner::Same | ViaUnconnectedInner::None => true,
-                ViaUnconnectedInner::Circle { diameter_nm } => diameter_nm > drill_nm && diameter_nm <= super::track::MAX_VIA_DIAMETER_NM,
+                ViaUnconnectedInner::Circle { diameter_nm } => {
+                    diameter_nm > drill_nm
+                        && diameter_nm <= super::track::MAX_VIA_DIAMETER_NM
+                        && self.copper.iter().all(|entry| match (entry.layer, entry.feature) {
+                            (ViaCopperSelector::Inner { .. }, ViaLayerFeature::Circle { diameter_nm: inner }) => diameter_nm <= inner,
+                            _ => true,
+                        })
+                }
             })
             && [self.front_mask, self.back_mask].into_iter().flatten().all(|feature| match feature {
                 ViaLayerFeature::Omitted => true,
                 ViaLayerFeature::Circle { diameter_nm } => (1..=super::track::MAX_VIA_DIAMETER_NM).contains(&diameter_nm),
+            })
+    }
+
+    /// Validate this pad stack against a via's nominal pad diameter and drill diameter.
+    /// Any custom `unconnected_lands` circle must fit within the normal land on every inner layer.
+    pub fn valid_for_via(&self, via_diameter_nm: i64, drill_nm: i64) -> bool {
+        self.valid(drill_nm)
+            && self.unconnected_inner.is_none_or(|policy| match policy {
+                ViaUnconnectedInner::Same | ViaUnconnectedInner::None => true,
+                ViaUnconnectedInner::Circle { diameter_nm } => diameter_nm <= via_diameter_nm,
             })
     }
 
@@ -690,6 +707,37 @@ impl PadStack {
             && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
             && [&self.mounting_paste, &self.opposite_paste].into_iter().flatten().all(|feature| feature.valid(center, None, true))
     }
+
+    /// Check that any custom `unconnected_lands` shape fits within the pad's normal copper land
+    /// on every applicable inner layer (both the shared default land and any inner override).
+    pub(super) fn unconnected_inner_contained(&self, pad: &super::definition::RectPad) -> bool {
+        let Some(UnconnectedInner::Shape { land: fallback }) = &self.unconnected_inner else {
+            return true;
+        };
+        let contained = |normal: &OffsetLand| -> bool {
+            if fallback == normal {
+                return true;
+            }
+            if fallback.offset == normal.offset && fallback.geometry.shape == PadShape::Circle && normal.geometry.shape == PadShape::Circle {
+                return fallback.geometry.width_nm <= normal.geometry.width_nm;
+            }
+            let (Some(fb), Some(norm)) = (fallback.place(pad.center, &|p| p), normal.place(pad.center, &|p| p)) else {
+                return false;
+            };
+            let (Ok(fb_mat), Ok(norm_mat)) = (fb.contour().material(), norm.contour().material()) else {
+                return false;
+            };
+            fb_mat.boolean(&norm_mat, pcbcraft_geometry::planar::Operation::Difference).is_ok_and(|diff| diff.is_empty())
+        };
+        let default_land = OffsetLand { geometry: pad.land(), offset: Point { x_nm: 0, y_nm: 0 } };
+        if !default_land.valid(pad.center, None) || !contained(&default_land) {
+            return false;
+        }
+        self.copper.iter().all(|entry| match (entry.layer, &entry.feature) {
+            (CopperSelector::Inner { .. }, LayerFeature::Shape { land }) => contained(land),
+            _ => true,
+        })
+    }
 }
 
 /// A present override must be a named-field object. Omit the key for a uniform pad.
@@ -972,7 +1020,7 @@ pub(crate) fn validate_board(board: &super::Board) -> Result<(), String> {
         };
         for via in &board.vias {
             if let Some(stack) = &via.pad_stack
-                && (!stack.valid(via.drill_nm) || !stack.valid_for_order(order))
+                && (!stack.valid_for_via(via.diameter_nm, via.drill_nm) || !stack.valid_for_order(order))
             {
                 return Err(format!("Via {} needs a compatible copper stackup", via.id));
             }

@@ -2790,3 +2790,183 @@ fn choose_test_points_uses_resolved_via_mask_and_outer_copper() {
         assert_eq!(query(&mut session)["test_points"]["kept"], 0, "aperture {diameter}");
     }
 }
+
+/// F1 regression: custom `unconnected_lands` fallbacks must fit within the normal copper land on
+/// every applicable inner layer (both default land and inner overrides) for vias and plated pads,
+/// so connecting copper can never shrink a land and leave a `remove` neighbor falsely retained.
+#[test]
+fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
+    let mut session = four_layer_fixture();
+    let [front, in1, in2, _back] = four_copper(&session);
+    let pad_a_center = view(&session).footprints().flat_map(|fp| fp.pads).find(|p| p.net.is_some()).unwrap().center;
+    let v1_at = pt(20_000_000, 20_000_000);
+    let v2_at = pt(20_700_000, 20_000_000);
+    add_via(&mut session, v1_at, Some(json!({"unconnected_lands": "remove"})));
+    let v1_id = view(&session).vias()[0].id;
+
+    // Adding v2 (0.60 mm nominal) with a 1.00 mm unconnected fallback is refused atomically.
+    let rev_before = session.revision();
+    assert!(
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "at": v2_at,
+                    "via_diameter_nm": 600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 1_000_000}},
+                    "expected_revision": rev_before,
+                }),
+            )
+            .is_err()
+    );
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(view(&session).vias().len(), 1);
+
+    // Add v2 as a normal 0.60 mm via, then verify SET_VIA_PAD_STACK refuses both a fallback larger
+    // than nominal (1.00 mm > 0.60 mm) and one larger than an inner override (0.55 mm > 0.50 mm).
+    add_via(&mut session, v2_at, None);
+    let v2_id = view(&session).vias().iter().find(|v| v.id != v1_id).unwrap().id;
+    let rev_v2 = session.revision();
+    for bad_stack in [
+        json!({"unconnected_lands": {"kind": "circle", "diameter_nm": 1_000_000}}),
+        json!({
+            "copper": [{"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 500_000}}],
+            "unconnected_lands": {"kind": "circle", "diameter_nm": 550_000},
+        }),
+    ] {
+        assert!(
+            session
+                .apply(SET_VIA_PAD_STACK, &json!({"vias": [v2_id], "pad_stack": bad_stack, "expected_revision": rev_v2}))
+                .is_err(),
+            "expected refusal for {bad_stack}"
+        );
+        assert_eq!(session.revision(), rev_v2);
+    }
+
+    // Valid contained fallback (0.45 mm <= 0.60 mm) succeeds; shrinking nominal diameter below it
+    // via SET_VIA_SIZE is refused atomically.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [v2_id], "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 450_000}}, "expected_revision": rev_v2}),
+        )
+        .unwrap();
+    let rev_valid = session.revision();
+    assert!(
+        session
+            .apply(
+                SET_VIA_SIZE,
+                &json!({"vias": [v2_id], "via_diameter_nm": 400_000, "via_drill_nm": 300_000, "expected_revision": rev_valid}),
+            )
+            .is_err()
+    );
+    assert_eq!(session.revision(), rev_valid);
+
+    // With the valid contained fallback and a far-side In1 track into v2 (0.70 mm spacing, 0.30 mm
+    // radii -> 0.10 mm gap), v1 stays unconnected/none on In1 and only v2 flashes on In1, matching
+    // resumable resolution step-for-step.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a_center, pt(pad_a_center.x_nm, v1_at.y_nm), v1_at, v2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in1,
+                "width_nm": 200_000,
+                "points": [pt(22_500_000, 20_000_000), v2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let board = view(&session);
+    let inspected = board.inspect_vias();
+    let find_via = |id: Uuid| inspected.iter().find(|v| v["id"] == id.to_string()).unwrap();
+    assert_eq!(layer_entry(find_via(v1_id), in1)["connected"], json!(false));
+    assert_eq!(layer_entry(find_via(v1_id), in1)["state"], "none");
+    assert_eq!(layer_entry(find_via(v2_id), in1)["connected"], json!(true));
+    assert_eq!(layer_entry(find_via(v2_id), in1)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+    assert_eq!(layer_entry(find_via(v1_id), in2)["state"], "none");
+    assert_eq!(layer_entry(find_via(v2_id), in2)["land"], json!({"shape": "circle", "diameter_nm": 450_000}));
+    let files = board.fabrication_outputs().unwrap();
+    let flashes = |layer: &str| files.iter().find(|f| f.contents.contains(layer)).unwrap().contents.matches("D03*").count();
+    assert_eq!(flashes("Copper,L2,Inr"), 1, "only v2 must flash on In1");
+    let order = board.copper_order();
+    let synchronous = super::inner_lands::InnerLandResolution::for_board(board);
+    let mut work = super::inner_lands::Work::new(board, board.filled_zones().and_then(Result::ok));
+    while !work.step(board, 1) {}
+    let resumed = work.publish(board);
+    for via in board.vias() {
+        assert_eq!(resumed.via_layers(via, &order), synchronous.via_layers(via, &order));
+    }
+
+    // Plated through-hole pad: custom unconnected_lands shape extending outside default land or an
+    // inner copper override is refused by RectPad::valid and SET_PAD_PROPERTIES.
+    let mut pad_session = super::tests::route_edit_fixture();
+    let fp_id = view(&pad_session).footprints().next().unwrap().id;
+    let mut base_pad = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    base_pad.opposite_copper = None;
+    base_pad.process = None;
+    base_pad.rotation = 0;
+    base_pad.width_nm = 1_200_000;
+    base_pad.height_nm = 1_200_000;
+    base_pad.shape = PadShape::Circle;
+    base_pad.corner_radius_nm = 0;
+    base_pad.drill_nm = Some(600_000);
+
+    let oversize_default = RectPad {
+        pad_stack: Some(Box::new(PadStack {
+            unconnected_inner: Some(UnconnectedInner::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 1_400_000, height_nm: 1_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                    offset: pt(0, 0),
+                },
+            }),
+            ..PadStack::default()
+        })),
+        ..base_pad.clone()
+    };
+    assert!(!oversize_default.valid(), "unconnected pad shape larger than default land must be rejected");
+    assert!(
+        pad_session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": oversize_default, "expected_revision": pad_session.revision()}))
+            .is_err()
+    );
+
+    let oversize_inner = RectPad {
+        pad_stack: Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Inner { index: 1 },
+                feature: LayerFeature::Shape {
+                    land: OffsetLand {
+                        geometry: LandGeometry { width_nm: 900_000, height_nm: 900_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                        offset: pt(0, 0),
+                    },
+                },
+            }],
+            unconnected_inner: Some(UnconnectedInner::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 1_000_000, height_nm: 1_000_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                    offset: pt(0, 0),
+                },
+            }),
+            ..PadStack::default()
+        })),
+        ..base_pad
+    };
+    assert!(!oversize_inner.valid(), "unconnected pad shape larger than inner override must be rejected");
+    assert!(
+        pad_session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": oversize_inner, "expected_revision": pad_session.revision()}))
+            .is_err()
+    );
+}

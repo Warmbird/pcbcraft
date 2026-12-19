@@ -1140,6 +1140,7 @@ impl RectPad {
         if let Some(stack) = &self.pad_stack
             && (self.opposite_copper.is_some()
                 || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some())
+                || !stack.unconnected_inner_contained(self)
                 || stack.validate_paste_openings(self).is_err())
         {
             return false;

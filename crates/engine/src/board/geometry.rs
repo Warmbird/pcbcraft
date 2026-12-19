@@ -827,7 +827,7 @@ impl Contour {
     }
 
     /// The planar material of any contour in board nanometres, borrowed when already resolved.
-    fn material(&self) -> pcbcraft_geometry::Result<std::borrow::Cow<'_, Regions>> {
+    pub(crate) fn material(&self) -> pcbcraft_geometry::Result<std::borrow::Cow<'_, Regions>> {
         use std::borrow::Cow;
         if let Some(regions) = self.resolved_regions() {
             return Ok(Cow::Borrowed(regions));

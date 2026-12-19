@@ -383,9 +383,10 @@ impl Via {
                 "a via needs a non-nil identity, a non-nil stitch group when one is set, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
             ));
         }
-        if self.pad_stack.as_ref().is_some_and(|stack| !stack.valid(self.drill_nm)) {
+        if self.pad_stack.as_ref().is_some_and(|stack| !stack.valid_for_via(self.diameter_nm, self.drill_nm)) {
             return Err(
-                "a via pad stack needs unique valid layer selectors, copper diameters larger than the drill, and bounded mask openings".into()
+                "a via pad stack needs unique valid layer selectors, copper diameters larger than the drill, unconnected inner circles within the inner copper lands, and bounded mask openings"
+                    .into(),
             );
         }
         Ok(())
