@@ -574,7 +574,7 @@ impl Backend for CliHeadless {
     }
 
     /// Forward cancellation and progress callbacks to the inner headless backend.
-    fn execute_with_context(&mut self, request: Value, context: &pcbcraft_mcp::backend::CallContext) -> Result<(Value, Vec<Value>), Failure> {
+    fn execute_with_context(&mut self, request: Value, context: &pcbcraft_mcp::CallContext) -> Result<(Value, Vec<Value>), Failure> {
         if let Some(reply) = self.picture(&request["command"], &request) {
             return reply.map(|reply| (reply, Vec::new()));
         }
@@ -1091,7 +1091,7 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
             "entry": opts.entry,
             "params": opts.params,
         });
-        let context = pcbcraft_mcp::backend::CallContext::default();
+        let context = pcbcraft_mcp::CallContext::default();
         let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, &context).map_err(|failure| failure.message)?;
         if let Some(destination) = opts.output {
             let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;

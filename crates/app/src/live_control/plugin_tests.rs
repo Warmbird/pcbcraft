@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use craft_control::loopback::Connection;
 use pcbcraft_engine::plugin_host::{INSPECT_COMMAND, RUN_COMMAND, approval_hash};
 use pcbcraft_mcp::{
-    backend::{Backend, CallContext},
+    Backend, CallContext,
     live::Remote,
     timing::CallRecord,
 };

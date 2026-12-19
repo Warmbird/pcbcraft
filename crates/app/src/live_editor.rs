@@ -215,7 +215,7 @@ impl Editor for LiveEditor<'_> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let context = pcbcraft_mcp::backend::CallContext::default();
+                    let context = pcbcraft_mcp::CallContext::default();
                     Some(pcbcraft_mcp::plugin::run_on_session(&mut self.app.session, params, &context).map(|(value, _)| value))
                 }
             }
