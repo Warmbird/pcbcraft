@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference renumbering
+
+[`pcb.preview_reference_renumber`](../pcb/single-board-update.md#renumber-by-board-position)
+returns `back_annotation_preview` with the project and board IDs, ordered changes
+and a review token. Call `pcb.apply_reference_rename` with that `token` and the
+same explicit `board` and `expected_revision` to apply the entire batch or none.
+
 ## Board reference rename preview
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
@@ -113,7 +120,7 @@ cap. Re-submitting identical `(id, revision)` content is a strict no-op; conflic
 or a revision at or below the identity's issued watermark (including across Undo/Redo) is
 refused. Retiring an identity leaves an active board pin valid offline. Catalog limits are
 `64` profile identities (`MAX_PROFILES`), `64` retained revisions (`MAX_REVISIONS`) and
-`8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `16 MiB` native
+`8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `18 MiB` native
 `project.json` limit checked before publishing.
 
 In `constraints.via_capabilities`, an unsupported through via accepts only `supported: false`.
@@ -131,7 +138,8 @@ If `digest` is provided, it must match the lowercase 64-hex SHA-256 digest of th
 revision's canonical JSON export. Retired profiles cannot be newly pinned (re-pinning the
 board's already-active pin is a strict no-op). Pinning is one command and one undo step,
 never mutates design rules, copper geometry, materials or output recipes, and checks the
-`16 MiB` board document limit before publishing. Both commands require an edit session
+`18 MiB` board document limit before publishing. Both commands also check the native
+folder limits (4,096 documents and 48 MiB excluding model payloads) and require an edit session
 (`SessionScope::Edit`) and an open project with a board. Board pinning and unpinning,
 including a repeated pin, are unavailable on boards with active teardrops. Copper arcs
 alone do not prevent a pin change.
@@ -145,6 +153,28 @@ and retained `revisions`) and per-board `fabrication_profile` (`null` when unpin
 `{"profile","revision","digest"}` when pinned). Cleanup releases only unpinned superseded
 or retired payloads while Undo snapshots retain shared immutable payloads.
 
+## Installed height check
+
+Run `pcb.check_heights` through `execute`, including in a read-only session:
+
+```json
+{"command":"pcb.check_heights","params":{"max_nm":2000000,"heights":{"footprint-1":2300000},"side":"front","area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10000000,"y_nm":8000000}}}}
+```
+
+Supply `board` by UUID or omit it for the single board. `max_nm` and the
+`heights` object are required. Map up to 4096 placed footprint IDs from that
+board to installed heights measured outward from the mounting face. The limit
+and heights are whole nonnegative nanometers within the board coordinate range.
+Unknown IDs are errors. Omit unavailable measurements, not the placement itself.
+Optional filters intersect: `group` is a project part-group UUID, `side` is
+`front` or `back`, and `area` is a positive rectangle including its edges.
+It selects footprint origins, not body intersections.
+
+`height_check` contains the board target, `max_nm` and matching `rows` in placement
+order. Each row reports board, footprint, origin, side and `outcome`:
+`within_limit` (including equality), `exceeds_limit`, or `unknown` for an omitted
+height. Only known rows include `height_nm`. The query saves no rule or heights,
+does not derive dimensions from artwork and does not verify solid clearance.
 ## Assembly orientation check
 
 `pcb.check_assembly` checks the addressed board, or the only board when `board` is
@@ -383,6 +413,10 @@ when more matches or split aliases remain. It returns data with `inspect: false`
 and does not edit the project. See
 [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
+`part_instances.find_group_candidates` likewise previews part instances whose named
+part field matches a value pattern, with their complete group sets, and does not edit
+the project. See [field candidates](../formats/part-groups.md#field-candidates) for
+applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -728,7 +762,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and currently block fabrication export and whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board pours.
 
 ## Artwork import
 

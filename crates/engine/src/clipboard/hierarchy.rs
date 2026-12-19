@@ -133,6 +133,9 @@ impl Fragment {
     /// extended payloads and empty roots. Native decoding already checked geometry and hierarchy.
     pub(super) fn validate_scope(&self, extended: bool) -> Result<(), CommandError> {
         let p = &self.project;
+        if !p.fabrication_profiles.is_empty() {
+            return Err(invalid("clipboard cannot transfer project-owned fabrication profiles"));
+        }
         if !p.design_rules().is_empty() {
             return Err(invalid("clipboard cannot transfer project-owned design rules"));
         }

@@ -682,18 +682,14 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     let mut pin_session = Session::default();
     pin_session.open_snapshot(s.snapshot().unwrap());
     let profile = crate::board::fabrication_profile::install_test_profile(&mut pin_session);
+    let byte_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     check_atomic_refusals(
         &mut pin_session,
-        &[(
-            crate::PIN_FABRICATION_PROFILE,
-            json!({"board":board,"pin":{"profile":profile,"revision":1}}),
-            "board document exceeds the 16 MiB limit".to_owned(),
-        )],
+        &[(crate::PIN_FABRICATION_PROFILE, json!({"board":board,"pin":{"profile":profile,"revision":1}}), byte_limit.clone())],
     );
     s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[track_ids[0]],"locked":true,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), saved[&path].len() + lock_growth);
     s.apply("edit.undo", &Value::Null).unwrap();
-    let byte_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     check_atomic_refusals(
         &mut s,
         &[
@@ -818,6 +814,7 @@ pub(crate) fn add_unrouted_board_padding(project: &mut Project, footprints: usiz
             pad_stack: None,
             process: None,
             finished_hole: None,
+            castellated: false,
         })
         .collect();
     let definition = Arc::new(FootprintDefinition {

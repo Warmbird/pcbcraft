@@ -116,7 +116,7 @@ impl ProfileJob {
     fn advance(&mut self, budget: usize) -> Result<Option<PreparedProfile>, CommandError> {
         let board = self.command == PIN_FABRICATION_PROFILE;
         let candidate = if let Some((_, _, encoder)) = self.pending.as_mut() {
-            if !encoder.step_profile_preflight(budget, board).map_err(CommandError::InvalidParams)? {
+            if !encoder.step_profile_preflight(budget).map_err(CommandError::InvalidParams)? {
                 return Ok(None);
             }
             self.pending.take().map(|(candidate, highest, _)| (candidate, highest))
@@ -138,7 +138,7 @@ impl ProfileJob {
                     Project::reconcile_nets,
                 )?;
                 let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
-                self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate)));
+                self.pending = Some((candidate.clone(), highest, DocumentsEncoder::size_preflight(candidate)));
                 return Ok(None);
             }
             None

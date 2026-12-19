@@ -195,7 +195,7 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
         json!({"profile": profile_id, "revision": 2, "digest": expected_digest})
     );
 
-    // Save split documents and confirm formats /72 and /79, then reload.
+    // Save split documents and confirm formats /80 and /96, then reload.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     let board_doc: Value = serde_json::from_slice(&saved[&board_path(&saved)]).unwrap();
@@ -442,7 +442,7 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     assert_eq!(session.project().unwrap().board.pour_keepouts, keepouts_before);
     assert_eq!(session.project().unwrap().output_recipes(), recipes_before.as_slice());
 
-    // Round-trip save/reload with /72 + /79 carrying keepouts, rules, setup, assembly profile and recipes.
+    // Round-trip save/reload with /80 + /96 carrying keepouts, rules, setup, assembly profile and recipes.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
@@ -471,7 +471,7 @@ fn profile_pin_preserves_readability_and_unpin_restores_format_94() {
     assert_eq!(serde_json::from_slice::<Value>(&before[&path]).unwrap()["format"], "pcbcraft-board/94");
     pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/95");
+    assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/96");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.silkscreen, Some(readable));
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
@@ -499,7 +499,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&bad).unwrap_err().contains("fabrication_profiles"));
 
-    // 2. project/79 without fabrication_profiles or with empty catalog is refused.
+    // 2. project/80 without fabrication_profiles or with empty catalog is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profiles");
@@ -519,16 +519,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/95 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/96 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 95"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 96"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 95"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 96"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);
@@ -740,7 +740,7 @@ fn undo_of_first_flat_file_catalog_edit_keeps_saveable_watermark() {
     assert_unchanged(&s, &before);
 }
 
-/// MAX_PROFILES (64) limit and exact 16 MiB project.json preflight are enforced before publishing.
+/// Profile count, project.json size and total folder size are enforced before publishing.
 #[test]
 fn profile_count_and_project_document_size_limits_are_enforced_before_publishing() {
     let (mut session, _board) = project_with_board();
@@ -760,8 +760,9 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("at most 64")), "{err:?}");
     assert_unchanged(&session, &before);
 
-    // Near-16-MiB project.json preflight: refuse a pin that would push project.json past MAX_DOCUMENT_BYTES.
-    let (mut tight, _board) = project_with_board();
+    // Leave only one byte in project.json for a new catalog.
+    let (mut tight, board) = project_with_board();
+    tight.apply(INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":2,"expected_revision":tight.revision()})).unwrap();
     for index in 0..140 {
         let position = json!({
             "definition": "resistor",
@@ -797,4 +798,89 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("exceeds its size limit")), "{err:?}");
     assert!(Arc::ptr_eq(&tight.snapshot().unwrap(), &before_tight));
     assert_eq!(tight.revision(), rev_tight);
+
+    // Give project.json plenty of room but leave just one byte in the folder. Use real
+    // retained assets so the preflight must count the payloads behind its placeholders.
+    let mut project = tight.project().unwrap().clone();
+    Arc::make_mut(&mut project.components).values_mut().next().unwrap().metadata.fields.clear();
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    Arc::make_mut(&mut project.board).tracks.extend((1..=40_000).map(|i| {
+        let start = Point { x_nm: (i % 200) * 1_000_000, y_nm: (i / 200) * 1_000_000 };
+        crate::board::track::Track {
+            id: Uuid::from_u128(i as u128),
+            locked: false,
+            layer,
+            width_nm: 200_000,
+            start,
+            end: Point { x_nm: start.x_nm + 500_000, ..start },
+        }
+    }));
+    let total = encode_documents(Arc::new(project.clone())).unwrap().values().map(Vec::len).sum::<usize>();
+    let mut remaining = crate::persistence::MAX_DOCUMENTS_BYTES - 1 - total;
+    let assets = Arc::make_mut(&mut project.asset_payloads);
+    while remaining > 0 {
+        let count = remaining.min(crate::persistence::assets::MAX_ASSET_BYTES);
+        let payload = vec![assets.len() as u8; count];
+        crate::persistence::assets::store(assets, payload).unwrap();
+        remaining -= count;
+    }
+    tight.open_snapshot(Arc::new(project));
+    let before = state(&tight);
+    let saved = encode_documents(before.0.clone()).unwrap();
+    assert_eq!(saved.values().map(Vec::len).sum::<usize>(), crate::persistence::MAX_DOCUMENTS_BYTES - 1);
+    let err = set_profile(&mut tight, pid, sample_profile_json(pid, 1, "Folder Too Tight", 100_000)).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("document count or total size limit")), "{err:?}");
+    assert_unchanged(&tight, &before);
+}
+
+/// Restoring an earlier version via `file.restore_version` retains fabrication profile revision
+/// watermarks from the current project, refuses reissuing revision 1, and treats a repeat restore
+/// as a no-op.
+#[test]
+fn version_restore_retains_fabrication_profile_revision_watermarks() {
+    let (mut session, board) = project_with_board();
+    let earlier = session.snapshot().unwrap();
+    let id = install_test_profile(&mut session);
+    pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
+    let pinned = session.snapshot().unwrap();
+
+    let prepared = crate::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &earlier).unwrap();
+    assert!(prepared.is_effectful());
+    let before_rev = session.revision();
+    assert!(session.restore_version(prepared, "v1").unwrap() > before_rev);
+
+    let restored = session.project().unwrap();
+    assert!(restored.fabrication_profiles().heads.is_empty());
+    assert!(restored.fabrication_profiles().revisions.is_empty());
+    assert_eq!(restored.fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+    assert!(board_view(&session).fabrication_profile().is_none());
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], FABRICATION_PROFILE_PROJECT_FORMAT);
+    assert_eq!(entry["fabrication_profiles"]["heads"], json!([]));
+    assert_eq!(entry["fabrication_profiles"]["revisions"], json!([]));
+    assert_eq!(entry["fabrication_profiles"]["revision_watermarks"], json!([{"profile": id, "revision": 1}]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+
+    let repeat_before = state(&session);
+    let repeat = crate::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &earlier).unwrap();
+    assert!(!repeat.is_effectful());
+    assert_eq!(session.restore_version(repeat, "v1").unwrap(), repeat_before.1);
+    assert_unchanged(&session, &repeat_before);
+
+    let before_reissue = state(&session);
+    let err = set_profile(&mut session, id, sample_profile_json(id, 1, "Reissued", 120_000)).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("revision conflict")), "{err:?}");
+    assert_unchanged(&session, &before_reissue);
+
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()), encode_documents(pinned));
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+
+    set_profile(&mut session, id, sample_profile_json(id, 2, "Next", 120_000)).unwrap();
+    assert_eq!(session.project().unwrap().fabrication_profiles().heads, [ProfileHead { profile: id, revision: 2, removed: false }]);
+    assert!(session.project().unwrap().fabrication_profiles().revision_watermarks.is_empty());
 }

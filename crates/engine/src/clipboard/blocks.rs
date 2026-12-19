@@ -227,6 +227,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     project.net_classes = Arc::default();
     project.parameters = Arc::default();
     project.assembly_profiles = Arc::default();
+    project.fabrication_profiles = Arc::default();
     project.lifecycle = Arc::default();
     project.output_recipes = Arc::default();
     project.assembly_variants = Arc::default();
@@ -332,6 +333,7 @@ impl BlockDocument {
         }
         if !root.output_recipes.is_empty()
             || !root.assembly_profiles.is_empty()
+            || !root.fabrication_profiles.is_empty()
             || !root.assembly_variants.is_empty()
             || !root.design_rules().is_empty()
             || !root.net_classes.definitions.is_empty()

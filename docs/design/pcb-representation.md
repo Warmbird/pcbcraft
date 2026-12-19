@@ -414,9 +414,9 @@ output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
 resolution. The engine imports and exports standalone
 [`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md),
-pins immutable revisions in the project catalog (`pcbcraft-project/79`) via
+pins immutable revisions in the project catalog (`pcbcraft-project/80`) via
 `pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
-a board (`pcbcraft-board/95`) via `pcb.pin_fabrication_profile` in one command and
+a board (`pcbcraft-board/96`) via `pcb.pin_fabrication_profile` in one command and
 one undo step. The pinned revision supplies [minimum rule values](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
 for the resolver and design checks.
 
