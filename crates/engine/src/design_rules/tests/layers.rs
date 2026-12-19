@@ -154,6 +154,6 @@ fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
     assert!(layered_text.contains(&format!("\"design_rules\": {{\"format\":\"{LAYER_FORMAT}\"")), "{layered_text}");
     assert!(layered_text.contains(",\"sets\":[]},\n"), "{layered_text}");
     assert_eq!(decode_documents(&layered).unwrap().design_rules(), s.project().unwrap().design_rules());
-    edit(&mut s, "edit.undo", json!({})).unwrap();
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
 }
