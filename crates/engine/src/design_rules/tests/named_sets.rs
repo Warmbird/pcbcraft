@@ -130,8 +130,8 @@ fn reject_dangling_or_ambiguous_sources_before_publication_and_on_open() {
 }
 
 /// Each catalog selects the oldest vocabulary that expresses it. A set, a set reference or a
-/// class-pair cell needs the set vocabulary even beside a net scope, only that vocabulary
-/// writes `sets`, and decoding refuses a label that understates or overstates the content.
+/// class-pair cell needs at least the set vocabulary even beside a net scope, and decoding
+/// refuses a label that understates or overstates the content.
 #[test]
 fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
     let inline = project_rule(1);
@@ -155,18 +155,22 @@ fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
     let refuse = |text: String| decode(serde_json::from_str(&text).unwrap()).unwrap_err();
 
     let unary = catalog(vec![Rule::clone(&inline)], Vec::new());
+    assert_eq!(content_format(&unary.rules), FORMAT);
     assert_eq!(unary.format(), FORMAT);
     let unary_text = round_trip(&unary);
     let netted = catalog(vec![Rule::clone(&inline), net_rule.clone()], Vec::new());
+    assert_eq!(content_format(&netted.rules), NET_FORMAT);
     assert_eq!(netted.format(), NET_FORMAT);
     let netted_text = round_trip(&netted);
-    for (rules, sets) in [
-        (vec![Rule::clone(&inline), cell.clone()], Vec::new()),
-        (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new()),
-        (vec![net_rule.clone(), borrowing.clone()], vec![set.clone()]),
-        (vec![Rule::clone(&inline)], vec![set.clone()]),
+    for (rules, sets, rule_format) in [
+        (vec![Rule::clone(&inline), cell.clone()], Vec::new(), SET_FORMAT),
+        (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new(), SET_FORMAT),
+        (vec![net_rule.clone(), borrowing.clone()], vec![set.clone()], SET_FORMAT),
+        (vec![Rule::clone(&inline)], vec![set.clone()], FORMAT),
+        (vec![net_rule], vec![set.clone()], NET_FORMAT),
     ] {
         let shared = catalog(rules, sets);
+        assert_eq!(content_format(&shared.rules), rule_format);
         assert_eq!(shared.format(), SET_FORMAT);
         let text = round_trip(&shared);
         assert!(text.contains(",\"sets\":["), "{text}");

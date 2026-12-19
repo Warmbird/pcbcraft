@@ -70,12 +70,9 @@ impl Catalog {
     /// selector needs [`LAYER_FORMAT`]; otherwise a set, a set reference or a class-pair cell
     /// needs [`SET_FORMAT`]; otherwise the rules decide.
     pub(super) fn format(&self) -> &'static str {
-        if self.rules.iter().any(|rule| rule.scope.layer.is_some() || rule.scope.layer_group.is_some()) {
-            LAYER_FORMAT
-        } else if !self.sets.is_empty() || self.rules.iter().any(|rule| rule.rule_set.is_some() || rule.scope.class_pair.is_some()) {
-            SET_FORMAT
-        } else {
-            content_format(&self.rules)
+        match content_format(&self.rules) {
+            FORMAT | NET_FORMAT if !self.sets.is_empty() => SET_FORMAT,
+            format => format,
         }
     }
 

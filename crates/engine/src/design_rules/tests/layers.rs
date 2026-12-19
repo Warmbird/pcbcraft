@@ -119,6 +119,7 @@ fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
         (vec![inline.clone(), borrowing], vec![set.clone()]),
     ] {
         let layered = catalog(rules, sets);
+        assert_eq!(content_format(&layered.rules), LAYER_FORMAT);
         assert_eq!(layered.format(), LAYER_FORMAT);
         let text = round_trip(&layered);
         assert!(text.contains(",\"sets\":["), "{text}");
