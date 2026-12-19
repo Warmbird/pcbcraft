@@ -901,4 +901,35 @@ fn insulation_page_measures_surface_paths_like_mcp() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
     assert_eq!(shown, report, "the desktop and MCP read the same measurement");
+    assert!(report["findings"].as_array().unwrap().is_empty(), "no required creepage, no finding");
+
+    // A typed required creepage is the pair's `limits` entry: the page shows MCP's findings.
+    replace(&mut h, "Required creepage", "999 mm");
+    click(&mut h, "Measure surface paths");
+    assert_eq!(h.state().session.revision(), revision, "measuring edits nothing");
+    let limits = json!([{"class_a": selv, "class_b": mains, "required_creepage_nm": 999_000_000}]);
+    let params =
+        json!({"command": creepage::MEASURE_SURFACE_PATHS, "inspect": false, "params": {"class_a": selv, "class_b": mains, "limits": limits}});
+    let limited = headless.call("engine.execute", params).unwrap()["surface_paths"].clone();
+    let findings = limited["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), faces.iter().filter(|face| face["state"] == "measured").count(), "{limited}");
+    assert_eq!(findings[0]["kind"], "below_required_creepage");
+    assert_eq!(findings[0]["distance_nm"], faces[0]["distance_nm"]);
+    for finding in findings {
+        let message = finding["message"].as_str().unwrap();
+        assert!(message.ends_with("of 999 mm required creepage"), "{message}");
+        assert!(status_shown(&h, &format!("Surface path finding: {message}")), "{message}");
+    }
+    assert!(status_shown(&h, "Surface paths measured against required creepage 999 mm"));
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let shown = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap();
+    assert_eq!(shown, limited, "the desktop and MCP give the same finding");
+
+    // A required creepage that is not a positive length is refused before measuring.
+    replace(&mut h, "Required creepage", "0 mm");
+    click(&mut h, "Measure surface paths");
+    let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+    let refused = edit.insulation.as_ref().unwrap().surface_paths.clone().unwrap().unwrap_err();
+    assert!(refused.starts_with("Required creepage:"), "{refused}");
+    assert_eq!(h.state().session.revision(), revision);
 }

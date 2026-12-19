@@ -85,9 +85,13 @@ check runs yet. Each save uses `creepage.set_requirement` in one Undo step and
 reads the same report as `creepage.inspect_requirements`.
 For a saved pair, **Measure surface paths** shows, per outer copper face, the
 shortest distance along the board surface between the two classes' copper and
-whether it runs direct or around the board edge. It reads the same project
-measurement as `creepage.measure_surface_paths` and edits nothing; board
-cut-outs, slots and holes are not obstacles yet.
+whether it runs direct or around the board edge. An optional **Required
+creepage** length (for example the pair's derived creepage distance) is sent as
+that pair's `limits` entry; each face below it is listed as a finding, a
+distance finding rather than a compliance verdict. The required length is not
+saved. It reads the same project measurement as
+`creepage.measure_surface_paths` and edits nothing; board cut-outs, slots and
+holes are not obstacles yet.
 
 Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted

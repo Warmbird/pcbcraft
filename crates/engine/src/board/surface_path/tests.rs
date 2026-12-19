@@ -98,6 +98,66 @@ fn step_budget_refuses_instead_of_truncating() {
     assert!(matches!(error, CommandError::CapExceeded(_)), "{error:?}");
 }
 
+/// The first visible pair of a full sort of every capsule pair: the order the direct stage keeps.
+fn direct_by_full_sort(board: &Surface, group_a: &[Atom], group_b: &[Atom]) -> Option<f64> {
+    let mut all = Vec::new();
+    for first in group_a {
+        for second in group_b {
+            let (distance, from, to) = closest_points(first.a, first.b, second.a, second.b);
+            all.push((distance - first.radius - second.radius, from, to));
+        }
+    }
+    all.sort_by(|x, y| x.0.total_cmp(&y.0));
+    all.into_iter().find(|&(gap, from, to)| gap <= 0.0 || board.sees(from, to, &mut budget()).unwrap()).map(|(gap, ..)| gap.max(0.0))
+}
+
+/// The direct stage holds at most `2 * DIRECT_BATCH` pairs at once, yet over several passes it
+/// finds the same first visible pair as a full sort of every pair.
+#[test]
+fn direct_stage_streams_pairs_in_bounded_batches() {
+    let board = notched(12.0);
+    let point = |x: f64, y: f64| Atom { a: (x * MM, y * MM), b: (x * MM, y * MM), radius: 0.0 };
+    let mut left: Vec<Atom> = (0..100).map(|i| point(10.0, 0.1 + 0.1 * f64::from(i))).collect();
+    let right: Vec<Atom> = (0..100).map(|i| point(13.0, 0.1 + 0.1 * f64::from(i))).collect();
+    assert!(left.len() * right.len() > 2 * DIRECT_BATCH);
+    // Every straight segment between the groups crosses the notch.
+    assert_eq!(direct(&board, &left, &right, &mut budget()).unwrap(), None);
+    assert_eq!(direct_by_full_sort(&board, &left, &right), None);
+    // One point below the notch sees the right group, behind thousands of nearer blocked pairs.
+    left.push(point(10.0, 18.0));
+    let found = direct(&board, &left, &right, &mut budget()).unwrap().unwrap();
+    assert_eq!(found.route, Route::Direct);
+    assert_eq!(Some(found.distance_nm), direct_by_full_sort(&board, &left, &right));
+    assert!((found.distance_nm - (3.0 * MM).hypot(8.0 * MM)).abs() < 1e-3, "{found:?}");
+    // The route around the notch's two corners is shorter still.
+    let measured = measure(&board, &left, &right, &mut budget()).unwrap().unwrap();
+    assert_eq!(measured.route, Route::AroundBoardEdge);
+    let expected = 2.0 * MM.hypot(2.0 * MM) + MM;
+    assert!((measured.distance_nm - expected).abs() < 1e-3, "{measured:?} vs {expected}");
+}
+
+/// Groups whose pair count alone exceeds the step budget are refused before any pair is built.
+#[test]
+fn oversized_groups_are_refused_before_pairing() {
+    let board = surface(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]);
+    let many: Vec<Atom> = (0..15_000).map(|i| Atom { a: (f64::from(i), 0.0), b: (f64::from(i), 0.0), radius: 0.0 }).collect();
+    assert!((many.len() as u64).pow(2) > STEP_BUDGET);
+    let error = measure(&board, &many, &many, &mut budget()).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(_)), "{error:?}");
+    let few = &many[..100];
+    let error = measure(&board, few, few, &mut Budget::new(9_999)).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(_)), "every capsule pair is charged: {error:?}");
+}
+
+/// Reported distances round down, so a path a fraction of a nanometre under the requirement
+/// still reads below it.
+#[test]
+fn reported_distances_round_down() {
+    assert_eq!(reported_nm(3_999_999.6), 3_999_999);
+    assert_eq!(reported_nm(3_000_000.0), 3_000_000);
+    assert_eq!(reported_nm(0.0), 0);
+}
+
 #[test]
 fn millimetres_are_exact_and_trimmed() {
     assert_eq!(millimetres(3_000_000), "3 mm");

@@ -12,13 +12,18 @@
 //! visibility-graph route through reflex corners. The direct case takes, per pair of capsules,
 //! their closest pair of core points when the segment between them stays on the board. A
 //! shortest straight path that grazes a reflex corner is found by the corner route instead.
-//! Expansion radii are subtracted at both ends and the result never goes below zero, so the
-//! reported distance never exceeds the true surface path over the modelled copper.
+//! Expansion radii are subtracted at both ends and the result never goes below zero, and the
+//! reported whole nanometres are rounded down, so the reported distance never exceeds the true
+//! surface path over the modelled copper.
 //!
 //! Only outer closed contours bound the surface. Cut-outs, slots and non-plated holes are not
 //! obstacles yet, so the reported distance can be shorter than the true surface path; it is a
 //! distance finding against a caller-supplied creepage distance, not a compliance verdict.
-//! Work is bounded by [`STEP_BUDGET`]; a larger measurement is refused, never truncated.
+//! One request draws every geometric step (outline nesting, containment and visibility tests,
+//! capsule pair distances, sorting and the corner search) from one [`STEP_BUDGET`]. Besides the
+//! copper capsules and outline it has read, the search holds at most `2 * DIRECT_BATCH` capsule
+//! pairs and working lists no longer than one group or twice the outline at once.
+//! A larger measurement is refused with `cap_exceeded`, never truncated.
 
 use super::{
     arc::geometry::ArcGeometry,
@@ -43,6 +48,8 @@ pub const OUTLINE_TOLERANCE_NM: f64 = 100.0;
 pub const COPPER_TOLERANCE_NM: f64 = 100.0;
 /// Upper bound on elementary geometric steps (edge tests, distance evaluations) per request.
 pub const STEP_BUDGET: u64 = 200_000_000;
+/// Most capsule pairs the direct stage keeps and tests per pass; it holds at most twice this many.
+pub(crate) const DIRECT_BATCH: usize = 4096;
 /// Largest accepted required creepage distance, in nanometres (1 m).
 pub const MAX_REQUIRED_CREEPAGE_NM: i64 = 1_000_000_000;
 
@@ -144,6 +151,12 @@ impl Budget {
             ))
         })?;
         Ok(())
+    }
+
+    /// Charge sorting `count` items: `count * (floor(log2 count) + 1)` steps.
+    fn spend_sort(&mut self, count: usize) -> Result<(), CommandError> {
+        let count = count as u64;
+        self.spend(count.saturating_mul(u64::from(count.max(1).ilog2()) + 1))
     }
 }
 
@@ -303,6 +316,7 @@ impl Surface {
                 }
             }
         }
+        budget.spend_sort(stops.len())?;
         stops.sort_by(f64::total_cmp);
         stops.dedup();
         for pair in stops.windows(2) {
@@ -346,6 +360,7 @@ pub(crate) struct Measured {
 /// Distances from a capsule set to `target`, ascending, with the nearest core point.
 fn ordered_legs(atoms: &[Atom], target: Xy, budget: &mut Budget) -> Result<Vec<(f64, Xy)>, CommandError> {
     budget.spend(atoms.len() as u64)?;
+    budget.spend_sort(atoms.len())?;
     let mut legs: Vec<_> = atoms
         .iter()
         .map(|atom| {
@@ -367,36 +382,86 @@ fn leg(surface: &Surface, atoms: &[Atom], corner: Xy, budget: &mut Budget) -> Re
     Ok(None)
 }
 
+/// One direct-stage candidate: the gap between two capsules, their indices and the closest pair
+/// of their core points.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    gap: f64,
+    first: usize,
+    second: usize,
+    from: Xy,
+    to: Xy,
+}
+
+impl Candidate {
+    /// Ascending gap, ties in capsule order; no two candidates of one measurement are equal.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.gap.total_cmp(&other.gap).then(self.first.cmp(&other.first)).then(self.second.cmp(&other.second))
+    }
+}
+
+/// The nearest capsule pair whose straight segment between closest core points stays on the
+/// surface, as a direct route.
+///
+/// Candidates are tested in ascending [`Candidate::order`] without building the whole cross
+/// product: each pass streams every pair once (charged `|A| * |B|`) and keeps only the pairs after
+/// the last one tested, cutting back to the [`DIRECT_BATCH`] smallest whenever `2 * DIRECT_BATCH`
+/// are held. The kept pairs are exactly the next ones in order, so the first visible pair is the
+/// same one a full sort would give.
+fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Budget) -> Result<Option<Measured>, CommandError> {
+    let pairs = (group_a.len() as u64).saturating_mul(group_b.len() as u64);
+    let mut after: Option<Candidate> = None;
+    let mut batch: Vec<Candidate> = Vec::with_capacity(2 * DIRECT_BATCH);
+    loop {
+        budget.spend(pairs)?;
+        batch.clear();
+        let mut cut: Option<Candidate> = None;
+        for (first, atom_a) in group_a.iter().enumerate() {
+            for (second, atom_b) in group_b.iter().enumerate() {
+                let (distance, from, to) = closest_points(atom_a.a, atom_a.b, atom_b.a, atom_b.b);
+                let candidate = Candidate { gap: distance - atom_a.radius - atom_b.radius, first, second, from, to };
+                if after.is_some_and(|after| candidate.order(&after).is_le()) || cut.is_some_and(|cut| candidate.order(&cut).is_ge()) {
+                    continue;
+                }
+                batch.push(candidate);
+                if batch.len() == 2 * DIRECT_BATCH {
+                    budget.spend(batch.len() as u64)?;
+                    batch.select_nth_unstable_by(DIRECT_BATCH - 1, Candidate::order);
+                    batch.truncate(DIRECT_BATCH);
+                    cut = Some(batch[DIRECT_BATCH - 1]);
+                }
+            }
+        }
+        budget.spend_sort(batch.len())?;
+        batch.sort_unstable_by(Candidate::order);
+        for candidate in &batch {
+            if candidate.gap <= 0.0 || surface.sees(candidate.from, candidate.to, budget)? {
+                return Ok(Some(Measured { distance_nm: candidate.gap.max(0.0), route: Route::Direct }));
+            }
+        }
+        // Without a cut the pass held every remaining pair, and none is visible.
+        if cut.is_none() {
+            return Ok(None);
+        }
+        after = batch.last().copied();
+    }
+}
+
 /// Shortest surface distance between two capsule sets on one contour, or `None` when no path
 /// joins them on that contour.
 pub(crate) fn measure(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Budget) -> Result<Option<Measured>, CommandError> {
     if group_a.is_empty() || group_b.is_empty() {
         return Ok(None);
     }
-    budget.spend((group_a.len() as u64).saturating_mul(group_b.len() as u64))?;
-    let mut pairs: Vec<(f64, Xy, Xy)> = Vec::with_capacity(group_a.len() * group_b.len());
-    for first in group_a {
-        for second in group_b {
-            let (distance, from, to) = closest_points(first.a, first.b, second.a, second.b);
-            pairs.push((distance - first.radius - second.radius, from, to));
-        }
-    }
-    pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut best: Option<Measured> = None;
-    for (distance, from, to) in pairs {
-        if distance <= 0.0 || surface.sees(from, to, budget)? {
-            best = Some(Measured { distance_nm: distance.max(0.0), route: Route::Direct });
-            break;
-        }
-    }
+    let best = direct(surface, group_a, group_b, budget)?;
     if surface.reflex.is_empty() || best.is_some_and(|best| best.distance_nm == 0.0) {
         return Ok(best);
     }
+    let count = surface.reflex.len();
+    budget.spend(count as u64)?;
     let corners: Vec<Xy> = surface.reflex.iter().map(|&i| surface.points[i]).collect();
-    let count = corners.len();
     let bound = best.map_or(f64::INFINITY, |best| best.distance_nm);
     let mut reach = vec![f64::INFINITY; count];
-    let mut exit = vec![None; count];
     for (i, &corner) in corners.iter().enumerate() {
         if let Some(distance) = leg(surface, group_a, corner, budget)?
             && distance < bound
@@ -404,39 +469,29 @@ pub(crate) fn measure(surface: &Surface, group_a: &[Atom], group_b: &[Atom], bud
             reach[i] = distance;
         }
     }
-    // Dijkstra over corners; the visibility between corners is decided on demand and shared.
-    let mut visible: Vec<Option<bool>> = vec![None; count * count];
+    // Dijkstra over corners. A corner pair's visibility is tested at most once: when the first of
+    // the two is settled, the other is still open; once both are settled neither looks again.
     let mut done = vec![false; count];
     let mut result = bound;
-    while let Some(here) = (0..count).filter(|&i| !done[i] && reach[i].is_finite()).min_by(|&x, &y| reach[x].total_cmp(&reach[y])) {
+    loop {
+        budget.spend(count as u64)?;
+        let Some(here) = (0..count).filter(|&i| !done[i] && reach[i].is_finite()).min_by(|&x, &y| reach[x].total_cmp(&reach[y])) else {
+            break;
+        };
         if reach[here] >= result {
             break;
         }
         done[here] = true;
-        if exit[here].is_none() {
-            exit[here] = Some(leg(surface, group_b, corners[here], budget)?);
-        }
-        if let Some(Some(out)) = exit[here] {
+        if let Some(out) = leg(surface, group_b, corners[here], budget)? {
             result = result.min(reach[here] + out);
         }
+        budget.spend(count as u64)?;
         for next in 0..count {
             if done[next] {
                 continue;
             }
             let step = norm(sub(corners[next], corners[here]));
-            if reach[here] + step >= reach[next].min(result) {
-                continue;
-            }
-            let key = here.min(next) * count + here.max(next);
-            let sees = match visible[key] {
-                Some(sees) => sees,
-                None => {
-                    let sees = surface.sees(corners[here], corners[next], budget)?;
-                    visible[key] = Some(sees);
-                    sees
-                }
-            };
-            if sees {
+            if reach[here] + step < reach[next].min(result) && surface.sees(corners[here], corners[next], budget)? {
                 reach[next] = reach[here] + step;
             }
         }
@@ -508,7 +563,8 @@ pub(crate) fn contour_atoms(contour: &Contour, out: &mut Vec<Atom>) -> Result<()
 }
 
 /// The outer closed contours of the board, and how many inner contours (cut-outs) were ignored.
-fn surfaces(view: BoardView<'_>) -> Result<(Vec<Surface>, usize), CommandError> {
+/// Nesting tests draw on the request's one `budget`.
+fn surfaces(view: BoardView<'_>, budget: &mut Budget) -> Result<(Vec<Surface>, usize), CommandError> {
     let outline = view.outline_edges();
     if let Some(problem) = outline.profile_problem() {
         return Err(CommandError::Unavailable(format!("The board outline cannot bound a surface path: {problem}")));
@@ -531,13 +587,13 @@ fn surfaces(view: BoardView<'_>) -> Result<(Vec<Surface>, usize), CommandError> 
     if contours.is_empty() {
         return Err(CommandError::Unavailable("Draw a closed Board Outline before measuring surface paths.".into()));
     }
-    let mut budget = Budget::new(STEP_BUDGET);
     let mut outer = Vec::new();
     let mut inner = 0;
     for (index, contour) in contours.iter().enumerate() {
+        budget.spend(contours.len() as u64)?;
         let mut nested = false;
         for (other, around) in contours.iter().enumerate() {
-            if other != index && around.contains(contour.points[0], &mut budget)? && !contour.contains(around.points[0], &mut budget)? {
+            if other != index && around.contains(contour.points[0], budget)? && !contour.contains(around.points[0], budget)? {
                 nested = true;
                 break;
             }
@@ -574,6 +630,12 @@ impl FaceCopper {
             *self.items.entry(*class).or_default() += 1;
         }
     }
+}
+
+/// A measured distance in whole nanometres, rounded down: the report never exceeds the measured
+/// path, and a distance just under a requirement still gives its finding.
+fn reported_nm(distance_nm: f64) -> i64 {
+    distance_nm.floor() as i64
 }
 
 /// Format a whole number of nanometres as millimetres without trailing zeros.
@@ -683,10 +745,11 @@ impl BoardView<'_> {
     fn measure_surface_paths(self, pairs: &[PairRequest], layer: Option<Uuid>) -> Result<Value, CommandError> {
         let project = self.project();
         let faces = self.outer_faces(layer)?;
-        let (surfaces, cut_outs) = surfaces(self)?;
+        // One budget for the whole request: outline nesting and every measurement draw on it.
+        let mut budget = Budget::new(STEP_BUDGET);
+        let (surfaces, cut_outs) = surfaces(self, &mut budget)?;
         let classes: BTreeSet<Uuid> = pairs.iter().flat_map(|pair| [pair.class_a, pair.class_b]).collect();
         let copper = if pairs.is_empty() { Vec::new() } else { self.face_copper(&faces, &classes)? };
-        let mut budget = Budget::new(STEP_BUDGET);
         let name = |class: Uuid| project.net_classes.get(class).map(|definition| definition.name.clone()).unwrap_or_default();
         let mut reports = Vec::new();
         let mut findings = Vec::new();
@@ -700,6 +763,7 @@ impl BoardView<'_> {
                 if !group_a.is_empty() && !group_b.is_empty() {
                     for surface in &surfaces {
                         let on = |atoms: &[Atom], budget: &mut Budget| -> Result<Vec<Atom>, CommandError> {
+                            budget.spend(atoms.len() as u64)?;
                             let mut kept = Vec::new();
                             for atom in atoms {
                                 if surface.contains(atom.a, budget)? || surface.contains(atom.b, budget)? {
@@ -716,7 +780,7 @@ impl BoardView<'_> {
                         }
                     }
                 }
-                let distance_nm = best.map(|best| best.distance_nm.round() as i64);
+                let distance_nm = best.map(|best| reported_nm(best.distance_nm));
                 let state = match (group_a.is_empty() || group_b.is_empty(), distance_nm) {
                     (true, _) => "no_copper",
                     (false, None) => "no_surface_path",

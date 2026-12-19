@@ -5,7 +5,12 @@ use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::{materials::MaterialGroup, view::BoardTarget, zones},
+    board::{
+        materials::MaterialGroup,
+        surface_path::{MAX_REQUIRED_CREEPAGE_NM, millimetres},
+        view::BoardTarget,
+        zones,
+    },
     creepage::{self, InsulationType, OvervoltageCategory, PollutionDegree},
     net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source, Thermal, ThermalSetting},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
@@ -161,6 +166,8 @@ struct InsulationDraft {
     fields: InsulationFields,
     original: InsulationFields,
     report: Value,
+    /// Typed required creepage for the measurement; UI draft only, never saved or published.
+    required_creepage: String,
     /// The last on-demand `creepage.measure_surface_paths` report for this saved pair.
     surface_paths: Option<Result<Value, String>>,
 }
@@ -504,7 +511,15 @@ impl Edit {
             let overvoltage_category = serde_json::from_value(saved["overvoltage_category"].clone()).map_err(|error| error.to_string())?;
             InsulationFields { declared: true, insulation, pollution_degree, material_group, overvoltage_category }
         };
-        self.insulation = Some(InsulationDraft { class_a: a, class_b: b, original: fields.clone(), fields, report, surface_paths: None });
+        self.insulation = Some(InsulationDraft {
+            class_a: a,
+            class_b: b,
+            original: fields.clone(),
+            fields,
+            report,
+            required_creepage: String::new(),
+            surface_paths: None,
+        });
         self.error = None;
         Ok(())
     }
@@ -1172,11 +1187,18 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
             "Shortest path along the board surface between this pair's copper on each outer face, around the board edge. \
              Board cut-outs, slots and holes are not obstacles yet. A distance, not a compliance verdict.",
         ));
+        properties::field(ui, "Required creepage", |ui| {
+            let field = form::length_field(ui, &mut draft.required_creepage, declared_saved, "Required creepage");
+            automation::publish(ui, &field, format!("{pair_scope}:required_creepage"));
+        });
+        ui.label(shell::dim(
+            "Optional, for example the pair's derived creepage distance. It is not saved; each face below it is listed as a finding.",
+        ));
         let measure = ui.add_enabled_ui(declared_saved, |ui| controls::button(ui, "Measure surface paths")).inner;
         automation::publish(ui, &measure, format!("{pair_scope}:measure_surface_paths"));
         if measure.clicked() {
-            let params = json!({"class_a": draft.class_a, "class_b": draft.class_b});
-            draft.surface_paths = Some(edit.project.measure_surface_paths(&params).map_err(|error| error.to_string()));
+            let params = surface_path_params(draft.class_a, draft.class_b, &draft.required_creepage, edit.unit);
+            draft.surface_paths = Some(params.and_then(|params| edit.project.measure_surface_paths(&params).map_err(|error| error.to_string())));
         }
         if !declared_saved {
             ui.label(shell::dim("Save the insulation requirement to measure this pair."));
@@ -1187,10 +1209,25 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
                 ui.label(message.as_str()).accessible_name(format!("Surface path refusal: {message}"));
             }
             Some(Ok(report)) => {
+                let required = report["pairs"][0]["required_creepage_nm"].as_i64();
+                if let Some(required) = required {
+                    let text = millimetres(required);
+                    properties::field(ui, "Measured against", |ui| {
+                        ui.label(&text).accessible_name(format!("Surface paths measured against required creepage {text}"))
+                    });
+                }
                 for face in report["pairs"][0]["faces"].as_array().into_iter().flatten() {
                     let layer = face["layer_name"].as_str().unwrap_or("Copper");
                     let text = surface_path_text(face);
                     properties::field(ui, layer, |ui| ui.label(&text).accessible_name(format!("Surface path on {layer}: {text}")));
+                }
+                let findings = report["findings"].as_array().map_or(&[][..], Vec::as_slice);
+                for finding in findings {
+                    let message = finding["message"].as_str().unwrap_or_default();
+                    ui.label(message).accessible_name(format!("Surface path finding: {message}"));
+                }
+                if required.is_some() && findings.is_empty() {
+                    ui.label(shell::dim("No measured face is below the required creepage."));
                 }
                 let ignored = report["cut_outs_ignored"].as_u64().unwrap_or(0);
                 if ignored > 0 {
@@ -1202,12 +1239,27 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
     discard
 }
 
+/// The `creepage.measure_surface_paths` request for one saved pair, exactly as an MCP caller
+/// sends it: a typed required creepage becomes that pair's one `limits` entry.
+fn surface_path_params(class_a: Uuid, class_b: Uuid, required: &str, unit: units::Unit) -> Result<Value, String> {
+    let mut params = json!({"class_a": class_a, "class_b": class_b});
+    if required.trim().is_empty() {
+        return Ok(params);
+    }
+    let nm = units::parse_length(required, unit).map_err(|error| format!("Required creepage: {error}"))?;
+    if !(1..=MAX_REQUIRED_CREEPAGE_NM).contains(&nm) {
+        return Err(format!("Required creepage: enter a length above 0 and up to {}.", millimetres(MAX_REQUIRED_CREEPAGE_NM)));
+    }
+    params["limits"] = json!([{"class_a": class_a, "class_b": class_b, "required_creepage_nm": nm}]);
+    Ok(params)
+}
+
 /// One face row of a surface path report, in the words the command report uses.
 fn surface_path_text(face: &Value) -> String {
     match (face["state"].as_str(), face["distance_nm"].as_i64()) {
         (Some("measured"), Some(distance)) => {
             let route = if face["route"] == "around_board_edge" { "around the board edge" } else { "direct" };
-            format!("{} · {route}", pcbcraft_engine::board::surface_path::millimetres(distance))
+            format!("{} · {route}", millimetres(distance))
         }
         (Some("no_surface_path"), _) => "No surface path: the copper is on separate board pieces".to_owned(),
         _ => "No copper of one or both classes on this face".to_owned(),
