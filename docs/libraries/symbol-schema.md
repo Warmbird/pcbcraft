@@ -158,7 +158,7 @@ A version-12 terminal can declare `"differential_polarity": "positive"` or
 logical terminal share the same declaration, including in inactive units.
 
 Polarity is preserved in pinned project copies and in editable
-`pcbcraft-library-item/19` drafts. Marked editor exports use symbol version 12;
+`pcbcraft-library-item/20` drafts. Marked editor exports use symbol version 12;
 exports without polarity keep the older version their content needs.
 Projects and symbols that do not use the field are not migrated. ERC uses the
 declaration only for explicitly recorded differential pairs; pin names alone do

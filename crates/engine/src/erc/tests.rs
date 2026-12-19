@@ -1329,10 +1329,10 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     let item = authoring::Item::from_symbol(&reopened.components().next().unwrap().definition).unwrap();
     let encoded = item.encode().unwrap();
     let mut draft: Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(draft["format"], "pcbcraft-library-item/19");
+    assert_eq!(draft["format"], "pcbcraft-library-item/20");
     draft["format"] = json!("pcbcraft-library-item/8");
     let error = authoring::Item::decode(draft.to_string().as_bytes()).unwrap_err();
-    assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/19"), "{error}");
+    assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/20"), "{error}");
     let decoded = authoring::Item::decode(&encoded).unwrap();
     let mut native = decoded.export_native().unwrap();
     assert_eq!(native["format"], library::SYMBOL_FORMAT_V12);

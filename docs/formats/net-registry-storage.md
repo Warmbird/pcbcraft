@@ -70,7 +70,7 @@ An optional `inversion` member says how the
 member wired to a pin of the opposite explicit polarity: omitted, the swap is an error;
 `"allowed"` (for receivers that tolerate lane inversion) reports it as a note; `"waived"`
 also leaves that note out of the report. `null` and other values are refused. A project
-with any pair that has `inversion` is written as `pcbcraft-project/79`, so earlier
+with any pair that has `inversion` is written as `pcbcraft-project/80`, so earlier
 readers report a newer file; that format requires such a pair, and its instance header
 is unchanged.
 

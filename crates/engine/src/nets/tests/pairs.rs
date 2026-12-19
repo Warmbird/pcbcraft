@@ -68,6 +68,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
             }
         };
         assert_eq!(incremental, after);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -142,6 +143,8 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
         session.open_snapshot(reopened);
+        // Rules ride along a locked pair project and leave it unchanged when removed.
+        crate::design_rules::tests::rules_ride_along(&mut session);
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     }
@@ -684,6 +687,7 @@ fn pair_envelope_keeps_existing_intent_and_invalid_candidates_are_atomic() {
 
 /// Pair headers coexist with current assembly profiles and both membership encodings. Removing
 /// the pairs restores the exact older bytes, and contradictory membership encodings are refused.
+/// Design rules ride along the assembly-profile project that remains.
 #[test]
 fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
     use crate::part_groups::{CREATE, SET_GROUPS};
@@ -744,16 +748,22 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
                 assert_eq!(serde_json::from_slice::<Value>(&lower[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
+            if board {
+                // Rules ride along the assembly-profile project and leave it unchanged when removed.
+                let mut profiled = Session::default();
+                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                crate::design_rules::tests::rules_ride_along(&mut profiled);
+            }
         }
     }
 }
 
 /// The shared pair commands set, keep and clear a pair's inversion choice. Only a project with
-/// one is written as project/79, in both storage homes; clearing the last choice restores the
-/// earlier bytes, and readers refuse the choice in an earlier envelope, project/79 without one,
+/// one is written as project/80, in both storage homes; clearing the last choice restores the
+/// earlier bytes, and readers refuse the choice in an earlier envelope, project/80 without one,
 /// an explicit null and an unknown value.
 #[test]
-fn pair_inversion_selects_project_79_and_round_trips_in_both_storage_homes() {
+fn pair_inversion_selects_project_80_and_round_trips_in_both_storage_homes() {
     for board in [false, true] {
         let (mut session, pair, _) = paired(board);
         let plain = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -795,11 +805,11 @@ fn pair_inversion_selects_project_79_and_round_trips_in_both_storage_homes() {
         assert!(session.apply(UPDATE_PAIR, &unknown).is_err());
         assert_eq!(session.revision(), revision);
 
-        // An earlier envelope cannot hold the choice, and project/79 requires one.
+        // An earlier envelope cannot hold the choice, and project/80 requires one.
         let mut earlier: Value = serde_json::from_slice(&allowed[ENTRY_POINT]).unwrap();
         earlier["format"] = json!(crate::persistence::CURRENT_PROJECT_FORMAT);
         let error = decode_documents(&replaced(&allowed, ENTRY_POINT, &earlier)).err().unwrap();
-        assert!(error.contains("requires pcbcraft-project/79"), "{error}");
+        assert!(error.contains("requires pcbcraft-project/80"), "{error}");
         let mut empty: Value = serde_json::from_slice(&plain[ENTRY_POINT]).unwrap();
         empty["format"] = json!(crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
         let error = decode_documents(&replaced(&plain, ENTRY_POINT, &empty)).err().unwrap();
