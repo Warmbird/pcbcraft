@@ -363,6 +363,65 @@ fn legacy_pair_class_adoption_yields_before_document_sizing() {
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 }
 
+/// Legacy first-use pair-class adoption must include schematic graphics, buses, bus entries, and
+/// stale assembly-variant component IDs in `numeric_id_high_water`, matching `Project::highest_id`
+/// so the saved document passes `validate_watermark` on reopen.
+#[test]
+fn legacy_pair_class_adoption_preserves_graphic_bus_and_variant_watermarks() {
+    const GRID: i64 = crate::schematic::GRID_NM;
+    type WatermarkCase = (&'static str, fn(&mut Session));
+    let cases: [WatermarkCase; 4] = [
+        ("sheet_graphic", |s| {
+            apply(s, crate::sheet_graphics::ADD, json!({"shape":{"kind":"line","points":[{"x_nm":0,"y_nm":0},{"x_nm":10 * GRID,"y_nm":0}]}}));
+        }),
+        ("bus", |s| {
+            apply(s, crate::buses::DRAW, json!({"points":[{"x_nm":0,"y_nm":0},{"x_nm":10 * GRID,"y_nm":0}]}));
+        }),
+        ("bus_entry", |s| {
+            apply(s, crate::buses::PLACE_ENTRY, json!({"x_nm":10 * GRID,"y_nm":0,"direction":"down_right"}));
+        }),
+        ("assembly_variant", |s| {
+            apply(s, crate::PLACE_RESISTOR, json!({"x_nm":24 * GRID,"y_nm":0}));
+            let removed = s.project().unwrap().symbols().last().unwrap();
+            let sym_id = removed.id();
+            let comp = format!("component-{}", removed.component);
+            let variant = Uuid::from_u128(0x789);
+            apply(s, crate::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+            apply(s, crate::SET_VARIANT_POPULATION, json!({"variant":variant,"population":{comp:false}}));
+            apply(s, crate::DELETE_SYMBOL, json!({"symbol":sym_id}));
+        }),
+    ];
+
+    for (label, add_highest) in cases {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        let baseline = s.project().unwrap().highest_id();
+        add_highest(&mut s);
+
+        let mut old = s.project().unwrap().clone();
+        old.layout = None;
+        old.circuit_use = None;
+        old.numeric_id_high_water = None;
+        for sheet in Arc::make_mut(&mut old.sheets) {
+            sheet.occurrence_id = None;
+        }
+        let expected = old.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap();
+        assert!(expected.numeric_id_high_water.unwrap() > baseline, "{label} must hold the highest numeric ID");
+
+        let mut legacy = Session::default();
+        legacy.open_snapshot(Arc::new(old));
+        let args = json!({"class":Uuid::from_u128(0x210),"name":"Legacy","priority":0,"pairs":[],"expected_revision":legacy.revision()});
+        legacy.apply(SET_PAIR_CLASS, &args).unwrap();
+        let adopted = legacy.snapshot().unwrap();
+        assert_eq!(adopted.numeric_id_high_water, expected.numeric_id_high_water, "{label} watermark mismatch");
+        assert_eq!(adopted.numeric_id_high_water, Some(adopted.highest_id()), "{label} below highest_id");
+        let docs = encode_documents(adopted).unwrap();
+        let reopened = decode_documents(&docs).unwrap_or_else(|err| panic!("{label} reopen failed: {err}"));
+        assert_eq!(encode_documents(reopened).unwrap(), docs, "{label} round trip differed");
+    }
+}
+
 /// Routine pair-class edits on an already-adopted 64-sheet project (with or without a net
 /// registry) meter hierarchy validation in bounded slices without invoking synchronous
 /// `install_sheet_instances`, cancel cleanly without mutating history, and persist equivalently.
