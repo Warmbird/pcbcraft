@@ -243,8 +243,11 @@ metadata uses `definition` as the object key.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
-Update PCB report actions include the current report identity. The
-Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
+Update PCB report actions include the current report identity. Report group
+headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
+Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
+`REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
+The Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
 Analyze tab and exposes `erc_report:run_again`, `erc_report:close`
 (or `erc_report:cancel` while running), and
 revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
