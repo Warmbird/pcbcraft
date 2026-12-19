@@ -33,9 +33,10 @@ cannot be authored through the catalogue or passed to `rules.create`.
   Impedance, length and delay targets are reserved.
 - `matching_group` points to [board matching groups](../formats/matching-groups.md)
   for length tolerance and intra-pair skew. These limits are not pair-class defaults.
-- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
-  via and reference-net requirements. A logical reference requirement is
-  distinct from [board reference planes](reference-planes.md).
+- `pair_class` points to [differential pair classes](../formats/net-registry-storage.md#differential-pair-classes)
+  (`pair_classes.set`) for pair gap, width, max uncoupled length and max skew targets.
+- `routing_policy` reserves layer, via and reference-net requirements. A logical
+  reference requirement is distinct from [board reference planes](reference-planes.md).
 
 Discovery does not inspect assignments, resolve conflicts or verify physical
 support. Neither a width nor a layer name establishes impedance, delay or
