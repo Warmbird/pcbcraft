@@ -8381,8 +8381,9 @@ impl Session {
     }
 
     /// Attach or detach opt-in command recording without changing the ordinary edit observer.
-    /// While attached, [`Self::apply`], [`Self::execute`] and [`Self::execute_without_inspection`]
-    /// draw the new object IDs of each command the recorder seeds from [`edits::recorded_id_scope`], so replay can reproduce them.
+    /// While attached, [`Self::apply`], [`Self::execute`], [`Self::execute_without_inspection`]
+    /// and [`Self::execute_footprint_move_with_reply_check`] draw the new object IDs of each
+    /// command the recorder seeds from [`edits::recorded_id_scope`], so replay can reproduce them.
     pub fn observe_command_recording(&mut self, observer: Option<Arc<dyn edits::CommandRecordingObserver>>) {
         if let (Some(observer), Some(project)) = (&observer, &self.project) {
             observer.opened(project.clone());
@@ -9751,6 +9752,7 @@ impl Session {
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
         inspect: impl FnMut(&Self) -> Value,
     ) -> Result<Value, E> {
+        let _ids = self.recording_id_scope(id);
         if !reports_dragged_tracks(id, params) {
             return Err(CommandError::InvalidParams(format!("`{id}` is not a footprint move that reports dragged tracks")).into());
         }
@@ -10070,9 +10072,9 @@ impl Session {
 
     /// While a command recording supplies a seed for `id`, make the object IDs this top-level
     /// command allocates reproducible on replay (see [`edits::recorded_id_scope`]). A nested
-    /// command, or one inside an import's own seeded scope, keeps drawing from the active stream.
+    /// session dispatch inside the same recorded command keeps drawing from the active stream.
     fn recording_id_scope(&self, id: &str) -> Option<id_entropy::SeededScope> {
-        if id_entropy::is_seeded() {
+        if id_entropy::is_recording_seeded() {
             return None;
         }
         let seed = self.recording_observer.as_ref()?.id_seed(id)?;

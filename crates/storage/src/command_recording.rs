@@ -665,30 +665,27 @@ mod tests {
         let grid = 1_270_000_i64;
         let mut session = Session::default();
         session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
-        session
-            .apply(
-                pcbcraft_engine::DRAW_WIRE,
-                &json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":30 * grid,"y_nm":0},"bends":[],"expected_revision":session.revision()}),
-            )
-            .unwrap();
-        session
-            .apply(
-                pcbcraft_engine::PLACE_SYMBOL,
-                &json!({"definition":"resistor","x_nm":15 * grid,"y_nm":20 * grid,"expected_revision":session.revision()}),
-            )
-            .unwrap();
+        let wire = json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":30 * grid,"y_nm":0},"bends":[],"expected_revision":session.revision()});
+        session.apply(pcbcraft_engine::DRAW_WIRE, &wire).unwrap();
+        let resistor = json!({"definition":"resistor","x_nm":15 * grid,"y_nm":20 * grid,"expected_revision":session.revision()});
+        session.apply(pcbcraft_engine::PLACE_SYMBOL, &resistor).unwrap();
         let symbol = session.project().unwrap().symbols()[0].id();
         let base = session.snapshot().unwrap();
         let base_bytes = encode_packed(base.clone())?;
         let base_revision = session.revision();
+        let move_params = |expected_revision| json!({"symbol":symbol,"x_nm":15 * grid,"y_nm":0,"expected_revision":expected_revision});
 
         let record = |session: &mut Session| -> Result<(Recording, Vec<u8>), String> {
             let capture = Arc::new(Capture::new(session.revision()));
             session.observe_command_recording(Some(capture.clone()));
-            session
-                .apply(pcbcraft_engine::MOVE_SYMBOL, &json!({"symbol":symbol,"x_nm":15 * grid,"y_nm":0,"expected_revision":session.revision()}))
-                .map_err(io_error)?;
+            assert!(session.apply(pcbcraft_engine::MOVE_SYMBOL, &move_params(0)).is_err());
+            session.apply(pcbcraft_engine::MOVE_SYMBOL, &move_params(session.revision())).map_err(io_error)?;
             assert_eq!(session.project().unwrap().wires().len(), 2, "the move must split the wire run");
+            session.apply("edit.undo", &Value::Null).map_err(io_error)?;
+            session.apply("edit.redo", &Value::Null).map_err(io_error)?;
+            session.apply("edit.undo", &Value::Null).map_err(io_error)?;
+            session.apply(pcbcraft_engine::MOVE_SYMBOL, &move_params(session.revision())).map_err(io_error)?;
+            assert_eq!(session.project().unwrap().wires().len(), 2, "the repeated move must split the wire run");
             assert!(!id_entropy::is_seeded(), "the seeded scope ends with the command");
             let end = session.snapshot().unwrap();
             Ok((capture.finish(end.clone(), session.revision())?, encode_packed(end)?))
@@ -714,6 +711,7 @@ mod tests {
         let replayed = dir.path().join("tampered.pc");
         for (bad, error) in [
             ("0".repeat(64), "Replayed archive does not match the recorded result."),
+            ("A".repeat(64), "Recording identity seed is not valid."),
             ("g".repeat(64), "Recording identity seed is not valid."),
             (seed[..62].to_owned(), "Recording identity seed is not valid."),
             (format!("{seed}00"), "Recording identity seed is not valid."),
@@ -746,52 +744,65 @@ mod tests {
         let output = dir.path().join("output.pc");
         fs::write(&source, &base_bytes).map_err(io_error)?;
 
+        let seed = "0".repeat(64);
         let cases = [
             (
                 format!(
-                    r#"[{COMMAND_API_VERSION},{base_revision},"{base_sha}","{result_sha}",[{{"command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision}}}]]"#
+                    r#"[{COMMAND_API_VERSION},{base_revision},"{base_sha}","{result_sha}","{seed}",[{{"command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision}}}]]"#
                 ),
                 "a command recording script object",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[["project.rename",{{"name":"Edited"}},{result_revision}]]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[["project.rename",{{"name":"Edited"}},{result_revision}]]}}"#
                 ),
                 "a command recording step object",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","extra":1,"steps":[]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[]}}"#
+                ),
+                "missing field `id_seed`",
+            ),
+            (
+                format!(
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","id_seed":"{seed}","steps":[]}}"#
+                ),
+                "duplicate field `id_seed`",
+            ),
+            (
+                format!(
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","extra":1,"steps":[]}}"#
                 ),
                 "unknown field `extra`",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[{{"command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision},"extra":1}}]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[{{"command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision},"extra":1}}]}}"#
                 ),
                 "unknown field `extra`",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[]}}"#
                 ),
                 "duplicate field `command_api_version`",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[{{"command":"project.rename","command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision}}}]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[{{"command":"project.rename","command":"project.rename","params":{{"name":"Edited"}},"revision":{result_revision}}}]}}"#
                 ),
                 "duplicate field `command`",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[{{"command":"project.rename","params":{{"name":"A","name":"B"}},"revision":{result_revision}}}]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[{{"command":"project.rename","params":{{"name":"A","name":"B"}},"revision":{result_revision}}}]}}"#
                 ),
                 "duplicate field `name`",
             ),
             (
                 format!(
-                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","steps":[{{"command":"pcb.set_footprint_reference_offset","params":{{"offset":{{"x_nm":1,"x_nm":2,"y_nm":0}}}},"revision":{result_revision}}}]}}"#
+                    r#"{{"command_api_version":{COMMAND_API_VERSION},"base_revision":{base_revision},"base_sha256":"{base_sha}","result_sha256":"{result_sha}","id_seed":"{seed}","steps":[{{"command":"pcb.set_footprint_reference_offset","params":{{"offset":{{"x_nm":1,"x_nm":2,"y_nm":0}}}},"revision":{result_revision}}}]}}"#
                 ),
                 "duplicate field `x_nm`",
             ),

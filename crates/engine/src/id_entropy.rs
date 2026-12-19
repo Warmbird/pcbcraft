@@ -27,6 +27,7 @@ thread_local! {
 struct Stream {
     seed: [u8; 32],
     counter: u64,
+    recording: bool,
 }
 
 impl Stream {
@@ -49,10 +50,16 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
     if seeded { Ok(()) } else { getrandom::fill(bytes) }
 }
 
-/// Whether a [`SeededScope`] is active on this thread, so a nested caller can keep drawing from
-/// the enclosing stream instead of restarting one.
+/// Whether a [`SeededScope`] is active on this thread.
 pub fn is_seeded() -> bool {
     SEEDED.with(|cell| cell.borrow().is_some())
+}
+
+/// Whether a command-recording [`SeededScope`] is active on this thread, so a nested session
+/// dispatch keeps drawing from the outer command's stream while an unrelated outer scope still
+/// yields to the recording's own seed.
+pub(crate) fn is_recording_seeded() -> bool {
+    SEEDED.with(|cell| cell.borrow().as_ref().is_some_and(|stream| stream.recording))
 }
 
 /// While alive, makes [`fill`] on the creating thread deterministic. Dropping it restores the
@@ -68,12 +75,21 @@ impl SeededScope {
     /// Install a stream seeded by `parts`. Each part is length-prefixed before hashing, so
     /// `["ab", "c"]` and `["a", "bc"]` give different streams.
     pub fn new(parts: &[&[u8]]) -> Self {
+        Self::install(parts, false)
+    }
+
+    /// Install a stream owned by command recording or replay (see `edits::recorded_id_scope`).
+    pub(crate) fn for_recording(parts: &[&[u8]]) -> Self {
+        Self::install(parts, true)
+    }
+
+    fn install(parts: &[&[u8]], recording: bool) -> Self {
         let mut hash = Sha256::new().chain_update(SEED_DOMAIN);
         for part in parts {
             hash.update((part.len() as u64).to_le_bytes());
             hash.update(part);
         }
-        let stream = Stream { seed: hash.finalize().into(), counter: 0 };
+        let stream = Stream { seed: hash.finalize().into(), counter: 0, recording };
         let previous = SEEDED.with(|cell| cell.replace(Some(stream)));
         Self { previous, _thread_bound: PhantomData }
     }

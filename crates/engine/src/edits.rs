@@ -95,7 +95,7 @@ pub trait CommandRecordingObserver: Send + Sync + std::fmt::Debug {
 /// gets identical UUIDs in both. A failed or no-op attempt publishes nothing, and the next
 /// attempt at the same revision restarts the same stream, as replay does.
 pub fn recorded_id_scope(seed: &[u8; 32], revision: u64, command: &str) -> crate::id_entropy::SeededScope {
-    crate::id_entropy::SeededScope::new(&[b"command-recording", seed, &revision.to_le_bytes(), command.as_bytes()])
+    crate::id_entropy::SeededScope::for_recording(&[b"command-recording", seed, &revision.to_le_bytes(), command.as_bytes()])
 }
 
 #[cfg(test)]
@@ -278,6 +278,15 @@ mod tests {
         assert_eq!(run(Some([7; 32]), false), replayed);
         assert_ne!(live(Some([8; 32])), replayed);
         assert_ne!(live(None), live(None));
+        {
+            let _outer = crate::id_entropy::SeededScope::new(&[b"unrelated-outer"]);
+            let mut session = Session::for_replay(snapshot, revision).unwrap();
+            session.observe_command_recording(Some(Arc::new(Seeded([7; 32]))));
+            session.apply(crate::MOVE_SYMBOL, &params).unwrap();
+            assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), replayed);
+            assert!(crate::id_entropy::is_seeded());
+        }
+        assert!(!crate::id_entropy::is_seeded());
     }
 
     /// Remote Undo/Redo moves the original metadata; reopening clears it and a no-op cannot tag
