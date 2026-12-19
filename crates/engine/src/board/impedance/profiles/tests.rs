@@ -627,3 +627,38 @@ fn profile_edit_still_enforces_the_native_board_document_budget() {
         assert_eq!(s.inspect(), before);
     }
 }
+
+#[test]
+fn hatched_zone_survives_catalog_edit_reopen_and_clear() {
+    use crate::{
+        CONNECT_PINS, PLACE_SYMBOL,
+        board::zones::{ADD_ZONE, Hatch, Options},
+    };
+
+    let (mut s, copper, records) = fixture();
+    for x in 0..2 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let pins: Vec<Value> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    s.apply(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":s.revision()})).unwrap();
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":project.net_registry.records[0].id});
+    let points = json!([
+        {"x_nm":0,"y_nm":0},{"x_nm":6_000_000,"y_nm":0},{"x_nm":6_000_000,"y_nm":6_000_000},{"x_nm":0,"y_nm":6_000_000}
+    ]);
+    let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"layer":copper[0],"target":target,"points":points,"options":hatched,"expected_revision":s.revision()})).unwrap();
+    let baseline = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&baseline);
+    assert_eq!(serde_json::from_slice::<Value>(&baseline[&path]).unwrap()["format"], "pcbcraft-board/95");
+
+    set(&mut s, &records).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&combined[&path]).unwrap()["format"], IMPEDANCE_BOARD_FORMAT);
+    let reloaded = decode_documents(&combined).unwrap();
+    assert_eq!(reloaded.board.zones[0].options.hatch, hatched.hatch);
+    assert_eq!(encode_documents(reloaded.clone()).unwrap(), combined);
+    s.open_snapshot(reloaded);
+    set(&mut s, &json!([])).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), baseline);
+}

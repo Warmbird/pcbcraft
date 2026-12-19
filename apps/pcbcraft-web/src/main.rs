@@ -106,3 +106,20 @@ pub fn pcbcraft_width_worker(params: &str, documents: &str) -> Result<String, wa
 fn main() {
     eprintln!("pcbcraft-web only runs in a browser. Build it with `trunk build --release` from apps/pcbcraft-web.");
 }
+
+#[cfg(test)]
+mod tests {
+    /// The browser worker loader imports the worker entry points from this crate's wasm module.
+    /// Keep the exported names and the headless-worker guard in sync across the native test run.
+    #[test]
+    fn browser_worker_exports_match_loader_contract() {
+        let entry = include_str!("main.rs");
+        let loader = include_str!("../../../crates/app/src/board_drc/jobs/browser_worker.rs");
+        for symbol in ["pcbcraft_fill_worker", "pcbcraft_width_worker"] {
+            assert!(loader.contains(symbol), "loader no longer references {symbol}");
+            let signature = format!("pub fn {symbol}(");
+            assert!(entry.contains(&signature), "missing wasm export {signature}");
+        }
+        assert!(entry.contains("if web_sys::window().is_none()"), "wasm entry must skip UI startup inside isolated workers");
+    }
+}
