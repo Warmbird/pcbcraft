@@ -2196,10 +2196,11 @@ fn silkscreen_drc_uses_resolved_via_solder_mask() {
     assert!(has_silk_finding(&session), "pad_stack front_mask open must trigger silkscreen DRC");
 
     // via_protection open + pad_stack front_mask omitted -> no false finding.
+    let board_id = session.project().unwrap().board_target().unwrap().board;
     session
         .apply(
             crate::board::via_protection::SET_VIA_PROTECTION,
-            &json!({"vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+            &json!({"board": board_id, "vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
         )
         .unwrap();
     session
@@ -2246,7 +2247,7 @@ fn silkscreen_drc_uses_resolved_via_solder_mask() {
     session
         .apply(
             crate::board::via_protection::SET_VIA_PROTECTION,
-            &json!({"vias": [via2_id], "protection": "open", "expected_revision": session.revision()}),
+            &json!({"board": board_id, "vias": [via2_id], "protection": "open", "expected_revision": session.revision()}),
         )
         .unwrap();
     session
@@ -2303,7 +2304,17 @@ fn test_netlist_via_records_use_resolved_pad_stack_mask_and_outer_copper() {
             }),
         )
         .unwrap();
-    let outputs = view(&session).fabrication_outputs().unwrap();
+    let board_id = session.project().unwrap().board_target().unwrap().board;
+    let config = json!({
+        "board": board_id,
+        "name": "Kit",
+        "file_stem": "kit",
+        "units": "mm",
+        "gerber_layers": [],
+        "drill": true,
+        "test_netlist": true,
+    });
+    let outputs = session.export_fabrication(&json!({"configuration": config})).unwrap();
     let netlist = outputs.iter().find(|o| o.name.ends_with("-Netlist.d356")).expect("test netlist present");
     let via_line = netlist.contents.lines().find(|line| line.starts_with("317") && line.contains("VIA")).expect("via record");
     // Front omitted, back present on 4-layer board -> Access::Back -> A04.
@@ -2474,8 +2485,9 @@ fn ratsnest_live_uses_resolved_per_layer_via_lands() {
     let [front, _in1, in2, _back] = four_copper(&session);
     let net_line = view(&session).ratsnest().unwrap().lines[0].clone();
     let net = net_line.net;
-    let via_from_at = pt(16_000_000, 18_000_000);
-    let via_to_at = pt(20_000_000, 18_000_000);
+    let initial_count = view(&session).ratsnest().unwrap().lines.iter().filter(|l| l.net == net).count();
+    let via_from_at = pt(net_line.from.position.x_nm, 18_000_000);
+    let via_to_at = pt(net_line.to.position.x_nm, 18_000_000);
     session
         .apply(
             ADD_VIA,
@@ -2500,14 +2512,14 @@ fn ratsnest_live_uses_resolved_per_layer_via_lands() {
             }),
         )
         .unwrap();
-    // Connect via_from to net_line.from and via_to to net_line.to on Front without crossing.
+    // Connect via_from straight down from net_line.from and via_to straight down from net_line.to.
     session
         .apply(
             ADD_TRACKS,
             &json!({
                 "layer": front,
                 "width_nm": 200_000,
-                "points": [net_line.from.position, pt(net_line.from.position.x_nm, via_from_at.y_nm), via_from_at],
+                "points": [net_line.from.position, via_from_at],
                 "expected_revision": session.revision(),
             }),
         )
@@ -2518,7 +2530,7 @@ fn ratsnest_live_uses_resolved_per_layer_via_lands() {
             &json!({
                 "layer": front,
                 "width_nm": 200_000,
-                "points": [net_line.to.position, pt(net_line.to.position.x_nm, 22_000_000), pt(via_to_at.x_nm, 22_000_000), via_to_at],
+                "points": [net_line.to.position, via_to_at],
                 "expected_revision": session.revision(),
             }),
         )
@@ -2526,13 +2538,16 @@ fn ratsnest_live_uses_resolved_per_layer_via_lands() {
     let board = view(&session);
     let copper = board.copper().unwrap();
     let before_count = board.ratsnest().unwrap().lines.iter().filter(|l| l.net == net).count();
-    // Preview a track on In2 from via_to stopping at +0.35 mm from via_from center (inside 0.40 mm
+    assert_eq!(before_count, initial_count, "vertical Front stubs must not connect the two endpoints");
+    // Preview a track on In2 from via_to stopping 0.35 mm from via_from center (inside 0.40 mm
     // nominal radius, outside 0.15 mm barrel + 0.05 mm track half-width = 0.20 mm).
+    let dir = (via_to_at.x_nm - via_from_at.x_nm).signum();
+    let stop = pt(via_from_at.x_nm + dir * 350_000, via_from_at.y_nm);
     let preview = crate::board::ratsnest::RoutePreview {
-        segments: vec![(in2, via_to_at, pt(via_from_at.x_nm + 350_000, via_from_at.y_nm), 100_000)],
+        segments: vec![(in2, via_to_at, stop, 100_000)],
         arcs: Vec::new(),
         vias: Vec::new(),
-        tip: pt(via_from_at.x_nm + 350_000, via_from_at.y_nm),
+        tip: stop,
         tip_layer: Some(in2),
     };
     let live_removed = board.ratsnest_live_for_net(&copper, net, &preview).unwrap();
@@ -2671,7 +2686,7 @@ fn choose_test_points_uses_resolved_via_mask_and_outer_copper() {
     session
         .apply(
             crate::board::via_protection::SET_VIA_PROTECTION,
-            &json!({"vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+            &json!({"board": target.board, "vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
         )
         .unwrap();
     session
