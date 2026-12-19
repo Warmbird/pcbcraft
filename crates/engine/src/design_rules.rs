@@ -39,6 +39,11 @@ pub const UPDATE: &str = "rules.update";
 pub const REMOVE: &str = "rules.remove";
 /// Read the project's rules without changing history.
 pub const INSPECT: &str = "rules.inspect";
+/// Discover rule kinds and their authoritative records without evaluating a design.
+pub const KINDS: &str = "rules.kinds";
+
+mod kinds;
+pub use kinds::catalogue;
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
@@ -429,11 +434,18 @@ pub(crate) fn validate(project: &Project, catalog: &Catalog) -> Result<(), Strin
     rules.iter().try_for_each(|rule| rule.validate(project))
 }
 
-/// The oldest record vocabulary that expresses the rules alone: a `nets` term needs [`NET_FORMAT`].
-/// Named sets and class-pair cells raise a whole catalog to [`SET_FORMAT`], and layer or
-/// layer-group selectors raise it to [`LAYER_FORMAT`].
+/// The oldest record vocabulary that expresses the rules alone. A catalog containing
+/// unreferenced named sets also needs at least [`SET_FORMAT`].
 pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
-    if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
+    if rules.iter().any(|rule| rule.scope.layer.is_some() || rule.scope.layer_group.is_some()) {
+        LAYER_FORMAT
+    } else if rules.iter().any(|rule| rule.rule_set.is_some() || rule.scope.class_pair.is_some()) {
+        SET_FORMAT
+    } else if rules.iter().any(|rule| rule.scope.nets.is_some()) {
+        NET_FORMAT
+    } else {
+        FORMAT
+    }
 }
 
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.

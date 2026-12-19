@@ -114,11 +114,14 @@ fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
 
     for (rules, sets) in [
         (vec![exact], Vec::new()),
-        (vec![inline.clone(), grouped], Vec::new()),
+        (vec![grouped.clone()], Vec::new()),
+        (vec![inline.clone(), grouped.clone()], Vec::new()),
         (vec![inline.clone(), net_grouped], Vec::new()),
+        (vec![grouped], vec![set.clone()]),
         (vec![inline.clone(), borrowing], vec![set.clone()]),
     ] {
         let layered = catalog(rules, sets);
+        assert_eq!(content_format(&layered.rules), LAYER_FORMAT);
         assert_eq!(layered.format(), LAYER_FORMAT);
         let text = round_trip(&layered);
         assert!(text.contains(",\"sets\":["), "{text}");
@@ -144,16 +147,19 @@ fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
     let mut s = board_fixture();
     edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
     create(&mut s, definition("Base", "clearance_nm", json!({}), 200_000));
+    assert_eq!(content_format(s.project().unwrap().design_rules()), FORMAT);
     let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
     let earlier_text = String::from_utf8(earlier[ENTRY_POINT].clone()).unwrap();
     assert!(earlier_text.contains(&format!("\"design_rules\": {{\"format\":\"{FORMAT}\"")), "{earlier_text}");
     assert!(!earlier_text.contains("\"sets\""), "{earlier_text}");
     create(&mut s, definition("Outer", "clearance_nm", json!({"layer_group":"outer"}), 250_000));
+    assert_eq!(content_format(s.project().unwrap().design_rules()), LAYER_FORMAT);
     let layered = encode_documents(s.snapshot().unwrap()).unwrap();
     let layered_text = String::from_utf8(layered[ENTRY_POINT].clone()).unwrap();
     assert!(layered_text.contains(&format!("\"design_rules\": {{\"format\":\"{LAYER_FORMAT}\"")), "{layered_text}");
     assert!(layered_text.contains(",\"sets\":[]},\n"), "{layered_text}");
     assert_eq!(decode_documents(&layered).unwrap().design_rules(), s.project().unwrap().design_rules());
     s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(content_format(s.project().unwrap().design_rules()), FORMAT);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
 }

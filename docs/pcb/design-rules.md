@@ -15,6 +15,32 @@ object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
 
+## Find the owner of a rule kind
+
+Run `rules.kinds` with `{}` in an open project, including a schematic without
+boards. This read-only command returns `revision`, `format` (`pcbcraft-rule-kinds/1`),
+`evaluation` (`not_evaluated`) and a stable list `kinds`. Look up the `kind`
+key, not its position. Each entry names one `owner` (the record family for
+this kind), its `targets`, `unit` (null for references and sets) and the
+`authoring_command` to use. A null command reserves vocabulary only: the kind
+cannot be authored through the catalogue or passed to `rules.create`.
+
+- `design_rule` lists the dimensions below with inclusive `minimum` and
+  `maximum` input bounds and a `role` of minimum, maximum or preference.
+  It describes scoped rules, not the source of a resolved value. Existing net
+  classes and board defaults still have their own commands.
+- `electrical_intent` includes working voltage on a net or net class.
+  Impedance, length and delay targets are reserved.
+- `matching_group` points to [board matching groups](../formats/matching-groups.md)
+  for length tolerance and intra-pair skew. These limits are not pair-class defaults.
+- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
+  via and reference-net requirements. A logical reference requirement is
+  distinct from [board reference planes](reference-planes.md).
+
+Discovery does not inspect assignments, resolve conflicts or verify physical
+support. Neither a width nor a layer name establishes impedance, delay or
+reference coverage. Use the owner's inspection command for actual records.
+
 ## The rule record
 
 | Field | Meaning |
@@ -176,25 +202,96 @@ A project without rules or sets omits the record, so its bytes are unchanged. Bo
 
 ### Opening a project in a build that reads only `/1`
 
-Such a build refuses the whole project, or a recovery entry, once it holds a
-net-scoped rule. Nothing is lost: open the project or recover the entry in a
-build that reads `/2`, and use Save As to make a separate copy. In the copy,
-remove each rule with a `nets` term, or replace its `nets` term with a board or
-class term, and save. The copy then uses `/1`. Removing only the `nets` term can
-make a rule apply to more objects, so check each replacement before saving.
-Keep the original project, which still holds the latest work.
+Such a build refuses a project once it holds a net-scoped rule, and refuses a
+recovery entry if either its recovery snapshot or its final replayed state holds
+one (even if a later journaled edit removed the last net-scoped rule). A refused
+open does not delete the project or recovery entry.
 
-A build that reads `/1` or `/2` but not `/3` likewise refuses a project that
-holds a named set or a class-pair cell. Make the copy the same way in a build
-that reads `/3`: give each rule that references a set an inline `value_nm`,
-remove the class-pair cells, then remove the sets, and save. The copy then
-uses `/2` if a rule keeps a `nets` term, and `/1` otherwise. Removing a cell
-can change the clearance between its two classes, so check the affected pairs
-with `net_classes.resolve` before saving.
+- **From a saved project:** Open the project in a build that reads `/2`, use
+  Save As to write a separate compatibility copy at a new destination, and
+  confirm that the save succeeded before editing so ordinary Save writes only to
+  the compatibility copy while keeping the original untouched.
+- **From a recovery entry:** Recover the entry in a build that reads `/2`. On
+  desktop, completing a first Save As of the current recovered state adopts that
+  destination and starts removing the source recovery entry
+  ([opening abandoned work](../formats/native-project-storage.md#opening-abandoned-work));
+  [headless recovery](../automation/headless-mcp.md#headless-recovery)
+  `file.save_as` writes a copy without deleting the source entry.
+  - **If replay stopped early (partial recovery, such as at a damaged journal
+    record):** The desktop reports partial recovery, and the export contains
+    only the last readable state, not necessarily the latest work. A successful
+    desktop Save As still starts deleting the source recovery entry, so do not
+    complete desktop Save As until you have preserved the source entry (for
+    example, by closing without saving and backing up its files from the
+    [recovery store](../formats/native-project-storage.md#unsaved-work-recovery-store),
+    or by exporting with headless recovery) if you need to inspect its
+    remaining journal.
+  - **If the recovered final state still holds net-scoped rules:** Before
+    editing any rules, use Save As to write a first, unchanged recovery export
+    holding the recovered final state. On desktop, once that Save As completes
+    and removes the source entry, this first export becomes the only durable
+    copy of those recovered net-scoped definitions. Confirm that the save
+    succeeded and verify that this unchanged export opens intact in a `/2`
+    build matching the recovered final state before converting anything. Then
+    use Save As again to write a separate compatibility copy at a second
+    destination, confirm that the second save succeeded, and convert only that
+    second copy—do not edit the first export in place and overwrite it with
+    Save.
+  - **If a later journaled edit removed the last net-scoped rule:** Recovery
+    replays the journal and returns the final replayed state, so the recovered
+    project and its export contain no net-scoped rules and do not preserve the
+    earlier snapshot's removed net-scoped definitions. On desktop, completing
+    that first Save As still starts removing the source recovery entry. Do not
+    complete that Save As if you still need the earlier snapshot definitions
+    (preserve the source entry first, or export with headless recovery).
+    Otherwise, use Save As to save the recovered final state, confirm that the
+    save succeeded, and verify that the export matches the recovered final
+    state and opens in the `/1` build; because no net-scoped rules remain, it
+    already writes `/1` (or omits `design_rules` if no rules remain) and needs
+    no second compatibility copy.
+
+When converting a compatibility copy that holds net-scoped rules, remove each
+rule with a `nets` term, or replace its `nets` term with a board or class term,
+and save that copy. It then uses `/1` (or omits `design_rules` if no rules
+remain); verify that it opens in the `/1` build. Removing only the `nets` term
+can make a rule apply to more objects, so check each replacement before saving.
+Keep the original project (or, when the recovered final state held net-scoped
+rules, the verified first recovery export) untouched.
+
+A build that reads `/1` or `/2` but not `/3` likewise refuses a project once it
+holds a named set or a class-pair cell, and refuses a recovery entry if either
+its recovery snapshot or its final replayed state holds one (even if a later
+journaled edit removed the last named set and class-pair cell). Follow the same
+saved-project or recovery-entry steps above in a build that reads `/3`: preserve
+the source recovery entry before desktop Save As on partial recovery or if you
+still need earlier snapshot definitions, write and verify a first unchanged
+recovery export in a `/3` build whenever the recovered final state still holds a
+named set or class-pair cell (or still needs net-scoped rules converted for a
+`/1` build), then make and convert only a separate compatibility copy. To convert that
+copy, remove the class-pair cells, give each remaining rule that references a
+set an inline `value_nm`, then remove the sets (and, for a `/1` build, also
+convert any remaining `nets` terms as above), and save. The copy then uses `/2`
+if a rule keeps a `nets` term, `/1` if only inline rules without `nets` remain,
+or omits `design_rules` if no rules remain; verify that it opens in the target
+build. Removing a cell can change the clearance between its two classes, so
+check the affected pairs with `net_classes.resolve` before saving. Keep the
+original project (or verified first recovery export) untouched.
 
 A build that reads `/1`, `/2` or `/3` but not `/4` likewise refuses a project
-that holds a layer or layer-group selector. Make the copy the same way in a
-build that reads `/4`: remove each rule with a `layer` or `layer_group`
-selector, or clear its layer selector, and save. The copy then uses `/3`, `/2`
-or `/1` according to the remaining rules and sets. Clearing a layer selector
-makes a rule apply to all layers, so check each replacement before saving.
+once it holds a layer or layer-group selector, and refuses a recovery entry if
+either its recovery snapshot or its final replayed state holds one (even if a
+later journaled edit removed the last layer or layer-group selector). Follow the
+same saved-project or recovery-entry steps above in a build that reads `/4`:
+preserve the source recovery entry before desktop Save As on partial recovery or
+if you still need earlier snapshot definitions, write and verify a first
+unchanged recovery export in a `/4` build whenever the recovered final state
+still holds a layer or layer-group selector (or still needs `/3` or `/2`
+features converted for an earlier build), then make and convert only a separate
+compatibility copy. To convert that copy, remove each rule with a `layer` or
+`layer_group` selector or clear its layer selector (and, for a `/2` or `/1`
+build, also convert any named sets, class-pair cells or `nets` terms as above),
+and save. The copy then uses `/3`, `/2` or `/1` according to the remaining rules
+and sets, or omits `design_rules` if no rules or sets remain; verify that it
+opens in the target build. Clearing a layer selector makes a rule apply to all
+layers, so check each replacement before saving. Keep the original project (or
+verified first recovery export) untouched.
