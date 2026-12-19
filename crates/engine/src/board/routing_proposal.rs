@@ -531,6 +531,7 @@ impl Session {
         // An explicit request for the same value has different provenance but identical limits.
         if captured.values != live.values
             || captured.hole_spacing != live.hole_spacing
+            || captured.copper_features != live.copper_features
             || captured.solder_mask != live.solder_mask
             || captured.parallel_runs != live.parallel_runs
         {

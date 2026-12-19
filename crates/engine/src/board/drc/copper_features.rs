@@ -342,6 +342,12 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
             for d in &result.diff {
                 yield_unit().await;
                 let candidate = &d.component;
+                if !recover_contacts
+                    && !conn_primary_large_diff
+                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
+                {
+                    conn_primary_large_diff = true;
+                }
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
                     let pt = [at.x_nm as f64, at.y_nm as f64];
                     if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
@@ -357,15 +363,11 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                             message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                             at,
                             items,
+                            clearance: None,
                             nets: Vec::new(),
                         },
                     )
                     .await;
-                } else if !recover_contacts
-                    && !conn_primary_large_diff
-                    && candidate.bounds_nm().is_some_and(|b| b[2] - b[0] + 1.0 >= limit as f64 && b[3] - b[1] + 1.0 >= limit as f64)
-                {
-                    conn_primary_large_diff = true;
                 }
             }
         }
@@ -386,6 +388,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                             message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                             at,
                             items,
+                            clearance: None,
                             nets: Vec::new(),
                         },
                     )
@@ -440,6 +443,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                                 message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                                 at,
                                 items,
+                                clearance: None,
                                 nets: Vec::new(),
                             },
                         )
@@ -601,6 +605,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, mar
                     message: format!("Copper connection width {} on {} is below the {} rule", mm(width), ctx.layer, mm(limit)),
                     at: point_round(mid),
                     items,
+                    clearance: None,
                     nets: Vec::new(),
                 },
             )
@@ -680,13 +685,36 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
     if shoulder_fits_on_plane(island, boundaries, probe, plane_origin, probe.travel).await {
         return true;
     }
+    let s_hit = ray_first_hit(boundaries, probe.end, probe.dir).await;
     for &center in shoulder_centers {
         yield_unit().await;
-        if dot(sub(center, probe.end), probe.dir) > 1e-6 && segment_inside_island(island, boundaries, probe.end, center).await {
+        let s = dot(sub(center, probe.end), probe.dir);
+        if s <= 1e-6 {
+            continue;
+        }
+        if segment_inside_island(island, boundaries, probe.end, center).await {
             return true;
         }
+        if s_hit.is_none_or(|h| s < h - 1e-6) {
+            let wp = [probe.end[0] + probe.dir[0] * s, probe.end[1] + probe.dir[1] * s];
+            if segment_inside_island(island, boundaries, probe.end, wp).await
+                && segment_inside_island(island, boundaries, wp, center).await
+            {
+                return true;
+            }
+        }
+        if let Some(h) = s_hit
+            && h > 1e-6
+        {
+            let wp = [probe.end[0] + probe.dir[0] * (h * 0.5), probe.end[1] + probe.dir[1] * (h * 0.5)];
+            if segment_inside_island(island, boundaries, probe.end, wp).await
+                && segment_inside_island(island, boundaries, wp, center).await
+            {
+                return true;
+            }
+        }
     }
-    if let Some(s_hit) = ray_first_hit(boundaries, probe.end, probe.dir).await
+    if let Some(s_hit) = s_hit
         && s_hit > probe.radius + 1e-6
     {
         for s in [s_hit * 0.5, s_hit - probe.radius] {
@@ -699,7 +727,7 @@ async fn connected_shoulder_fits(island: &Regions, boundaries: &[Boundary], shou
             }
         }
         let far_origin = [probe.end[0] + probe.dir[0] * (s_hit - probe.radius), probe.end[1] + probe.dir[1] * (s_hit - probe.radius)];
-        if shoulder_fits_on_plane(island, boundaries, probe, far_origin, probe.radius).await {
+        if shoulder_fits_on_plane(island, boundaries, probe, far_origin, probe.travel).await {
             return true;
         }
     }
@@ -1018,6 +1046,7 @@ fn publishing_many_items_streams_names_and_preserves_pages() {
                 at: Point { x_nm: 0, y_nm: 1 },
                 items: (0..257).map(|i| format!("pad-\"{i:03}\"")).collect(),
                 message: "narrow".into(),
+                clearance: None,
                 nets: Vec::new(),
             };
             expected.push(v.clone());
@@ -1517,7 +1546,10 @@ async fn neck_width(
 
     // Case 2: A narrow pad or via (whose own body is narrower than `limit_nm`, so it vanished
     // from `O`) connected to a wider copper body `O` through `candidate`.
-    if part.contact_runs == 1 && part.contact_endpoints.len() == 2 && contains_detached_pad_or_via(candidate, opened, members).await {
+    if part.contact_runs == 1
+        && part.contact_endpoints.len() == 2
+        && let Some(detached) = detached_pad_or_via(candidate, opened, members).await
+    {
         let entry_a = part.contact_endpoints[0];
         let entry_b = part.contact_endpoints[1];
         let entry_width = dist(entry_a, entry_b);
@@ -1527,7 +1559,7 @@ async fn neck_width(
         let mut best_w = entry_width;
         let mut best_pt = entry_mid;
         if let Some(wall) = part.free_walls.first()
-            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent, candidate).await
+            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, detached, parent, candidate).await
             && pinch_w < best_w
         {
             best_w = pinch_w;
@@ -1542,8 +1574,12 @@ async fn neck_width(
 
 /// Whether `candidate` contains the anchor of a pad or via that does not itself survive in `O`.
 async fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, members: &[MemberRegion]) -> bool {
+    detached_pad_or_via(candidate, opened, members).await.is_some()
+}
+
+async fn detached_pad_or_via<'a>(candidate: &Regions, opened: &Regions, members: &'a [MemberRegion]) -> Option<&'a MemberRegion> {
     yield_unit().await;
-    let Some(c_bounds) = candidate.bounds_nm() else { return false };
+    let c_bounds = candidate.bounds_nm()?;
     for member in members {
         yield_unit().await;
         let Some(anchor) = member.pad_or_via_anchor else { continue };
@@ -1557,18 +1593,20 @@ async fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, mem
         yield_unit().await;
         let in_opened = opened.signed_point_margin_nm(anchor).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
         if !in_opened {
-            return true;
+            return Some(member);
         }
     }
-    false
+    None
 }
 
 /// For a single-contact peninsula containing a detached pad/via, find any throat narrower than
-/// the contact chord by splitting the free wall at its point farthest from the contact.
+/// the contact chord by splitting the free wall at its far cap and excluding the contiguous
+/// boundary edges of the detached pad/via around that far end.
 async fn narrowest_peninsula_throat(
     wall: &[GeomEdge],
     entry_a: [f64; 2],
     entry_b: [f64; 2],
+    detached: &MemberRegion,
     parent: &Regions,
     candidate: &Regions,
 ) -> Option<(f64, [f64; 2])> {
@@ -1586,13 +1624,30 @@ async fn narrowest_peninsula_throat(
             far_dist = d;
         }
     }
-    if far_idx == 0 || far_idx + 1 >= wall.len() {
+    // Exclude the far edge and any contiguous cap edges belonging to the detached pad/via so
+    // rounded-rectangle, chamfered, or multi-arc pad/via ends are never measured as a throat.
+    let mut lo = far_idx;
+    let mut hi = far_idx + 1;
+    while lo > 0 {
+        yield_unit().await;
+        if detached.region.signed_point_margin_nm(wall[lo - 1].sample(0.5)).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            lo -= 1;
+        } else {
+            break;
+        }
+    }
+    while hi < wall.len() {
+        yield_unit().await;
+        if detached.region.signed_point_margin_nm(wall[hi].sample(0.5)).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM) {
+            hi += 1;
+        } else {
+            break;
+        }
+    }
+    if lo == 0 || hi >= wall.len() {
         return None;
     }
-    // Exclude the edge at `far_idx` itself so adjacent edges meeting at the far end don't read 0.
-    let left = &wall[..far_idx];
-    let right = &wall[far_idx + 1..];
-    wall_pair_closest(left, right, parent, candidate).await
+    wall_pair_closest(&wall[..lo], &wall[hi..], parent, candidate).await
 }
 
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
