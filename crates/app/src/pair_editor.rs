@@ -105,10 +105,11 @@ impl Edit {
         let pair = self.current();
         let positive = pair.map(|pair| pair.positive);
         let negative = pair.map(|pair| pair.negative);
+        let inversion = pair.and_then(|pair| pair.inversion);
         self.name = pair.map_or_else(String::new, |pair| pair.name.clone());
         self.positive = positive;
         self.negative = negative;
-        self.inversion = pair.and_then(|pair| pair.inversion);
+        self.inversion = inversion;
         self.error = None;
     }
 
