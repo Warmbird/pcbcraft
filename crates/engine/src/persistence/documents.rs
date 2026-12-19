@@ -1040,7 +1040,7 @@ pub fn is_document_path(path: &str) -> bool {
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
 /// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
-/// 95 permit one, and formats 85 to 95 accept reference intent optionally.
+/// 97 permit one, and formats 85 to 97 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -1048,20 +1048,22 @@ pub fn is_document_path(path: &str) -> bool {
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 to 95 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 97 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
 /// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
 /// requires a solder mask rule. Format 89 accepts every format 88 record, each optional, and
 /// requires a matching-group path member. Format 90 accepts every format 89 record, each
 /// optional, and requires `dimension_follow` as `keep_layout`. Format 91 accepts every format 90
-/// record, each optional, and requires a code drawing, which only formats 91 to 95 accept. Format
+/// record, each optional, and requires a code drawing, which only formats 91 to 97 accept. Format
 /// 92 accepts every format 91 record, each optional, and requires a parallel run limit, which only
-/// formats 92 to 95 accept. Format 93 accepts every format 92 record, each optional, and requires
+/// formats 92 to 97 accept. Format 93 accepts every format 92 record, each optional, and requires
 /// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
 /// non-default text readability to the optional format 93 vocabulary. Format 95 accepts every
-/// format 94 record, each optional, and requires a hatched zone. Only formats
-/// 88 to 95 accept the solder mask rule, only formats 89 to 95 accept path members, and only
-/// formats 87 to 95 accept slanted witnesses.
+/// format 94 record, each optional, and requires a hatched zone. Format 96 accepts every format 95
+/// record, each optional, and requires nonempty `impedance_profiles`. Format 97 extends format 96
+/// and requires at least one profile with class bindings. Only formats 88 to 97 accept the solder
+/// mask rule, only formats 89 to 97 accept path members, and only formats 87 to 97 accept slanted
+/// witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1955,7 +1957,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Format 93 accepts every format 92 record, each optional, and requires a matching-group pair
     // member or pair skew limit. Format 94 adds required non-default text readability to the
     // optional format 93 vocabulary. Format 95 accepts every format 94 record, each optional, and
-    // requires a hatched zone.
+    // requires a hatched zone. Format 96 accepts every format 95 record, each optional, and
+    // requires nonempty `impedance_profiles`; format 97 adds required class bindings.
     let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
     let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
     let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
@@ -3169,9 +3172,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–95 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96 or 97) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96 or 97); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–97 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -5524,8 +5527,9 @@ impl BoardDrawingFormat {
     }
 }
 
-/// Select the native writer's generation from the board's features. A hatched zone needs format 95.
-/// Otherwise readable text needs format 94. Otherwise a matching-group pair
+/// Select the native writer's generation from the board's features. Impedance profiles with class
+/// bindings need format 97, and unbound impedance profiles need format 96. Otherwise a hatched zone
+/// needs format 95, and readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
 /// a matching-group path member needs format 89, then a solder mask rule needs format 88. A relation witness on a slanted edge
 /// needs format 87, which carries every record below optionally, via stitch groups and drawing arcs

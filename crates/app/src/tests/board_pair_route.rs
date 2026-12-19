@@ -262,10 +262,34 @@ fn a_via_pair_to_other_profile_dimensions_needs_explicit_sizes() {
     assert_eq!((board.tracks.pair.size(Size::Width), board.tracks.pair.size(Size::Gap)), (200_000, 300_000));
     assert_eq!(h.state().session.revision(), revision);
 
-    // Explicit choices of the same sizes apply on every layer.
-    let pair = &mut h.state_mut().views.active.board.tracks.pair;
-    pair.select(Size::Width, 200_000).unwrap();
-    pair.select(Size::Gap, 300_000).unwrap();
+    // Escape while editing a pair size field discards the edit without setting an override.
+    h.get_by_label("Differential pair track width").focus();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label("Differential pair track width").type_text("0.2 mm");
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.chosen(Size::Width), None);
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some(fixed.as_slice()));
+
+    // Confirming the shown sizes through the ribbon (re-entering the canonical text or pressing
+    // Enter) locks them in as explicit choices without altering the draft, so the via pair passes.
+    h.get_by_label("Differential pair gap").focus();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label("Differential pair gap").type_text("0.3 mm");
+    h.run();
+    h.get_by_label("Differential pair track width").focus();
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.chosen(Size::Gap), Some(300_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.chosen(Size::Width), None);
+    h.key_press(Key::Enter);
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!((pair.chosen(Size::Width), pair.chosen(Size::Gap)), (Some(200_000), Some(300_000)));
+    assert_eq!(pair.fixed_centerline(), Some(fixed.as_slice()));
+    assert_eq!(h.state().session.revision(), revision);
     h.state_mut().message = None;
     via_pair_at(&mut h, p(2_540_000, -2_540_000));
     let board = &h.state().views.active.board;

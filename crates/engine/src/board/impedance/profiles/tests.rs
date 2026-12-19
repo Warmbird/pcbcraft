@@ -1040,4 +1040,53 @@ mod bindings {
         set(&mut cleared, &json!([])).unwrap();
         assert_eq!(encode_documents(cleared.snapshot().unwrap()).unwrap(), text_only);
     }
+
+    #[test]
+    fn hatched_zones_survive_impedance_profiles_reopen_and_clear() {
+        let (mut s, copper, class) = routed();
+        let project = s.project().unwrap();
+        let component = *project.components.keys().next().unwrap();
+        let anchor = Anchor {
+            kind: AnchorKind::Terminal,
+            project: project.id,
+            scope: project.net_scope(),
+            occurrence: Uuid::nil(),
+            object: component,
+            terminal: "1".into(),
+        };
+        let points = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options = crate::board::zones::Options {
+            hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 750_000, angle_mdeg: 45_000 }),
+            ..Default::default()
+        };
+        apply(
+            &mut s,
+            crate::board::zones::ADD_ZONE,
+            json!({"layer":copper[0],"target":ClassTarget::Derived{anchor},"points":points,"options":options}),
+        )
+        .unwrap();
+        let hatched_only = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&hatched_only);
+        assert_eq!(serde_json::from_slice::<Value>(&hatched_only[&path]).unwrap()["format"], "pcbcraft-board/95");
+
+        set(&mut s, &json!([profile(&copper, None)])).unwrap();
+        let unbound = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&unbound[&path]).unwrap()["format"], IMPEDANCE_BOARD_FORMAT);
+        let decoded_unbound = decode_documents(&unbound).unwrap();
+        assert_eq!(encode_documents(decoded_unbound.clone()).unwrap(), unbound);
+        assert!(decoded_unbound.board.zones[0].options.hatch.is_some());
+
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let bound = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bound[&path]).unwrap()["format"], IMPEDANCE_BINDING_BOARD_FORMAT);
+        let decoded_bound = decode_documents(&bound).unwrap();
+        assert_eq!(encode_documents(decoded_bound.clone()).unwrap(), bound);
+        assert!(decoded_bound.board.zones[0].options.hatch.is_some());
+
+        let mut cleared = Session::default();
+        cleared.open_snapshot(decoded_bound);
+        set(&mut cleared, &json!([])).unwrap();
+        assert_eq!(encode_documents(cleared.snapshot().unwrap()).unwrap(), hatched_only);
+    }
 }

@@ -378,7 +378,13 @@ impl PcbApp {
         ];
         let unit = self.preferences.units;
         let tracks = &self.views.active.board.tracks;
-        let row = SizeRow { view: self.views.active.id(), unit, enabled: !tracks.committing() && !tracks.pair.via_pending(), compact };
+        let row = SizeRow {
+            view: self.views.active.id(),
+            unit,
+            enabled: !tracks.committing() && !tracks.pair.via_pending(),
+            compact,
+            confirm_unchanged: true,
+        };
         let pair = &mut self.views.active.board.tracks.pair;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = units::edit_label(pair.size(size), unit);
@@ -406,7 +412,8 @@ impl PcbApp {
             (GroupSize::Radius, "Corner radius", "Corner radius of the innermost track", "group_radius"),
         ];
         let unit = self.preferences.units;
-        let row = SizeRow { view: self.views.active.id(), unit, enabled: !self.views.active.board.tracks.committing(), compact };
+        let row =
+            SizeRow { view: self.views.active.id(), unit, enabled: !self.views.active.board.tracks.committing(), compact, confirm_unchanged: false };
         let group = &mut self.views.active.board.tracks.bundle;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = group.label(size, unit);
@@ -430,6 +437,9 @@ struct SizeRow {
     unit: Unit,
     enabled: bool,
     compact: bool,
+    /// Accept an explicit choice of the displayed length on Enter or after editing, without
+    /// treating a passive focus change or non-numeric group summary ("By net") as a choice.
+    confirm_unchanged: bool,
 }
 
 // Several tools share field titles. Keep the originating field with its status text.
@@ -452,9 +462,9 @@ fn routing_error(ui: &egui::Ui, view: ViewId, key: &str, message: &mut Option<St
 }
 impl SizeRow {
     /// Draw one field with its title, accessible name and live target key. It shows `shown` until it is
-    /// edited. Returns the length entered, or why the text is none, when the changed field is left.
-    /// Leaving the field clears a `message` it reported earlier;
-    /// other notices stay.
+    /// edited. Returns the length entered, or why the text is none, when the field is left after an
+    /// edit or, when `confirm_unchanged` is set, on Enter. Leaving the field clears a `message` it
+    /// reported earlier; other notices stay.
     fn field(
         &self,
         ui: &mut egui::Ui,
@@ -478,9 +488,12 @@ impl SizeRow {
         }
         *editing = false;
         routing_error(ui, self.view, key, message, None);
-        // Leaving a field as it was keeps following the rules, also when the display unit changed
+        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let confirm = !escaped
+            && if self.confirm_unchanged { *edited || ui.input(|input| input.key_pressed(egui::Key::Enter)) } else { *edited && *text != shown };
+        // Leaving a field untouched keeps following the rules, also when the display unit changed
         // while it had focus.
-        (*edited && *text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
+        (self.enabled && confirm).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
     }
 }
 
