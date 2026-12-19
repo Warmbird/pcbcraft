@@ -677,8 +677,9 @@ mod tests {
             .unwrap();
         let footprint = session.project().unwrap().board_view(board).unwrap().footprints().next().unwrap().id.clone();
         let offset_of = |session: &Session| session.project().unwrap().board_view(board).unwrap().footprint(&footprint).unwrap().reference_offset;
-        let step_params = |session: &Session, offset: Point| {
-            json!({"board":board.board,"footprint":footprint,"offset":offset,"expected_revision":session.revision()})
+        let nudge = |burst: &mut Option<NudgeBurst>, session: &mut Session, offset: Point| -> Result<(), String> {
+            let params = json!({"board":board.board,"footprint":footprint,"offset":offset,"expected_revision":session.revision()});
+            NudgeBurst::step(burst, session, SET_FOOTPRINT_REFERENCE_OFFSET, &params).map(|_| ()).map_err(io_error)
         };
 
         // Outside recording, a multi-step nudge burst coalesces into a single Undo entry.
@@ -686,8 +687,8 @@ mod tests {
         let mut burst = None;
         let pre_1 = Point { x_nm: initial.x_nm + 500_000, y_nm: initial.y_nm };
         let pre_2 = Point { x_nm: initial.x_nm + 1_000_000, y_nm: initial.y_nm };
-        NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, pre_1)).map_err(io_error)?;
-        NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, pre_2)).map_err(io_error)?;
+        nudge(&mut burst, &mut session, pre_1)?;
+        nudge(&mut burst, &mut session, pre_2)?;
         assert!(burst.is_some());
         session.apply("edit.undo", &Value::Null).map_err(io_error)?;
         assert_eq!(offset_of(&session), initial, "non-recording burst must undo in one step");
@@ -696,7 +697,7 @@ mod tests {
 
         // Even with a live burst state carried into recording, recorded nudges stay 1-to-1 with Undo.
         let pre_3 = Point { x_nm: initial.x_nm + 1_500_000, y_nm: initial.y_nm };
-        NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, pre_3)).map_err(io_error)?;
+        nudge(&mut burst, &mut session, pre_3)?;
         assert!(burst.is_some());
 
         let capture = Arc::new(Capture::new(session.revision()));
@@ -706,7 +707,7 @@ mod tests {
         let s2 = Point { x_nm: pre_3.x_nm + 2_000_000, y_nm: pre_3.y_nm };
         let s3 = Point { x_nm: pre_3.x_nm + 3_000_000, y_nm: pre_3.y_nm };
         for next in [s1, s2, s3] {
-            NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, next)).map_err(io_error)?;
+            nudge(&mut burst, &mut session, next)?;
             assert!(burst.is_none(), "recording must not coalesce nudge bursts");
         }
         session.apply("edit.undo", &Value::Null).map_err(io_error)?;
@@ -733,8 +734,8 @@ mod tests {
         // Once recording stops, subsequent bursts resume coalescing.
         let post_1 = Point { x_nm: s2.x_nm + 500_000, y_nm: s2.y_nm };
         let post_2 = Point { x_nm: s2.x_nm + 1_000_000, y_nm: s2.y_nm };
-        NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, post_1)).map_err(io_error)?;
-        NudgeBurst::step(&mut burst, &mut session, SET_FOOTPRINT_REFERENCE_OFFSET, &step_params(&session, post_2)).map_err(io_error)?;
+        nudge(&mut burst, &mut session, post_1)?;
+        nudge(&mut burst, &mut session, post_2)?;
         assert!(burst.is_some());
         session.apply("edit.undo", &Value::Null).map_err(io_error)?;
         assert_eq!(offset_of(&session), s2, "post-recording burst must coalesce again");

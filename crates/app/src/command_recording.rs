@@ -119,7 +119,7 @@ impl Recorder {
 mod tests {
     use super::Recorder;
     use crate::tests::{canvas_center, harness, resistor_at_origin};
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
     use pcbcraft_engine::{
         MAX_PROJECT_NAME_CHARS, Session,
         persistence::{encode_documents, encode_packed},
