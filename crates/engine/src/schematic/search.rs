@@ -580,7 +580,7 @@ fn parse_canonical_decimal(s: &str) -> Option<(bool, &str, &str)> {
 }
 
 /// Exact comparison of canonical decimal strings (`[+-]?digits(.digits)?`) without floats.
-fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
+pub(crate) fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
     let (l_neg, l_int, l_frac) = parse_canonical_decimal(lhs)?;
     let (r_neg, r_int, r_frac) = parse_canonical_decimal(rhs)?;
     if l_neg != r_neg {

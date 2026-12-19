@@ -500,3 +500,272 @@ fn component_table_can_clear_a_field_with_saved_appearance() {
     click(&mut h, "Apply");
     assert_eq!(field_of(&h, "R1", FIELD), None);
 }
+
+/// Choose the Filter mode dropdown option (`Text`, `Query`, `Auto`).
+fn filter_mode(h: &mut Harness<'_, PcbApp>, name: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Filter mode").click();
+    h.run();
+    h.query_all_by_label(name).last().unwrap().click();
+    h.run();
+}
+
+/// Toggleable grouped-component rows collapse identical parts (R2 & R3) into one editable row
+/// with Qty = 2; editing the grouped row previews and applies to every member as one undo step,
+/// while Reference on a multi-part group stays read-only.
+#[test]
+fn grouped_component_rows_edit_all_members_in_one_undo_step() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Group identical parts");
+    // R2 and R3 share Value=1k, empty footprint, Manufacturer="Old Maker" -> 1 group (4 groups total).
+    h.get_by_label("5 components · 4 groups shown · 0 selected");
+    h.get_by_label("R2, R3");
+    h.get_by_label("2");
+
+    // Clicking R2, R3 selects both physical components; bulk edit previews and applies to both.
+    row(&mut h, "R2, R3", Modifiers::NONE);
+    h.get_by_label("5 components · 4 groups shown · 2 selected");
+    field(&mut h, "Part number");
+    value(&mut h, "RC0402-1K");
+    click(&mut h, "Preview change to 2 selected");
+    h.get_by_label("2 field changes on 2 components");
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    for reference in ["R2", "R3"] {
+        assert_eq!(field_of(&h, reference, "manufacturer_part_number").as_deref(), Some("RC0402-1K"));
+    }
+    assert_eq!(field_of(&h, "R1", "manufacturer_part_number"), None);
+
+    // Reference on a multi-part grouped row refuses paste cleanly without mutating anything.
+    row(&mut h, "R2, R3", Modifiers::NONE);
+    h.event(egui::Event::Paste("R99".into()));
+    h.run();
+    h.get_by_label_contains("Cannot set one Reference on grouped row R2, R3");
+
+    // One undo restores both R2 and R3 identically.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
+
+/// Direct per-cell inline editing stages edits across different cells, Escape cancels only the
+/// active cell editor without closing the dialog, and Preview + Apply commit everything in one
+/// undo step.
+#[test]
+fn inline_cell_editing_previews_and_applies_multiple_cells_as_one_undo_step() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+
+    // Click R1's Reference cell, navigate right to Value, press Enter to open inline editor.
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    // Escape cancels inline edit without closing the Component Table dialog.
+    h.event(egui::Event::Text("999k".into()));
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::ComponentTable(_)), "Escape cancelled cell edit, not the dialog");
+    assert!(h.query_by_label("Discard cell edits").is_none());
+
+    // Open R1's Value cell, type 4.7k, press Enter (commits R1 and opens R2's Value cell), type 10k, press Enter.
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("4.7k".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("10k".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    // Close the editor on R3 with Escape.
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Also edit R4's empty Manufacturer cell directly by clicking its accessible label twice.
+    click(&mut h, "R4 — Manufacturer");
+    click(&mut h, "R4 — Manufacturer");
+    h.event(egui::Event::Text("Yageo".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.get_by_label("Preview 3 cell edits");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(&h), before);
+
+    click(&mut h, "Preview 3 cell edits");
+    h.get_by_label("3 field changes on 3 components");
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.components().find(|p| p.reference() == "R1").unwrap().value(), "4.7k");
+    assert_eq!(project.components().find(|p| p.reference() == "R2").unwrap().value(), "10k");
+    assert_eq!(field_of(&h, "R4", "manufacturer").as_deref(), Some("Yageo"));
+
+    // One undo restores all three inline cell edits.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
+
+/// Multi-cell spreadsheet range paste stages a 2D TSV block across rows and columns, auto-previews
+/// via dry_run, refuses out-of-bounds or oversized ranges cleanly, and commits as one undo step.
+/// Also exercises the 50-value bulk edit + single undo done test.
+#[test]
+fn spreadsheet_range_paste_50_values_previews_and_undoes_in_one_step() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for i in 0..50 {
+        app.run(PLACE_RESISTOR, &json!({"x_nm": (i % 10) * 10_160_000, "y_nm": (i / 10) * 10_160_000, "expected_revision": app.session.revision()}));
+    }
+    assert!(app.message.is_none(), "{:?}", app.message);
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+
+    open(&mut h);
+    h.get_by_label("50 components · 50 shown · 0 selected");
+    // Focus R1's Value cell (Row 0, Col 1).
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+
+    // Paste 50 distinct values (one column x 50 rows).
+    let tsv = (1..=50).map(|i| format!("{i}k")).collect::<Vec<_>>().join("\n");
+    h.event(egui::Event::Paste(tsv));
+    h.run();
+
+    // Dry-run preview runs automatically with zero project mutation yet.
+    h.get_by_label("50 field changes on 50 components");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(&h), before);
+
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    {
+        let project = h.state().session.project().unwrap();
+        for i in 1..=50 {
+            let reference = format!("R{i}");
+            let expected = format!("{i}k");
+            assert_eq!(project.components().find(|p| p.reference() == reference).unwrap().value(), expected);
+        }
+    }
+
+    // One undo restores all 50 values identically.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
+
+/// Pasting a 2D multi-column TSV range writes across columns, while out-of-bounds and oversized
+/// pastes are refused cleanly without changing any staged cells or project state.
+#[test]
+fn multi_column_range_paste_and_bounds_validation() {
+    use crate::component_table::{MAX_PASTE_BYTES, MAX_PASTE_COLS, parse_spreadsheet_range};
+
+    // Pure parser boundary checks.
+    assert!(parse_spreadsheet_range(&"a".repeat(MAX_PASTE_BYTES + 1)).is_err());
+    assert!(parse_spreadsheet_range(&vec!["x"; MAX_PASTE_COLS + 1].join("\t")).is_err());
+    assert!(parse_spreadsheet_range("\"unterminated").is_err());
+    assert_eq!(parse_spreadsheet_range("10k\t\"Acme \"\"Pro\"\"\"\r\n22k\tVishay\r\n").unwrap(), vec![vec!["10k", "Acme \"Pro\""], vec!["22k", "Vishay"]]);
+
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+
+    // Focus R1's Manufacturer cell (Column 3: Reference=0, Value=1, Footprint=2, Manufacturer=3, Part number=4).
+    click(&mut h, "R1 — Manufacturer");
+    // Out-of-bounds paste (6 rows into 5 shown rows) is refused visibly with zero staged edits.
+    h.event(egui::Event::Paste("A\nB\nC\nD\nE\nF".into()));
+    h.run();
+    h.get_by_label_contains("does not fit from row 1");
+    assert!(h.query_by_label("Apply").is_none());
+
+    // Valid 2x2 range paste across Manufacturer + Part number for R1 & R2.
+    h.event(egui::Event::Paste("Yageo\tPN-1\nVishay\tPN-2".into()));
+    h.run();
+    h.get_by_label("4 field changes on 2 components");
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(field_of(&h, "R1", "manufacturer").as_deref(), Some("Yageo"));
+    assert_eq!(field_of(&h, "R1", "manufacturer_part_number").as_deref(), Some("PN-1"));
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("Vishay"));
+    assert_eq!(field_of(&h, "R2", "manufacturer_part_number").as_deref(), Some("PN-2"));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+}
+
+/// Optional agents-reliability-02 query-predicate filtering filters rows strictly in Query mode
+/// (reporting syntax errors visibly), supports Auto mode, and never dirties the project; Locate
+/// jumps to the selected component without modifying history.
+#[test]
+fn query_predicate_filtering_and_locate_stay_read_only() {
+    let mut h = editor();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    open(&mut h);
+
+    filter_mode(&mut h, "Query");
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.get_by_label("Filter components").type_text(r#"field("manufacturer") = "Old Maker""#);
+    h.run();
+    h.get_by_label("5 components · 2 shown · 0 selected");
+    h.get_by_label("· object query");
+
+    // Invalid query syntax in Query mode reports an explicit error and shows 0 matching rows.
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_label("Filter components").type_text("value > 10");
+    h.run();
+    h.get_by_label_contains("Query error");
+    h.get_by_label("5 components · 0 shown · 0 selected");
+
+    // Numeric property predicate selects the 2-unit amplifier.
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_label("Filter components").type_text(r#"property("units") >= 2"#);
+    h.run();
+    h.get_by_label("5 components · 1 shown · 0 selected");
+    row(&mut h, "U1", Modifiers::NONE);
+    click(&mut h, "Locate");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    // Compact layout + dark theme remain usable without mutating the project.
+    h.set_size(egui::vec2(640., 540.));
+    h.state_mut().preferences.theme = crate::preferences::ThemeChoice::Dark;
+    h.run();
+    h.get_by_label("Close");
+
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

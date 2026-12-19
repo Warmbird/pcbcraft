@@ -43,3 +43,51 @@ fn read_only_sessions_read_the_rows_and_no_project_is_refused() {
     assert!(Session::default().execute(INSPECT_FIELDS, &json!({})).is_err());
     assert!(reader.execute(INSPECT_FIELDS, &json!({"unknown":true})).is_err());
 }
+
+/// Object-query filtering evaluates boolean expressions, text selectors, custom fields and
+/// numeric properties without mutating project state, revision or undo history.
+#[test]
+fn query_predicate_filters_component_rows_read_only() {
+    let mut s = fixture();
+    let ids: Vec<String> = s.project().unwrap().components().map(|part| part.id()).collect();
+    run(
+        &mut s,
+        json!([
+            {"component": ids[0], "value": "10k", "footprint": footprint(json!({"1":"1","2":"2"})),
+             "fields": {"manufacturer": {"name": "Manufacturer", "value": "Yageo"},
+                        "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11": {"name": "Tolerance", "value": "1%"}}},
+            {"component": ids[1], "value": "10k",
+             "fields": {"manufacturer": {"name": "Manufacturer", "value": "Vishay"}}},
+            {"component": ids[2], "value": "4.7k",
+             "fields": {"manufacturer": {"name": "Manufacturer", "value": "Yageo"}}},
+        ]),
+        false,
+    )
+    .unwrap();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let project = s.project().unwrap();
+    let rows = project.component_rows();
+    let refs = |q: &str| -> Vec<&str> { project.filter_component_rows(&rows, q).unwrap().into_iter().map(|i| rows[i].reference.as_str()).collect() };
+
+    assert_eq!(refs(r#"value = "10k""#), ["R1", "R2"]);
+    assert_eq!(refs(r#"value = "10k" and field("manufacturer") = "Yageo""#), ["R1"]);
+    assert_eq!(refs(r#"field("Manufacturer") = "Yageo" or part_reference = "R2""#), ["R1", "R2", "R3"]);
+    assert_eq!(refs(r#"footprint = "resistor-0402""#), ["R1"]);
+    assert_eq!(refs(r#"footprint = "basic-components/resistor-0402""#), ["R1"]);
+    assert_eq!(refs(r#"footprint != """#), ["R1"]);
+    assert_eq!(refs(r#"not (value = "10k") and field("manufacturer") = "Yageo""#), ["R3"]);
+    assert_eq!(refs(r#"property("units") >= 2"#), ["U1"]);
+    assert_eq!(refs(r#"property("Tolerance") = 1"#), ["R1"]);
+    assert_eq!(refs(r#"part_reference = "U1A""#), ["U1"]);
+    assert_eq!(refs(r#"sheet = "Main""#).len(), 6);
+    assert_eq!(refs("true").len(), 6);
+    assert!(refs("false").is_empty());
+
+    assert!(project.filter_component_rows(&rows, "").is_err());
+    assert!(project.filter_component_rows(&rows, "unknown_selector = \"x\"").is_err());
+    assert!(project.filter_component_rows(&rows, "value > 10").is_err());
+
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}

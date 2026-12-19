@@ -853,24 +853,31 @@ the circuit into view and **Nets** to open the Net Inspector.
 ### Component table
 
 **Analyze → Reports → Fields** opens a table of every physical component, one row
-each: a multi-unit part is one row. Columns show the reference, value, footprint,
-manufacturer, part number and datasheet, then the description and custom fields used in
-the project, grouped by name. A custom field named like a standard column, such as a custom
-**Manufacturer**, shows as **Manufacturer (custom field)** in its header, the **Field** list
-and the preview. The filter keeps rows whose cells contain every typed word;
-clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
-and sort change only the display, never the saved project. Click a row to select it,
-**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
-a **Field**, type the **New value** or pick a footprint. An empty value removes an
-optional field and its saved appearance on every unit. Reference and Value require
-nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
-hidden rows are never edited, and changing the filter, selection, field or value drops the
-preview. **Apply** commits the previewed edit as one undo step and
-**Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
-or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
-A footprint takes the catalog's default pin mapping, or matching terminal and pad numbers.
-The table reads `part.inspect_fields` and edits through `part.set_fields`, the
-[part commands](automation/part-commands.md) agents use.
+each (a multi-unit part is one row), with an optional **Group identical parts** toggle
+that collapses identical parts into one editable row with a **Qty** column. Columns show
+the reference, value, footprint, manufacturer, part number and datasheet, then the
+description and custom fields used in the project, grouped by name. A custom field named
+like a standard column, such as a custom **Manufacturer**, shows as **Manufacturer
+(custom field)** in its header, the **Field** list and the preview. The filter supports
+plain text (**Text**), strict object-query predicates (**Query**, such as
+`value = "10k" and field("manufacturer") = "Yageo"`), or **Auto**; clicking a header
+sorts by that column, A to Z, Z to A, then back to project order. Filter, grouping and
+sort change only the display, never the saved project. Click a row or cell to select it,
+**Shift**-click to select a range, **Ctrl**-click to add or remove one, and **Locate** to
+frame the selected component on its sheet. Double-click an editable cell (or press
+**Enter** / **F2**) for direct inline editing, paste a tab-separated spreadsheet range
+from the clipboard starting at the active cell, or use the **Field** / **New value**
+controls for a grouped selection edit. An empty value removes an optional field and its
+saved appearance on every unit. Reference and Value require nonempty text, and Reference
+stays read-only on multi-part grouped rows. **Preview** runs a dry-run validation and
+lists every change, old and new, on the shown rows; hidden rows are never edited, and
+changing the filter, selection, staged cell edits or field inputs drops the preview.
+**Apply** commits all previewed edits as one undo step and **Cancel** discards them. A
+duplicate reference, a footprint whose pins and pads do not match, an out-of-bounds
+paste, or an edit made elsewhere since the preview is refused with the reason, and
+nothing changes. A footprint takes the catalog's default pin mapping, or matching
+terminal and pad numbers. The table reads `part.inspect_fields` and edits through
+`part.set_fields`, the [part commands](automation/part-commands.md) agents use.
 
 **Analyze → Reports → BOM** opens the [bill of materials](manufacturing/bom-and-placement.md)
 table from the schematic, with no board needed: per part or grouped, for Base or an

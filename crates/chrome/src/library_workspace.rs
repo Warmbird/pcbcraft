@@ -490,6 +490,127 @@ pub fn weighted_sortable_table(
     clicked
 }
 
+/// Layout options for [`selectable_edit_table`].
+pub struct SelectableEditTable<'a> {
+    /// Stable widget ID of the table and its scroll area.
+    pub id: &'a str,
+    /// Column headings in display order.
+    pub headers: &'a [&'a str],
+    /// Note shown when no rows match.
+    pub empty: &'a str,
+    /// Maximum height of the scrolling rows.
+    pub height: f32,
+    /// Display index of the row kept built even when scrolled off screen (for an active cell
+    /// editor or keyboard focus).
+    pub focused_row: Option<usize>,
+    /// Scroll [`Self::focused_row`] into view this frame.
+    pub reveal: bool,
+}
+
+/// A sortable, selectable table whose cells are drawn by the caller (for example with
+/// [`selectable_cell`], [`cell_field`] or [`cell_choice`]). Off-screen rows keep their space
+/// without building cells, except [`SelectableEditTable::focused_row`]. Returns the display index
+/// and modifiers when a row itself is clicked outside a cell widget.
+pub fn selectable_edit_table(
+    ui: &mut Ui,
+    layout: SelectableEditTable<'_>,
+    sort: &mut ColumnSort,
+    rows: &[(String, bool)],
+    mut cell: impl FnMut(&mut Ui, usize, usize, bool),
+) -> Option<(usize, egui::Modifiers)> {
+    let SelectableEditTable { id, headers, empty, height, focused_row, reveal } = layout;
+    let t = solidcraft_theme::Tokens::get();
+    let font = kit::type_face::semibold(t.font_small);
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|label| {
+            let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+            kit::Column::new(label, 1.0).flex().min_content_width(heading + t.space_4 + t.space_14)
+        })
+        .collect();
+    let mut clicked = None;
+    egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        kit::table_custom(ui, id, &columns, empty, |ui, table| {
+            table.headers(ui, |ui, column| {
+                let Some(label) = headers.get(column) else { return false };
+                let mut order = match sort.0 {
+                    Some((sorted, order)) if sorted == column => order,
+                    _ => kit::Sort::Listed,
+                };
+                if kit::sort_header(ui, label, &mut order).clicked() {
+                    *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+                }
+                true
+            });
+            for (index, (key, selected)) in rows.iter().enumerate() {
+                let force = focused_row == Some(index);
+                let response = table.row_visible(ui, key, *selected, force, |row| {
+                    for column in 0..headers.len() {
+                        row.cell(|ui| {
+                            crate::theme::selected_row_text(ui, *selected);
+                            cell(ui, index, column, *selected);
+                        });
+                    }
+                });
+                if force && reveal {
+                    table.reveal_row(response.rect);
+                }
+                if response.clicked() {
+                    clicked = Some((index, ui.input(|i| i.modifiers)));
+                }
+            }
+        });
+    });
+    clicked
+}
+
+/// Click state reported by [`selectable_cell`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CellClick {
+    pub clicked: bool,
+    pub double_clicked: bool,
+    pub modifiers: egui::Modifiers,
+}
+
+/// Draw one cell inside [`selectable_edit_table`] with selected-row contrast, optional active-cell
+/// focus outline, modified-cell tint and full-value hover tooltip. Non-empty cells keep their exact
+/// text as their accessible name; empty cells use `empty`.
+#[allow(clippy::too_many_arguments)]
+pub fn selectable_cell(
+    ui: &mut Ui,
+    text: &str,
+    empty: &str,
+    selected: bool,
+    focused: bool,
+    modified: bool,
+    editable: bool,
+    handle: &str,
+) -> CellClick {
+    let t = Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), egui::Sense::click());
+    if modified && !selected {
+        ui.painter().rect_filled(rect.shrink(1.0), solidcraft_theme::Tokens::get().control_radius, t.accent_soft);
+    }
+    if focused {
+        kit::app_bar::paint_focus(ui.painter(), rect.shrink(0.5), solidcraft_theme::Tokens::get().control_radius);
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let ink = if selected {
+        ui.visuals().text_color()
+    } else if modified {
+        t.accent
+    } else {
+        t.text
+    };
+    kit::paint_text(ui, rect, text, font, ink, false);
+    let name = if text.is_empty() { empty } else { text };
+    let role = if editable { egui::Role::Button } else { egui::Role::Label };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), name));
+    crate::automation::publish(ui, &response, handle);
+    let response = if text.is_empty() { response } else { response.on_hover_text(text) };
+    CellClick { clicked: response.clicked(), double_clicked: response.double_clicked(), modifiers: ui.input(|i| i.modifiers) }
+}
+
 /// The fixed layout of an [`edit_table`].
 pub struct EditTable<'a> {
     /// Stable widget ID of the table and its scroll area.

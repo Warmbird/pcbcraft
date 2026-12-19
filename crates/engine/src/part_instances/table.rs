@@ -1,9 +1,18 @@
 //! Component table rows: one per physical component in project order, so a multi-unit part is
 //! one row. The GUI table and MCP clients read the same rows and edit them with `part.set_fields`.
-use crate::{Command, CommandError, Project, Session, schematic::fields::Field};
+use crate::{
+    Command, CommandError, Project, Session, SheetTarget,
+    query::{self, Comparison, Expression, ExpressionKind, ParseError, Predicate, TextField},
+    schematic::{fields::Field, search::compare_decimals},
+};
+use pcbcraft_units::quantity::Quantity;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+};
+use uuid::Uuid;
 
 /// List every physical component with the fields `part.set_fields` edits.
 pub const INSPECT_FIELDS: &str = "part.inspect_fields";
@@ -76,6 +85,274 @@ impl Project {
                 }),
             })
             .collect()
+    }
+
+    /// Filter `rows` (from [`Self::component_rows`]) using an object-query expression parsed by
+    /// `crate::query::parse`. Returns matching indices in `rows`'s order without mutating project
+    /// state, revision or undo history.
+    pub fn filter_component_rows(&self, rows: &[ComponentRow], query_text: &str) -> Result<Vec<usize>, ParseError> {
+        let parsed = query::parse(query_text.trim())?;
+        let needs = QueryNeeds::from_expression(&parsed.expression);
+        let index = ComponentQueryIndex::build(self, needs);
+        Ok(rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| index.matches_expression(row, &parsed.expression).then_some(i))
+            .collect())
+    }
+}
+
+/// Which project-wide indices an object query needs so simple value/field queries avoid
+/// building connectivity or net-class maps.
+#[derive(Clone, Copy, Default)]
+struct QueryNeeds {
+    sheets: bool,
+    unit_references: bool,
+    nets: bool,
+    net_classes: bool,
+    part_groups: bool,
+    layers: bool,
+}
+
+impl QueryNeeds {
+    fn from_expression(expr: &Expression) -> Self {
+        let mut needs = Self::default();
+        needs.visit(expr);
+        needs
+    }
+
+    fn visit(&mut self, expr: &Expression) {
+        match &expr.kind {
+            ExpressionKind::Constant(_) => {}
+            ExpressionKind::Not(child) => self.visit(child),
+            ExpressionKind::And(children) | ExpressionKind::Or(children) => {
+                for child in children {
+                    self.visit(child);
+                }
+            }
+            ExpressionKind::Predicate(Predicate::Text { field, .. }) => match field {
+                TextField::Sheet => self.sheets = true,
+                TextField::PartReference => self.unit_references = true,
+                TextField::Net => self.nets = true,
+                TextField::NetClass => self.net_classes = true,
+                TextField::PartGroup => self.part_groups = true,
+                TextField::Layer => self.layers = true,
+                TextField::Kind | TextField::Value | TextField::Footprint | TextField::Text => {}
+            },
+            ExpressionKind::Predicate(Predicate::Field { .. } | Predicate::Number { .. }) => {}
+        }
+    }
+}
+
+/// Precomputed per-component lookup maps for evaluating one parsed query across component rows.
+struct ComponentQueryIndex<'a> {
+    sheets: BTreeMap<u64, BTreeSet<String>>,
+    unit_references: BTreeMap<u64, Vec<String>>,
+    nets: BTreeMap<u64, BTreeSet<String>>,
+    net_classes: BTreeMap<u64, BTreeSet<&'a str>>,
+    part_groups: BTreeMap<u64, Vec<&'a str>>,
+    layers: BTreeMap<u64, &'static str>,
+}
+
+impl<'a> ComponentQueryIndex<'a> {
+    fn build(project: &'a Project, needs: QueryNeeds) -> Self {
+        let mut sheets = BTreeMap::<u64, BTreeSet<String>>::new();
+        let mut unit_references = BTreeMap::<u64, Vec<String>>::new();
+        let mut nets = BTreeMap::<u64, BTreeSet<String>>::new();
+        let mut net_classes = BTreeMap::<u64, BTreeSet<&'a str>>::new();
+        let mut part_groups = BTreeMap::<u64, Vec<&'a str>>::new();
+        let mut layers = BTreeMap::<u64, &'static str>::new();
+
+        if needs.sheets || needs.unit_references || needs.nets || needs.net_classes {
+            let class_names: BTreeMap<Uuid, &str> = if needs.net_classes {
+                project.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect()
+            } else {
+                BTreeMap::new()
+            };
+            let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { project.classified_terminals().unwrap_or_default() };
+            let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified_terminals.is_empty() {
+                BTreeMap::new()
+            } else {
+                project
+                    .net_registry
+                    .records
+                    .iter()
+                    .filter(|record| !record.class_bindings.is_empty())
+                    .map(|record| {
+                        let names = record.class_bindings.iter().filter_map(|binding| class_names.get(&binding.class).copied()).collect();
+                        (record.id, names)
+                    })
+                    .collect()
+            };
+
+            for sheet in project.sheets.iter() {
+                let sheet_uuid = if needs.sheets { Some(sheet.sheet_id.to_string()) } else { None };
+                let projected = if needs.nets { project.for_sheet(SheetTarget { project: project.id(), sheet: sheet.sheet_id }) } else { None };
+                let connectivity = projected.as_ref().map(|p| p.connectivity());
+                for symbol in sheet.symbols.iter() {
+                    if let Some(uuid) = &sheet_uuid {
+                        let entry = sheets.entry(symbol.component).or_default();
+                        entry.insert(sheet.sheet_name.clone());
+                        entry.insert(uuid.clone());
+                    }
+                    if needs.unit_references {
+                        let base_ref = project.reference(symbol);
+                        let display_ref = symbol.display_reference(&base_ref);
+                        if display_ref != base_ref {
+                            unit_references.entry(symbol.component).or_default().push(display_ref);
+                        }
+                    }
+                    if let Some(connectivity) = &connectivity {
+                        let entry = nets.entry(symbol.component).or_default();
+                        for terminal in symbol.terminals() {
+                            if let Some(net_index) = connectivity.net_index_for(terminal) {
+                                let primary = connectivity.net_name(net_index);
+                                if !primary.is_empty() {
+                                    entry.insert(primary);
+                                }
+                                for name in connectivity.net_names(net_index) {
+                                    if !name.is_empty() {
+                                        entry.insert(name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !classified_terminals.is_empty() {
+                        for pin in symbol.unit_definition().pins() {
+                            if let Some(net_id) = classified_terminals.get(&(symbol.component, pin.number.clone()))
+                                && let Some(names) = net_class_names_by_net.get(net_id)
+                            {
+                                net_classes.entry(symbol.component).or_default().extend(names.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if needs.part_groups {
+            let group_names: BTreeMap<Uuid, &str> = project.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
+            for &ordinal in project.components.keys() {
+                let names: Vec<&str> = project.groups_of_part_instance(ordinal).filter_map(|id| group_names.get(&id).copied()).collect();
+                if !names.is_empty() {
+                    part_groups.insert(ordinal, names);
+                }
+            }
+        }
+
+        if needs.layers {
+            for &ordinal in project.components.keys() {
+                if let Some(fp) = project.board.footprint_for_part_instance(ordinal) {
+                    layers.insert(ordinal, if fp.bottom { "B.Cu" } else { "F.Cu" });
+                }
+            }
+        }
+
+        Self { sheets, unit_references, nets, net_classes, part_groups, layers }
+    }
+
+    fn ordinal(component: &str) -> Option<u64> {
+        component.strip_prefix("component-")?.parse::<u64>().ok()
+    }
+
+    fn matches_expression(&self, row: &ComponentRow, expr: &Expression) -> bool {
+        match &expr.kind {
+            ExpressionKind::Constant(value) => *value,
+            ExpressionKind::Not(child) => !self.matches_expression(row, child),
+            ExpressionKind::And(children) => children.iter().all(|child| self.matches_expression(row, child)),
+            ExpressionKind::Or(children) => children.iter().any(|child| self.matches_expression(row, child)),
+            ExpressionKind::Predicate(predicate) => self.matches_predicate(row, predicate),
+        }
+    }
+
+    fn matches_predicate(&self, row: &ComponentRow, predicate: &Predicate) -> bool {
+        match predicate {
+            Predicate::Text { field, comparison, value } => self.matches_text(row, *field, *comparison, value),
+            Predicate::Field { name, comparison, value } => {
+                let actual = row
+                    .fields
+                    .iter()
+                    .find(|(id, field)| id.eq_ignore_ascii_case(name) || field.name.eq_ignore_ascii_case(name))
+                    .map(|(_, field)| field.value.as_str())
+                    .or_else(|| name.eq_ignore_ascii_case("tolerance").then(|| row.tolerance.as_deref()).flatten())
+                    .unwrap_or("");
+                let is_equal = actual == value;
+                if *comparison == Comparison::Equal { is_equal } else { !is_equal }
+            }
+            Predicate::Number { property, comparison, value } => self.matches_number(row, property, *comparison, value),
+        }
+    }
+
+    fn matches_text(&self, row: &ComponentRow, field: TextField, comparison: Comparison, target: &str) -> bool {
+        let ordinal = Self::ordinal(&row.component);
+        let is_equal = match field {
+            TextField::Kind => target == "component" || target == "symbol",
+            TextField::Layer => {
+                let actual = ordinal.and_then(|id| self.layers.get(&id).copied()).unwrap_or("");
+                actual == target
+            }
+            TextField::Sheet => match ordinal.and_then(|id| self.sheets.get(&id)) {
+                Some(names) if !names.is_empty() => names.contains(target),
+                _ => target.is_empty(),
+            },
+            TextField::PartReference => {
+                row.reference == target || ordinal.and_then(|id| self.unit_references.get(&id)).is_some_and(|refs| refs.iter().any(|r| r == target))
+            }
+            TextField::Value => row.value == target,
+            TextField::Footprint => match &row.footprint {
+                Some(fp) => fp.name == target || fp.definition == target || format!("{}/{}", fp.library, fp.definition) == target,
+                None => target.is_empty(),
+            },
+            TextField::PartGroup => match ordinal.and_then(|id| self.part_groups.get(&id)) {
+                Some(groups) if !groups.is_empty() => groups.contains(&target),
+                _ => target.is_empty(),
+            },
+            TextField::Net => match ordinal.and_then(|id| self.nets.get(&id)) {
+                Some(nets) if !nets.is_empty() => nets.contains(target),
+                _ => target.is_empty(),
+            },
+            TextField::NetClass => match ordinal.and_then(|id| self.net_classes.get(&id)) {
+                Some(classes) if !classes.is_empty() => classes.contains(target),
+                _ => target.is_empty(),
+            },
+            TextField::Text => {
+                row.reference == target
+                    || row.value == target
+                    || row.tolerance.as_deref() == Some(target)
+                    || row.fields.values().any(|f| f.value == target)
+            }
+        };
+        if comparison == Comparison::Equal { is_equal } else { !is_equal }
+    }
+
+    fn matches_number(&self, row: &ComponentRow, property: &str, comparison: Comparison, target: &str) -> bool {
+        let owned;
+        let raw = if property.eq_ignore_ascii_case("units") {
+            owned = row.units.to_string();
+            owned.as_str()
+        } else if property.eq_ignore_ascii_case("alternates") {
+            owned = row.alternates.len().to_string();
+            owned.as_str()
+        } else if let Some((_, field)) = row.fields.iter().find(|(id, field)| id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property)) {
+            field.value.trim().strip_suffix('%').unwrap_or(field.value.as_str())
+        } else if property.eq_ignore_ascii_case("tolerance")
+            && let Some(tol) = row.tolerance.as_deref()
+        {
+            tol.trim().strip_suffix('%').unwrap_or(tol)
+        } else {
+            return false;
+        };
+        let Ok(normalized) = Quantity::Ratio.parse(raw) else { return false };
+        let Some(ord) = compare_decimals(normalized.value(), target) else { return false };
+        match comparison {
+            Comparison::Equal => ord == Ordering::Equal,
+            Comparison::NotEqual => ord != Ordering::Equal,
+            Comparison::Less => ord == Ordering::Less,
+            Comparison::LessOrEqual => ord != Ordering::Greater,
+            Comparison::Greater => ord == Ordering::Greater,
+            Comparison::GreaterOrEqual => ord != Ordering::Less,
+        }
     }
 }
 
