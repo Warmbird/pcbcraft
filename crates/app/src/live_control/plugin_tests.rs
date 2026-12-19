@@ -117,7 +117,7 @@ fn live_editor_runs_read_and_two_edits_off_ui_thread_with_one_undo_and_timing() 
     let wasm_bytes = std::fs::read(edit_dir.join("plugin.wasm")).unwrap();
     let approval = approval_hash(&manifest_bytes, &wasm_bytes);
     let rev_before = app.session.revision();
-    let name_before = app.session.project().unwrap().name().to_owned();
+    let name_before = app.session.project().unwrap().name.clone();
 
     let mut run_client = admit_plugin_run(
         &mut app,
@@ -130,15 +130,15 @@ fn live_editor_runs_read_and_two_edits_off_ui_thread_with_one_undo_and_timing() 
     assert_eq!(reply["result"]["changed"], true, "{reply}");
     assert_eq!(reply["result"]["result"], json!({"renamed": "Plugin Renamed", "placed": "resistor"}));
     assert_eq!(app.session.revision(), rev_before + 1);
-    assert_eq!(app.session.project().unwrap().name(), "Plugin Renamed");
+    assert_eq!(app.session.project().unwrap().name, "Plugin Renamed");
     assert_eq!(app.session.project().unwrap().symbols().len(), 1);
 
     // One Undo reverts both edits together; one Redo restores both together.
     app.session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(app.session.project().unwrap().name(), name_before);
+    assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
     app.session.apply("edit.redo", &json!({})).unwrap();
-    assert_eq!(app.session.project().unwrap().name(), "Plugin Renamed");
+    assert_eq!(app.session.project().unwrap().name, "Plugin Renamed");
     assert_eq!(app.session.project().unwrap().symbols().len(), 1);
 
     // Verify #1103 timing log captured plugin phases with clamped_ns == 0.
@@ -173,7 +173,7 @@ fn live_editor_human_edit_during_plugin_run_returns_stale_revision_and_keeps_edi
     assert_eq!(reply["error"]["code"], "stale_revision", "{reply}");
     assert_eq!(reply["error"]["details"]["kind"], "stale_revision", "{reply}");
     assert_eq!(app.session.revision(), human_rev);
-    assert_eq!(app.session.project().unwrap().name(), "Human Edit During Run");
+    assert_eq!(app.session.project().unwrap().name, "Human Edit During Run");
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
 }
 
@@ -187,7 +187,7 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     // Part A: Editor Stop button (`cancel_remote_plugin_run`) cancels active run cleanly.
     let (mut app, ctx) = app_with_live(None);
     let rev_before = app.session.revision();
-    let name_before = app.session.project().unwrap().name().to_owned();
+    let name_before = app.session.project().unwrap().name.clone();
     let mut client = admit_plugin_run(
         &mut app,
         &ctx,
@@ -199,7 +199,7 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
     assert_eq!(reply["error"]["details"]["kind"], "cancelled", "{reply}");
     assert_eq!(app.session.revision(), rev_before);
-    assert_eq!(app.session.project().unwrap().name(), name_before);
+    assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
 
     // Part B: MCP `Remote::execute_with_context` cancellation sends `plugin.cancel` over loopback.
@@ -238,6 +238,6 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     let err = client_handle.join().unwrap().expect_err("expected MCP cancellation");
     assert_eq!(err.code, ErrorCode::Cancelled);
     assert_eq!(app.session.revision(), rev_before);
-    assert_eq!(app.session.project().unwrap().name(), name_before);
+    assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
 }

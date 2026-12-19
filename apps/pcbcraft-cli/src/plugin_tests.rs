@@ -6,7 +6,7 @@ fn fixture_dir(name: &str) -> PathBuf {
 }
 
 fn create_saved_project(dir: &Path) -> PathBuf {
-    let mut session = pcbcraft_engine::Session::new();
+    let mut session = pcbcraft_engine::Session::default();
     session.apply("project.new", &json!({})).unwrap();
     let project_path = dir.join("sample-project");
     pcbcraft_storage::conversion::create(session.snapshot().unwrap(), &project_path, Encoding::Folder).unwrap();
@@ -65,7 +65,7 @@ fn cli_plugin_inspect_and_run_read_two_edits_and_reopen_without_package() {
     // Delete the plugin package completely and reopen the saved project: nothing breaks!
     std::fs::remove_dir_all(&disposable_pkg).unwrap();
     let reopened = load_project(&output_project, SessionScope::ReadOnly).unwrap();
-    assert_eq!(reopened.project.name(), "Plugin Renamed");
+    assert_eq!(reopened.project.name, "Plugin Renamed");
     assert_eq!(reopened.project.symbols().len(), 1);
 
     // Running again without the package fails cleanly because a run requires the package again.

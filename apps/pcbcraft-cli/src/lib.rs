@@ -1091,8 +1091,8 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
             "entry": opts.entry,
             "params": opts.params,
         });
-        let context = pcbcraft_mcp::CallContext::default();
-        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, &context).map_err(|failure| failure.message)?;
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0.message)?;
         if let Some(destination) = opts.output {
             let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
             let encoding = pcbcraft_storage::conversion::encoding_for(&destination);

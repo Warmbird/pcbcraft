@@ -343,16 +343,16 @@ impl CompletedPluginRun {
     /// Adopt the completed run into `live` as at most one Undo entry. Fails with
     /// [`HostError::Cancelled`] if `cancelled` was set or [`HostError::StaleRevision`] if the
     /// live session changed while the worker ran.
-    pub fn adopt(mut self, live: &mut Session, cancelled: &AtomicBool) -> std::result::Result<PluginRunOutcome, (HostError, RunReport)> {
+    pub fn adopt(mut self, live: &mut Session, cancelled: &AtomicBool) -> std::result::Result<PluginRunOutcome, Box<(HostError, RunReport)>> {
         let start = Instant::now();
         if cancelled.load(Ordering::Acquire) {
             self.report.commit += start.elapsed();
-            return Err((HostError::Cancelled, self.report));
+            return Err(Box::new((HostError::Cancelled, self.report)));
         }
         let changed = self.has_edits();
         if let Err(error) = self.transaction.adopt(live, &self.package_hash) {
             self.report.commit += start.elapsed();
-            return Err((error, self.report));
+            return Err(Box::new((error, self.report)));
         }
         self.report.commit += start.elapsed();
         Ok(PluginRunOutcome { result: self.result, report: self.report, revision: live.revision(), changed, logs: self.logs })
@@ -589,49 +589,46 @@ pub fn run_package_on_detached(
     params: &Value,
     cancelled: Arc<AtomicBool>,
     sink: impl FnMut(Event<'_>) + Send + 'static,
-) -> std::result::Result<CompletedPluginRun, (HostError, RunReport)> {
+) -> std::result::Result<CompletedPluginRun, Box<(HostError, RunReport)>> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (package, approval, entry, params, cancelled, sink);
-        Err((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() }))
+        Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() })))
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let base_report = RunReport { begin: tx.begin, ..RunReport::default() };
-        let inspected = inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes).map_err(|e| (e, base_report))?;
+        let inspected =
+            inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes).map_err(|e| Box::new((e, base_report)))?;
         if inspected.approval != approval {
-            return Err((
+            return Err(Box::new((
                 HostError::InvalidInput {
                     field: "approval".into(),
                     reason: format!("stale approval hash: package changed after inspect (expected {}, got {approval})", inspected.approval),
                 },
                 base_report,
-            ));
+            )));
         }
-        let runtime = inspected
-            .manifest
-            .runtime
-            .as_ref()
-            .ok_or_else(|| (HostError::InvalidManifest { field: "runtime".into(), reason: "plugin has no executable runtime".into() }, base_report))?;
-        HostLimits::default().check(&runtime.limits).map_err(|e| (e, base_report))?;
-        let entry_decl = runtime
-            .entries
-            .iter()
-            .find(|item| item.name == entry)
-            .ok_or_else(|| (HostError::InvalidInput { field: "entry".into(), reason: format!("unknown plugin entry `{entry}`") }, base_report))?;
-        let prepared_params = craft_plugin::prepare_input(&entry_decl.input_schema, params).map_err(|e| (e, base_report))?;
+        let runtime = inspected.manifest.runtime.as_ref().ok_or_else(|| {
+            Box::new((HostError::InvalidManifest { field: "runtime".into(), reason: "plugin has no executable runtime".into() }, base_report))
+        })?;
+        HostLimits::default().check(&runtime.limits).map_err(|e| Box::new((e, base_report)))?;
+        let entry_decl = runtime.entries.iter().find(|item| item.name == entry).ok_or_else(|| {
+            Box::new((HostError::InvalidInput { field: "entry".into(), reason: format!("unknown plugin entry `{entry}`") }, base_report))
+        })?;
+        let prepared_params = craft_plugin::prepare_input(&entry_decl.input_schema, params).map_err(|e| Box::new((e, base_report)))?;
         if cancelled.load(Ordering::Acquire) {
-            return Err((HostError::Cancelled, base_report));
+            return Err(Box::new((HostError::Cancelled, base_report)));
         }
 
         let host = DetachedHost::new(tx, cancelled, sink);
         let (mut host, outcome) = craft_plugin_wasm::run(host, &inspected.manifest, &package.component_bytes, entry, &prepared_params);
         host.finish_runtime_phase();
-        let value = outcome.map_err(|error| (error, host.report))?;
+        let value = outcome.map_err(|error| Box::new((error, host.report)))?;
         if !host.ready_to_adopt {
-            return Err((refused("plugin transaction did not commit"), host.report));
+            return Err(Box::new((refused("plugin transaction did not commit"), host.report)));
         }
-        let transaction = host.transaction.take().ok_or_else(|| (refused("plugin transaction was rolled back"), host.report))?;
+        let transaction = host.transaction.take().ok_or_else(|| Box::new((refused("plugin transaction was rolled back"), host.report)))?;
         Ok(CompletedPluginRun { transaction, package_hash: inspected.approval, result: value, report: host.report, logs: host.logs })
     }
 }
@@ -646,15 +643,15 @@ pub fn run_package_on_session(
     params: &Value,
     cancelled: Arc<AtomicBool>,
     sink: impl FnMut(Event<'_>) + Send + 'static,
-) -> std::result::Result<PluginRunOutcome, (HostError, RunReport)> {
+) -> std::result::Result<PluginRunOutcome, Box<(HostError, RunReport)>> {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (live, package, approval, entry, params, cancelled, sink);
-        Err((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport::default()))
+        Err(Box::new((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport::default())))
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let tx = DetachedTransaction::capture(live).map_err(|error| (error, RunReport::default()))?;
+        let tx = DetachedTransaction::capture(live).map_err(|error| Box::new((error, RunReport::default())))?;
         let adopt_cancel = Arc::clone(&cancelled);
         let completed = run_package_on_detached(tx, package, approval, entry, params, cancelled, sink)?;
         completed.adopt(live, &adopt_cancel)

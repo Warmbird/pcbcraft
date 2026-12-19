@@ -1902,27 +1902,29 @@ impl PcbApp {
                 }
                 None => (0, None),
             };
-            let outcome = pcbcraft_mcp::plugin::read_package_dir(std::path::Path::new(&parsed.path)).and_then(|pkg| {
-                let progress_slot = Arc::clone(&worker_progress);
-                let repaint_ctx = worker_ctx.clone();
-                let on_progress = move |fraction: f32, message: &str| {
-                    if let Ok(mut guard) = progress_slot.lock() {
-                        *guard = Some((fraction, message.to_owned()));
-                    }
-                    repaint_ctx.request_repaint();
-                };
-                pcbcraft_engine::plugin_host::run_package_on_detached(
-                    detached,
-                    &pkg.manifest_bytes,
-                    &pkg.wasm_bytes,
-                    &parsed.approval,
-                    &parsed.entry,
-                    &parsed.params,
-                    &worker_cancel,
-                    Some(&on_progress),
-                )
+            let outcome = pcbcraft_mcp::plugin::read_package_dir(std::path::Path::new(&parsed.path))
                 .map_err(pcbcraft_mcp::plugin::failure_from_host_error)
-            });
+                .and_then(|pkg| {
+                    let progress_slot = Arc::clone(&worker_progress);
+                    let repaint_ctx = worker_ctx.clone();
+                    pcbcraft_engine::plugin_host::run_package_on_detached(
+                        detached,
+                        &pkg,
+                        &parsed.approval,
+                        &parsed.entry,
+                        &parsed.params,
+                        worker_cancel,
+                        move |event| {
+                            if let pcbcraft_engine::plugin_host::Event::Progress(fraction, message) = event {
+                                if let Ok(mut guard) = progress_slot.lock() {
+                                    *guard = Some((fraction, message.to_owned()));
+                                }
+                                repaint_ctx.request_repaint();
+                            }
+                        },
+                    )
+                    .map_err(|err| pcbcraft_mcp::plugin::failure_from_host_error(err.0))
+                });
             let run_ns = run_start.map_or(0, elapsed_ns);
             let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
             worker_ctx.request_repaint();
@@ -2034,13 +2036,8 @@ impl PcbApp {
                                     request.with_timing(|t| t.editor.plugin_adoption_ns = t.editor.plugin_adoption_ns.saturating_add(elapsed_ns(started)));
                                 }
                                 match adopted {
-                                    Ok((value, report)) => Ok(json!({
-                                        "result": value,
-                                        "changed": report.changed,
-                                        "revision": self.session.revision(),
-                                        "run_usage": report.usage,
-                                    })),
-                                    Err(error) => Err(pcbcraft_mcp::plugin::failure_from_host_error(error)),
+                                    Ok(outcome) => Ok(outcome.to_json()),
+                                    Err(err) => Err(pcbcraft_mcp::plugin::failure_from_host_error(err.0)),
                                 }
                             }
                         }

@@ -790,7 +790,10 @@ impl Headless {
             );
             let (outcome, report) = match result {
                 Ok((value, report)) => (Ok(value), report),
-                Err((error, report)) => (Err(error), report),
+                Err(boxed) => {
+                    let (error, report) = *boxed;
+                    (Err(error), report)
+                }
             };
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(details) = timing {

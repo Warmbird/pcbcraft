@@ -215,8 +215,12 @@ impl Editor for LiveEditor<'_> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let context = pcbcraft_mcp::CallContext::default();
-                    Some(pcbcraft_mcp::plugin::run_on_session(&mut self.app.session, params, &context).map(|(value, _)| value))
+                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    Some(
+                        pcbcraft_mcp::plugin::run_on_session(&mut self.app.session, params, cancelled, None)
+                            .map(|(value, _)| value)
+                            .map_err(|err| err.0),
+                    )
                 }
             }
             _ => None,
@@ -249,13 +253,16 @@ mod plugin_tests {
         assert!(refusal.message.contains(NO_EXECUTION_HOST), "unexpected message: {}", refusal.message);
         assert_eq!(refusal.details.as_ref().and_then(|d| d.get("kind")), Some(&json!("unsupported")));
 
-        let manifest = r#"{"schema_version":1,"id":"web-check","name":"Web Check","version":"0.1.0","api_version":"0.2.0","entry_points":[{"id":"run","label":"Run","kind":"command","permissions":[],"budget":{"fuel":1000,"memory_bytes":1048576,"max_host_calls":1,"deadline_ms":100}}]}"#;
+        let manifest = r#"{"schema_version":1,"id":"web-check","name":"Web Check","version":"0.1.0","api_version":"0.2.0","runtime":{"module":"plugin.wasm","entries":[{"name":"run","title":"Run","summary":"Check","input_schema":{"type":"object","additionalProperties":false,"properties":{}}}]}}"#;
         let wasm = [0x00_u8, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
         let mut app = PcbApp::default();
         let ctx = egui::Context::default();
         let mut editor = LiveEditor { app: &mut app, ctx: &ctx };
         let inspected = editor
-            .plugin_command(INSPECT_COMMAND, &json!({"manifest": manifest, "wasm_hex": "0061736d0d000100"}))
+            .plugin_command(
+                INSPECT_COMMAND,
+                &json!({"folder": "web-check", "manifest": manifest, "component_base64": "AGFzbQ0AAQA="}),
+            )
             .expect("plugin.inspect handled")
             .expect("inline inspect succeeds");
         assert_eq!(inspected["manifest"]["id"], "web-check");

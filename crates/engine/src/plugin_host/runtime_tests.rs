@@ -6,7 +6,7 @@ use super::*;
 use crate::{SessionScope, persistence};
 
 fn open_session(scope: SessionScope) -> Session {
-    let mut session = Session::new(scope);
+    let mut session = Session::with_scope(scope, None);
     let mut builder = Session::default();
     builder.execute("project.new", &json!({})).unwrap();
     let project = builder.snapshot().unwrap();
@@ -759,7 +759,7 @@ fn read_fixture_returns_result_and_adds_no_history() {
 #[test]
 fn two_edit_fixture_adds_one_undo_and_one_redo_step() {
     let mut session = open_session(SessionScope::Edit);
-    let original_name = session.project().unwrap().name().to_owned();
+    let original_name = session.project().unwrap().name.clone();
     let before = SnapshotBefore::capture(&session);
     let package = load_fixture_package("two-edits");
     let inspected = inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes).unwrap();
@@ -780,7 +780,7 @@ fn two_edit_fixture_adds_one_undo_and_one_redo_step() {
         *progress.lock().unwrap(),
         vec![(0.25, "Renaming project".to_owned()), (0.75, "Placing symbol".to_owned())]
     );
-    assert_eq!(session.project().unwrap().name(), "Plugin Renamed");
+    assert_eq!(session.project().unwrap().name, "Plugin Renamed");
     assert_eq!(session.project().unwrap().symbols().len(), 1);
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
@@ -788,14 +788,14 @@ fn two_edit_fixture_adds_one_undo_and_one_redo_step() {
 
     // One Undo step reverts both the rename and the symbol placement together.
     session.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(session.project().unwrap().name(), original_name);
+    assert_eq!(session.project().unwrap().name, original_name);
     assert_eq!(session.project().unwrap().symbols().len(), 0);
     assert_eq!(session.undo.len(), before.undo);
     assert_eq!(session.redo.len(), 1);
 
     // One Redo step restores both edits together.
     session.execute("edit.redo", &json!({})).unwrap();
-    assert_eq!(session.project().unwrap().name(), "Plugin Renamed");
+    assert_eq!(session.project().unwrap().name, "Plugin Renamed");
     assert_eq!(session.project().unwrap().symbols().len(), 1);
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
@@ -814,7 +814,7 @@ fn read_only_scope_admits_read_fixture_and_refuses_edit_fixture() {
 
     let edit_pkg = load_fixture_package("two-edits");
     let edit_info = inspect_package_bytes(&edit_pkg.folder, &edit_pkg.manifest_bytes, &edit_pkg.component_bytes).unwrap();
-    let (err, _) = run_package_on_session(&mut session, &edit_pkg, &edit_info.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &edit_pkg, &edit_info.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::CommandFailed { .. }), "expected CommandFailed, got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -828,7 +828,7 @@ fn stale_approval_hash_refuses_and_leaves_project_unchanged() {
     // Mutate component bytes after inspect.
     pkg.component_bytes.push(0x00);
 
-    let (err, _) = run_package_on_session(&mut session, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::InvalidInput { ref field, .. } if field == "approval"), "got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -846,7 +846,7 @@ fn fuel_memory_host_call_and_deadline_exhaustion_leave_project_unchanged() {
         wasm_builder::GuestBehavior::EditThenSpin,
     );
     let fuel_hash = approval_hash(&fuel_pkg.manifest_bytes, &fuel_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &fuel_pkg, &fuel_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &fuel_pkg, &fuel_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Exhausted { ref limit, .. } if limit == "fuel"), "got {err:?}");
     before.assert_unchanged(&session);
 
@@ -858,7 +858,7 @@ fn fuel_memory_host_call_and_deadline_exhaustion_leave_project_unchanged() {
         wasm_builder::GuestBehavior::EditThenGrowMemory,
     );
     let mem_hash = approval_hash(&mem_pkg.manifest_bytes, &mem_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &mem_pkg, &mem_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &mem_pkg, &mem_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Exhausted { ref limit, .. } if limit == "memory_mib"), "got {err:?}");
     before.assert_unchanged(&session);
 
@@ -870,7 +870,7 @@ fn fuel_memory_host_call_and_deadline_exhaustion_leave_project_unchanged() {
         wasm_builder::GuestBehavior::EditThenRepeatRead(4),
     );
     let calls_hash = approval_hash(&calls_pkg.manifest_bytes, &calls_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &calls_pkg, &calls_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &calls_pkg, &calls_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Exhausted { ref limit, .. } if limit == "host_calls"), "got {err:?}");
     before.assert_unchanged(&session);
 
@@ -882,7 +882,7 @@ fn fuel_memory_host_call_and_deadline_exhaustion_leave_project_unchanged() {
         wasm_builder::GuestBehavior::EditThenSpin,
     );
     let deadline_hash = approval_hash(&deadline_pkg.manifest_bytes, &deadline_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &deadline_pkg, &deadline_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &deadline_pkg, &deadline_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Exhausted { ref limit, .. } if limit == "deadline_ms"), "got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -900,7 +900,7 @@ fn trap_and_forbidden_calls_and_imports_leave_project_unchanged() {
         wasm_builder::GuestBehavior::EditThenTrap,
     );
     let trap_hash = approval_hash(&trap_pkg.manifest_bytes, &trap_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &trap_pkg, &trap_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &trap_pkg, &trap_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Trap { .. }), "got {err:?}");
     before.assert_unchanged(&session);
 
@@ -913,7 +913,7 @@ fn trap_and_forbidden_calls_and_imports_leave_project_unchanged() {
             wasm_builder::GuestBehavior::EditThenForbiddenCommand(forbidden.into()),
         );
         let hash = approval_hash(&pkg.manifest_bytes, &pkg.component_bytes);
-        let (err, _) = run_package_on_session(&mut session, &pkg, &hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+        let (err, _) = *run_package_on_session(&mut session, &pkg, &hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
         assert!(matches!(err, HostError::PermissionDenied { .. }), "{forbidden}: got {err:?}");
         before.assert_unchanged(&session);
     }
@@ -926,7 +926,7 @@ fn trap_and_forbidden_calls_and_imports_leave_project_unchanged() {
         wasm_builder::GuestBehavior::ImportFilesRead,
     );
     let files_hash = approval_hash(&files_pkg.manifest_bytes, &files_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &files_pkg, &files_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &files_pkg, &files_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::PermissionDenied { .. }), "files import: got {err:?}");
     before.assert_unchanged(&session);
 
@@ -938,7 +938,7 @@ fn trap_and_forbidden_calls_and_imports_leave_project_unchanged() {
         wasm_builder::GuestBehavior::ImportFetch,
     );
     let fetch_hash = approval_hash(&fetch_pkg.manifest_bytes, &fetch_pkg.component_bytes);
-    let (err, _) = run_package_on_session(&mut session, &fetch_pkg, &fetch_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) = *run_package_on_session(&mut session, &fetch_pkg, &fetch_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::PermissionDenied { .. }), "fetch import: got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -957,7 +957,7 @@ fn cancel_mid_run_leaves_project_unchanged() {
     let hash = approval_hash(&pkg.manifest_bytes, &pkg.component_bytes);
     let cancelled = Arc::new(AtomicBool::new(false));
     let trigger = Arc::clone(&cancelled);
-    let (err, _) = run_package_on_session(&mut session, &pkg, &hash, "run", &json!({}), cancelled, move |event| {
+    let (err, _) = *run_package_on_session(&mut session, &pkg, &hash, "run", &json!({}), cancelled, move |event| {
         if matches!(event, Event::Progress(_, _)) {
             trigger.store(true, Ordering::Release);
         }
@@ -984,9 +984,9 @@ fn detached_adoption_refuses_stale_revision_after_concurrent_edit() {
     session.execute("project.rename", &json!({"name": "Human Edit"})).unwrap();
     let human_before = SnapshotBefore::capture(&session);
 
-    let (err, _) = completed.adopt(&mut session, &cancelled).unwrap_err();
+    let (err, _) = *completed.adopt(&mut session, &cancelled).unwrap_err();
     assert!(matches!(err, HostError::StaleRevision { .. }), "got {err:?}");
-    assert_eq!(session.project().unwrap().name(), "Human Edit");
+    assert_eq!(session.project().unwrap().name, "Human Edit");
     assert_eq!(session.project().unwrap().symbols().len(), 0);
     human_before.assert_unchanged(&session);
 }
@@ -1012,7 +1012,7 @@ fn reopen_project_without_package_preserves_edits_and_inline_inspect_works() {
     let saved = persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = persistence::decode_documents(&saved).unwrap();
     let mut fresh = Session::default();
-    fresh.open_snapshot(Arc::new(reopened));
-    assert_eq!(fresh.project().unwrap().name(), "Plugin Renamed");
+    fresh.open_snapshot(reopened);
+    assert_eq!(fresh.project().unwrap().name, "Plugin Renamed");
     assert_eq!(fresh.project().unwrap().symbols().len(), 1);
 }

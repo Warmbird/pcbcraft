@@ -185,17 +185,17 @@ pub fn run_on_session(
     session: &mut Session,
     params: &Value,
     cancelled: Arc<AtomicBool>,
-    on_progress: Option<Arc<dyn Fn(f32, &str) + Send + Sync>>,
-) -> Result<(Value, RunReport), (Failure, RunReport)> {
+    on_progress: Option<crate::ProgressCallback>,
+) -> Result<(Value, RunReport), Box<(Failure, RunReport)>> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (session, params, cancelled, on_progress);
-        Err((failure_from_host_error(HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }), RunReport::default()))
+        Err(Box::new((failure_from_host_error(HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }), RunReport::default())))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let parsed = parse_run_params(params).map_err(|failure| (failure, RunReport::default()))?;
-        let package = read_package_dir(Path::new(&parsed.path)).map_err(|error| (failure_from_host_error(error), RunReport::default()))?;
+        let parsed = parse_run_params(params).map_err(|failure| Box::new((failure, RunReport::default())))?;
+        let package = read_package_dir(Path::new(&parsed.path)).map_err(|error| Box::new((failure_from_host_error(error), RunReport::default())))?;
         let outcome = run_package_on_session(session, &package, &parsed.approval, &parsed.entry, &parsed.params, cancelled, move |event| {
             if let Event::Progress(fraction, message) = event
                 && let Some(callback) = &on_progress
@@ -203,7 +203,10 @@ pub fn run_on_session(
                 callback(fraction, message);
             }
         })
-        .map_err(|(error, report)| (failure_from_host_error(error), report))?;
+        .map_err(|err| {
+            let (error, report) = *err;
+            Box::new((failure_from_host_error(error), report))
+        })?;
         Ok((outcome.to_json(), outcome.report))
     }
 }
