@@ -308,12 +308,10 @@ fn format_of(documents: &crate::persistence::Documents) -> String {
 /// their own record fixtures.
 pub(crate) fn rules_ride_along(session: &mut Session) {
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    // Fixtures saved without schematic UUIDs keep the envelope before them; both carry rules.
-    let format = format_of(&before);
-    assert!([CURRENT_PROJECT_FORMAT, crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT].contains(&format.as_str()), "{format}");
+    assert_eq!(format_of(&before), CURRENT_PROJECT_FORMAT);
     let rule = create(session, definition("Ride along", "clearance_nm", json!({}), 100_000));
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(format_of(&documents), format);
+    assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
     let mut earlier = documents.clone();
     let mut entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     entry["format"] = json!("pcbcraft-project/56");
@@ -346,8 +344,7 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     let historical_documents = crate::persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
     assert_eq!(format_of(&historical_documents), "pcbcraft-project/6");
     let mut session = Session::default();
-    // Opening adopts schematic UUIDs, so the first save uses the current envelope.
-    session.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&historical_documents).unwrap()).unwrap());
+    session.open_snapshot(decode_documents(&historical_documents).unwrap());
     let before = session.snapshot().unwrap();
     assert!(before.layout.is_none() && before.numeric_id_high_water.is_none() && !before.has_sheet_occurrences());
     let revision = session.revision();

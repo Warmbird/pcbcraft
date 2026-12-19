@@ -820,7 +820,7 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
             if board {
                 // Rules ride along the assembly-profile project and leave it unchanged when removed.
                 let mut profiled = Session::default();
-                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                profiled.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&lower).unwrap()).unwrap());
                 crate::design_rules::tests::rules_ride_along(&mut profiled);
             }
         }
