@@ -401,7 +401,9 @@ line or paragraph separators, or leading or trailing whitespace or U+FEFF. Chang
 or note at the same source address conflicts just like changing native content.
 A project's own copy of a revision carries no note, so it matches a source record with the
 same content whatever note that record has. Notes are always read from the registered source
-record, so a revision the project already pins still shows its publisher's note.
+record, so a revision the project already pins still shows its publisher's note. Project-scoped
+KiCad-imported revisions update only from the project's own saved copies and never take notes
+from a registered source.
 Updates shows the publisher's notes oldest first, from just after the placed revision through
 the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
 are listed. A compatibility refusal includes the proposed revision's note beside the reason.

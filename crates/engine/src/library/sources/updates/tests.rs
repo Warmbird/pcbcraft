@@ -2122,3 +2122,106 @@ fn publisher_notes_come_from_registrations_when_project_copies_sort_first() {
         assert_eq!(applied["changes"], preview["changes"]);
     }
 }
+
+/// Project-scoped KiCad-imported revisions update only from the project's own saved copies.
+/// A colliding external `kicad-*` source with `.pcrelease.json` notes must never inject its
+/// publisher notes into an imported update's `change`, `publisher_notes`, or refusal message.
+#[test]
+fn kicad_imported_updates_ignore_colliding_external_publisher_notes() {
+    use crate::library::revision_change::{Change, Reason};
+    let manifest = new_library("kicad-sym-local", "Imported from KiCad", "MIT OR Apache-2.0").unwrap();
+
+    let mut adopt_r1_draft = Draft::new(DraftKind::Symbol).unwrap();
+    adopt_r1_draft.id = "res-local".into();
+    adopt_r1_draft.name = "Local R1".into();
+    let adopt_r1 = prepare(Arc::new(adopt_r1_draft), &manifest, 0, None, false).unwrap();
+    let mut adopt_r2_draft = adopt_r1.item().as_ref().clone();
+    adopt_r2_draft.name = "Local R2".into();
+    let adopt_r2 = prepare(Arc::new(adopt_r2_draft), &manifest, 1, Some(1), false).unwrap();
+    let mut adopt_r3_draft = adopt_r2.item().as_ref().clone();
+    adopt_r3_draft.name = "Local R3".into();
+    let adopt_r3 = prepare(Arc::new(adopt_r3_draft), &manifest, 2, Some(2), false).unwrap();
+
+    let mut refuse_r1_draft = Draft::new(DraftKind::Symbol).unwrap();
+    refuse_r1_draft.id = "cap-local".into();
+    refuse_r1_draft.name = "Local C1".into();
+    let refuse_r1 = prepare(Arc::new(refuse_r1_draft), &manifest, 0, None, false).unwrap();
+    let mut refuse_r2_draft = refuse_r1.item().as_ref().clone();
+    refuse_r2_draft.reference_prefix = "ZZ".into();
+    let refuse_r2 = prepare(Arc::new(refuse_r2_draft), &manifest, 1, Some(1), false).unwrap();
+
+    let mut seed_docs = Documents::from([("library.json".into(), manifest.clone())]);
+    seed_docs.extend(adopt_r1.documents().clone());
+    seed_docs.extend(refuse_r1.documents().clone());
+
+    let wrap_note = |docs: &Documents, reason: Reason, note: &str| {
+        let (path, native) = docs.iter().next().unwrap();
+        let release_path = format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap());
+        (release_path, Change { reason, note: note.into() }.encode_record(native).unwrap())
+    };
+    let mut colliding_docs = seed_docs.clone();
+    for (docs, reason, note) in [
+        (adopt_r2.documents(), Reason::ErrorFix, "External r2 note"),
+        (adopt_r3.documents(), Reason::Specification, "External r3 note"),
+        (refuse_r2.documents(), Reason::Customer, "External refused note"),
+    ] {
+        let (path, text) = wrap_note(docs, reason, note);
+        colliding_docs.insert(path, text);
+    }
+    let colliding_source = NativeSource::load(&colliding_docs).unwrap();
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"kicad-seed","documents":seed_docs})).unwrap();
+    let adopt_r1_key = Key { library: "kicad-sym-local".into(), kind: Kind::Symbol, id: "res-local".into(), revision: 1 };
+    let refuse_r1_key = Key { library: "kicad-sym-local".into(), kind: Kind::Symbol, id: "cap-local".into(), revision: 1 };
+    place(&mut session, &adopt_r1_key);
+    place(&mut session, &refuse_r1_key);
+    session.execute(REMOVE, &json!({"source":"kicad-seed"})).unwrap();
+
+    let project_id = session.project().unwrap().id();
+    let adopt_r2_key = Key { revision: 2, ..adopt_r1_key.clone() };
+    let adopt_r3_key = Key { revision: 3, ..adopt_r1_key.clone() };
+    let refuse_r2_key = Key { revision: 2, ..refuse_r1_key.clone() };
+    let canonical = |key: &Key| colliding_source.items.iter().find(|item| &item.key == key).unwrap().canonical().clone();
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&adopt_r1_key), Kind::Symbol, canonical(&adopt_r2_key)).unwrap(),
+        adopt_r2_key
+    );
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&adopt_r2_key), Kind::Symbol, canonical(&adopt_r3_key)).unwrap(),
+        adopt_r3_key
+    );
+    assert_eq!(
+        session.save_import_item(project_id, session.revision(), Some(&refuse_r1_key), Kind::Symbol, canonical(&refuse_r2_key)).unwrap(),
+        refuse_r2_key
+    );
+
+    // Load a colliding external `kicad-*` source with matching content and `.pcrelease.json` notes.
+    session.execute(LOAD, &json!({"source":"external-kicad","documents":colliding_docs})).unwrap();
+    let overlay = session.snapshot().unwrap().library_updates(session.libraries()).unwrap().into_owned();
+    assert!(!overlay.conflicting(&adopt_r2_key) && !overlay.conflicting(&adopt_r3_key) && !overlay.conflicting(&refuse_r2_key));
+    assert!(overlay.publisher_change(&adopt_r2_key).is_some());
+    assert!(overlay.publisher_change(&adopt_r3_key).is_some());
+    assert!(overlay.publisher_change(&refuse_r2_key).is_some());
+
+    let snapshot = session.snapshot().unwrap();
+    let adopt_id = snapshot.components().find(|c| c.definition.id == "res-local").unwrap().id();
+    let refuse_id = snapshot.components().find(|c| c.definition.id == "cap-local").unwrap().id();
+
+    let mut params = json!({"instances":[adopt_id],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["to"]["revision"], 3);
+    assert!(preview["changes"][0]["change"].is_null(), "{preview}");
+    assert_eq!(preview["publisher_notes"], json!([[]]), "{preview}");
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert!(applied["changes"][0]["change"].is_null(), "{applied}");
+    assert_eq!(applied["publisher_notes"], json!([[]]), "{applied}");
+
+    let err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[refuse_id],"expected_revision":session.revision()})).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("changes the reference prefix"), "{message}");
+    assert!(!message.contains("Publisher note"), "{message}");
+    assert!(!message.contains("External refused note"), "{message}");
+}

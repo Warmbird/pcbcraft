@@ -364,7 +364,9 @@ async fn prepare_project(
         let invalid = |reason: &str| {
             let message = format!("{} ({}): {reason}", instance.reference(), instance.id());
             let Some(latest) = discovery.latest.filter(|latest| latest.revision > key.revision) else { return message };
-            let Some(change) = catalog.publisher_change(latest) else { return message };
+            let Some(change) = (!inventory.is_imported_library(&latest.library)).then(|| catalog.publisher_change(latest)).flatten() else {
+                return message;
+            };
             format!("{message} Publisher note r{} — {}: {}", latest.revision, change.reason.label(), change.note)
         };
         if discovery.status != "Update available" {
@@ -429,8 +431,9 @@ async fn prepare_project(
         let index = histories.len();
         let (history, earliest) = histories.entry(target).or_insert((index, key.clone()));
         earliest.revision = earliest.revision.min(key.revision);
+        let target_change = (!inventory.is_imported_library(&target.library)).then(|| catalog.publisher_change(target)).flatten();
         let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
-            "digest":discovery.value["latest_digest"],"fields":fields,"change":catalog.publisher_change(target),"drawing_changed":drawing_changed});
+            "digest":discovery.value["latest_digest"],"fields":fields,"change":target_change,"drawing_changed":drawing_changed});
         if !changes.is_empty() {
             digest.update(b",");
         }
@@ -447,16 +450,18 @@ async fn prepare_project(
     for (target, (slot, mut first)) in histories {
         first.revision += 1;
         let mut history = Vec::new();
-        for (key, _) in index.range(first..=target.clone()) {
-            meter.charge(1).await;
-            if let Some(change) = catalog.publisher_change(key) {
-                meter.charge(1 + change.note.len() / 64).await;
-                if key == target {
-                    target_notes.push((key, change));
+        if !inventory.is_imported_library(&target.library) {
+            for (key, _) in index.range(first..=target.clone()) {
+                meter.charge(1).await;
+                if let Some(change) = catalog.publisher_change(key) {
+                    meter.charge(1 + change.note.len() / 64).await;
+                    if key == target {
+                        target_notes.push((key, change));
+                    }
+                    let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
+                    digest.update(entry.to_string());
+                    history.push(entry);
                 }
-                let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
-                digest.update(entry.to_string());
-                history.push(entry);
             }
         }
         notes[slot] = Value::Array(history);
