@@ -1377,7 +1377,8 @@ fn apply_refuses_mismatched_plane_web_override_and_accepts_matching_saved_rule()
         )
         .unwrap();
     let stricter = fixture.session.clearance_query_with_rules(target, &json!({"min_plane_web_nm":250_000})).unwrap();
-    assert_refused(&mut fixture.session, &build_five_track_proposal(&fixture, &stricter));
+    let stricter_proposal = build_five_track_proposal(&fixture, &stricter);
+    assert_refused(&mut fixture.session, &stricter_proposal);
     let matching = fixture.session.clearance_query_with_rules(target, &json!({"min_plane_web_nm":150_000})).unwrap();
     let accepted = build_five_track_proposal(&fixture, &matching);
     fixture.session.apply_routing_proposal(&accepted).unwrap();
@@ -1435,10 +1436,20 @@ fn unavailable_plane_perforation_prevents_publication() {
     assert_eq!((session.undo.len(), session.redo.len()), history);
     assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
 
-    // Restoring a solid plane allows complete checking and publication.
+    // Restoring a solid plane still blocks publication while pours are removed, then succeeds once refilled.
     let solid = Options { hatch: None, ..hatched };
     session.apply(SET_ZONE, &json!({"zone":zone.id,"options":solid,"expected_revision":session.revision()})).unwrap();
-    view(&session).fill_for_check().unwrap();
+    session.execute(fill::UNFILL_ZONES, &json!({})).unwrap();
+    let unpoured = propose(&session);
+    let unpoured_report = unpoured.check_drc().unwrap();
+    assert!(unpoured_report.introduces_no_new_findings());
+    for result in [&unpoured_report.baseline, &unpoured_report.candidate] {
+        assert_eq!(result.counts.get(&Kind::PlanePerforationUnavailable), Some(&1));
+        assert!(!result.counts.contains_key(&Kind::ZoneFillUnavailable));
+    }
+    assert!(matches!(session.apply_routing_proposal(&unpoured), Err(CommandError::Unavailable(_))));
+
+    session.execute(fill::REFILL_ZONES, &json!({})).unwrap();
     let resolved = propose(&session);
     let resolved_report = resolved.check_drc().unwrap();
     assert!(!resolved_report.baseline.counts.contains_key(&Kind::PlanePerforationUnavailable));
