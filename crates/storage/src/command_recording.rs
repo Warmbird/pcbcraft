@@ -262,13 +262,18 @@ fn seed_hex(seed: &[u8; 32]) -> String {
 
 /// Decode exactly 64 lowercase hex digits; anything else is not a seed this build wrote.
 fn parse_seed(text: &str) -> Option<[u8; 32]> {
+    let value = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    };
     let digits = text.as_bytes();
-    if digits.len() != 64 || !digits.iter().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')) {
+    if digits.len() != 64 {
         return None;
     }
     let mut seed = [0; 32];
-    for (byte, pair) in seed.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    for (index, byte) in seed.iter_mut().enumerate() {
+        *byte = (value(digits[2 * index])? << 4) | value(digits[2 * index + 1])?;
     }
     Some(seed)
 }
