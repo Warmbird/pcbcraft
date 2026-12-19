@@ -369,7 +369,8 @@ fn legacy_pair_class_adoption_yields_before_document_sizing() {
 #[test]
 fn legacy_pair_class_adoption_preserves_graphic_bus_and_variant_watermarks() {
     const GRID: i64 = crate::schematic::GRID_NM;
-    let cases: [(&str, fn(&mut Session)); 4] = [
+    type WatermarkCase = (&'static str, fn(&mut Session));
+    let cases: [WatermarkCase; 4] = [
         ("sheet_graphic", |s| {
             apply(s, crate::sheet_graphics::ADD, json!({"shape":{"kind":"line","points":[{"x_nm":0,"y_nm":0},{"x_nm":10 * GRID,"y_nm":0}]}}));
         }),
