@@ -66,6 +66,24 @@ impl Regions {
         Ok((Self { assembled: self.assembled, ..face }, apart))
     }
 
+    /// Every hole of every face as its own piece of material, in face order and then hole
+    /// order. A hole whose direction the kernel cannot tell, because it encloses no area, is
+    /// left out. The distance between two of these pieces is the width of the material
+    /// separating the two holes.
+    ///
+    /// # Errors
+    /// Returns the kernel's refusal of a hole it cannot orient or rebuild as a face.
+    pub fn hole_regions(&self) -> Result<Vec<Self>> {
+        let mut holes = Vec::new();
+        for region in &self.regions {
+            for boundary in &region.holes {
+                let Some(outer) = oriented_loop(boundary, true)? else { continue };
+                holes.push(super::checked_assembled(vec![Region2 { outer, holes: Vec::new() }])?);
+            }
+        }
+        Ok(holes)
+    }
+
     /// Whether this is a single face without holes whose boundary never turns inward. Growing
     /// such a face and shrinking it back by the same distance changes nothing. A boundary with
     /// a free-form curve is never reported as convex.
@@ -172,6 +190,34 @@ mod tests {
         assert_eq!(plate.separate_holes(50_000).unwrap().1.len(), 4, "a shorter reach separates them all");
         let (same, none) = plate.separate_holes(10_000_000).unwrap();
         assert!(same == plate && none.is_empty());
+    }
+
+    /// Each hole comes back as material of its own area, and the gap between two of them is
+    /// the web of material between the holes. A face without holes has none.
+    #[test]
+    fn holes_come_back_as_material_in_order() {
+        let plate = plate();
+        let holes = plate.hole_regions().unwrap();
+        assert_eq!(holes.len(), 4);
+        let disc = Regions::circle([0, 0], 1_000_000).unwrap().area().unwrap().value_nm2;
+        for hole in &holes {
+            assert_eq!(hole.region_count(), 1);
+            assert!(hole.regions[0].holes.is_empty());
+            assert!((hole.area().unwrap().value_nm2 - disc).abs() < 1_000., "{hole:?}");
+        }
+        let total: f64 = holes.iter().map(|hole| hole.area().unwrap().value_nm2).sum();
+        let square = 1e14;
+        assert!((square - total - plate.area().unwrap().value_nm2).abs() < 10_000.);
+        let mut webs: Vec<f64> = Vec::new();
+        for (a, first) in holes.iter().enumerate() {
+            for second in &holes[a + 1..] {
+                webs.push(first.material_gap_nm(second).unwrap().unwrap());
+            }
+        }
+        let narrowest = webs.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!((narrowest - 100_000.).abs() < 10., "{narrowest}");
+        let square = Regions::polygon(&[[0, 0], [1_000_000, 0], [1_000_000, 1_000_000], [0, 1_000_000]]).unwrap();
+        assert!(square.hole_regions().unwrap().is_empty());
     }
 
     /// A face with a longer boundary than one split looks at stays in one part.

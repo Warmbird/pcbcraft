@@ -532,6 +532,7 @@ enum ParamKind {
     ImpedanceCoverDk,
     HoleSpacing,
     SolderMask,
+    PlaneRules,
     ParallelRuns,
     PlacementOrigin,
     /// A complete fabrication profile document.
@@ -983,6 +984,7 @@ impl ParamKind {
             }),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
+            Self::PlaneRules => board::rules::planes_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
@@ -1858,6 +1860,12 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::PlaneRules
+                if value.is_object() && serde_json::from_value::<board::rules::Planes>(value.clone()).is_ok_and(|p| p.validate().is_ok()) =>
+            {
+                Ok(())
+            }
+            Self::PlaneRules => Err("must be an object with an optional min_plane_web_nm length"),
             Self::FabricationProfile if value.is_object() => Ok(()),
             Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
@@ -5989,6 +5997,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::SolderMask,
             },
             Param {
+                name: "planes",
+                required: false,
+                summary: "Optional plane minimum min_plane_web_nm, the narrowest poured copper between two openings in a reference plane; an omitted field is unchecked. Omit the parameter to keep the saved one",
+                kind: ParamKind::PlaneRules,
+            },
+            Param {
                 name: "parallel_runs",
                 required: false,
                 summary: "Optional limits on how long two nets may run side by side closer than a gap: two net-class UUIDs (null for any net), same or neighboring copper layers, gap_nm and length_nm. Omit the parameter to keep the saved ones; an empty list removes them",
@@ -6712,6 +6726,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "min_mask_sliver_nm",
                 required: false,
                 summary: "Request-local minimum strip of solder mask between two plotted openings on one face; unchecked unless given here or saved, and cannot weaken a saved value",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "min_plane_web_nm",
+                required: false,
+                summary: "Request-local minimum strip of poured copper between two openings in a reference plane; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
         ],

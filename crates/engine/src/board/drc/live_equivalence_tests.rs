@@ -211,6 +211,9 @@ fn compare_reports(label: &str, live: &Report, expected: &Report) -> Result<(), 
     if live.parallel_runs != expected.parallel_runs {
         return Err(format!("{label}: parallel_runs differ (live={:?}, expected={:?})", live.parallel_runs, expected.parallel_runs));
     }
+    if live.planes != expected.planes {
+        return Err(format!("{label}: planes differ (live={:?}, expected={:?})", live.planes, expected.planes));
+    }
     if live.sources != expected.sources {
         return Err(format!("{label}: sources differ (live={:?}, expected={:?})", live.sources, expected.sources));
     }

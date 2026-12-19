@@ -34,7 +34,7 @@ fn description(property: Property) -> &'static str {
     }
 }
 
-/// Labels and boundary descriptions of the optional drill-spacing and solder-mask rules, by
+/// Labels and boundary descriptions of the optional drill-spacing, solder-mask and plane rules, by
 /// schema field name. Unknown names describe hole to copper.
 pub(super) fn optional_label(field: &str) -> (&'static str, &'static str) {
     match field {
@@ -42,6 +42,11 @@ pub(super) fn optional_label(field: &str) -> (&'static str, &'static str) {
         "min_mask_sliver_nm" => (
             "Minimum mask sliver",
             "Width of the strip of solder mask left between two openings on the same side. Openings that overlap or touch are not checked.",
+        ),
+        "min_plane_web_nm" => (
+            "Minimum plane web",
+            "Width of the copper left between two openings in a reference plane, where vias and holes of other nets pass through it. \
+             Openings that overlap or touch, and the spokes of the plane's own thermal reliefs, are not checked.",
         ),
         _ => ("Hole to copper", "Space from the edge of a drilled hole to copper of another net, on every copper layer the hole passes through."),
     }
@@ -58,8 +63,8 @@ fn diagram_cell(ui: &mut Ui, label: &str, description: &str) -> Option<Rect> {
 }
 
 /// Draw a fixed-scale example of an optional rule: two holes for hole to hole, a hole beside
-/// a track for hole to copper, or two pads whose mask openings leave a strip of mask for the
-/// minimum mask sliver.
+/// a track for hole to copper, two pads whose mask openings leave a strip of mask for the
+/// minimum mask sliver, or two clearance openings in a plane for the minimum plane web.
 pub(super) fn show_optional(ui: &mut Ui, field: &str) {
     let (label, description) = optional_label(field);
     let Some(rect) = diagram_cell(ui, label, description) else { return };
@@ -79,6 +84,14 @@ pub(super) fn show_optional(ui: &mut Ui, field: &str) {
             painter.rect_filled(Rect::from_min_max(at(left + 6., 12.), at(right - 6., 36.)), 2., t.stack_copper);
         }
         measure(&painter, at(46., 24.), at(58., 24.), dimension);
+    } else if field == "min_plane_web_nm" {
+        // A poured plane with two antipad openings; the dimension spans the copper between.
+        painter.rect_filled(Rect::from_min_max(at(2., 2.), at(102., 46.)), 0., t.stack_copper);
+        for center in [at(30., 24.), at(74., 24.)] {
+            painter.circle_filled(center, 18., t.dialog_body);
+            hole(center);
+        }
+        measure(&painter, at(48., 24.), at(56., 24.), dimension);
     } else if field == "hole_to_hole_nm" {
         painter.circle_filled(at(24., 24.), 17., t.stack_copper);
         painter.circle_filled(at(80., 24.), 17., t.stack_copper);

@@ -233,6 +233,45 @@ pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, layers: &[Uuid], object: &O
     Ok(false)
 }
 
+/// The places where a zone's own thermal reliefs cut its fill on one layer, as boxes in board
+/// nanometres: each thermal-relief pad of the zone's net on that layer, grown by the relief's
+/// gap. Between the cuts of one relief only its spokes remain, and that narrow copper is
+/// intended. One list for each `(zone, layer)` of `entries`, in that order; a zone that no longer
+/// exists has none.
+///
+/// # Errors
+/// Returns the reason when the copper or a zone's thermal settings cannot be resolved.
+pub(in crate::board) fn thermal_envelopes(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    entries: &[(Uuid, Uuid)],
+) -> Result<Vec<Vec<[f64; 4]>>, String> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let objects = obstacles(view, geometry)?;
+    let mut envelopes = Vec::with_capacity(entries.len());
+    for &(id, layer) in entries {
+        let Some(zone) = view.zones().iter().find(|zone| zone.id == id) else {
+            envelopes.push(Vec::new());
+            continue;
+        };
+        let options = view.project().effective_zone_options(zone)?;
+        let mut boxes = Vec::new();
+        for pad in objects.iter().filter(|o| o.pad && o.net == Some(zone.net) && o.object.layers.contains(&layer)) {
+            let (connection, thermal_gap, _) = pad.process.resolve(&options, pad.through_hole);
+            if connection != Connection::Thermal {
+                continue;
+            }
+            let reach = (thermal_gap + CLEARANCE_RESERVE_NM + 1) as f64;
+            let [x0, y0, x1, y1] = pad.object.contour.bounds();
+            boxes.push([x0 - reach, y0 - reach, x1 + reach, y1 + reach]);
+        }
+        envelopes.push(boxes);
+    }
+    Ok(envelopes)
+}
+
 /// Clip without translating a kernel refusal into empty material.
 fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
     a.boolean(b, operation).map_err(|e| e.to_string())

@@ -141,9 +141,11 @@ are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
 `zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
 [minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
-(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)), as well as `plane_perforation`
+(only when the optional [minimum plane web](../pcb/board-rules.md#plane-web) is set). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
-not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
+not be resolved or measured, and a `plane_perforation_unavailable` finding that a reference
+plane's fill was not current or could not be measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
 say). `short`, `solder_mask_bridge`, `unconnected` and `parallel_run` findings also carry `nets`: each

@@ -88,6 +88,39 @@ the least, and remove a narrower dam, which joins the openings and invites solde
 The rule does not change mask expansion or gang openings; that stays a design decision.
 Copper slivers in zone fill are covered by the zone's minimum width.
 
+## Plane web
+
+A reference plane is a zone whose net is the [plane default](reference-planes.md) of its
+copper layer. Every via, hole and pad of another net that passes through the plane leaves an
+opening in the poured copper. Where openings crowd together, as under a BGA or a via fence,
+the strips of copper left between them (the webs) get narrow, and a row of openings close
+together cuts the plane like a perforated sheet. Return current then has to detour around the
+row.
+
+The optional minimum plane web (`min_plane_web_nm`, finding `plane_perforation`) is unset by
+default, and an unset rule is not checked. On **Board defaults** it is under **Reference planes**;
+clear the field to stop checking it. When it is set, DRC and `pcb.check_design` report each place
+where two openings in a reference plane leave a strip of poured copper narrower than the limit.
+
+- The openings are the holes in the plane's current fill, as poured: the clearance around
+  each foreign via, pad or hole, merged where they meet. Openings that overlap or touch are one
+  opening and leave no strip to measure; a gap of less than one nanometre counts as touching.
+- Only zones whose net is the plane default of the layer are checked, one finding per narrow
+  strip on each layer. A zone on several layers is checked on each layer that names its net.
+- The middle of a reported strip, halfway between the closest points of the two openings,
+  must lie in the poured copper; a strip whose middle is outside the fill (for example,
+  across a notch in the outline) is not reported. Nor is a strip whose middle lies within a
+  thermal relief of a pad on the plane's own net: the gaps between its spokes are intended.
+- Each finding names the zone, gives the layer, the narrowest strip and the limit, and marks
+  the middle of that strip. Equality passes.
+- A plane whose fill is not current (pours removed, or not yet refilled), a
+  [hatched](copper-zone-outlines.md#hatched-fill) plane (only solid planes are checked), or a fill
+  whose openings cannot be measured gives a `plane_perforation_unavailable` finding for that zone
+  and layer, so an incomplete check never looks clean.
+
+The rule only reports; it does not move vias or change clearances. Copper slivers at the
+outline of a fill are covered by the zone's minimum width.
+
 ## Parallel runs
 
 Clearance says how close two nets may get, not for how long. A parallel run limit says that
@@ -149,20 +182,22 @@ not clear them; `rules: null` removes them with the other defaults, and refuses 
 nonempty `hole_spacing`. The optional `solder_mask` parameter holds
 `min_mask_sliver_nm` the same way: a given object replaces the saved mask rules, `{}`
 leaves the rule unchecked, omitting it keeps the saved one, and `rules: null` removes it
-and refuses a nonempty `solder_mask`. The optional `parallel_runs` parameter is the complete list
+and refuses a nonempty `solder_mask`. The optional `planes` parameter holds
+`min_plane_web_nm` in the same way, and `rules: null` refuses a nonempty `planes`. The optional `parallel_runs` parameter is the complete list
 of [limits](#parallel-runs), such as
 `[{"classes": ["<class UUID>", null], "layers": "same", "gap_nm": 300000, "length_nm": 20000000}]`;
 null stands for any net and `layers` is `same` or `neighboring`. Omitting it keeps the saved
 limits, `[]` removes them, and `rules: null` removes them and refuses a nonempty list. Inspection and DRC reports carry the set minimums in
-separate `hole_spacing` and `solder_mask` objects, and the limits in `parallel_runs`, each
+separate `hole_spacing`, `solder_mask` and `planes` objects, and the limits in `parallel_runs`, each
 omitted when none is set. The form's **Use built-in defaults** performs that reset.
 Changing values retains the saved rule UUID; identical values and repeated resets
 do not create history steps. Changes are atomic and undoable.
 
 `pcb.check_design` and `Session::clearance_query_with_rules` accept request-local
-hard-limit overrides, including the two hole minimums and `min_mask_sliver_nm`. On a board with authored
+hard-limit overrides, including the two hole minimums, `min_mask_sliver_nm` and
+`min_plane_web_nm`. On a board with authored
 defaults, minimums may only increase and maximums may only decrease; contradictions
-are refused. A request may enable a hole or mask minimum the board leaves unset. Such an
+are refused. A request may enable a hole, mask or plane minimum the board leaves unset. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
 even when no legal routing dimensions could satisfy them. Saved defaults still
@@ -216,6 +251,13 @@ board that has them saves as [`pcbcraft-board/92`](../formats/native-project-sto
 and removing the last one restores the format its other data needs. If nothing else
 changed and the board already had authored rules, the bytes are the earlier ones too. When adding the limit created the rule
 record, an empty list keeps that record with its ID; resetting to built-in defaults removes it.
+
+The minimum plane web is written as an optional `planes` object
+(`{"min_plane_web_nm": 150000}`) after `parallel_runs`, only when it is set. A board that sets
+it saves as [`pcbcraft-board/96`](../formats/native-project-storage.md#plane-rules), so builds
+that only read earlier formats report a newer board file. An empty, null or out-of-range
+`planes` is refused on load. A board that leaves it unset keeps its format and exact bytes,
+and clearing it restores them.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can

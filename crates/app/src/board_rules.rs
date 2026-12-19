@@ -3,7 +3,7 @@ mod parallel_runs;
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{
-    rules::{HoleSpacing, SolderMask, Values},
+    rules::{HoleSpacing, Planes, SolderMask, Values},
     view::BoardTarget,
 };
 use pcbcraft_engine::net_classes::Property;
@@ -21,6 +21,8 @@ pub(super) struct Edit {
     holes: Vec<HoleField>,
     /// Optional solder-mask minimums, edited like the drill-spacing ones.
     mask: Vec<HoleField>,
+    /// Optional reference-plane minimums, edited like the drill-spacing ones.
+    planes: Vec<HoleField>,
     parallel_runs: parallel_runs::ParallelRuns,
     error: Option<String>,
 }
@@ -36,7 +38,7 @@ struct Field {
     text: String,
 }
 
-/// One optional drill-spacing or solder-mask minimum. Empty text leaves the rule unchecked.
+/// One optional drill-spacing, solder-mask or plane minimum. Empty text leaves the rule unchecked.
 #[derive(Debug)]
 struct HoleField {
     /// Stable schema field name, also the live MCP handle suffix.
@@ -83,6 +85,8 @@ impl Edit {
         let holes = pcbcraft_engine::board::rules::HOLE_FIELDS.iter().map(|key| HoleField::new(key, spacing.get(key), unit)).collect();
         let solder_mask = board.effective_rules().solder_mask;
         let mask = pcbcraft_engine::board::rules::MASK_FIELDS.iter().map(|key| HoleField::new(key, solder_mask.get(key), unit)).collect();
+        let plane_rules = board.effective_rules().planes;
+        let planes = pcbcraft_engine::board::rules::PLANE_FIELDS.iter().map(|key| HoleField::new(key, plane_rules.get(key), unit)).collect();
         Self {
             source,
             board: board.target,
@@ -92,6 +96,7 @@ impl Edit {
             fields,
             holes,
             mask,
+            planes,
             parallel_runs: parallel_runs::ParallelRuns::capture(board, unit),
             error: None,
         }
@@ -112,10 +117,14 @@ impl Edit {
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
         self.builtin
-            || (self.values().is_ok() && self.hole_spacing().is_ok() && self.solder_mask().is_ok() && self.parallel_runs.value(self.unit).is_ok())
+            || (self.values().is_ok()
+                && self.hole_spacing().is_ok()
+                && self.solder_mask().is_ok()
+                && self.planes().is_ok()
+                && self.parallel_runs.value(self.unit).is_ok())
     }
     /// Produce the shared command's `rules` and, unless resetting to built-ins, its
-    /// `hole_spacing`, `solder_mask` and `parallel_runs`, without publishing or changing history.
+    /// `hole_spacing`, `solder_mask`, `planes` and `parallel_runs`, without publishing or changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
         if self.builtin {
             Ok(json!({"rules":null}))
@@ -124,6 +133,7 @@ impl Edit {
                 "rules":self.values()?,
                 "hole_spacing":self.hole_spacing()?,
                 "solder_mask":self.solder_mask()?,
+                "planes":self.planes()?,
                 "parallel_runs":self.parallel_runs.value(self.unit)?
             }))
         }
@@ -134,13 +144,18 @@ impl Edit {
             || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
             || self.solder_mask().map_or(true, |mask| self.mask.iter().any(|field| mask.get(field.key) != field.captured))
+            || self.planes().map_or(true, |planes| self.planes.iter().any(|field| planes.get(field.key) != field.captured))
             || self.parallel_runs.changed(self.unit)
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value =
-            edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.solder_mask()).and_then(|_| edit.parallel_runs.value(edit.unit));
+        let value = edit
+            .values()
+            .and_then(|_| edit.hole_spacing())
+            .and_then(|_| edit.solder_mask())
+            .and_then(|_| edit.planes())
+            .and_then(|_| edit.parallel_runs.value(edit.unit));
         let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
             let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
@@ -158,7 +173,7 @@ impl Edit {
                         field.initial = units::edit_label(field.captured, edit.unit);
                         field.text = field.initial.clone();
                     }
-                    for field in edit.holes.iter_mut().chain(&mut edit.mask) {
+                    for field in edit.holes.iter_mut().chain(&mut edit.mask).chain(&mut edit.planes) {
                         *field = HoleField::new(field.key, field.captured, edit.unit);
                     }
                     edit.parallel_runs.revert(edit.unit);
@@ -196,7 +211,11 @@ impl Edit {
             );
         }
         let builtin = edit.builtin;
-        for (id, title, fields) in [("board_holes", "Drill spacing", &mut edit.holes), ("board_mask", "Solder mask", &mut edit.mask)] {
+        for (id, title, fields) in [
+            ("board_holes", "Drill spacing", &mut edit.holes),
+            ("board_mask", "Solder mask", &mut edit.mask),
+            ("board_planes", "Reference planes", &mut edit.planes),
+        ] {
             form::rows(ui, id, title, [if builtin { "Built-in value" } else { "Board value" }, "Constraint"], fields, |ui, field, cell| match cell {
                 form::Cell::Rule => {
                     ui.label(field.label);
@@ -228,7 +247,7 @@ impl Edit {
             field.initial = units::edit_label(field.original, self.unit);
             field.text = field.initial.clone();
         }
-        for field in self.holes.iter_mut().chain(&mut self.mask) {
+        for field in self.holes.iter_mut().chain(&mut self.mask).chain(&mut self.planes) {
             *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
         }
         self.parallel_runs.clear();
@@ -253,6 +272,16 @@ impl Edit {
         }
         mask.validate()?;
         Ok(mask)
+    }
+
+    /// Parse the reference-plane fields; empty ones stay unset.
+    fn planes(&self) -> Result<Planes, String> {
+        let mut planes = Planes::default();
+        for field in &self.planes {
+            planes.set(field.key, field.parse(self.unit)?);
+        }
+        planes.validate()?;
+        Ok(planes)
     }
 
     /// Preserve untouched integers while parsing edited fields in the captured display unit.
@@ -291,7 +320,7 @@ impl PcbApp {
     }
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
-    /// `request` holds `rules` and optionally `hole_spacing`, `solder_mask` and `parallel_runs`,
+    /// `request` holds `rules` and optionally `hole_spacing`, `solder_mask`, `planes` and `parallel_runs`,
     /// as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
     pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, request: serde_json::Value) -> Result<(), String> {

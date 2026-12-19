@@ -279,6 +279,12 @@ pub enum Kind {
     /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
     ParallelRunUnavailable,
     RuleArea,
+    /// Two openings in a reference plane's fill leave a strip of copper narrower than the
+    /// optional minimum plane web, without overlapping or touching.
+    PlanePerforation,
+    /// The optional plane web rule could not check a reference plane, because its fill is not
+    /// current or its openings could not be measured, so the check is incomplete.
+    PlanePerforationUnavailable,
 }
 
 /// Intended membership named by a short or unconnected finding. `net` is snapshot-local
@@ -328,6 +334,9 @@ pub struct Report {
     /// Saved limits on how long nets may run side by side; omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_runs: Vec<super::rules::ParallelRun>,
+    /// Plane minimums used by this check; omitted when none is set.
+    #[serde(skip_serializing_if = "super::rules::Planes::is_empty")]
+    pub planes: super::rules::Planes,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -443,6 +452,7 @@ impl Findings {
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
             parallel_runs: effective.parallel_runs,
+            planes: effective.planes,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -901,6 +911,8 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        let mut perforation = plane::PerforationCheck::new(self, &geometry, fill.as_ref(), &effective.planes);
+        while !perforation.step(4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -2083,6 +2095,8 @@ mod mask_bridge_tests;
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
+#[cfg(test)]
+mod plane_tests;
 
 mod courtyard;
 mod holes;
@@ -2091,6 +2105,7 @@ mod mask;
 mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
+mod plane;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {

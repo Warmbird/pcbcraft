@@ -23,6 +23,8 @@ pub const LIMIT_FIELDS: &[&str] = &[
 pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
 /// Optional solder-mask minimums, authored through `solder_mask` beside the complete values.
 pub const MASK_FIELDS: &[&str] = &["min_mask_sliver_nm"];
+/// Optional plane minimums, authored through `planes` beside the complete values.
+pub const PLANE_FIELDS: &[&str] = &["min_plane_web_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
@@ -244,6 +246,53 @@ impl SolderMask {
     }
 }
 
+/// Optional plane minimums in integer nanometres. An unset rule is not checked, and an unset
+/// field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Planes {
+    /// Narrowest strip of poured copper allowed between two openings in a plane: the
+    /// clearances around vias, holes and pads of other nets that perforate a reference plane.
+    /// Openings that overlap or touch form one opening and leave no strip to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub min_plane_web_nm: Option<i64>,
+}
+
+/// Saved `planes` rules are either omitted or an object; explicit null is refused.
+fn present_planes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Planes>, D::Error> {
+    Planes::deserialize(deserializer).map(Some)
+}
+
+impl Planes {
+    /// Whether no plane rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.min_plane_web_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "min_plane_web_nm" => self.min_plane_web_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        if field == "min_plane_web_nm" {
+            self.min_plane_web_nm = value;
+        }
+    }
+
+    /// A set minimum must be a board-range length; an unset rule is always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = self.min_plane_web_nm {
+            length_in_range("Minimum plane web", value, 0, crate::schematic::MAX_CENTER_NM)?;
+        }
+        Ok(())
+    }
+}
+
 /// Most parallel run limits one board may save.
 pub const MAX_PARALLEL_RUNS: usize = 64;
 
@@ -318,6 +367,9 @@ pub struct Settings {
     /// Limits on how long nets may run side by side, absent unless there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_runs")]
     pub parallel_runs: Vec<ParallelRun>,
+    /// Optional plane minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_planes")]
+    pub planes: Option<Planes>,
 }
 
 /// A saved `parallel_runs` is either omitted or a nonempty list.
@@ -330,6 +382,11 @@ impl Settings {
     /// Whether a solder-mask minimum is set, which needs its own native board format.
     pub(crate) fn has_mask_rule(&self) -> bool {
         self.solder_mask.is_some_and(|mask| !mask.is_empty())
+    }
+
+    /// Whether a plane minimum is set, which needs its own native board format.
+    pub(crate) fn has_plane_rule(&self) -> bool {
+        self.planes.is_some_and(|planes| !planes.is_empty())
     }
 
     /// Whether a parallel run limit names `class`.
@@ -354,7 +411,7 @@ impl Settings {
     }
 
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
-    /// `hole_spacing` or `solder_mask` object are refused on load.
+    /// `hole_spacing`, `solder_mask` or `planes` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
@@ -370,6 +427,12 @@ impl Settings {
                 return Err("Saved solder mask rules must set at least one rule; omit them otherwise.".into());
             }
             mask.validate()?;
+        }
+        if let Some(planes) = &self.planes {
+            if planes.is_empty() {
+                return Err("Saved plane rules must set at least one rule; omit them otherwise.".into());
+            }
+            planes.validate()?;
         }
         validate_parallel_runs(&self.parallel_runs)?;
         self.values.validate()
@@ -402,8 +465,11 @@ pub struct Effective {
     /// Limits on how long nets may run side by side; omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_runs: Vec<ParallelRun>,
+    /// Optional plane minimums; omitted when none is set.
+    #[serde(skip_serializing_if = "Planes::is_empty")]
+    pub planes: Planes,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
-    /// unset hole-spacing or solder-mask rule has no source.
+    /// unset hole-spacing, solder-mask or plane rule has no source.
     pub sources: BTreeMap<String, Source>,
 }
 
@@ -420,23 +486,31 @@ impl<'a> BoardView<'a> {
         let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
         let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
         let set_mask = MASK_FIELDS.iter().filter(|name| solder_mask.get(name).is_some());
-        let sources =
-            LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
+        let planes = self.authored_rules().and_then(|s| s.planes).unwrap_or_default();
+        let set_planes = PLANE_FIELDS.iter().filter(|name| planes.get(name).is_some());
+        let sources = LIMIT_FIELDS
+            .iter()
+            .chain(PREFERENCE_FIELDS)
+            .chain(set_holes)
+            .chain(set_mask)
+            .chain(set_planes)
+            .map(|name| ((*name).into(), source.clone()))
+            .collect();
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
-        Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
+        Effective { values, hole_spacing, solder_mask, parallel_runs, planes, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
     /// requiring a feasible routing configuration. Only an object of recognized limit fields
-    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole and
-    /// solder-mask minimums may enable a rule the board leaves unset; a saved one may only
-    /// increase.
+    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole,
+    /// solder-mask and plane minimums may enable a rule the board leaves unset; a saved one may
+    /// only increase.
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
         if let Some(name) =
-            overrides.keys().find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS].iter().any(|fields| fields.contains(&name.as_str())))
+            overrides.keys().find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS, PLANE_FIELDS].iter().any(|fields| fields.contains(&name.as_str())))
         {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
@@ -479,6 +553,19 @@ impl<'a> BoardView<'a> {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
                 effective.solder_mask.set(name, Some(n));
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in PLANE_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.planes.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.planes.set(name, Some(n));
                 effective.sources.insert((*name).into(), Source::Request);
             }
         }
@@ -527,6 +614,14 @@ pub(crate) fn solder_mask_schema() -> Value {
     json!({"type":"object","properties":properties,"additionalProperties":false})
 }
 
+/// Optional plane minimums beside `rules`; every field is optional and an omitted one is
+/// unchecked.
+pub(crate) fn planes_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = PLANE_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
 /// Optional parallel run limits beside `rules`, as one complete list.
 pub(crate) fn parallel_runs_schema() -> Value {
     let length = |minimum: i64| json!({"type":"integer","minimum":minimum,"maximum":crate::schematic::MAX_CENTER_NM});
@@ -556,8 +651,8 @@ impl Session {
     /// UUID. Null removes intent, including hole spacing; identical values and repeated resets
     /// do not advance history. An omitted `hole_spacing` keeps the saved drill-spacing rules,
     /// and a given one replaces both, an omitted field leaving that rule unchecked. An omitted
-    /// `solder_mask` or `parallel_runs` likewise keeps the saved rules, and a given one replaces
-    /// them. Every net class a given `parallel_runs` names must exist.
+    /// `solder_mask`, `planes` or `parallel_runs` likewise keeps the saved rules, and a given one
+    /// replaces them. Every net class a given `parallel_runs` names must exist.
     pub(crate) fn set_rules(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -577,6 +672,14 @@ impl Session {
                 Some(mask)
             }
         };
+        let planes = match params.get("planes") {
+            None => None,
+            Some(value) => {
+                let planes: Planes = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                planes.validate().map_err(CommandError::InvalidParams)?;
+                Some(planes)
+            }
+        };
         let runs = params.get("parallel_runs").map(parse_parallel_runs).transpose().map_err(CommandError::InvalidParams)?;
         if let Some(missing) = runs.iter().flatten().flat_map(|run| run.classes).flatten().find(|class| project.net_classes().get(*class).is_none()) {
             return Err(CommandError::NotFound(format!("Parallel run limit names an unknown net class: {missing}")));
@@ -591,6 +694,9 @@ impl Session {
             if mask.is_some_and(|mask| !mask.is_empty()) {
                 return Err(CommandError::InvalidParams("Solder mask rules need board defaults; rules cannot be null.".into()));
             }
+            if planes.is_some_and(|planes| !planes.is_empty()) {
+                return Err(CommandError::InvalidParams("Plane rules need board defaults; rules cannot be null.".into()));
+            }
             None
         } else {
             let values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -599,6 +705,8 @@ impl Session {
             let hole_spacing = spacing.map_or(saved, |spacing| (!spacing.is_empty()).then_some(spacing));
             let saved_mask = project.board.rules.as_ref().and_then(|settings| settings.solder_mask);
             let solder_mask = mask.map_or(saved_mask, |mask| (!mask.is_empty()).then_some(mask));
+            let saved_planes = project.board.rules.as_ref().and_then(|settings| settings.planes);
+            let planes = planes.map_or(saved_planes, |planes| (!planes.is_empty()).then_some(planes));
             let parallel_runs = runs.unwrap_or_else(|| project.board.rules.as_ref().map_or_else(Vec::new, |settings| settings.parallel_runs.clone()));
             Some(Settings {
                 format: "pcbcraft-rules/1".into(),
@@ -610,6 +718,7 @@ impl Session {
                 hole_spacing,
                 solder_mask,
                 parallel_runs,
+                planes,
             })
         };
         if project.board.rules == next {

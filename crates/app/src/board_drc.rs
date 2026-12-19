@@ -144,6 +144,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::RuleArea => "Rule area",
+        Kind::PlanePerforation => "Plane perforation",
+        Kind::PlanePerforationUnavailable => "Plane perforation check unavailable",
     }
 }
 
@@ -472,6 +474,7 @@ impl Drc {
                 ("hole to hole", report.hole_spacing.hole_to_hole_nm),
                 ("hole to copper", report.hole_spacing.hole_to_copper_nm),
                 ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+                ("plane web", report.planes.min_plane_web_nm),
             ] {
                 if let Some(value) = value {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
