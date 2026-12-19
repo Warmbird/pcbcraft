@@ -184,3 +184,74 @@ fn edit_pins_accepts_a_batch_larger_than_one_drawing_across_units() {
     let error = apply(&mut item, (0..=limit * 4).map(insert).collect(), &mut cursor).unwrap_err();
     assert!(error.contains("drawing limit"), "{error}");
 }
+
+/// Copy a pin with another differential-pair polarity, keeping its number and geometry.
+fn polarized(primitive: &Primitive, polarity: Option<crate::schematic::DifferentialPolarity>) -> Primitive {
+    let mut primitive = primitive.clone();
+    if let Primitive::Pin { differential_polarity, .. } = &mut primitive {
+        *differential_polarity = polarity;
+    }
+    primitive
+}
+
+/// Inserting a new unit appearance of a polarity-marked terminal inherits its polarity in both
+/// inactive and active units; replacing polarity on any unit propagates across units; conflicting
+/// polarity replacements on the same terminal are rejected.
+#[test]
+fn edit_pins_preserves_and_propagates_differential_polarity_across_units() {
+    use crate::schematic::DifferentialPolarity;
+
+    let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), true).unwrap();
+    let unit_a = session.snapshot().unit.clone();
+    let (pin1_id, pin1) = pins(&session.snapshot().objects)["1"].clone();
+    let marked = polarized(&renamed(&pin1, "D+", ElectricalType::Bidirectional), Some(DifferentialPolarity::Positive));
+    session.execute(session.revision(), Action::Replace { object: pin1_id, primitive: marked }).unwrap();
+    session.execute(session.revision(), Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    session.execute(session.revision(), Action::AddUnit { unit: "unit-c".into() }).unwrap();
+
+    // Insert an unmarked appearance of terminal 1 into inactive unit-b while unit-c is active:
+    // it must inherit Positive from unit_a instead of failing validation or wiping polarity.
+    let unmarked = polarized(&pin1, None);
+    let insert_b = vec![PinChange::Insert { unit: "unit-b".into(), primitive: unmarked.clone() }];
+    session.execute(session.revision(), Action::EditPins { changes: insert_b }).unwrap();
+    // Insert another unmarked appearance of terminal 1 into the active unit (unit-c):
+    // it must also inherit Positive instead of overwriting other units with None.
+    let insert_c = vec![PinChange::Insert { unit: "unit-c".into(), primitive: unmarked }];
+    session.execute(session.revision(), Action::EditPins { changes: insert_c }).unwrap();
+
+    let item = session.snapshot();
+    for objects in [&item.objects, &item.other_units[&unit_a], &item.other_units["unit-b"]] {
+        let Primitive::Pin { name, differential_polarity, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
+        assert_eq!((name.as_deref(), *differential_polarity), (Some("D+"), Some(DifferentialPolarity::Positive)));
+    }
+
+    // Replacing polarity on an inactive unit propagates to the active unit and all other units.
+    let (inactive_id, inactive_pin) = pins(&item.other_units["unit-b"])["1"].clone();
+    session
+        .execute(
+            session.revision(),
+            Action::EditPins {
+                changes: vec![PinChange::Replace {
+                    unit: "unit-b".into(),
+                    object: inactive_id,
+                    primitive: polarized(&inactive_pin, Some(DifferentialPolarity::Negative)),
+                }],
+            },
+        )
+        .unwrap();
+    let item = session.snapshot();
+    for objects in [&item.objects, &item.other_units[&unit_a], &item.other_units["unit-b"]] {
+        let Primitive::Pin { differential_polarity, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
+        assert_eq!(*differential_polarity, Some(DifferentialPolarity::Negative));
+    }
+
+    // Conflicting polarity edits on two appearances of the same terminal in one batch are rejected.
+    let (active_id, active_pin) = pins(&item.objects)["1"].clone();
+    let (inactive_id, inactive_pin) = pins(&item.other_units["unit-b"])["1"].clone();
+    let conflict = vec![
+        PinChange::Replace { unit: "unit-c".into(), object: active_id, primitive: polarized(&active_pin, Some(DifferentialPolarity::Positive)) },
+        PinChange::Replace { unit: "unit-b".into(), object: inactive_id, primitive: polarized(&inactive_pin, None) },
+    ];
+    let error = session.execute(session.revision(), Action::EditPins { changes: conflict }).unwrap_err();
+    assert!(error.contains("same name and type"), "{error}");
+}

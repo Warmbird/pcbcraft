@@ -821,3 +821,50 @@ fn pair_inversion_selects_project_80_and_round_trips_in_both_storage_homes() {
         }
     }
 }
+
+/// Project/80 only owns the `comments` folder when `comments` is `true`, so pair inversion without
+/// comments does not claim a user `comments` folder, while a project with both round-trips its
+/// review comments and downgrades cleanly to project/79 when the last inversion choice is cleared.
+#[test]
+fn pair_inversion_and_review_comments_share_project_80_cleanly() {
+    use crate::persistence::{PAIR_INVERSION_PROJECT_FORMAT, project_owns_comments};
+
+    let (mut session, pair, _) = paired(false);
+    let edit = |inversion: Value| json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative,"inversion":inversion});
+
+    // Pair inversion alone selects /80 without claiming the comments folder.
+    apply(&mut session, UPDATE_PAIR, edit(json!("allowed")));
+    let inversion_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&inversion_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], PAIR_INVERSION_PROJECT_FORMAT);
+    assert!(entry.get("comments").is_none());
+    assert!(!project_owns_comments(&inversion_only[ENTRY_POINT]));
+
+    // Adding a review comment sets `"comments": true` in /80 and preserves both on reopen.
+    apply(&mut session, crate::review_comments::ADD, json!({"text":"Check pair polarity","author":"Ada","at":{"x_nm":0,"y_nm":0}}));
+    let both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!(PAIR_INVERSION_PROJECT_FORMAT), &json!(true)));
+    assert!(project_owns_comments(&both[ENTRY_POINT]));
+    let reopened = decode_documents(&both).unwrap();
+    assert_eq!(reopened.review_comments().len(), 1);
+    assert_eq!(reopened.differential_pairs()[0].inversion, Some(PolarityInversion::Allowed));
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    // Clearing the inversion choice drops back to /79 while still owning comments.
+    apply(&mut session, UPDATE_PAIR, edit(Value::Null));
+    let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/79");
+    assert!(entry.get("comments").is_none());
+    assert!(project_owns_comments(&comments_only[ENTRY_POINT]));
+    assert_eq!(decode_documents(&comments_only).unwrap().review_comments().len(), 1);
+
+    // Invalid `"comments"` header values are refused.
+    let mut false_flag: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    false_flag["comments"] = json!(false);
+    assert!(decode_documents(&replaced(&both, ENTRY_POINT, &false_flag)).unwrap_err().contains("comments is true or omitted"));
+    let mut in_79: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
+    in_79["comments"] = json!(true);
+    assert!(decode_documents(&replaced(&comments_only, ENTRY_POINT, &in_79)).unwrap_err().contains("comments not allowed"));
+}

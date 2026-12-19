@@ -22,7 +22,8 @@ pub enum PinChange {
 }
 
 /// Pin metadata shared by every appearance of one terminal number across units.
-type Shared = (Option<String>, crate::schematic::ElectricalType, Vec<crate::schematic::AlternatePinFunction>);
+type Shared =
+    (Option<String>, crate::schematic::ElectricalType, Option<crate::schematic::DifferentialPolarity>, Vec<crate::schematic::AlternatePinFunction>);
 
 /// Apply pin-table changes to a candidate item, allocating inserted IDs from `cursor`.
 ///
@@ -32,10 +33,10 @@ type Shared = (Option<String>, crate::schematic::ElectricalType, Vec<crate::sche
 /// non-pin primitive, a second change to the same pin, and a replacement that alters the terminal
 /// number. The per-unit pin limit itself is enforced by the document validation after this step.
 ///
-/// A replacement whose name, electrical type and alternate functions differ from the pin it
-/// replaces is an explicit metadata edit: that metadata is copied to all appearances of the
-/// number in other units, so a terminal shared by units stays consistent. Replacements that keep
-/// the pin's metadata (geometry-only edits) follow an explicit edit of the same terminal instead
+/// A replacement whose name, electrical type, differential polarity and alternate functions differ
+/// from the pin it replaces is an explicit metadata edit: that metadata is copied to all appearances
+/// of the number in other units, so a terminal shared by units stays consistent. Replacements that
+/// keep the pin's metadata (geometry-only edits) follow an explicit edit of the same terminal instead
 /// of conflicting with it; two explicit edits that disagree are rejected. Deletions and
 /// replacements apply before additions. An added pin whose number another unit already shows joins
 /// that terminal and takes its metadata; an added pin with a new number keeps its own.
@@ -118,11 +119,12 @@ pub(super) fn apply(item: &mut Item, changes: Vec<PinChange>, cursor: &mut u64) 
     }
     for objects in std::iter::once(&mut item.objects).chain(item.other_units.values_mut()) {
         for primitive in objects.values_mut() {
-            if let Primitive::Pin { number, name, electrical_type, alternates, .. } = primitive
-                && let Some((shared_name, shared_type, shared_alternates)) = shared.get(number.as_str())
+            if let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } = primitive
+                && let Some((shared_name, shared_type, shared_polarity, shared_alternates)) = shared.get(number.as_str())
             {
                 name.clone_from(shared_name);
                 *electrical_type = *shared_type;
+                *differential_polarity = *shared_polarity;
                 alternates.clone_from(shared_alternates);
             }
         }
@@ -149,8 +151,8 @@ fn unit_objects<'a>(item: &'a mut Item, unit: &str) -> Result<&'a mut BTreeMap<u
 /// The terminal number and the metadata that all of its unit appearances share.
 fn shared_metadata(primitive: &Primitive) -> Option<(String, Shared)> {
     match primitive {
-        Primitive::Pin { number, name, electrical_type, alternates, .. } => {
-            Some((number.clone(), (name.clone(), *electrical_type, alternates.clone())))
+        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } => {
+            Some((number.clone(), (name.clone(), *electrical_type, *differential_polarity, alternates.clone())))
         }
         _ => None,
     }
