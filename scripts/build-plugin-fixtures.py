@@ -212,6 +212,8 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
     export_sec = section(7, vec([core_name("execute") + b"\x00" + uleb(2)]))
 
     body = bytearray()
+    needs_rev_locals = any(step[0] == "command_with_prev_revision" for step in steps)
+    scratch_buf = 512
     for idx, step in enumerate(steps):
         kind = step[0]
         if kind == "progress":
@@ -240,6 +242,65 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
                 body += emit_i32_const(RETPTR)
                 body += b"\x0F"  # return retptr
                 body += b"\x0B"  # end if
+        elif kind == "command_with_prev_revision":
+            # Parse `"revision":<digits>` from the previous command's Ok(json) reply in RETPTR,
+            # assemble `<prefix><digits>}` in scratch memory, and invoke `cmd_name`.
+            _, cmd_name, args_prefix = step
+            c_ptr, c_len = strings.add(cmd_name)
+            p_ptr, p_len = strings.add(args_prefix)
+            n_ptr, n_len = strings.add('"revision":')
+            # local 4 = src_cur, local 5 = src_end, local 6 = dst_cur,
+            # local 7 = byte, local 8 = needle_i, local 9 = copy_i
+            body += emit_i32_const(RETPTR) + b"\x28\x02\x04\x21\x04"  # src_cur = load(RETPTR+4)
+            body += b"\x20\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08\x6A\x21\x05"  # src_end = src_cur + load(RETPTR+8)
+            # Copy args_prefix into scratch_buf[0..p_len]
+            body += emit_i32_const(0) + b"\x21\x09"
+            body += b"\x03\x40"  # loop
+            body += emit_i32_const(scratch_buf) + b"\x20\x09\x6A"
+            body += emit_i32_const(p_ptr) + b"\x20\x09\x6A\x2D\x00\x00"
+            body += b"\x3A\x00\x00"
+            body += b"\x20\x09" + emit_i32_const(1) + b"\x6A\x22\x09" + emit_i32_const(p_len) + b"\x49\x0D\x00\x0B"
+            body += emit_i32_const(scratch_buf + p_len) + b"\x21\x06"  # dst_cur = scratch_buf + p_len
+            # Locate `"revision":` in [src_cur, src_end)
+            body += b"\x02\x40\x03\x40"  # block { loop {
+            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x20\x05\x4B\x0D\x01"  # if src_cur + n_len > src_end: break outer
+            body += emit_i32_const(0) + b"\x21\x08"  # needle_i = 0
+            body += b"\x02\x40\x03\x40"  # inner block { inner loop {
+            body += b"\x20\x04\x20\x08\x6A\x2D\x00\x00"  # mem[src_cur + needle_i]
+            body += emit_i32_const(n_ptr) + b"\x20\x08\x6A\x2D\x00\x00"  # mem[n_ptr + needle_i]
+            body += b"\x47\x0D\x01"  # if ne: break inner block
+            body += b"\x20\x08" + emit_i32_const(1) + b"\x6A\x22\x08" + emit_i32_const(n_len) + b"\x49\x0D\x00"
+            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x21\x04\x0C\x03"  # src_cur += n_len; break outer block
+            body += b"\x0B\x0B"  # end inner loop, end inner block
+            body += b"\x20\x04" + emit_i32_const(1) + b"\x6A\x21\x04\x0C\x00"  # src_cur += 1; continue outer loop
+            body += b"\x0B\x0B"  # end outer loop, end outer block
+            # Copy ASCII digits '0'..'9' from src_cur into dst_cur
+            body += b"\x02\x40\x03\x40"  # block { loop {
+            body += b"\x20\x04\x20\x05\x4F\x0D\x01"  # if src_cur >= src_end: break
+            body += b"\x20\x04\x2D\x00\x00\x22\x07"  # byte = mem[src_cur]
+            body += emit_i32_const(48) + b"\x49\x0D\x01"  # if byte < '0': break
+            body += b"\x20\x07" + emit_i32_const(57) + b"\x4B\x0D\x01"  # if byte > '9': break
+            body += b"\x20\x06\x20\x07\x3A\x00\x00"  # mem[dst_cur] = byte
+            body += b"\x20\x06" + emit_i32_const(1) + b"\x6A\x21\x06"  # dst_cur += 1
+            body += b"\x20\x04" + emit_i32_const(1) + b"\x6A\x21\x04\x0C\x00"  # src_cur += 1; continue
+            body += b"\x0B\x0B"  # end loop, end block
+            # Append closing '}'
+            body += b"\x20\x06" + emit_i32_const(125) + b"\x3A\x00\x00"
+            body += b"\x20\x06" + emit_i32_const(1) + b"\x6A\x21\x06"
+            # Call commands_run(cmd, scratch_buf[..dst_cur - scratch_buf], RETPTR)
+            body += emit_i32_const(c_ptr)
+            body += emit_i32_const(c_len)
+            body += emit_i32_const(scratch_buf)
+            body += b"\x20\x06" + emit_i32_const(scratch_buf) + b"\x6B"
+            body += emit_i32_const(RETPTR)
+            body += b"\x10" + uleb(0)
+            is_last = idx == len(steps) - 1
+            if not (is_last and ok_json is None):
+                body += emit_i32_const(RETPTR)
+                body += b"\x2D\x00\x00"
+                body += b"\x04\x40"
+                body += emit_i32_const(RETPTR)
+                body += b"\x0F\x0B"
         else:
             raise ValueError(f"unknown step kind: {kind}")
 
@@ -254,7 +315,8 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
 
     body += emit_i32_const(RETPTR)
 
-    code_sec = section(10, vec([core_func_body([], bytes(body))]))
+    func_locals = [(6, VAL_I32)] if needs_rev_locals else []
+    code_sec = section(10, vec([core_func_body(func_locals, bytes(body))]))
     # Data segment: active, memory 0, offset strings.base
     data_seg = b"\x00" + emit_i32_const(strings.base) + b"\x0B" + uleb(len(strings.buf)) + bytes(strings.buf)
     data_sec = section(11, vec([data_seg]))
@@ -581,9 +643,9 @@ TWO_EDITS_WAT = """\
 ;; Entry: rename-and-place (effect: edit)
 ;; Steps:
 ;;   1. control.progress(0.25, "Renaming project")
-;;   2. commands.run("project.rename", "{\\"name\\":\\"Plugin Renamed\\"}")
+;;   2. commands.run("project.rename", "{\\"name\\":\\"Plugin Renamed\\"}") -> reads scratch `revision`
 ;;   3. control.progress(0.75, "Placing symbol")
-;;   4. commands.run("schematic.place_symbol", "{\\"definition\\":\\"resistor\\",\\"x_nm\\":0,\\"y_nm\\":0}")
+;;   4. commands.run("schematic.place_symbol", "{\\"definition\\":\\"resistor\\",\\"x_nm\\":0,\\"y_nm\\":0,\\"expected_revision\\":<rev>}")
 ;;   5. return ok("{\\"renamed\\":\\"Plugin Renamed\\",\\"placed\\":\\"resistor\\"}")
 (component
   (import "craft:plugin/types@0.2.0" (instance $types
@@ -626,7 +688,11 @@ def fixtures() -> dict[str, dict[str, bytes]]:
                 ("progress", 0.25, "Renaming project"),
                 ("command", "project.rename", '{"name":"Plugin Renamed"}'),
                 ("progress", 0.75, "Placing symbol"),
-                ("command", "schematic.place_symbol", '{"definition":"resistor","x_nm":0,"y_nm":0}'),
+                (
+                    "command_with_prev_revision",
+                    "schematic.place_symbol",
+                    '{"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":',
+                ),
             ],
             ok_json='{"renamed":"Plugin Renamed","placed":"resistor"}',
         )

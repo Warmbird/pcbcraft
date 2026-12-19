@@ -355,12 +355,14 @@ mod wasm_builder {
         match behavior {
             GuestBehavior::EditThenSpin => {
                 emit_cmd("project.rename", r#"{"name":"Should Rollback"}"#, &mut body, &mut add_str);
-                body.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b]); // loop br 0 end
+                body.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00]); // loop br 0 end; unreachable
             }
             GuestBehavior::EditThenGrowMemory => {
                 emit_cmd("project.rename", r#"{"name":"Should Rollback"}"#, &mut body, &mut add_str);
                 i32_const(32, &mut body);
-                body.extend_from_slice(&[0x40, 0x00, 0x1a]); // memory.grow 0; drop
+                body.extend_from_slice(&[0x40, 0x00]); // memory.grow 0
+                i32_const(-1, &mut body);
+                body.extend_from_slice(&[0x46, 0x04, 0x40, 0x00, 0x0b]); // i32.eq; if { unreachable }
                 i32_const(RETPTR, &mut body);
             }
             GuestBehavior::EditThenRepeatRead(times) => {

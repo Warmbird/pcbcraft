@@ -3,9 +3,9 @@
 ;; Entry: rename-and-place (effect: edit)
 ;; Steps:
 ;;   1. control.progress(0.25, "Renaming project")
-;;   2. commands.run("project.rename", "{\"name\":\"Plugin Renamed\"}")
+;;   2. commands.run("project.rename", "{\"name\":\"Plugin Renamed\"}") -> reads scratch `revision`
 ;;   3. control.progress(0.75, "Placing symbol")
-;;   4. commands.run("schematic.place_symbol", "{\"definition\":\"resistor\",\"x_nm\":0,\"y_nm\":0}")
+;;   4. commands.run("schematic.place_symbol", "{\"definition\":\"resistor\",\"x_nm\":0,\"y_nm\":0,\"expected_revision\":<rev>}")
 ;;   5. return ok("{\"renamed\":\"Plugin Renamed\",\"placed\":\"resistor\"}")
 (component
   (import "craft:plugin/types@0.2.0" (instance $types
