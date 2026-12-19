@@ -49,9 +49,10 @@ fn routed() -> (Session, Uuid, Uuid, String, String, Vec<Uuid>) {
 }
 
 /// The routed fixture with its tracks replaced by one continuous chain of `count` default-width
-/// segments from the first track's start, so every segment is on the bound pad's net and fails a
-/// 0.3 mm profile row. Track IDs run in reverse input order so report sorting is exercised.
-/// Returns the session and the bound pad address.
+/// segments: the first leaves the first track's start pad vertically, the rest run along a row
+/// 2 mm above every pad, so every segment is on the bound pad's net, never touches another pad,
+/// and fails a 0.3 mm profile row. Track IDs run in reverse input order so report sorting is
+/// exercised. Returns the session and the bound pad address.
 fn chained(count: usize) -> (Session, String) {
     let (mut s, front, _, pad, _, tracks) = routed();
     set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
@@ -60,14 +61,20 @@ fn chained(count: usize) -> (Session, String) {
     let mut docs = encode_documents(snapshot).unwrap();
     let mut native: Value = serde_json::from_slice(&docs[&path]).unwrap();
     let seed: Track = serde_json::from_value(native["tracks"][0].clone()).unwrap();
+    let row = seed.start.y_nm + 2_000_000;
     let chain: Vec<Track> = (0..count)
         .map(|i| {
             let mut track = seed.clone();
             track.id = Uuid::from_u128((count - i) as u128);
             track.width_nm = DEFAULT_WIDTH_NM;
-            let x0 = seed.start.x_nm + (i as i64) * 50_000;
-            track.start = Point { x_nm: x0, y_nm: seed.start.y_nm };
-            track.end = Point { x_nm: x0 + 50_000, y_nm: seed.start.y_nm };
+            if i == 0 {
+                track.start = seed.start;
+                track.end = Point { x_nm: seed.start.x_nm, y_nm: row };
+            } else {
+                let x0 = seed.start.x_nm + (i as i64 - 1) * 50_000;
+                track.start = Point { x_nm: x0, y_nm: row };
+                track.end = Point { x_nm: x0 + 50_000, y_nm: row };
+            }
             track
         })
         .collect();
@@ -76,6 +83,25 @@ fn chained(count: usize) -> (Session, String) {
     s.open_snapshot(decode_documents(&docs).unwrap());
     assert_ne!(tracks[0], Uuid::from_u128(1), "fixture IDs never collide with chain IDs");
     (s, pad)
+}
+
+/// Append one straight segment per consecutive point pair, copied from track `seed`, through the
+/// saved board document rather than the editor, so copper the editor refuses can be checked.
+fn inject_path(session: &mut Session, seed: Uuid, points: &[Point]) {
+    let snapshot = session.snapshot().unwrap();
+    let path = snapshot.board_document_path().unwrap();
+    let mut docs = encode_documents(snapshot).unwrap();
+    let mut native: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let tracks = native["tracks"].as_array_mut().unwrap();
+    let seed: Track = serde_json::from_value(tracks.iter().find(|track| track["id"] == json!(seed)).unwrap().clone()).unwrap();
+    for (index, pair) in points.windows(2).enumerate() {
+        let mut track = seed.clone();
+        track.id = Uuid::from_u128(0x5100 + index as u128);
+        (track.start, track.end) = (pair[0], pair[1]);
+        tracks.push(json!(track));
+    }
+    docs.insert(path, serde_json::to_vec(&native).unwrap());
+    session.open_snapshot(decode_documents(&docs).unwrap());
 }
 
 fn check(session: &mut Session, bindings: Value) -> Result<Value, CommandError> {
@@ -259,9 +285,12 @@ fn shorted_and_floating_copper_report_ambiguous_net_and_refuse_invalid_bindings(
     let bound_pad = format!("{}:{}", accepted[0].key.0, accepted[0].key.1);
     let shorted_pad = format!("{}:{}", accepted[2].key.0, accepted[2].key.1);
 
+    // The editor refuses a track that joins two nets, so the short is written into the saved
+    // board document, as an imported or externally edited board could hold it.
     let y = accepted[2].center.y_nm.max(other.center.y_nm) + 3_000_000;
     let short_path = [accepted[2].center, Point { x_nm: accepted[2].center.x_nm, y_nm: y }, Point { x_nm: other.center.x_nm, y_nm: y }, other.center];
-    route(&mut s, front, &short_path).unwrap();
+    assert!(route(&mut s, front, &short_path).is_err(), "the editor never creates the short itself");
+    inject_path(&mut s, floating, &short_path);
     let short_tracks: Vec<Uuid> = view(&s).tracks().iter().filter(|t| t.id != floating).map(|t| t.id).collect();
     assert_eq!(short_tracks.len(), 3);
 

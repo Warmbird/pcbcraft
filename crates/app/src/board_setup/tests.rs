@@ -338,7 +338,7 @@ fn impedance_profiles_dialog_checks_routed_widths_without_editing() {
     let before = h.state().session.inspect();
     let before_snapshot = h.state().session.snapshot().unwrap();
 
-    click(&mut h, "Impedance Profiles");
+    crate::tests::click_ribbon(&mut h, "Impedance Profiles", "Board", "Impedance Profiles");
     assert!(matches!(h.state().dialog, Dialog::ImpedanceProfiles(_)));
     replace(&mut h, "Copper object", &pad);
     click(&mut h, "Check widths");
