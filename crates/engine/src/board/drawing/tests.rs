@@ -802,7 +802,7 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         decode_documents(&documents).unwrap_err()
     };
     let code_refusal =
-        "code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93, pcbcraft-board/94 or pcbcraft-board/95";
+        "code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93, pcbcraft-board/94, pcbcraft-board/95 or pcbcraft-board/96";
     assert!(relabelled(&saved, "pcbcraft-board/85").contains(code_refusal));
     let mut limited = Session::default();
     limited.open_snapshot(s.snapshot().unwrap());
