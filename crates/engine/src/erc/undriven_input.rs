@@ -8,8 +8,12 @@
 //! Defaults stay quiet on passive-only and `power_in`-only nets so passive-heavy power designs
 //! are not flooded with false positives. Only wired or named nets qualify; bare shared contacts
 //! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
+//!
+//! Each listed drawing names its sheet occurrence path, root first. [`check_instances`] evaluates
+//! an expanded channel model: every repeated use reports its own local nets.
 
-use crate::{Project, schematic::ElectricalType};
+use super::net_pins::Expansion;
+use crate::{Project, instances::Instances, schematic::ElectricalType};
 use serde::Serialize;
 
 /// Stable machine rule identity for the undriven-input check.
@@ -37,7 +41,7 @@ pub const fn is_receiver(electrical_type: ElectricalType) -> bool {
     matches!(electrical_type, ElectricalType::Input)
 }
 
-pub use super::net_pins::NetPin as ReceiverPin;
+pub use super::net_pins::{NetPin as ReceiverPin, PinAppearance};
 
 /// One undriven-input finding covering a single resolved electrical net.
 #[derive(Clone, Debug, Serialize)]
@@ -65,8 +69,22 @@ pub struct Report {
 
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
+    evaluate(project, None, revision)
+}
+
+/// Evaluate the rule over an expanded channel model from [`Project::repeat_sheet`], resolved
+/// against this drawing. Each repeated use reports its own local nets and component instances;
+/// a shared global net stays one finding listing every use. The project's own single-use model
+/// gives the same report as [`check`]. Fails when the records do not match the drawing.
+pub fn check_instances(project: &Project, records: &Instances, revision: u64) -> Result<Report, String> {
+    let expansion = Expansion::resolve(project, records)?;
+    Ok(evaluate(project, expansion.as_ref(), revision))
+}
+
+fn evaluate(project: &Project, expansion: Option<&Expansion<'_>>, revision: u64) -> Report {
     let (findings, total_findings) = super::net_pins::findings(
         project,
+        expansion,
         RULE_ID,
         super::net_pins::NetScope::WiredOrNamed,
         |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),

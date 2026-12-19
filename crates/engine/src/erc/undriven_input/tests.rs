@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod occurrences;
 mod replay;
 
 const TEST_LIBRARY: &str = "erc-test-pins";

@@ -1,7 +1,7 @@
 //! Driver contention on resolved nets. Compare type counts, not pairs of physical pins.
 
 use super::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, net_pins, undriven_input::is_driver};
-use crate::{Project, schematic::ElectricalType};
+use crate::{Project, instances::Instances, schematic::ElectricalType};
 use serde::Serialize;
 
 pub use super::net_pins::NetPin as DriverPin;
@@ -69,10 +69,24 @@ fn contention(table: &ConflictTable, pins: impl Iterator<Item = ElectricalType>)
 
 /// Count only physical drivers involved in a non-OK table cell. Interfaces join nets but do not drive them.
 pub fn check(project: &Project, revision: u64) -> Report {
+    evaluate(project, None, revision)
+}
+
+/// Evaluate contention over an expanded channel model from [`Project::repeat_sheet`], resolved
+/// against this drawing: one finding per repeated use of a local net, and one for a shared
+/// global net. The project's own single-use model gives the same report as [`check`]. Fails
+/// when the records do not match the drawing.
+pub fn check_instances(project: &Project, records: &Instances, revision: u64) -> Result<Report, String> {
+    let expansion = net_pins::Expansion::resolve(project, records)?;
+    Ok(evaluate(project, expansion.as_ref(), revision))
+}
+
+fn evaluate(project: &Project, expansion: Option<&net_pins::Expansion<'_>>, revision: u64) -> Report {
     let table = ConflictTable::defaults();
     let mut total_errors = 0;
     let (findings, total_findings) = net_pins::findings(
         project,
+        expansion,
         RULE_ID,
         net_pins::NetScope::All,
         |pins| {

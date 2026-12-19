@@ -206,6 +206,47 @@ fn hierarchical_occurrences_keep_ids_through_reparenting_and_rename() {
     assert_eq!(decode_documents(&docs).unwrap().sheet_instances(), s.project().unwrap().sheet_instances());
 }
 
+/// Paths run root first through stored parents, independent of record order and sheet names,
+/// and follow reparenting. A corrupt parent chain gets no path instead of looping.
+#[test]
+fn occurrence_paths_are_root_first_and_bounded() {
+    let mut s = Session::default();
+    apply(&mut s, "project.new", json!({}));
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":child.id(),"name":"Nested","x_nm":0,"y_nm":0}));
+    let nested = s.project().unwrap().sheets().nth(2).unwrap().target;
+    let occurrence = |sheet: SheetTarget| s.project().unwrap().sheet_occurrence(sheet).unwrap().id;
+    let (main_id, child_id, nested_id) = (occurrence(main), occurrence(child), occurrence(nested));
+    let mut records = s.project().unwrap().sheet_instances();
+    records.sheet_occurrences.reverse();
+    let paths = records.occurrence_paths();
+    assert_eq!(paths.len(), 3);
+    assert_eq!(paths[&main_id], [main_id]);
+    assert_eq!(paths[&child_id], [main_id, child_id]);
+    assert_eq!(paths[&nested_id], [main_id, child_id, nested_id]);
+
+    let slot = s.project().unwrap().for_sheet(child).unwrap().subsheets[0].id;
+    apply(&mut s, crate::hierarchy::REMOVE_SHEET, json!({"sheet":child.id(),"id":format!("sheet-symbol-{slot}")}));
+    apply(&mut s, crate::hierarchy::PLACE_SHEET, json!({"sheet":main.id(),"child":nested.id(),"x_nm":20_000_000,"y_nm":0}));
+    apply(&mut s, crate::sheets::RENAME_SHEET, json!({"sheet":nested.id(),"name":"Renamed"}));
+    assert_eq!(s.project().unwrap().sheet_instances().occurrence_paths()[&nested_id], [main_id, nested_id]);
+
+    let reparent = |records: &Instances, sheet: Uuid, parent: Uuid| {
+        let mut corrupt = records.clone();
+        for record in corrupt.sheet_occurrences.iter_mut().filter(|record| record.id == sheet) {
+            record.parent = Some(parent);
+            record.parent_slot = Some(1);
+        }
+        corrupt.occurrence_paths()
+    };
+    let cycle = reparent(&records, main_id, nested_id);
+    assert!(cycle.is_empty(), "every occurrence in a parent cycle has no path: {cycle:?}");
+    let orphan = reparent(&records, child_id, Uuid::from_u128(7));
+    assert_eq!(orphan.keys().copied().collect::<Vec<_>>(), [main_id]);
+}
+
 /// Incompatible, malformed and extra records are rejected before an existing session changes.
 #[test]
 fn instance_codec_refuses_foreign_owners_duplicates_and_invalid_relationships() {

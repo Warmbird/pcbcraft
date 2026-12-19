@@ -56,6 +56,35 @@ pub struct Instances {
     pub part_group_memberships: Option<Vec<crate::part_groups::Membership>>,
 }
 
+impl Instances {
+    /// Each occurrence's ID path from its root down to itself. Paths follow the stored parent
+    /// records, never names, display paths or record order. An occurrence whose parent chain
+    /// reaches an unknown occurrence, or revisits one, has no path.
+    pub fn occurrence_paths(&self) -> BTreeMap<Uuid, Vec<Uuid>> {
+        let parents: BTreeMap<_, _> = self.sheet_occurrences.iter().map(|record| (record.id, record.parent)).collect();
+        let mut paths = BTreeMap::new();
+        for record in &self.sheet_occurrences {
+            let mut path = vec![record.id];
+            let mut next = record.parent;
+            let rooted = loop {
+                let Some(parent) = next else { break true };
+                // A chain longer than the record count must revisit an occurrence.
+                if path.len() >= parents.len() {
+                    break false;
+                }
+                let Some(&grandparent) = parents.get(&parent) else { break false };
+                path.push(parent);
+                next = grandparent;
+            };
+            if rooted {
+                path.reverse();
+                paths.insert(record.id, path);
+            }
+        }
+        paths
+    }
+}
+
 /// A present registry must be an object; explicit null is not an older-format omission.
 fn registry_value<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<crate::nets::Registry>, D::Error> {
     crate::nets::Registry::deserialize(de).map(Some)

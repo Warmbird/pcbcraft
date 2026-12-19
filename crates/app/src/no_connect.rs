@@ -87,6 +87,12 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::undriven_input::PinAppearance> for Navigation {
+    fn from(at: &erc::undriven_input::PinAppearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
+    }
+}
+
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::default(), at: at.at }

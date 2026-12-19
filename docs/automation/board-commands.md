@@ -257,6 +257,13 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+
+  Each sheet position of a receiving or driving terminal also has `occurrence`:
+  the sheet occurrence IDs from the root sheet down to the sheet that draws it.
+  The IDs are stable through renames, reparenting, save and reopen. The command
+  checks the saved project, where each sheet has one occurrence; when an
+  expanded channel model is checked, repeated uses share `sheet`, `symbol` and
+  `at` and are told apart by this path.
 - `boundary_direction`: `result.boundary_direction` reports `boundary_direction_conflict`
   findings with severity, child path, name, direction, side, pin and boundary positions,
   part, terminal and the deciding table cell. It keeps up to 256 details and returns
