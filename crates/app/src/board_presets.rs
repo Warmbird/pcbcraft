@@ -483,13 +483,27 @@ impl SizeRow {
             *edited = false;
         }
         *edited |= response.changed();
+        // egui drops focus on Escape before this frame's shortcuts run, which would let the
+        // board consume Escape and leave this field's lost_focus pass seeing no Escape key.
+        let escaped = response.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if response.has_focus() && !escaped {
+            let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+        }
+        if escaped {
+            response.surrender_focus();
+            *editing = false;
+            *edited = false;
+            text.clone_from(&shown);
+            routing_error(ui, self.view, key, message, None);
+            return None;
+        }
         if !response.lost_focus() {
             return None;
         }
-        *editing = false;
+        let was_editing = std::mem::replace(editing, false);
         routing_error(ui, self.view, key, message, None);
-        let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
-        let confirm = !escaped
+        let confirm = was_editing
             && if self.confirm_unchanged { *edited || ui.input(|input| input.key_pressed(egui::Key::Enter)) } else { *edited && *text != shown };
         // Leaving a field untouched keeps following the rules, also when the display unit changed
         // while it had focus.
