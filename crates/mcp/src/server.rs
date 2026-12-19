@@ -1,5 +1,7 @@
 //! JSON-RPC 2.0 framing and the MCP lifecycle / tools / resources methods.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, mpsc};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -9,8 +11,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Mutex, mpsc};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_control::read_frame_timed;
@@ -495,9 +495,9 @@ impl Server {
             cb
         });
         let context = CallContext { cancelled, on_progress };
-        let raw_error = raw_duplicate_error(&msg, trimmed).map(str::to_owned).or_else(|| {
-            drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(trimmed, path))
-        });
+        let raw_error = raw_duplicate_error(&msg, trimmed)
+            .map(str::to_owned)
+            .or_else(|| drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(trimmed, path)));
 
         let mut outcome: std::io::Result<()> = Ok(());
         if let Some(sink) = self.timing.clone() {

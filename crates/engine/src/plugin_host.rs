@@ -14,10 +14,10 @@ use std::{
 };
 
 use base64::Engine as _;
+use craft_plugin::{CommandSchema, FileGrant};
 pub use craft_plugin::{
     DesignToken, Effect, HostError, HostLimits, Limits, LogLevel, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES, Manifest, PluginHost, Result, RunUsage,
 };
-use craft_plugin::{CommandSchema, FileGrant};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use web_time::Instant;
@@ -259,12 +259,14 @@ pub fn inspect_from_inline_params(params: &Value) -> Result<InspectedPackage> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| HostError::InvalidInput { field: "folder".into(), reason: "requires a non-empty folder name".into() })?;
-    let manifest_value =
-        params.get("manifest").ok_or_else(|| HostError::InvalidInput { field: "manifest".into(), reason: "requires manifest text or object".into() })?;
+    let manifest_value = params
+        .get("manifest")
+        .ok_or_else(|| HostError::InvalidInput { field: "manifest".into(), reason: "requires manifest text or object".into() })?;
     let manifest_bytes = match manifest_value {
         Value::String(text) => text.as_bytes().to_vec(),
-        Value::Object(_) => serde_json::to_vec(manifest_value)
-            .map_err(|error| HostError::InvalidInput { field: "manifest".into(), reason: error.to_string() })?,
+        Value::Object(_) => {
+            serde_json::to_vec(manifest_value).map_err(|error| HostError::InvalidInput { field: "manifest".into(), reason: error.to_string() })?
+        }
         _ => return Err(HostError::InvalidInput { field: "manifest".into(), reason: "must be a JSON string or object".into() }),
     };
     let component_bytes = match params.get("component_base64") {

@@ -2,14 +2,14 @@
 //! its undo history; window commands run through the editor's own handlers.
 
 use std::io;
+#[cfg(all(not(target_arch = "wasm32"), feature = "plugins"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
-#[cfg(all(not(target_arch = "wasm32"), feature = "plugins"))]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use craft_control::loopback::{AUTH_LIMIT, Connection, Token};
@@ -565,13 +565,8 @@ impl Backend for Remote {
             let watcher = std::thread::Builder::new().name("mcp-plugin-cancel".into()).spawn(move || {
                 while !done_watch.load(Ordering::Acquire) {
                     if cancel.load(Ordering::Acquire) {
-                        let _ = Connection::connect(
-                            port,
-                            &token,
-                            json!({"method": "plugin.cancel", "params": {}}),
-                            Duration::from_secs(2),
-                        )
-                        .and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
+                        let _ = Connection::connect(port, &token, json!({"method": "plugin.cancel", "params": {}}), Duration::from_secs(2))
+                            .and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));

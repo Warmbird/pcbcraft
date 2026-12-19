@@ -492,10 +492,7 @@ mod wasm_builder {
         // Alias core memory 0 & core func 0 (cabi_realloc).
         let mut a0 = Vec::new();
         push_vec(
-            &[
-                [vec![0x00, 0x02, 0x01, 0x00], core_name("memory")].concat(),
-                [vec![0x00, 0x00, 0x01, 0x00], core_name("cabi_realloc")].concat(),
-            ],
+            &[[vec![0x00, 0x02, 0x01, 0x00], core_name("memory")].concat(), [vec![0x00, 0x00, 0x01, 0x00], core_name("cabi_realloc")].concat()],
             &mut a0,
         );
         comp.extend(section(6, &a0));
@@ -533,13 +530,7 @@ mod wasm_builder {
 
         // Alias type 1 = json, type 2 = plugin-error
         let mut a1 = Vec::new();
-        push_vec(
-            &[
-                [vec![0x03, 0x00, 0x00], core_name("json")].concat(),
-                [vec![0x03, 0x00, 0x00], core_name("plugin-error")].concat(),
-            ],
-            &mut a1,
-        );
+        push_vec(&[[vec![0x03, 0x00, 0x00], core_name("json")].concat(), [vec![0x03, 0x00, 0x00], core_name("plugin-error")].concat()], &mut a1);
         comp.extend(section(6, &a1));
 
         // Type 3: commands, Type 4: control, [optional Type 5: files or fetch]
@@ -623,11 +614,8 @@ mod wasm_builder {
         comp.extend(section(6, &a2));
 
         // Lower component funcs -> core funcs 1=run, 2=progress, 3=cancelled, [4=files_read]
-        let mut lowers = vec![
-            vec![0x01, 0x00, 0x00, 0x02, 0x03, 0x00, 0x04, 0x00],
-            vec![0x01, 0x00, 0x01, 0x01, 0x03, 0x00],
-            vec![0x01, 0x00, 0x02, 0x00],
-        ];
+        let mut lowers =
+            vec![vec![0x01, 0x00, 0x00, 0x02, 0x03, 0x00, 0x04, 0x00], vec![0x01, 0x00, 0x01, 0x01, 0x03, 0x00], vec![0x01, 0x00, 0x02, 0x00]];
         let mut next_core_func: u64 = 4;
         if use_files {
             lowers.push(vec![0x01, 0x00, 0x03, 0x02, 0x03, 0x00, 0x04, 0x00]);
@@ -722,11 +710,7 @@ fn synthetic_package(id: &str, commands: &[&str], limits: Value, behavior: wasm_
             "limits": limits,
         }
     });
-    PackageBytes {
-        folder: id.into(),
-        manifest_bytes: serde_json::to_vec(&manifest).unwrap(),
-        component_bytes: wasm_builder::build(behavior),
-    }
+    PackageBytes { folder: id.into(), manifest_bytes: serde_json::to_vec(&manifest).unwrap(), component_bytes: wasm_builder::build(behavior) }
 }
 
 #[test]
@@ -778,10 +762,7 @@ fn two_edit_fixture_adds_one_undo_and_one_redo_step() {
     assert!(outcome.changed);
     assert_eq!(outcome.result, json!({"renamed": "Plugin Renamed", "placed": "resistor"}));
     assert!(outcome.report.usage.is_some());
-    assert_eq!(
-        *progress.lock().unwrap(),
-        vec![(0.25, "Renaming project".to_owned()), (0.75, "Placing symbol".to_owned())]
-    );
+    assert_eq!(*progress.lock().unwrap(), vec![(0.25, "Renaming project".to_owned()), (0.75, "Placing symbol".to_owned())]);
     assert_eq!(session.project().unwrap().name, "Plugin Renamed");
     assert_eq!(session.project().unwrap().symbols().len(), 1);
     assert_eq!(session.undo.len(), before.undo + 1);
@@ -816,7 +797,8 @@ fn read_only_scope_admits_read_fixture_and_refuses_edit_fixture() {
 
     let edit_pkg = load_fixture_package("two-edits");
     let edit_info = inspect_package_bytes(&edit_pkg.folder, &edit_pkg.manifest_bytes, &edit_pkg.component_bytes).unwrap();
-    let (err, _) = *run_package_on_session(&mut session, &edit_pkg, &edit_info.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) =
+        *run_package_on_session(&mut session, &edit_pkg, &edit_info.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::CommandFailed { .. }), "expected CommandFailed, got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -830,7 +812,8 @@ fn stale_approval_hash_refuses_and_leaves_project_unchanged() {
     // Mutate component bytes after inspect.
     pkg.component_bytes.push(0x00);
 
-    let (err, _) = *run_package_on_session(&mut session, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    let (err, _) =
+        *run_package_on_session(&mut session, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::InvalidInput { ref field, .. } if field == "approval"), "got {err:?}");
     before.assert_unchanged(&session);
 }
@@ -978,8 +961,7 @@ fn detached_adoption_refuses_stale_revision_after_concurrent_edit() {
 
     let tx = DetachedTransaction::capture(&session).unwrap();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let completed =
-        run_package_on_detached(tx, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::clone(&cancelled), |_| {}).unwrap();
+    let completed = run_package_on_detached(tx, &pkg, &inspected.approval, "rename-and-place", &json!({}), Arc::clone(&cancelled), |_| {}).unwrap();
     assert!(completed.has_edits());
 
     // Simulate a concurrent human edit on the live session before adoption.

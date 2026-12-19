@@ -259,10 +259,7 @@ mod plugin_tests {
         let ctx = egui::Context::default();
         let mut editor = LiveEditor { app: &mut app, ctx: &ctx };
         let inspected = editor
-            .plugin_command(
-                INSPECT_COMMAND,
-                &json!({"folder": "web-check", "manifest": manifest, "component_base64": "AGFzbQ0AAQA="}),
-            )
+            .plugin_command(INSPECT_COMMAND, &json!({"folder": "web-check", "manifest": manifest, "component_base64": "AGFzbQ0AAQA="}))
             .expect("plugin.inspect handled")
             .expect("inline inspect succeeds");
         assert_eq!(inspected["manifest"]["id"], "web-check");

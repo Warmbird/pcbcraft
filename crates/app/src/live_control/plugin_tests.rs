@@ -4,11 +4,7 @@ use std::path::{Path, PathBuf};
 
 use craft_control::loopback::Connection;
 use pcbcraft_engine::plugin_host::{INSPECT_COMMAND, RUN_COMMAND, approval_hash};
-use pcbcraft_mcp::{
-    Backend, CallContext,
-    live::Remote,
-    timing::CallRecord,
-};
+use pcbcraft_mcp::{Backend, CallContext, live::Remote, timing::CallRecord};
 
 fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)

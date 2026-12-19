@@ -16,9 +16,7 @@ use std::{
 #[cfg(target_arch = "wasm32")]
 use pcbcraft_engine::plugin_host::NO_EXECUTION_HOST;
 #[cfg(not(target_arch = "wasm32"))]
-use pcbcraft_engine::plugin_host::{
-    Event, MAX_MANIFEST_BYTES, PackageBytes, inspect_package_bytes, parse_manifest, run_package_on_session,
-};
+use pcbcraft_engine::plugin_host::{Event, MAX_MANIFEST_BYTES, PackageBytes, inspect_package_bytes, parse_manifest, run_package_on_session};
 use pcbcraft_engine::{
     Session,
     error_codes::ErrorCode,
@@ -165,8 +163,8 @@ pub fn inspect_from_params(params: &Value) -> Result<Value, Failure> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let package = read_package_dir(Path::new(path)).map_err(failure_from_host_error)?;
-            let inspected = inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes)
-                .map_err(failure_from_host_error)?;
+            let inspected =
+                inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes).map_err(failure_from_host_error)?;
             return Ok(inspected.to_json());
         }
         #[cfg(target_arch = "wasm32")]

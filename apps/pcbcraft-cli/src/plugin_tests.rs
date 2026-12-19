@@ -112,13 +112,7 @@ fn cli_plugin_run_rejects_stale_hash_and_read_only_edits() {
     let ro_err = run_plugin_package(
         &project_path,
         &edit_dir,
-        PluginRunOptions {
-            approval,
-            entry: "rename-and-place".to_owned(),
-            params: json!({}),
-            output: None,
-            scope: SessionScope::ReadOnly,
-        },
+        PluginRunOptions { approval, entry: "rename-and-place".to_owned(), params: json!({}), output: None, scope: SessionScope::ReadOnly },
     )
     .unwrap_err();
     assert!(!ro_err.is_empty());

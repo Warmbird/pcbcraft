@@ -536,8 +536,7 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
 fn is_plugin_run(body: &Value) -> bool {
     #[cfg(feature = "plugins")]
     {
-        body["method"].as_str() == Some("engine.execute")
-            && body["params"]["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND)
+        body["method"].as_str() == Some("engine.execute") && body["params"]["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND)
     }
     #[cfg(not(feature = "plugins"))]
     {
@@ -550,11 +549,7 @@ fn is_plugin_run(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some()
-        || is_copper_job(body)
-        || is_package_completion(body)
-        || is_pair_job(body)
-        || is_plugin_run(body)
+    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_plugin_run(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -2033,7 +2028,9 @@ impl PcbApp {
                                 let adopt_start = timed.then(Instant::now);
                                 let adopted = completed.adopt(&mut self.session, &cancel);
                                 if let Some(started) = adopt_start {
-                                    request.with_timing(|t| t.editor.plugin_adoption_ns = t.editor.plugin_adoption_ns.saturating_add(elapsed_ns(started)));
+                                    request.with_timing(|t| {
+                                        t.editor.plugin_adoption_ns = t.editor.plugin_adoption_ns.saturating_add(elapsed_ns(started))
+                                    });
                                 }
                                 match adopted {
                                     Ok(outcome) => Ok(outcome.to_json()),
@@ -2203,9 +2200,9 @@ fn listen(
                     _ => break,
                 },
             };
-            match thread::Builder::new().spawn_scoped(scope, move || {
-                serve_peer(peer, token, stop, generation, plugin_cancel, send, ctx, wait, timing_sink)
-            }) {
+            match thread::Builder::new()
+                .spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, plugin_cancel, send, ctx, wait, timing_sink))
+            {
                 Ok(worker) => workers.push(worker),
                 Err(_) => thread::park_timeout(ACCEPT_POLL),
             }

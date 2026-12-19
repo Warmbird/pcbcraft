@@ -745,12 +745,7 @@ impl Headless {
     }
 
     /// Run `plugin.inspect` or `plugin.run` when plugins are enabled on this headless backend.
-    fn try_plugin_command(
-        &mut self,
-        request: &Value,
-        context: &CallContext,
-        timing: Option<&mut PhaseDetails>,
-    ) -> Option<Result<Value, Failure>> {
+    fn try_plugin_command(&mut self, request: &Value, context: &CallContext, timing: Option<&mut PhaseDetails>) -> Option<Result<Value, Failure>> {
         #[cfg(not(feature = "plugins"))]
         {
             let _ = (request, context, timing);
@@ -782,12 +777,7 @@ impl Headless {
                 let _ = timing;
                 return Some(outcome);
             }
-            let result = crate::plugin::run_on_session(
-                &mut self.session,
-                params,
-                Arc::clone(&context.cancelled),
-                context.on_progress.clone(),
-            );
+            let result = crate::plugin::run_on_session(&mut self.session, params, Arc::clone(&context.cancelled), context.on_progress.clone());
             let (outcome, report) = match result {
                 Ok((value, report)) => (Ok(value), report),
                 Err(boxed) => {
@@ -1008,13 +998,7 @@ impl Headless {
 
     /// Execute a backend call with explicit cancellation/progress context while populating `details`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn call_timed_with_context(
-        &mut self,
-        method: &str,
-        params: &Value,
-        context: &CallContext,
-        details: &mut PhaseDetails,
-    ) -> Result<Value, Failure> {
+    fn call_timed_with_context(&mut self, method: &str, params: &Value, context: &CallContext, details: &mut PhaseDetails) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let started = Instant::now();
             let commands = self.described_commands();
