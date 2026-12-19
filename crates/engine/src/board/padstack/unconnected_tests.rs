@@ -1361,9 +1361,14 @@ fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
         })
         .collect();
     let net_a = all_pads[0].2.clone();
-    let net_a_pad = all_pads.iter().find(|p| p.2 == net_a).unwrap().clone();
-    let mut net_b_pads: Vec<_> = all_pads.iter().filter(|p| p.2 != net_a).cloned().collect();
-    assert!(net_b_pads.len() >= 2, "fixture must have two Net B pads");
+    let net_a_pad = all_pads.iter().filter(|p| p.2 == net_a).max_by_key(|p| p.3.x_nm).unwrap().clone();
+    let net_b = all_pads
+        .iter()
+        .find(|p| p.2 != net_a && all_pads.iter().filter(|q| q.2 == p.2).count() >= 2)
+        .expect("fixture must have a second multi-pad net")
+        .2
+        .clone();
+    let mut net_b_pads: Vec<_> = all_pads.iter().filter(|p| p.2 == net_b).cloned().collect();
     net_b_pads.sort_by_key(|p| p.3.x_nm);
     let (pad_b1, pad_b2) = (&net_b_pads[0], &net_b_pads[1]);
 
@@ -1388,7 +1393,7 @@ fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
             &json!({
                 "layer": front,
                 "width_nm": 200_000,
-                "points": [net_a_pad.3, pt(net_a_pad.3.x_nm, 28_000_000), pt(via_a_at.x_nm, 28_000_000), via_a_at],
+                "points": [net_a_pad.3, pt(net_a_pad.3.x_nm, 16_000_000), pt(via_a_at.x_nm, 16_000_000), via_a_at],
                 "expected_revision": session.revision(),
             }),
         )
@@ -1440,7 +1445,7 @@ fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
             &json!({
                 "layer": front,
                 "width_nm": 200_000,
-                "points": [pad_b1.3, pt(pad_b1.3.x_nm, 12_000_000), pt(via_b1_at.x_nm, 12_000_000), via_b1_at],
+                "points": [pad_b2.3, pt(pad_b2.3.x_nm, y_pass), via_b1_at],
                 "expected_revision": session.revision(),
             }),
         )
@@ -1462,7 +1467,7 @@ fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
             &json!({
                 "layer": front,
                 "width_nm": 200_000,
-                "points": [via_b2_at, pt(via_b2_at.x_nm, 12_000_000), pt(pad_b2.3.x_nm, 12_000_000), pad_b2.3],
+                "points": [via_b2_at, pt(via_b2_at.x_nm, 26_000_000), pt(pad_b1.3.x_nm, 26_000_000), pad_b1.3],
                 "expected_revision": session.revision(),
             }),
         )

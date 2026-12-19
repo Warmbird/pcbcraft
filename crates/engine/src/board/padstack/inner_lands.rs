@@ -339,12 +339,14 @@ impl Cache {
     }
 
     /// Publish a finished resolution, dropping entries whose board or resolution nobody holds.
+    /// Keep at most one strong recent slot per board allocation so a post-reconcile or post-fill
+    /// resolution for the current board replaces its earlier slot without evicting the undo snapshot.
     fn publish(&mut self, key: Key, resolution: &Arc<InnerLandResolution>) {
-        self.recent.retain(|(board, _)| board.strong_count() > 0);
-        if !self.recent.iter().any(|(_, held)| Arc::ptr_eq(held, resolution)) {
-            self.recent.push_front((key.board.clone(), resolution.clone()));
-            self.recent.truncate(RECENT);
-        }
+        self.recent.retain(|(board, held)| {
+            board.strong_count() > 0 && !Weak::ptr_eq(board, &key.board) && !Arc::ptr_eq(held, resolution)
+        });
+        self.recent.push_front((key.board.clone(), resolution.clone()));
+        self.recent.truncate(RECENT);
         self.entries.retain(|(entry, held)| entry.board.strong_count() > 0 && held.strong_count() > 0 && !entry.same(&key));
         self.entries.push((key, Arc::downgrade(resolution)));
     }
