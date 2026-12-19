@@ -135,7 +135,7 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
         json!({"profile": profile_id, "revision": 2, "digest": expected_digest})
     );
 
-    // Save split documents and confirm formats /72 and /79, then reload.
+    // Save split documents and confirm formats /80 and /96, then reload.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     let board_doc: Value = serde_json::from_slice(&saved[&board_path(&saved)]).unwrap();
@@ -382,7 +382,7 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     assert_eq!(session.project().unwrap().board.pour_keepouts, keepouts_before);
     assert_eq!(session.project().unwrap().output_recipes(), recipes_before.as_slice());
 
-    // Round-trip save/reload with /72 + /79 carrying keepouts, rules, setup, assembly profile and recipes.
+    // Round-trip save/reload with /80 + /96 carrying keepouts, rules, setup, assembly profile and recipes.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
@@ -439,7 +439,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&bad).unwrap_err().contains("fabrication_profiles"));
 
-    // 2. project/79 without fabrication_profiles or with empty catalog is refused.
+    // 2. project/80 without fabrication_profiles or with empty catalog is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profiles");
