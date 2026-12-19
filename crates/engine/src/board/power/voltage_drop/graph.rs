@@ -1089,7 +1089,11 @@ fn arcs_overlap_on_one_circle(first: &ArcGeometry, second: &ArcGeometry) -> bool
 /// The two boundaries of a positive-length overlap between two collinear straight
 /// tracks, on the first track's core; `None` for any other pair, including collinear
 /// tracks that only touch end to end.
-fn collinear_overlap(left: &crate::board::clearance::Object, right: &crate::board::clearance::Object, copper: &BoardCopper<'_>) -> Option<[Point; 2]> {
+fn collinear_overlap(
+    left: &crate::board::clearance::Object,
+    right: &crate::board::clearance::Object,
+    copper: &BoardCopper<'_>,
+) -> Option<[Point; 2]> {
     let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| copper.track(&id));
     let (first, second) = (straight(left)?, straight(right)?);
     let (dx, dy) = ((first.end.x_nm - first.start.x_nm) as f64, (first.end.y_nm - first.start.y_nm) as f64);
