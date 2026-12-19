@@ -224,6 +224,7 @@ mod tests {
             number: "1".into(),
             name: None,
             electrical_type: ElectricalType::Passive,
+            differential_polarity: None,
             alternates: Vec::new(),
             at: p(x_nm, 0),
             appearance: Some(PinAppearance { orientation, ..Default::default() }),

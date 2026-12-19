@@ -18,6 +18,7 @@ fn pin(number: &str, at: Point, orientation: pcbcraft_engine::schematic::PinOrie
         number: number.into(),
         name: None,
         electrical_type: ElectricalType::Passive,
+        differential_polarity: None,
         alternates: Vec::new(),
         at,
         appearance: Some(pcbcraft_engine::schematic::PinAppearance { orientation, ..Default::default() }),

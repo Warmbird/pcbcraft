@@ -2483,12 +2483,16 @@ mod tests {
     }
     /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
     fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
-        let Primitive::Pin { number, name, electrical_type, alternates, appearance, .. } = s.snapshot().objects[&1].clone() else {
+        let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, appearance, .. } = s.snapshot().objects[&1].clone()
+        else {
             panic!("pin expected")
         };
         s.execute(
             s.revision(),
-            Action::Replace { object: 1, primitive: Primitive::Pin { number, name, electrical_type, alternates, at, appearance } },
+            Action::Replace {
+                object: 1,
+                primitive: Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, at, appearance },
+            },
         )
     }
     /// An edit beyond the format-5 pin grid or reach moves a draft to the smallest format that

@@ -145,6 +145,7 @@ mod tests {
             number: number.into(),
             name: None,
             electrical_type: ElectricalType::Passive,
+            differential_polarity: None,
             alternates: Vec::new(),
             at,
             appearance: Some(PinAppearance { orientation, ..Default::default() }),

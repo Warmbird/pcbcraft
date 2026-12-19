@@ -1313,7 +1313,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     s.apply("project.new", &json!({})).unwrap();
     place_usb_part(&mut s, true, 0, 0);
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
-    let saved_symbol: Value = serde_json::from_str(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
+    let saved_symbol: Value = serde_json::from_slice(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
     assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V12);
     let reopened = decode_documents(&docs).unwrap();
     let pins = reopened.symbols()[0].unit_definition().pins();
@@ -1372,7 +1372,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     s.apply("project.new", &json!({})).unwrap();
     s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": source_docs})).unwrap();
     let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
-    let native = authoring::Item::edit_symbol(definition).unwrap().export_native().unwrap();
+    let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
     assert_eq!(native["format"], library::SYMBOL_FORMAT_V12);
     assert_eq!(native["terminals"][1]["differential_polarity"], "negative");
     assert_eq!(native["units"][1]["pins"][0]["at_nm"], json!([250_000_000, 2]));
@@ -1394,7 +1394,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
         s.apply("project.new", &json!({})).unwrap();
         s.execute(LOAD_LIBRARY_SOURCE, &json!({"source":"usb-parts", "documents":sources})).unwrap();
         let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
-        let native = authoring::Item::edit_symbol(definition).unwrap().export_native().unwrap();
+        let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
         assert_eq!(native["format"], expected);
         assert_eq!(native["terminals"], unmarked["terminals"]);
     }
@@ -1424,12 +1424,13 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     let registry = Arc::make_mut(&mut next.net_registry);
     let template = registry.records.iter().find(|record| record.id == pair.negative).unwrap().clone();
     let additional_pairs = MAX_FINDINGS.div_ceil(2);
+    let records = Arc::make_mut(&mut registry.records);
     let pairs = Arc::make_mut(&mut registry.pairs);
     for index in 0..additional_pairs {
         let positive = Uuid::from_u128(50_000 + (index * 2) as u128);
         let negative = Uuid::from_u128(50_001 + (index * 2) as u128);
         for (offset, id) in [(0, positive), (1, negative)] {
-            registry.records.push(Record { id, generated_number: Some(100 + (index * 2) as u32 + offset), ..template.clone() });
+            records.push(Record { id, generated_number: Some(100 + (index * 2) as u32 + offset), ..template.clone() });
         }
         pairs.push(Arc::new(Pair {
             id: Uuid::from_u128(95_000 + index as u128),
@@ -1440,7 +1441,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
             inversion: None,
         }));
     }
-    registry.records.sort_by_key(|record| record.id);
+    records.sort_by_key(|record| record.id);
     registry.validate_pairs().unwrap();
 
     let first = run(&next, s.revision());
