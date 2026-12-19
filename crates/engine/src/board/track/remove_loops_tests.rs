@@ -565,11 +565,7 @@ fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
     tracks.push(mk(island2_base + 3, at(0, y), at(0, y - 2 * MM), false));
     tracks.push(mk(island2_base + 4, at(0, y - 2 * MM), at(10 * MM, y - 2 * MM), false));
     tracks.push(mk(island2_base + 5, at(10 * MM, y - 2 * MM), at(10 * MM, y), false));
-    let long_upper = BTreeSet::from([
-        Uuid::from_u128(island2_base + 6),
-        Uuid::from_u128(island2_base + 7),
-        Uuid::from_u128(island2_base + 8),
-    ]);
+    let long_upper = BTreeSet::from([Uuid::from_u128(island2_base + 6), Uuid::from_u128(island2_base + 7), Uuid::from_u128(island2_base + 8)]);
     tracks.push(mk(island2_base + 6, at(0, y), at(0, y + 4 * MM), false));
     tracks.push(mk(island2_base + 7, at(0, y + 4 * MM), at(10 * MM, y + 4 * MM), false));
     tracks.push(mk(island2_base + 8, at(10 * MM, y + 4 * MM), at(10 * MM, y), false));

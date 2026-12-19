@@ -301,8 +301,7 @@ async fn remove_redundant_loops_async(
     let mut deferred: Vec<DeferredIsland> = Vec::new();
     let sweep_nets = if sweep.is_some() {
         let intent = candidate.board_intent_memberships();
-        let items =
-            super::CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &candidate.board.arcs };
+        let items = super::CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &candidate.board.arcs };
         let intrinsic = crate::board::via_nets::node_membership_with_arcs(&candidate, items, &intent);
         yield_unit().await;
         Some((intent, intrinsic))
@@ -668,11 +667,7 @@ struct DeferredIsland {
 }
 
 /// Append every split tail of `planned_splits` to `accepted_split_tails`, yielding periodically.
-async fn push_accepted_split_tails_async(
-    planned_splits: &[PlannedSplit],
-    accepted_split_tails: &mut Vec<AcceptedSplitTail>,
-    steps: &mut usize,
-) {
+async fn push_accepted_split_tails_async(planned_splits: &[PlannedSplit], accepted_split_tails: &mut Vec<AcceptedSplitTail>, steps: &mut usize) {
     for split in planned_splits {
         *steps = steps.saturating_add(1);
         if steps.is_multiple_of(WORK_CHUNK) {
