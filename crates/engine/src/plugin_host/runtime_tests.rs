@@ -6,7 +6,7 @@ use super::*;
 use crate::{SessionScope, persistence};
 
 fn open_session(scope: SessionScope) -> Session {
-    let mut session = Session::with_scope(scope, None);
+    let mut session = Session::with_scope(scope);
     let mut builder = Session::default();
     builder.execute("project.new", &json!({})).unwrap();
     let project = builder.snapshot().unwrap();

@@ -1083,7 +1083,8 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
     #[cfg(feature = "plugins")]
     {
         let opened = load_project(project_path, opts.scope)?;
-        let mut session = pcbcraft_engine::Session::with_scope(opts.scope, Some(opened.project));
+        let mut session = pcbcraft_engine::Session::with_scope(opts.scope);
+        session.open_snapshot(opened.project);
         let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
         let params = json!({
             "path": path,
