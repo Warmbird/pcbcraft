@@ -732,8 +732,11 @@ fn near_limit_track_between_limit_width_vias_flags_connection_width() {
         let (mut s, _target) = board_with_net();
         let top = copper_layers(&s)[0];
         for x in [5 * MM, 7 * MM] {
-            s.apply(ADD_VIA, &json!({"at":{"x_nm":x,"y_nm":5 * MM},"via_diameter_nm":150_000,"via_drill_nm":50_000,"expected_revision":s.revision()}))
-                .unwrap();
+            s.apply(
+                ADD_VIA,
+                &json!({"at":{"x_nm":x,"y_nm":5 * MM},"via_diameter_nm":150_000,"via_drill_nm":50_000,"expected_revision":s.revision()}),
+            )
+            .unwrap();
         }
         s.apply(
             ADD_TRACKS,
