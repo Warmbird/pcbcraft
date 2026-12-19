@@ -297,10 +297,11 @@ impl BoardView<'_> {
                 }
             }
             let order = self.copper_order();
+            let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(self);
             for via in self.vias() {
                 if let Some(&node) = copper.island_for(&via.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
                     if via.has_pad_stack() && !order.is_empty() {
-                        if self.via_conductive_layer_groups(via).into_iter().any(|(diameter_nm, layers)| {
+                        if resolved.via_conductive_layer_groups(via, &order).into_iter().any(|(diameter_nm, layers)| {
                             let contour = PadContour::capsule(via.at, via.at, diameter_nm.max(0) as f64 / 2.0);
                             touches_any(&layers, &contour)
                         }) {
@@ -446,8 +447,10 @@ impl BoardView<'_> {
                     touched_raw.insert(raw);
                 }
             }
+            let order = self.copper_order();
+            let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(self);
             for via in self.vias() {
-                if near_moved(via_bounds(self, via))
+                if near_moved(via_bounds(via, &order, &resolved))
                     && let Some(raw) = copper.island_for(&via.id)
                 {
                     touched_raw.insert(raw);
@@ -616,8 +619,10 @@ impl BoardView<'_> {
                     relevant_raw.insert(raw);
                 }
             }
+            let order = self.copper_order();
+            let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(self);
             for v in self.vias() {
-                if near_moved(via_bounds(self, v))
+                if near_moved(via_bounds(v, &order, &resolved))
                     && let Some(raw) = copper.island_for(&v.id)
                 {
                     relevant_raw.insert(raw);
@@ -674,7 +679,7 @@ impl BoardView<'_> {
             let net_vias: Vec<super::track::Via> = self
                 .vias()
                 .iter()
-                .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(self, v)))
+                .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(v, &order, &resolved)))
                 .cloned()
                 .collect();
             let net_arcs: Vec<super::arc::ArcTrack> = self
@@ -689,8 +694,8 @@ impl BoardView<'_> {
                 tracks: &net_tracks,
                 vias: &net_vias,
                 arcs: &net_arcs,
-                copper_order: &self.copper_order(),
-                via_groups: Some(&net_vias.iter().map(|via| self.via_conductive_layer_groups(via)).collect::<Vec<_>>()),
+                copper_order: &order,
+                via_groups: Some(&net_vias.iter().map(|via| resolved.via_conductive_layer_groups(via, &order)).collect::<Vec<_>>()),
             };
             super::track::islands_with_arcs(items)?.0
         };
@@ -1138,8 +1143,8 @@ fn track_bounds(t: &super::track::Track) -> [f64; 4] {
 }
 
 /// Axis-aligned bounding box of a through-via's largest resolved copper land.
-fn via_bounds(view: BoardView<'_>, v: &super::track::Via) -> [f64; 4] {
-    let r = view.via_max_copper_diameter_nm(v).max(0) as f64 / 2.0;
+fn via_bounds(v: &super::track::Via, order: &[Uuid], resolved: &super::padstack::inner_lands::InnerLandResolution) -> [f64; 4] {
+    let r = resolved.via_max_copper_diameter_nm(v, order).max(0) as f64 / 2.0;
     [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
 }
 

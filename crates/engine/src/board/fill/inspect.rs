@@ -87,10 +87,8 @@ fn count_stitching_vias(
         {
             continue;
         }
-        let Some(diameter_nm) = (if order.is_empty() { Some(via.diameter_nm) } else { resolved.via_copper_diameter_on(via, order, zone.layer) })
-        else {
-            continue;
-        };
+        let diameter_nm = if order.is_empty() { Some(via.diameter_nm) } else { resolved.via_copper_diameter_on(via, order, zone.layer) };
+        let Some(diameter_nm) = diameter_nm else { continue };
         if diameter_nm <= 0 || diameter_nm <= via.drill_nm {
             continue;
         }
