@@ -35,11 +35,19 @@ pub(crate) enum Row {
         object: Uuid,
         net: u32,
     },
-    /// Unlike imported local numbers, these IDs follow the project's persistent net registry.
+    /// A track or circular arc assigned to a persistent registry net. Unlike imported local
+    /// numbers, these IDs follow the project's net registry.
     Track {
         object: Uuid,
         net: Uuid,
     },
+}
+
+/// One routed item's board-authored net: a local net number or a persistent registry net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Authored {
+    Local(u32),
+    Persistent(Uuid),
 }
 
 impl LocalNets {
@@ -73,7 +81,8 @@ impl LocalNets {
                 }
                 Row::Track { object, net } => {
                     if net.is_nil()
-                        || board.tracks.binary_search_by_key(object, |track| track.id).is_err()
+                        || (board.tracks.binary_search_by_key(object, |track| track.id).is_err()
+                            && board.arcs.binary_search_by_key(object, |arc| arc.id).is_err())
                         || nets.copper.contains_key(object)
                         || nets.persistent.insert(*object, *net).is_some()
                     {
@@ -121,7 +130,13 @@ impl LocalNets {
         self.copper.get(&object).copied().map(Self::membership)
     }
 
-    /// Resolve a saved track assignment against this snapshot, never a transient net index.
+    /// The net authored for a track, arc or via ID, whatever kind of row holds it, for
+    /// comparing assignments without resolving memberships.
+    pub(super) fn authored(&self, object: Uuid) -> Option<Authored> {
+        self.copper.get(&object).map(|&net| Authored::Local(net)).or_else(|| self.persistent.get(&object).map(|&net| Authored::Persistent(net)))
+    }
+
+    /// Resolve a saved track or arc assignment against this snapshot, never a transient net index.
     pub(super) fn track(&self, object: Uuid, memberships: &super::via_nets::Memberships) -> Option<usize> {
         self.copper(object).or_else(|| memberships.ids.get(self.persistent.get(&object)?).copied())
     }

@@ -240,10 +240,22 @@ impl From<Zone> for ZoneRecord {
 }
 
 impl Zone {
-    /// A floating artwork zone uses its own object ID as a private isolation key.
-    /// It pours without inventing a schematic net or joining other floating artwork.
+    /// Whether this is an unassigned (floating) artwork zone. It uses its own object ID as a
+    /// private isolation key in `net`, so it pours without inventing a schematic net or joining
+    /// other floating artwork. Board format 95 stores it; earlier formats refuse it.
+    pub fn is_floating(&self) -> bool {
+        self.net == self.id
+    }
+
+    /// The zone's net state as inspection reports it: `unassigned` for a floating zone,
+    /// otherwise its net identity's state (`active`, `ambiguous`, `retired` or `missing`).
+    pub fn net_state(&self, project: &Project) -> &'static str {
+        if self.is_floating() { "unassigned" } else { project.zone_net_state(self.net) }
+    }
+
+    /// Whether the zone pours: an active net or a floating artwork zone.
     pub(super) fn fillable(&self, project: &Project) -> bool {
-        self.net == self.id || project.zone_net_state(self.net) == "active"
+        matches!(self.net_state(project), "active" | "unassigned")
     }
 
     /// Whether the zone is filled on `layer`.
@@ -524,7 +536,7 @@ impl ZoneValidation {
         if self.points > MAX_TOTAL_POINTS {
             return Err("Zone resource limit exceeded.".into());
         }
-        if z.id.is_nil() || !self.ids.insert(z.id) || (z.net != z.id && !project.net_registry.has_canonical_record(z.net)) {
+        if z.id.is_nil() || !self.ids.insert(z.id) || (!z.is_floating() && !project.net_registry.has_canonical_record(z.net)) {
             return Err("Zone has a duplicate/nil identity or unregistered net.".into());
         }
         self.layers = self.layers.saturating_add(z.layers.len());
@@ -693,7 +705,7 @@ impl Project {
                 .iter()
                 .map(|zone| {
                     let mut value = zone.inspect();
-                    value["net_state"] = json!(if zone.net == zone.id { "unassigned" } else { self.zone_net_state(zone.net) });
+                    value["net_state"] = json!(zone.net_state(self));
                     value["effective_thermal"] = self.zone_thermal(zone).map_or(Value::Null, |thermal| json!(thermal));
                     value
                 })
@@ -717,6 +729,11 @@ impl<'a> super::view::BoardView<'a> {
     /// Report unresolved identity status for the addressed board's zone inspector.
     pub fn zone_net_state(self, net: Uuid) -> &'static str {
         self.project().zone_net_state(net)
+    }
+    /// The zone's state for the zone inspector, `unassigned` for floating artwork zones; see
+    /// [`Zone::net_state`].
+    pub fn zone_state(self, zone: &Zone) -> &'static str {
+        zone.net_state(self.project())
     }
     /// The zone's effective connection, thermal gap and spoke width after its net's class
     /// thermal settings, with the source of each; errors as [`crate::Project::zone_thermal`].

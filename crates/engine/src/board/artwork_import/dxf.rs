@@ -6,7 +6,7 @@
 //! unsupported; paper-space entities and other drawing layers are left out with a note.
 
 use super::{
-    Contour, FillRule, Finding, JOIN_MM, Parsed, ReadOptions, Shape,
+    Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
     curves::{self, Detail, Ellipse, P, Traced},
 };
 use serde_json::json;
@@ -398,7 +398,7 @@ impl Reader<'_> {
                 curves::nurbs(degree, &entity.reals(40).map_err(malformed)?, &control, &entity.reals(41).map_err(malformed)?, detail, &mut points)
                     .map_err(|error| format!("SPLINE that can't be evaluated: {error}"))?;
                 // The ends meet when they coincide as joined pieces do, whatever the tolerance.
-                let join = JOIN_MM.min(self.options.tolerance_mm / 1_000_000.) / self.mm;
+                let join = self.options.join_mm / self.mm;
                 let ends_meet = points.len() > 2 && points.first().zip(points.last()).is_some_and(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) <= join);
                 let closed = entity.integer(70) & 1 == 1 || ends_meet;
                 if ends_meet {

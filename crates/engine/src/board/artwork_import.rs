@@ -63,7 +63,9 @@ const MAX_READ_POINTS: usize = 4 * drawing::MAX_TOTAL_FILLED_POINTS;
 /// The most pairs of edges one shape's contour check compares. Detailed artwork that fits on a
 /// board needs a few million; thousands of contours nested in each other need far more.
 const MAX_CONTACT_PAIRS: usize = 16_000_000;
-/// Endpoints of open DXF pieces closer than this, in millimetres before scaling, join.
+/// Endpoints of open DXF pieces closer than this, in millimetres before scaling, join for
+/// drawings and Board Outline imports. Copper and mask imports join only within 1 nm on the
+/// board (see [`ReadOptions::join_mm`]), so their reported error bound covers the joins too.
 const JOIN_MM: f64 = 1e-4;
 /// The most reasons a refusal names; the rest are counted.
 const NAMED: usize = 20;
@@ -292,6 +294,9 @@ pub(crate) struct ReadOptions<'a> {
     max_points: usize,
     /// Only list the file's layers; trace and report nothing else.
     names_only: bool,
+    /// Ends closer than this, in millimetres in the artwork's own frame, meet: [`JOIN_MM`], or
+    /// at most 1 nm on the board for copper and mask.
+    join_mm: f64,
 }
 
 /// The source layers `text` contains, whether or not the file can be imported: DXF layers, or an
@@ -302,7 +307,7 @@ pub(crate) struct ReadOptions<'a> {
 /// Returns why the text isn't a readable file of `format`.
 pub fn source_layers(format: Format, text: &str) -> Result<Vec<String>, String> {
     let layers = BTreeSet::new();
-    let options = ReadOptions { units: None, tolerance_mm: 1., layers: &layers, max_points: MAX_READ_POINTS, names_only: true };
+    let options = ReadOptions { units: None, tolerance_mm: 1., layers: &layers, max_points: MAX_READ_POINTS, names_only: true, join_mm: JOIN_MM };
     let parsed = match format {
         Format::Svg => svg::read(text, &options),
         Format::Dxf => dxf::read(text, &options),
@@ -497,8 +502,8 @@ fn mm(point: Point) -> String {
     format!("({:.3}, {:.3}) mm", point.x_nm as f64 / 1e6, point.y_nm as f64 / 1e6)
 }
 
-/// Join open contours whose ends meet within [`JOIN_MM`], in file order, reversing pieces as
-/// needed. A chain that returns to its start becomes a closed contour. Closed contours pass
+/// Join open contours whose ends meet within `join` millimetres (at most [`JOIN_MM`]), in file
+/// order, reversing pieces as needed. A chain that returns to its start becomes a closed contour. Closed contours pass
 /// through unchanged.
 fn chain(contours: Vec<Contour>, join: f64) -> Vec<Contour> {
     let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) <= join;
@@ -963,6 +968,9 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     if options.replace_outline && !outline {
         return Err(invalid("`replace_outline` applies to Board Outline layers only."));
     }
+    // Copper and mask report a bound on each entity's deviation, so their pieces join only
+    // within 1 nm on the board. Drawings and outlines keep the wider file-unit join.
+    let join_mm = if copper || mask { JOIN_MM.min(1e-6 / options.scale) } else { JOIN_MM };
     let read_options = ReadOptions {
         units: options.units,
         // Reserve one nanometre each for endpoint joins and final grid rounding.
@@ -970,6 +978,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         layers: &options.layers,
         max_points: MAX_READ_POINTS,
         names_only: false,
+        join_mm,
     };
     let mut parsed = match options.format {
         Format::Svg => svg::read(text, &read_options),
@@ -994,7 +1003,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
     }
     if parsed.chain {
         for shape in &mut parsed.shapes {
-            shape.contours = chain(std::mem::take(&mut shape.contours), JOIN_MM.min(1e-6 / options.scale));
+            shape.contours = chain(std::mem::take(&mut shape.contours), join_mm);
         }
     }
     let mut notes = std::mem::take(&mut parsed.notes);

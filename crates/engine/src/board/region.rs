@@ -390,7 +390,7 @@ fn select<'v>(
                 out.push(Box::new(move || {
                     let mut value = zone.inspect();
                     value["kind"] = json!("zone");
-                    value["net_state"] = json!(view.zone_net_state(zone.net));
+                    value["net_state"] = json!(view.zone_state(zone));
                     value["copper_bounds"] = box_json(b);
                     value["relation"] = json!(relation(&rect, b));
                     value

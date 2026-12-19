@@ -9,7 +9,8 @@ use uuid::Uuid;
 /// `local` decides which via addresses belong to the current project and scope; other addresses
 /// keep their saved target. Locked vias keep their saved target too, because the assignment is
 /// part of the locked record; they stay on the retired identity and keep their review finding.
-/// Automatic vias have no target and are never given one. When nothing matches, `board` stays
+/// Automatic vias have no target and are never given one. Persistent track and arc assignments
+/// follow too, except on locked tracks (arcs have no lock). When nothing matches, `board` stays
 /// shared and unchanged.
 pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>, local: impl Fn(&NetAddress) -> bool) {
     let follows =
@@ -20,8 +21,10 @@ pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>
         .iter()
         .filter_map(|(&id, net)| {
             let next = *successors.get(net)?;
-            let index = board.tracks.binary_search_by_key(&id, |track| track.id).ok()?;
-            (!board.tracks[index].locked).then_some((id, next))
+            match board.tracks.binary_search_by_key(&id, |track| track.id) {
+                Ok(index) => (!board.tracks[index].locked).then_some((id, next)),
+                Err(_) => board.arcs.binary_search_by_key(&id, |arc| arc.id).is_ok().then_some((id, next)),
+            }
         })
         .collect();
     if tracks.is_empty() && !board.zones.iter().any(|zone| successors.contains_key(&zone.net)) && !board.vias.iter().any(follows) {

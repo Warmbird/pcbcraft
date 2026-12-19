@@ -210,7 +210,7 @@ impl<'a> Copper<'a> {
     }
 
     /// Return the intrinsic net membership for a graph index, matching native copper checks:
-    /// pad or via intent, and for tracks or circular arcs only a board-local net assigned to the ID.
+    /// pad or via intent, and for tracks or circular arcs only a board-authored net assigned to the ID.
     fn node_net(&self, index: usize) -> Option<usize> {
         let n_lands = self.lands.len();
         let n_tracks = self.tracks.len();
@@ -222,7 +222,7 @@ impl<'a> Copper<'a> {
         } else if index < n_lands + n_tracks + n_vias {
             self.via_nodes[index - n_lands - n_tracks].net
         } else {
-            self.local.copper(self.arcs[index - n_lands - n_tracks - n_vias].id)
+            self.local.track(self.arcs[index - n_lands - n_tracks - n_vias].id, &self.memberships)
         }
     }
 

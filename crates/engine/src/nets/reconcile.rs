@@ -106,7 +106,7 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
     }
     ids.extend(before.board.local_nets.track_assignments().values().copied());
     for zone in &before.board.zones {
-        if zone.net != zone.id {
+        if !zone.is_floating() {
             ids.insert(zone.net);
         }
     }

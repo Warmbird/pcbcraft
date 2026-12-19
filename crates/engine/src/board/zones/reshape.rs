@@ -401,6 +401,9 @@ impl Session {
                 if rest.is_empty() {
                     return Err(invalid("Choose at least two zones to merge."));
                 }
+                if zones.iter().any(|zone| zone.is_floating()) {
+                    return Err(invalid("Unassigned zones cannot be merged; give each zone the same net first."));
+                }
                 if rest.iter().any(|zone| zone.net != first.net) {
                     return Err(invalid("Zones on different nets cannot be merged."));
                 }
@@ -436,7 +439,13 @@ impl Session {
             return Err(invalid("The result has more zones or corners than a board can hold."));
         }
         for zone in written.iter_mut().skip(1) {
+            // An unassigned (floating) zone keys its isolation by its own ID; each new piece is
+            // its own floating zone rather than one naming the source zone's ID as a net.
+            let floating = zone.is_floating();
             zone.id = crate::fresh_id()?;
+            if floating {
+                zone.net = zone.id;
+            }
             changes.created.push(zone.id);
         }
         let mut next = project.clone();

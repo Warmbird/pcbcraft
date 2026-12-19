@@ -683,7 +683,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PAGE_REFERENCE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::READABLE_TEXT_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::ARTWORK_COPPER_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -718,7 +718,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::READABLE_TEXT_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::ARTWORK_COPPER_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1908,7 +1908,7 @@ fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
     item.points.truncate(1);
     item.stroke_nm = None;
     item.code = Some(serde_json::from_value(json!({"symbology":"qr","content":"A1","module_nm":250_000})).unwrap());
-    let mut encoder = DocumentsEncoder::new(Arc::new(coded));
+    let mut encoder = DocumentsEncoder::new(Arc::new(coded.clone()));
     let mut seen_code = Vec::new();
     bounded_document_steps("code drawing check save", 2048, || {
         let encoded = encoder.step(1)?;
@@ -1916,7 +1916,37 @@ fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
         Ok(encoded)
     })
     .unwrap();
-    assert_eq!(seen_code, vec![0, 1, 2, 3], "the first code ends the check");
+    assert_eq!(seen_code, vec![0, 1, 2, 3, 4], "a drawing after a code can still be a mask opening");
+
+    // A filled solder-mask drawing (a mask opening) settles the highest header a drawing needs,
+    // so nothing after it is read, and the board is written as format 95.
+    let mask =
+        laid_out.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Mask).unwrap().id;
+    let item = &mut Arc::make_mut(&mut coded.board).drawings.as_mut().unwrap().items[1];
+    item.layer = mask;
+    item.points = vec![
+        crate::schematic::Point { x_nm: 0, y_nm: 0 },
+        crate::schematic::Point { x_nm: 1_000_000, y_nm: 0 },
+        crate::schematic::Point { x_nm: 0, y_nm: 1_000_000 },
+    ];
+    item.closed = true;
+    item.filled = true;
+    item.stroke_nm = None;
+    let opened = Arc::new(coded);
+    let mut encoder = DocumentsEncoder::new(opened.clone());
+    let mut seen_mask = Vec::new();
+    let opened_docs = bounded_document_steps("mask opening check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        seen_mask.extend(encoder.board_drawing_checks_progress());
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_mask, vec![0, 1], "the first mask opening ends the check");
+    assert_eq!(opened_docs, encode_documents(opened.clone()).unwrap());
+    let opened_board: Value = serde_json::from_slice(&opened_docs[&board_path(&opened_docs)]).unwrap();
+    assert_eq!(opened_board["format"], super::documents::ARTWORK_COPPER_BOARD_FORMAT);
+    assert_eq!(opened.board_write_format(), super::documents::ARTWORK_COPPER_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&opened_docs).unwrap()).unwrap(), opened_docs);
 
     // Curved drawings take precedence over board-only footprints and pad overrides, and revert once removed.
     apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));

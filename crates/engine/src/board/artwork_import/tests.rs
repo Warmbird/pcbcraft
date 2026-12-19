@@ -38,12 +38,14 @@ fn pt(x_nm: i64, y_nm: i64) -> Point {
 
 fn read_svg(text: &str, tolerance_mm: f64) -> Parsed {
     let layers = BTreeSet::new();
-    svg::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false }).unwrap()
+    svg::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false, join_mm: JOIN_MM })
+        .unwrap()
 }
 
 fn read_dxf(text: &str, tolerance_mm: f64) -> Parsed {
     let layers = BTreeSet::new();
-    dxf::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false }).unwrap()
+    dxf::read(text, &ReadOptions { units: None, tolerance_mm, layers: &layers, max_points: MAX_READ_POINTS, names_only: false, join_mm: JOIN_MM })
+        .unwrap()
 }
 
 /// DXF text from group pairs.
@@ -339,7 +341,7 @@ fn point_limits_refuse_with_counts() {
 #[test]
 fn curves_stop_at_the_point_allowance() {
     let layers = BTreeSet::new();
-    let options = ReadOptions { units: None, tolerance_mm: 1e-6, layers: &layers, max_points: 5_000, names_only: false };
+    let options = ReadOptions { units: None, tolerance_mm: 1e-6, layers: &layers, max_points: 5_000, names_only: false, join_mm: JOIN_MM };
     let curves = "q500 900 900 0".repeat(1_000);
     let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0{curves}\"/></svg>");
     let refused = svg::read(&svg, &options).err().unwrap();
@@ -725,7 +727,7 @@ fn an_unreadable_transform_blocks_only_its_own_layer() {
     assert_eq!(source_layers(Format::Svg, text).unwrap(), ["Edge", "Inner", "Notes"]);
     let read = |names: &[&str]| {
         let layers = names.iter().map(|name| (*name).to_owned()).collect();
-        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false, join_mm: JOIN_MM };
         let parsed = svg::read(text, &options).unwrap();
         (parsed.shapes.len(), parsed.unsupported.iter().map(|finding| finding.location.clone()).collect::<Vec<_>>())
     };
@@ -788,7 +790,7 @@ fn ungrouped_and_nested_svg_layers_are_chosen_separately() {
     assert_eq!(source_layers(Format::Svg, text).unwrap(), [UNGROUPED, "Main", "Notes"]);
     let count = |names: &[&str]| {
         let layers = names.iter().map(|name| (*name).to_owned()).collect();
-        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false, join_mm: JOIN_MM };
         svg::read(text, &options).unwrap().shapes.len()
     };
     assert_eq!([count(&[]), count(&[UNGROUPED, "Main"]), count(&["Main"]), count(&["Notes"])], [3, 2, 1, 1]);
@@ -797,7 +799,7 @@ fn ungrouped_and_nested_svg_layers_are_chosen_separately() {
     assert_eq!(source_layers(Format::Svg, text).unwrap(), [UNGROUPED, "(ungrouped)"]);
     let count = |name: &str| {
         let layers = BTreeSet::from([name.to_owned()]);
-        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        let options = ReadOptions { units: None, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false, join_mm: JOIN_MM };
         svg::read(text, &options).unwrap().shapes.len()
     };
     assert_eq!([count(UNGROUPED), count("(ungrouped)")], [2, 1]);
@@ -904,7 +906,7 @@ fn a_view_box_offset_moves_the_file_origin() {
     let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="100 200 20 10"><rect x="100" y="200" width="5" height="5"/></svg>"#;
     let layers = BTreeSet::new();
     for units in [None, Some(Unit::In)] {
-        let options = ReadOptions { units, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false };
+        let options = ReadOptions { units, tolerance_mm: 0.01, layers: &layers, max_points: 100, names_only: false, join_mm: JOIN_MM };
         assert_eq!(svg::read(text, &options).unwrap().shapes[0].contours[0].points[0], [0., 0.]);
     }
 }

@@ -4865,7 +4865,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::artwork_import::IMPORT_ARTWORK,
         title: "Import Artwork",
-        summary: "Import SVG or DXF drawings or a Board Outline, or DXF tracks, copper pours and mask openings in one undo step. DXF entities report exact, approximated (maximum error bound) or dropped (reason). Copper conflicts are previewed but never applied. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids.",
+        summary: "Import SVG or DXF drawings or a Board Outline, or DXF tracks, copper pours and mask openings in one undo step. DXF entities report exact, approximated (maximum error bound) or dropped (reason). Copper conflicts are previewed but never applied. Curves become straight pieces within tolerance_nm. Refuses, with locations, elements it can't represent (unless skip_unsupported), open or crossing outline contours and results beyond the board drawing limits. dry_run previews the placed geometry without changing the project; an applied import returns drawing_ids, or track_ids and zone_ids for copper.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

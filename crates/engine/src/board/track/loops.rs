@@ -2871,9 +2871,12 @@ impl IslandContext<'_> {
     }
 
     /// Whether an old track holds a board-local net assignment that no always-surviving island
-    /// item (pad, via, added or displaced copper) also carries.
+    /// item (pad, via, added or displaced copper) also carries. A persistent net assignment
+    /// (imported artwork copper) always counts: it is never compared with pad memberships here,
+    /// so the track stays rather than risk dropping the only copper that names its net.
     fn holds_unsafe_local_net(&self, track: &Strand<'_>) -> bool {
         self.local_nets.copper(track.id()).is_some_and(|member| !self.safe_local_nets.contains(&member))
+            || self.local_nets.track_assignments().contains_key(&track.id())
     }
 
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)

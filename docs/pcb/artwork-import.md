@@ -14,9 +14,15 @@ PNG and other raster images aren't imported yet. The dialog offers non-copper
 layers. For printed antennas and copper logos, use `pcb.import_artwork` with
 DXF and a copper layer UUID. Set `stroke_nm` for open paths and optionally
 `net` to assign both tracks and pours. Preview with `dry_run: true` first:
-shorts, clearance violations and clipped pours block the edit. Closed DXF
-contours on a solder-mask layer create openings rather than strokes; nested
-contours keep their holes. The default chord tolerance is 1 µm.
+shorts, clearance violations and clipped pours block the edit. Without `net`,
+tracks take the net of the copper they touch, and each pour is an unassigned
+pour: isolated copper of its own that joins no net. Unassigned pours can be
+moved, split, copied to other layers and deleted like other zones, but not
+merged; the zone panel and inspection show them as **Unassigned**. A copper
+import returns the new `track_ids` and `zone_ids`. Closed DXF contours on a
+solder-mask layer create openings rather than strokes; nested contours keep
+their holes. The default chord tolerance is 1 µm. Boards with imported copper
+on a net, unassigned pours or mask openings are saved as board format 95.
 
 ## Choosing and placing the artwork
 
@@ -33,7 +39,7 @@ DXF first.
 | Anchor | The point of the artwork placed at X and Y: the file's own origin (in an SVG, the top-left corner of its `viewBox`), the centre, or a corner of its bounding box. |
 | X, Y | Where the anchor lands, in the board display units. |
 | Fill | On silkscreen layers, **Solid** fills closed shapes; holes stay open. |
-| Width | The line width of the drawings, on layers other than Board Outline. Solid fill has no width: filled shapes keep the artwork's exact edges. |
+| Width | The line width of the drawings, on layers other than Board Outline. Solid fill has no width: filled shapes keep the artwork's exact edges. A DXF on a solder-mask layer has no Fill or Width: its closed contours become openings, and a note says that open paths are left out. |
 | Tolerance | The largest distance between a curve and the straight pieces that replace it. |
 | Mirror horizontally | Flip the artwork left to right before it is placed. |
 | Replace the existing board outline | On Board Outline, remove the current outline in the same step. |
@@ -53,7 +59,10 @@ Cancel stay at the bottom of the dialog while the fields scroll.
 - DXF: `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `LWPOLYLINE` and `POLYLINE` with
   bulges, `SOLID`, `TRACE`, solid `HATCH` with closed polyline boundaries,
   and `SPLINE` from its control points, knots and weights, unless it has a gap. DXF pieces
-  whose ends meet are joined into one contour. DXF Y points up and is flipped.
+  whose ends meet are joined into one contour: within 0.0001 mm in the file, before
+  scaling, on drawing and Board Outline layers, and within 1 nm on the board on copper
+  and solder-mask layers, so the error each entity reports also covers its joins. DXF Y
+  points up and is flipped.
 
 Board drawings are straight segments, so curves become short straight pieces
 within the chosen tolerance.

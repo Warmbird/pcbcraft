@@ -169,3 +169,164 @@ fn short_clearance_and_clipped_pour_preview_but_do_not_publish() {
     assert!(message(import(&mut s, params).unwrap_err()).contains("clip"));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Run a board command at the session's current revision.
+fn run(s: &mut Session, command: &str, params: Value) -> Result<Value, CommandError> {
+    let mut params = params;
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params)
+}
+
+/// The saved board document's format header.
+fn board_format(saved: &crate::persistence::Documents) -> String {
+    let board: Value = serde_json::from_slice(&saved[&crate::persistence::test_board_path(saved)]).unwrap();
+    board["format"].as_str().unwrap().to_owned()
+}
+
+/// The saved documents with the board's format header replaced.
+fn relabel(saved: &crate::persistence::Documents, format: &str) -> crate::persistence::Documents {
+    let path = crate::persistence::test_board_path(saved);
+    let header = format!("\"format\": \"{}\"", board_format(saved));
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    assert!(text.contains(&header));
+    let mut relabelled = saved.clone();
+    relabelled.insert(path, text.replacen(&header, &format!("\"format\": \"{format}\""), 1).into_bytes());
+    relabelled
+}
+
+/// Imported copper on a persistent net, mask openings and unassigned pours are written as board
+/// format 95, which older formats refuse; without them the board keeps its earlier format.
+#[test]
+fn imported_artwork_needs_board_format_95() {
+    let newest = crate::persistence::ARTWORK_COPPER_BOARD_FORMAT;
+    let refusal = format!("requires board format {newest}");
+    let (mut s, top, net) = assigned_board();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_ne!(board_format(&before), newest);
+    let text = dxf_text(&[ANTENNA], Some("4"));
+    import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":text,"stroke_nm":250_000,"origin":pt(0,20_000_000)})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&saved), newest);
+    assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
+    // The board's earlier format reads every other record it has, so only the artwork is refused.
+    let error = decode_documents(&relabel(&saved, &board_format(&before))).unwrap_err();
+    assert!(error.contains(&refusal), "{error}");
+    let error = decode_documents(&relabel(&before, newest)).unwrap_err();
+    assert!(error.contains("and that format requires one"), "{error}");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // A mask opening alone, then an unassigned pour alone, each need format 95 too.
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let plain = board_format(&encode_documents(s.snapshot().unwrap()).unwrap());
+    let mask = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask).unwrap().id;
+    import(&mut s, json!({"format":"dxf","layer":mask,"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
+    let opened = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&opened), newest);
+    assert!(decode_documents(&relabel(&opened, &plain)).is_err());
+    s.apply("edit.undo", &json!({})).unwrap();
+    let top = copper_layers(&s)[0];
+    import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
+    let poured = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&poured), newest);
+    assert!(decode_documents(&relabel(&poured, &plain)).is_err());
+    assert_eq!(encode_documents(decode_documents(&poured).unwrap()).unwrap(), poured);
+}
+
+/// An unassigned imported pour splits and copies into unassigned pours, refuses a merge, and
+/// region inspection reports it as unassigned rather than as a missing net.
+#[test]
+fn unassigned_pour_splits_copies_and_inspects() {
+    use crate::board::{
+        region::INSPECT_REGION,
+        zones::reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE},
+    };
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let copper = copper_layers(&s);
+    import(&mut s, json!({"format":"dxf","layer":copper[0],"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
+    let id = view(&s).zones()[0].id;
+    assert!(view(&s).zones()[0].is_floating());
+    let line = [pt(12_500_000, 14_000_000), pt(12_500_000, 21_000_000)];
+    let reply = run(&mut s, SPLIT_ZONE, json!({"zone":id,"line":line})).unwrap();
+    assert_eq!(reply["created"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(view(&s).zones().len(), 2);
+    assert!(view(&s).zones().iter().all(zones::Zone::is_floating));
+    let reply = run(&mut s, COPY_ZONE, json!({"zone":id,"layers":[copper[1]]})).unwrap();
+    assert_eq!(reply["created"].as_array().unwrap().len(), 1, "{reply}");
+    let pours = view(&s).zones();
+    assert_eq!(pours.len(), 3);
+    assert!(pours.iter().all(zones::Zone::is_floating));
+    let front: Vec<Uuid> = pours.iter().filter(|zone| zone.layers == [copper[0]]).map(|zone| zone.id).collect();
+    let error = run(&mut s, MERGE_ZONES, json!({"zones":front})).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(text) if text.contains("Unassigned zones cannot be merged")), "{error:?}");
+    let region =
+        run(&mut s, INSPECT_REGION, json!({"bounds":{"min":pt(9_000_000,14_000_000),"max":pt(16_000_000,21_000_000)},"kinds":["zones"]})).unwrap();
+    let found = region["region"]["objects"].as_array().unwrap();
+    assert_eq!(found.len(), 3, "{region}");
+    assert!(found.iter().all(|zone| zone["net_state"] == "unassigned"), "{region}");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let poured = decode_documents(&saved).unwrap().boards().next().unwrap().fill_for_check().unwrap();
+    assert_eq!(poured.zones.len(), 3);
+}
+
+/// Rounding the corner of an imported antenna on a net keeps the arc on that net through save
+/// and reopen; replacing the antenna's path keeps the net on the new segments.
+#[test]
+fn edited_antenna_keeps_its_net() {
+    let (mut s, top, net) = assigned_board();
+    let text = dxf_text(&[ANTENNA], Some("4"));
+    let reply = import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":text,"stroke_nm":250_000,"origin":pt(0,20_000_000)})).unwrap();
+    let ids: Vec<Uuid> = serde_json::from_value(reply["artwork_import"]["track_ids"].clone()).unwrap();
+    assert_eq!(ids.len(), 2);
+    let imported = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    run(&mut s, crate::board::round_corners::ROUND_CORNERS, json!({"tracks":ids,"radius_nm":500_000})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let routed = reopened.boards().next().unwrap().inspect_routed();
+    assert_eq!(routed.arcs.len(), 1);
+    assert_eq!(routed.arcs[0]["net_id"], json!(net));
+    let antenna: Vec<&Value> = routed.tracks.iter().filter(|t| t["start"]["y_nm"].as_i64().unwrap() >= 15_000_000).collect();
+    assert!(antenna.len() == 2 && antenna.iter().all(|t| t["net_id"] == json!(net)), "{antenna:?}");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), imported);
+
+    // DXF Y points up, so the antenna runs (0, 20 mm), (0, 18 mm), (4 mm, 18 mm) on the board.
+    let path = [pt(0, 20_000_000), pt(4_000_000, 20_000_000), pt(4_000_000, 18_000_000)];
+    run(&mut s, crate::REPLACE_TRACK_PATH, json!({"tracks":ids,"points":path})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let routed = reopened.boards().next().unwrap().inspect_routed();
+    let replaced: Vec<&Value> = routed.tracks.iter().filter(|t| t["start"]["y_nm"].as_i64().unwrap() >= 15_000_000).collect();
+    assert_eq!(replaced.len(), 2);
+    assert!(replaced.iter().all(|t| t["net_id"] == json!(net)), "{replaced:?}");
+}
+
+/// Drawings and outlines still join DXF ends within 100 nm in the file, while copper joins only
+/// within 1 nm on the board, so its reported error bound covers the joins.
+#[test]
+fn outline_ends_join_within_the_file_distance() {
+    // A 10 mm square whose last side ends 50 nm short of the first corner.
+    let line = |a: [&'static str; 2], b: [&'static str; 2]| -> Vec<(i32, &'static str)> {
+        vec![(0, "LINE"), (10, a[0]), (20, a[1]), (11, b[0]), (21, b[1])]
+    };
+    let sides =
+        [line(["0", "0"], ["10", "0"]), line(["10", "0"], ["10", "10"]), line(["10", "10"], ["0", "10"]), line(["0", "10"], ["0", "0.00005"])];
+    let entities: Vec<&[(i32, &str)]> = sides.iter().map(Vec::as_slice).collect();
+    let text = dxf_text(&entities, Some("4"));
+    let mut s = session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    import(&mut s, json!({"format":"dxf","layer":outline,"text":text})).unwrap();
+    let drawings = drawings_on(&s, outline);
+    assert!(drawings.len() == 1 && drawings[0].closed, "{drawings:?}");
+
+    let top = copper_layers(&s)[0];
+    let params = json!({"format":"dxf","layer":top,"text":text,"scale":0.5,"origin":pt(2_000_000,2_000_000),"stroke_nm":150_000,"dry_run":true});
+    let report = &import(&mut s, params).unwrap()["artwork_import"];
+    assert_eq!((report["tracks"].as_array().unwrap().len(), report["zones"].as_array().unwrap().len()), (1, 0), "{report}");
+}

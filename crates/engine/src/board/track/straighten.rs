@@ -839,11 +839,11 @@ pub(super) async fn prepare(
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
-    // Whether the route `unit` holds segments assigned to different board-local nets.
+    // Whether the route `unit` holds segments assigned to different board-authored nets.
     let mixed_local_nets = |unit: usize| {
         let members = chains.units.get(&unit).map_or(&[][..], |chain| &chain.members[..]);
         let local = &project.board.local_nets;
-        members.iter().filter_map(|member| local.copper(chains.tracks[&member.0].id)).collect::<BTreeSet<_>>().len() > 1
+        members.iter().filter_map(|member| local.authored(chains.tracks[&member.0].id)).collect::<BTreeSet<_>>().len() > 1
     };
     let reserved = Reserved::new(project, view, query, &accepted)?;
     for index in addressed(project, view, query, &chains, &accepted, params)? {

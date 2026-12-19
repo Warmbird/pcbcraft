@@ -246,14 +246,20 @@ pub(super) fn properties(
         }
         None => {}
     }
-    let status = view.zone_net_state(zone.net);
-    let current = choices.iter().find(|c| c.id == Some(zone.net)).map_or_else(|| zone.net.to_string(), |c| c.label.clone());
+    // An unassigned artwork zone stores its own ID as a private isolation key, not a net.
+    let status = view.zone_state(zone);
+    let current = if zone.is_floating() {
+        "Unassigned".to_owned()
+    } else {
+        let label = choices.iter().find(|c| c.id == Some(zone.net)).map_or_else(|| zone.net.to_string(), |c| c.label.clone());
+        format!("{label} ({status})")
+    };
     let mut net = "current".to_owned();
-    let mut refs = vec![("current", format!("{current} ({status})"))];
+    let mut refs = vec![("current", current)];
     refs.extend(choices.iter().filter(|c| c.id != Some(zone.net)).map(|c| (c.key(), c.label.clone())));
     properties::named_choice(ui, "Net", egui::Id::unique(("zone_net_edit", zone.id)), &mut net, &refs, &format!("{handle}:net"));
     let net_changed = net != "current";
-    if status != "active" {
+    if status != "active" && status != "unassigned" {
         ui.label(shell::error(match status {
             "ambiguous" => "Ambiguous net identity.",
             "retired" => "Retired net identity.",

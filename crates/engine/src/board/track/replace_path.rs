@@ -222,8 +222,9 @@ pub(super) struct Replaced {
 fn authored_net(project: &Project, run: &[Uuid]) -> Result<Option<Uuid>, CommandError> {
     let nets = &project.board.local_nets;
     let Some(&first) = run.first() else { return Ok(None) };
-    let net = nets.copper(first);
-    if let Some(other) = run.iter().find(|&&id| nets.copper(id) != net) {
+    // Local net numbers and persistent track nets both count as board-authored.
+    let net = nets.authored(first);
+    if let Some(other) = run.iter().find(|&&id| nets.authored(id) != net) {
         return Err(CommandError::InvalidParams(format!(
             "the run mixes board net assignments (track {first} and track {other} differ); replace runs that share one assignment"
         )));
