@@ -38,10 +38,27 @@ fn make_plane(s: &mut Session) -> (Uuid, Uuid) {
     (zone.id, layer)
 }
 
-/// Add a 0.6 mm via with a 0.3 mm drill and no net, which the plane clears.
+/// Add a 0.6 mm via with a 0.3 mm drill on a foreign net, which the plane clears.
 fn via(s: &mut Session, x_nm: i64) {
-    s.apply(ADD_VIA, &json!({"at":{"x_nm":x_nm,"y_nm":ROW_Y},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
-        .unwrap();
+    let target = {
+        let v = view(s);
+        let plane_net = v.zones()[0].net;
+        v.ratsnest()
+            .unwrap()
+            .lines
+            .into_iter()
+            .filter_map(|line| {
+                let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+                v.net_class_target_for_copper(&pad).ok().flatten()
+            })
+            .find(|target| !matches!(target, crate::nets::ClassTarget::Persistent { net, .. } if *net == plane_net))
+            .expect("fixture has a foreign net")
+    };
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":x_nm,"y_nm":ROW_Y},"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
 }
 
 /// Centre spacing of two vias whose plane openings leave a web of about `web` nanometres:

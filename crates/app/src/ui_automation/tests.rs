@@ -2340,6 +2340,52 @@ fn named_board_defaults_edit_mask_sliver_rule() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The optional plane web field publishes a named handle beside the solder-mask row, applies
+/// through the shared command, and an emptied field leaves it unchecked (#1347).
+#[test]
+fn named_board_defaults_edit_plane_web_rule() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    click_handle(&mut h, &builtin);
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":builtin},"delta_x":0,"delta_y":-3000})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let web = format!("{scope}:min_plane_web_nm");
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":web})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == web.as_str()), "{targets}");
+    replace_named_text(&mut h, &web, "0.2 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let plane_web = || h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().planes.min_plane_web_nm;
+    assert_eq!(plane_web(), Some(200_000));
+
+    click_handle(&mut h, &web);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().planes.min_plane_web_nm, None);
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A parallel run limit is added, edited, applied and removed through named controls, and an
 /// unreadable gap stops Apply (#1372).
 #[test]
