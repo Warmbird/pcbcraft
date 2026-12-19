@@ -320,9 +320,7 @@ fn section_scoped_updates_preserve_review_baselines_and_allow_partial_historical
     let review = |reasons: Value| json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":reasons});
     let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
     let voltage = json!({"magnitude":{"value":"3.3","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
-    let only_req = |session: &Session, target: &Value, only: &str, intent: &Value| {
-        json!({"version":1,"expected_revision":session.revision(),"target":target,"only":only,"intent":intent})
-    };
+    let only_req = |session: &Session, target: &Value, only: &str, intent: &Value| json!({"version":1,"expected_revision":session.revision(),"target":target,"only":only,"intent":intent});
 
     // 1. Length-only split survivor: adding voltage with `only: "working_voltage"` must preserve
     //    `length_splits_seen` and keep `net_split` across save/reopen until length limits are
