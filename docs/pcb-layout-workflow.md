@@ -306,7 +306,7 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/73, /75, /79–/95 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/96 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
 | 4. Zones | board/59–/73, /75, /79–/96 | Zone outlines and island-removal settings; fills are not stored |
