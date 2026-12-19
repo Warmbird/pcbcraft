@@ -302,6 +302,7 @@ fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
         placement.component = component;
         Arc::make_mut(&mut large.board).append(placement).unwrap();
     }
+    large.numeric_id_high_water = Some(large.numeric_id_high_water.unwrap_or(0).max(large.highest_id()));
     large.named_graph = Arc::default();
     Arc::make_mut(&mut large.sheets)[0].connectivity = Arc::default();
     // Adopt the exact wire-equivalent representation before comparing the two paths.
@@ -775,16 +776,8 @@ fn swap_refuses_to_reconnect_an_already_routed_layout() {
     let (mut s, mut params) = fixture(true, true);
     run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
     run(&mut s, PREVIEW_SWAP, params.clone());
-    let layer = s
-        .project()
-        .unwrap()
-        .board_setup()
-        .unwrap()
-        .layers()
-        .iter()
-        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper)
-        .unwrap()
-        .id;
+    let setup = s.project().unwrap().board_setup().unwrap();
+    let layer = setup.layers().iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
     run(
         &mut s,
         crate::ADD_TRACKS,
