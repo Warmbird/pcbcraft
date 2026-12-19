@@ -2389,7 +2389,7 @@ fn serve_peer(
             flag.store(true, Ordering::Release);
             true
         });
-        let _ = peer.reply(&json!({"result": {"cancelled": cancelled}}));
+        let _ = peer.send(&json!({"result": {"cancelled": cancelled}}));
         return;
     }
     let mut client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
