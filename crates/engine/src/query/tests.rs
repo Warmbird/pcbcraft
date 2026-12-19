@@ -12,6 +12,9 @@ fn canonical(expression: &Expression) -> String {
         ExpressionKind::Predicate(Predicate::Text { field, comparison, value }) => {
             format!("{field:?}{comparison:?}{value:?}")
         }
+        ExpressionKind::Predicate(Predicate::Field { name, comparison, value }) => {
+            format!("field({name:?}){comparison:?}{value:?}")
+        }
         ExpressionKind::Predicate(Predicate::Number { property, comparison, value }) => {
             format!("property({property:?}){comparison:?}{value}")
         }
@@ -282,4 +285,34 @@ fn parsing_is_independent_of_project_state_and_history() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encoded);
     session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert!(session.snapshot().is_none());
+}
+
+/// Schematic search selectors (`value`, `sheet`, `text` and `field("...")`) share the same
+/// grammar, bounds and byte-offset diagnostics as existing selectors.
+#[test]
+fn schematic_selectors_parse_and_validate() {
+    let cases = [
+        (r#"value = "10k""#, r#"ValueEqual"10k""#),
+        (r#"sheet = "Power""#, r#"SheetEqual"Power""#),
+        (r#"text != """#, r#"TextNotEqual"""#),
+        (r#"field("manufacturer") = "Yageo""#, r#"field("manufacturer")Equal"Yageo""#),
+        (r#"field("MPN") != "NONE" and value = "10k""#, r#"and(field("MPN")NotEqual"NONE",ValueEqual"10k")"#),
+    ];
+    for (input, tree) in cases {
+        assert_eq!(canonical(&parse(input).unwrap().expression), tree, "{input}");
+    }
+    let bad = [
+        (r#"field "x" = "1""#, ParseErrorKind::UnexpectedToken, 6, "Expected '('"),
+        (r#"field("") = "1""#, ParseErrorKind::UnexpectedToken, 0, "Field identifier"),
+        (r#"field("x" = "1""#, ParseErrorKind::UnexpectedToken, 10, "Expected ')'"),
+        (r#"field("x") < "1""#, ParseErrorKind::InvalidComparison, 11, "Text selectors accept only"),
+        (r#"field("x") = 1"#, ParseErrorKind::UnexpectedToken, 13, "Expected double-quoted"),
+        (r#"value < "10k""#, ParseErrorKind::InvalidComparison, 6, "Text selectors accept only"),
+    ];
+    for (input, kind, offset, reason) in bad {
+        let failure = parse(input).unwrap_err();
+        assert_eq!(failure.kind, kind, "{input}: {failure}");
+        assert_eq!(failure.offset, offset, "{input}: {failure}");
+        assert!(failure.message.starts_with(reason), "{input}: {failure}");
+    }
 }

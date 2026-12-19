@@ -48,7 +48,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
         let path = session.project().unwrap().instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let mut stored: Value = serde_json::from_slice(&before[&path]).unwrap();
         assert!(stored_registry(&mut stored)["pairs"][0].get("state").is_none());
-        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&before[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
         }
@@ -77,6 +77,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
             }
         };
         assert_eq!(incremental, after);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -87,7 +88,7 @@ fn output_recipe_preserves_differential_pairs_and_instance_header() {
     let (mut session, pair, _) = paired(true);
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+    assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
     let reopened = decode_documents(&before).unwrap();
     let board = reopened.board_target().unwrap().board;
     let path = reopened.instances_document_path().unwrap();
@@ -128,7 +129,7 @@ fn pair_storage_gets_fresh_uuids_on_open() {
         let (session, pair, _) = paired(board);
         let project = crate::persistence::adopt_paper(session.project().unwrap().without_held_ids());
         let old = encode_documents(project).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&old[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(serde_json::from_slice::<Value>(&old[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let reopened = decode_documents(&old).unwrap();
         let sheet_path = format!("sheets/{}.json", reopened.sheet_target().id());
         assert_eq!(serde_json::from_slice::<Value>(&old[&sheet_path]).unwrap()["format"], crate::persistence::CURRENT_SHEET_FORMAT);
@@ -168,7 +169,7 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         let symbol = session.project().unwrap().symbols()[0].id();
         let before = saved(&session);
         let mut entry: Value = serde_json::from_slice(&before[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let embedded_registry = entry["schematic_instances"]["net_registry"].clone();
         let instance_path = session.project().unwrap().instances_document_path();
         open(&mut session, crate::persistence::decode_documents(&before).unwrap());
@@ -177,7 +178,7 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         assert_eq!(serde_json::from_slice::<Value>(&identified[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         let locked = saved(&session);
         entry = serde_json::from_slice(&locked[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if let Some(path) = instance_path {
             assert_eq!(locked[&path], before[&path]);
             let mut instance: Value = serde_json::from_slice(&locked[&path]).unwrap();
@@ -193,6 +194,8 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
         open(&mut session, reopened);
+        // Rules ride along a locked pair project and leave it unchanged when removed.
+        crate::design_rules::tests::rules_ride_along(&mut session);
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
         assert_eq!(saved(&session), before);
     }
@@ -360,7 +363,7 @@ fn optional_pairs_keep_the_current_project_format_and_refuse_mismatched_instance
         Arc::make_mut(&mut without.net_registry).pairs = Arc::default();
         let lower = encode_documents(Arc::new(without)).unwrap();
         let entry: Value = serde_json::from_slice(&lower[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         let mut stored: Value = serde_json::from_slice(&lower[&path]).unwrap();
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -389,7 +392,8 @@ fn pair_first_board_transfer_preserves_relationship_and_undo() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Deleting a member's last anchor retires the net without retargeting the pair or setting review state.
+/// Deleting a member's last anchor retires the net, keeps the original pair and member UUIDs,
+/// and surfaces `NeedsReview` through save/reopen and Undo/Redo.
 #[test]
 fn pair_keeps_retired_member_and_reuses_the_relationship_through_history() {
     for board in [false, true] {
@@ -401,13 +405,56 @@ fn pair_keeps_retired_member_and_reuses_the_relationship_through_history() {
         let before = encode_documents(original.clone()).unwrap();
         apply(&mut session, crate::net_labels::DELETE, json!({"id":label}));
         let current = session.snapshot().unwrap();
-        assert_eq!(*current.net_registry.pairs[0], pair);
-        assert!(Arc::ptr_eq(&original.net_registry.pairs, &current.net_registry.pairs));
+        let updated = &current.net_registry.pairs[0];
+        assert_eq!(updated.id, pair.id);
+        assert_eq!(updated.positive, pair.positive);
+        assert_eq!(updated.negative, pair.negative);
+        assert_eq!(updated.name, pair.name);
+        assert!(matches!(&updated.state, PairState::NeedsReview { reason } if reason.contains("retired")));
         assert!(matches!(current.net_registry.record(pair.positive).unwrap().state, State::Retired { reason: Retirement::Removed, .. }));
         assert!(matches!(current.net_registry.record(pair.negative).unwrap().state, State::Active {}));
         round_trip(&session);
         let after = encode_documents(current).unwrap();
         apply(&mut session, "edit.undo", json!({}));
+        assert_eq!(*session.project().unwrap().net_registry.pairs[0], pair);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        apply(&mut session, "edit.redo", json!({}));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
+    }
+}
+
+/// A split where the member net UUID survives on one branch still changes its endpoint
+/// membership and must flag the pair `NeedsReview` while keeping original pair and member IDs.
+#[test]
+fn pair_flags_needs_review_on_split_where_member_uuid_survives() {
+    for board in [false, true] {
+        let (mut session, pins) = circuit(6, board);
+        connect(&mut session, &pins[0], &pins[1]);
+        let middle = connect(&mut session, &pins[1], &pins[2]);
+        connect(&mut session, &pins[2], &pins[3]);
+        let positive = promote(&mut session, &pins[0]);
+        connect(&mut session, &pins[4], &pins[5]);
+        let negative = promote(&mut session, &pins[4]);
+        let pair_id = crate::nets::new_pair_id().unwrap();
+        apply(&mut session, crate::nets::CREATE_PAIR, json!({"pair":pair_id,"name":"USB_D","positive":positive,"negative":negative}));
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(session.project().unwrap().net_registry.pairs[0].state, PairState::Active {});
+
+        apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+        // The member UUID survives as Active on the primary-anchor branch, while the other
+        // branch receives a fresh UUID; endpoint membership changed, so review is required.
+        assert_eq!(id_for(&session, &pins[0]), positive);
+        assert_ne!(id_for(&session, &pins[2]), positive);
+        let current = session.snapshot().unwrap();
+        assert!(matches!(current.net_registry.record(positive).unwrap().state, State::Active {}));
+        assert!(matches!(current.net_registry.record(negative).unwrap().state, State::Active {}));
+        let pair = &current.net_registry.pairs[0];
+        assert_eq!((pair.id, pair.positive, pair.negative), (pair_id, positive, negative));
+        assert!(matches!(&pair.state, PairState::NeedsReview { reason } if reason.contains("split")));
+        round_trip(&session);
+        let after = encode_documents(current).unwrap();
+        apply(&mut session, "edit.undo", json!({}));
+        assert_eq!(session.project().unwrap().net_registry.pairs[0].state, PairState::Active {});
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
         apply(&mut session, "edit.redo", json!({}));
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
@@ -423,14 +470,16 @@ fn pair_resource_edges_are_bounded_and_history_shares_records() {
     let template = project.net_registry.records[0].clone();
     let snapshot = crate::board::update::capture_source(&project).unwrap();
     let registry = Arc::make_mut(&mut project.net_registry);
-    registry.records = (1..=MAX_RECORDS as u128)
-        .map(|id| Record {
-            id: Uuid::from_u128(id),
-            generated_number: Some(id as u32),
-            state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: vec![] },
-            ..template.clone()
-        })
-        .collect();
+    registry.records = Arc::new(
+        (1..=MAX_RECORDS as u128)
+            .map(|id| Record {
+                id: Uuid::from_u128(id),
+                generated_number: Some(id as u32),
+                state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: vec![] },
+                ..template.clone()
+            })
+            .collect(),
+    );
     registry.pairs = Arc::new(
         (0..MAX_PAIRS)
             .map(|index| {
@@ -462,13 +511,14 @@ fn fill_with_retired_nets(project: &mut crate::Project, count: usize) -> crate::
     let occupied = registry.reserved_ids();
     let last_number = registry.records.iter().filter_map(|record| record.generated_number).max().unwrap();
     let missing = count - registry.records.len();
-    registry.records.extend((1..).map(Uuid::from_u128).filter(|id| !occupied.contains(id)).take(missing).enumerate().map(|(index, id)| Record {
+    let records = Arc::make_mut(&mut registry.records);
+    records.extend((1..).map(Uuid::from_u128).filter(|id| !occupied.contains(id)).take(missing).enumerate().map(|(index, id)| Record {
         id,
         generated_number: Some(last_number + index as u32 + 1),
         state: State::Retired { snapshot: snapshot.clone(), reason: Retirement::Removed, successors: vec![] },
         ..template.clone()
     }));
-    registry.records.sort_by_key(|record| record.id);
+    records.sort_by_key(|record| record.id);
     snapshot
 }
 
@@ -551,7 +601,7 @@ fn pair_bytes_cross_the_registry_budget_without_publishing_edits() {
     let retired_ids: Vec<_> = registry.records.iter().filter(|record| matches!(record.state, State::Retired { .. })).map(|r| r.id).collect();
     let mut bytes = serde_json::to_vec(registry).unwrap().len();
     let cap_before_pairs = MAX_REGISTRY_BYTES - 4096;
-    for record in registry.records.iter_mut().filter(|record| matches!(record.state, State::Retired { .. })) {
+    for record in Arc::make_mut(&mut registry.records).iter_mut().filter(|record| matches!(record.state, State::Retired { .. })) {
         for object in 1..=8 {
             let source = Lineage { snapshot: snapshot.clone(), net: None, anchor: Anchor { object, ..record.primary.clone() } };
             let extra = serde_json::to_vec(&source).unwrap().len() + usize::from(!record.lineage.is_empty());
@@ -605,12 +655,12 @@ fn pair_bytes_cross_the_registry_budget_without_publishing_edits() {
 fn pair_envelope_preserves_unnumbered_registry_and_rejects_partial_numbers() {
     let (session, _, _) = paired(false);
     let mut project = session.project().unwrap().clone();
-    for record in &mut Arc::make_mut(&mut project.net_registry).records {
+    for record in Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records) {
         record.generated_number = None;
     }
     let documents = encode_documents(Arc::new(project.clone())).unwrap();
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
-    Arc::make_mut(&mut project.net_registry).records[0].generated_number = Some(1);
+    Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records)[0].generated_number = Some(1);
     assert_eq!(encode_documents(Arc::new(project)).unwrap_err(), "Numbered net registries require a number on every record.");
     let mut value: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     stored_registry(&mut value)["records"][0]["generated_number"] = json!(1);
@@ -689,6 +739,7 @@ fn pair_envelope_keeps_existing_intent_and_invalid_candidates_are_atomic() {
 
 /// Pair headers coexist with current assembly profiles and both membership encodings. Removing
 /// the pairs restores the exact older bytes, and contradictory membership encodings are refused.
+/// Design rules ride along the assembly-profile project that remains.
 #[test]
 fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
     use crate::part_groups::{CREATE, SET_GROUPS};
@@ -732,7 +783,7 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
 
             candidate.object_ids = Arc::default();
             let docs = encode_documents(Arc::new(candidate.clone())).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             let stored: Value = serde_json::from_slice(&docs[&path]).unwrap();
             if board {
                 assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
@@ -761,11 +812,18 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
             };
             let lower = without_pairs(candidate);
             assert_eq!(without_pairs((*reopened).clone()), lower);
-            assert_eq!(serde_json::from_slice::<Value>(&lower[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(serde_json::from_slice::<Value>(&lower[ENTRY_POINT]).unwrap()["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             if board {
                 assert_eq!(serde_json::from_slice::<Value>(&lower[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
+            if board {
+                // Rules ride along the assembly-profile project and leave it unchanged when removed.
+                let mut profiled = Session::default();
+                // Rules ride along the identified project an Open makes of it.
+                profiled.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&lower).unwrap()).unwrap());
+                crate::design_rules::tests::rules_ride_along(&mut profiled);
+            }
         }
     }
 }

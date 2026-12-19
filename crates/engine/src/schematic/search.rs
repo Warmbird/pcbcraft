@@ -1,0 +1,1144 @@
+//! Unified read-only cross-sheet schematic search backed by `crate::query`.
+//!
+//! Covers every sheet in project order across symbol designators, values, visible and hidden
+//! component fields, footprint assignments, net names (net labels, hierarchical ports, sheet
+//! symbols/pins, and resolved connectivity nets in query expressions) and free text notes.
+//! Reading changes no project snapshot, revision, selection or undo history.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use pcbcraft_units::quantity::Quantity;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    CommandError, Project, Session, SheetTarget,
+    identity::Kind,
+    query::{self, Comparison, Expression, ExpressionKind, Predicate, TextField},
+    schematic::{Point, WireEndpoint, navigation},
+};
+
+/// Unified read-only cross-sheet schematic search command.
+pub const SEARCH: &str = "schematic.search";
+
+/// Maximum hits returned in one search reply.
+pub const MAX_RESULTS: usize = 1_000;
+
+/// How the search input is interpreted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Parse as an object query when syntactically valid; otherwise run plain-text search.
+    #[default]
+    Auto,
+    /// Always run plain-text substring search across all searchable schematic fields.
+    Text,
+    /// Always parse and evaluate as an object query (`crate::query::parse`), refusing syntax errors.
+    Query,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Text => "text",
+            Self::Query => "query",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, CommandError> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "text" => Ok(Self::Text),
+            "query" => Ok(Self::Query),
+            _ => Err(CommandError::InvalidParams(format!("Invalid search mode `{value}`; expected `auto`, `text` or `query`."))),
+        }
+    }
+}
+
+/// Which evaluation mode actually ran after resolving `Mode::Auto`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParsedMode {
+    Text,
+    Query,
+}
+
+/// Parameters for [`Project::search_schematic`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub query: String,
+    pub mode: Mode,
+    pub case_sensitive: bool,
+    pub limit: usize,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Self { query: String::new(), mode: Mode::Auto, case_sensitive: false, limit: MAX_RESULTS }
+    }
+}
+
+/// Canonical object kind reported in a search hit (also accepted by `kind = "..."` queries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitKind {
+    Symbol,
+    NetLabel,
+    Port,
+    SheetSymbol,
+    Text,
+}
+
+impl HitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::NetLabel => "net_label",
+            Self::Port => "port",
+            Self::SheetSymbol => "sheet_symbol",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Symbol => "Component",
+            Self::NetLabel => "Net label",
+            Self::Port => "Hierarchical label",
+            Self::SheetSymbol => "Subsheet",
+            Self::Text => "Text note",
+        }
+    }
+}
+
+/// Identity form carried by a search hit, per `docs/formats/object-identity.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdForm {
+    Uuid,
+    Counter,
+}
+
+/// Which text attribute on a hit matched the query, including hidden-field visibility.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchDetail {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<String>,
+    pub label: String,
+    pub value: String,
+    pub hidden: bool,
+}
+
+/// One matching schematic object on a sheet, ready to display or jump to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    pub sheet: Uuid,
+    pub sheet_name: String,
+    pub kind: HitKind,
+    pub object_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<Uuid>,
+    pub id_form: IdForm,
+    pub target: navigation::Target,
+    pub label: String,
+    pub at: Point,
+    pub matches: Vec<MatchDetail>,
+}
+
+impl Hit {
+    /// Target sheet address within `project`.
+    pub fn sheet_target(&self, project: &Project) -> SheetTarget {
+        SheetTarget { project: project.id(), sheet: self.sheet }
+    }
+}
+
+/// Complete read-only search response carrying the snapshot revision and bounded hits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub project: Uuid,
+    pub revision: u64,
+    pub query: String,
+    pub mode: Mode,
+    pub parsed_mode: ParsedMode,
+    pub total_hits: usize,
+    pub truncated: bool,
+    pub hits: Vec<Hit>,
+}
+
+/// Parameter schema for `schematic.search` `query`.
+pub(crate) fn query_param_schema() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": query::MAX_QUERY_BYTES})
+}
+
+/// Parameter schema for `schematic.search` `mode`.
+pub(crate) fn mode_param_schema() -> Value {
+    json!({"type": "string", "enum": ["auto", "text", "query"]})
+}
+
+/// Parameter schema for `schematic.search` `limit`.
+pub(crate) fn limit_param_schema() -> Value {
+    json!({"type": "integer", "minimum": 1, "maximum": MAX_RESULTS})
+}
+
+/// Per-symbol field entry with its exact canvas visibility.
+struct SymbolField<'a> {
+    id: &'a str,
+    name: &'a str,
+    value: &'a str,
+    hidden: bool,
+}
+
+/// Evaluation view of one schematic object on a sheet.
+struct Candidate<'a> {
+    sheet_id: Uuid,
+    sheet_name: &'a str,
+    kind: HitKind,
+    object_id: String,
+    uuid: Option<Uuid>,
+    target: navigation::Target,
+    label: String,
+    at: Point,
+    references: Vec<String>,
+    reference_hidden: bool,
+    value: Option<String>,
+    value_hidden: bool,
+    fields: Vec<SymbolField<'a>>,
+    footprint_names: Vec<String>,
+    part_groups: Vec<&'a str>,
+    /// Authored label/port/pin names directly owned by this object (searched in plain-text mode).
+    authored_net_names: Vec<(&'static str, &'static str, String)>,
+    /// All electrical net names associated with this object (authored + resolved connectivity).
+    nets: BTreeSet<String>,
+    /// Resolved net class names for this object's nets.
+    net_classes: BTreeSet<String>,
+    /// Sheet symbol name (if `HitKind::SheetSymbol`) or free text note body (if `HitKind::Text`).
+    direct_text: Option<(&'static str, &'static str, &'a str)>,
+    /// Numeric properties addressable via `property("...")`.
+    numbers: BTreeMap<&'static str, String>,
+}
+
+impl<'a> Candidate<'a> {
+    fn id_form(&self) -> IdForm {
+        if self.uuid.is_some() { IdForm::Uuid } else { IdForm::Counter }
+    }
+
+    fn text_match(&self, needle: &str, needle_lower: &str, case_sensitive: bool) -> Vec<MatchDetail> {
+        let contains = |haystack: &str| {
+            if case_sensitive { haystack.contains(needle) } else { haystack.to_lowercase().contains(needle_lower) }
+        };
+        let mut details = Vec::new();
+        if let Some(reference) = self.references.first()
+            && !reference.is_empty()
+            && self.references.iter().any(|candidate| contains(candidate))
+        {
+            details.push(MatchDetail {
+                source: "designator".into(),
+                field_id: Some("reference".into()),
+                label: "Reference".into(),
+                value: reference.clone(),
+                hidden: self.reference_hidden,
+            });
+        }
+        if let Some(value) = &self.value
+            && !value.is_empty()
+            && contains(value)
+        {
+            details.push(MatchDetail {
+                source: "value".into(),
+                field_id: Some("value".into()),
+                label: "Value".into(),
+                value: value.clone(),
+                hidden: self.value_hidden,
+            });
+        }
+        for field in &self.fields {
+            if !field.value.is_empty() && contains(field.value) {
+                details.push(MatchDetail {
+                    source: "field".into(),
+                    field_id: Some(field.id.to_owned()),
+                    label: field.name.to_owned(),
+                    value: field.value.to_owned(),
+                    hidden: field.hidden,
+                });
+            }
+        }
+        if let Some(footprint) = self.footprint_names.first()
+            && self.footprint_names.iter().any(|name| contains(name))
+        {
+            details.push(MatchDetail {
+                source: "footprint".into(),
+                field_id: None,
+                label: "Footprint".into(),
+                value: footprint.clone(),
+                hidden: true,
+            });
+        }
+        for (source, label, name) in &self.authored_net_names {
+            if !name.is_empty() && contains(name) {
+                details.push(MatchDetail { source: (*source).into(), field_id: None, label: (*label).into(), value: name.clone(), hidden: false });
+            }
+        }
+        if let Some((source, label, text)) = self.direct_text
+            && !text.is_empty()
+            && contains(text)
+        {
+            details.push(MatchDetail { source: source.into(), field_id: None, label: label.into(), value: text.to_owned(), hidden: false });
+        }
+        details
+    }
+
+    fn eval(&self, expression: &Expression, matches: &mut Vec<MatchDetail>) -> bool {
+        match &expression.kind {
+            ExpressionKind::Constant(value) => *value,
+            ExpressionKind::Not(child) => {
+                let mut discarded = Vec::new();
+                !self.eval(child, &mut discarded)
+            }
+            ExpressionKind::And(children) => {
+                let mut collected = Vec::new();
+                for child in children {
+                    if !self.eval(child, &mut collected) {
+                        return false;
+                    }
+                }
+                matches.extend(collected);
+                true
+            }
+            ExpressionKind::Or(children) => {
+                for child in children {
+                    let mut branch = Vec::new();
+                    if self.eval(child, &mut branch) {
+                        matches.extend(branch);
+                        return true;
+                    }
+                }
+                false
+            }
+            ExpressionKind::Predicate(predicate) => self.eval_predicate(predicate, matches),
+        }
+    }
+
+    fn eval_predicate(&self, predicate: &Predicate, matches: &mut Vec<MatchDetail>) -> bool {
+        match predicate {
+            Predicate::Text { field, comparison, value } => self.eval_text_field(*field, *comparison, value, matches),
+            Predicate::Field { name, comparison, value } => self.eval_component_field(name, *comparison, value, matches),
+            Predicate::Number { property, comparison, value } => self.eval_number(property, *comparison, value, matches),
+        }
+    }
+
+    fn eval_text_field(&self, field: TextField, comparison: Comparison, target: &str, matches: &mut Vec<MatchDetail>) -> bool {
+        let eq = comparison == Comparison::Equal;
+        match field {
+            TextField::Kind => {
+                let is_equal = self.kind.as_str() == target;
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "kind".into(), field_id: None, label: "Kind".into(), value: self.kind.as_str().into(), hidden: false },
+                    );
+                }
+                matched
+            }
+            TextField::Layer => !eq && !target.is_empty() || eq && target.is_empty(),
+            TextField::Sheet => {
+                let sheet_uuid = self.sheet_id.to_string();
+                let is_equal = self.sheet_name == target || sheet_uuid == target;
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "sheet".into(), field_id: None, label: "Sheet".into(), value: self.sheet_name.into(), hidden: false },
+                    );
+                }
+                matched
+            }
+            TextField::PartReference => {
+                let is_equal =
+                    if self.references.is_empty() { target.is_empty() } else { self.references.iter().any(|reference| reference == target) };
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched
+                    && eq
+                    && let Some(reference) = self.references.first()
+                {
+                    push_unique(
+                        matches,
+                        MatchDetail {
+                            source: "designator".into(),
+                            field_id: Some("reference".into()),
+                            label: "Reference".into(),
+                            value: reference.clone(),
+                            hidden: self.reference_hidden,
+                        },
+                    );
+                }
+                matched
+            }
+            TextField::Value => {
+                let actual = self.value.as_deref().unwrap_or("");
+                let is_equal = actual == target;
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq && !actual.is_empty() {
+                    push_unique(
+                        matches,
+                        MatchDetail {
+                            source: "value".into(),
+                            field_id: Some("value".into()),
+                            label: "Value".into(),
+                            value: actual.into(),
+                            hidden: self.value_hidden,
+                        },
+                    );
+                }
+                matched
+            }
+            TextField::Footprint => {
+                let is_equal =
+                    if self.footprint_names.is_empty() { target.is_empty() } else { self.footprint_names.iter().any(|name| name == target) };
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched
+                    && eq
+                    && let Some(footprint) = self.footprint_names.first()
+                {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "footprint".into(), field_id: None, label: "Footprint".into(), value: footprint.clone(), hidden: true },
+                    );
+                }
+                matched
+            }
+            TextField::PartGroup => {
+                let is_equal = if self.part_groups.is_empty() { target.is_empty() } else { self.part_groups.contains(&target) };
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq && !target.is_empty() {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "part_group".into(), field_id: None, label: "Part group".into(), value: target.into(), hidden: false },
+                    );
+                }
+                matched
+            }
+            TextField::Net => {
+                let is_equal = if self.nets.is_empty() { target.is_empty() } else { self.nets.contains(target) };
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq && !target.is_empty() {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "net".into(), field_id: None, label: "Net".into(), value: target.into(), hidden: false },
+                    );
+                }
+                matched
+            }
+            TextField::NetClass => {
+                let is_equal = if self.net_classes.is_empty() { target.is_empty() } else { self.net_classes.contains(target) };
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && eq && !target.is_empty() {
+                    push_unique(
+                        matches,
+                        MatchDetail { source: "net_class".into(), field_id: None, label: "Net class".into(), value: target.into(), hidden: false },
+                    );
+                }
+                matched
+            }
+            TextField::Text => {
+                let mut found = None::<MatchDetail>;
+                if let Some((source, label, text)) = self.direct_text
+                    && text == target
+                {
+                    found = Some(MatchDetail { source: source.into(), field_id: None, label: label.into(), value: text.into(), hidden: false });
+                } else if let Some((source, label, name)) = self.authored_net_names.iter().find(|(_, _, name)| name == target) {
+                    found =
+                        Some(MatchDetail { source: (*source).into(), field_id: None, label: (*label).into(), value: name.clone(), hidden: false });
+                } else if self.references.iter().any(|r| r == target) {
+                    found = Some(MatchDetail {
+                        source: "designator".into(),
+                        field_id: Some("reference".into()),
+                        label: "Reference".into(),
+                        value: target.into(),
+                        hidden: self.reference_hidden,
+                    });
+                } else if self.value.as_deref() == Some(target) {
+                    found = Some(MatchDetail {
+                        source: "value".into(),
+                        field_id: Some("value".into()),
+                        label: "Value".into(),
+                        value: target.into(),
+                        hidden: self.value_hidden,
+                    });
+                } else if let Some(field) = self.fields.iter().find(|field| field.value == target) {
+                    found = Some(MatchDetail {
+                        source: "field".into(),
+                        field_id: Some(field.id.into()),
+                        label: field.name.into(),
+                        value: field.value.into(),
+                        hidden: field.hidden,
+                    });
+                }
+                let is_equal = found.is_some();
+                let matched = if eq { is_equal } else { !is_equal };
+                if matched && let Some(detail) = found {
+                    push_unique(matches, detail);
+                }
+                matched
+            }
+        }
+    }
+
+    fn eval_component_field(&self, name: &str, comparison: Comparison, target: &str, matches: &mut Vec<MatchDetail>) -> bool {
+        let eq = comparison == Comparison::Equal;
+        let field = self.fields.iter().find(|field| field.id.eq_ignore_ascii_case(name) || field.name.eq_ignore_ascii_case(name));
+        let actual = field.map_or("", |f| f.value);
+        let is_equal = actual == target;
+        let matched = if eq { is_equal } else { !is_equal };
+        if matched
+            && eq
+            && let Some(field) = field
+        {
+            push_unique(
+                matches,
+                MatchDetail {
+                    source: "field".into(),
+                    field_id: Some(field.id.into()),
+                    label: field.name.into(),
+                    value: field.value.into(),
+                    hidden: field.hidden,
+                },
+            );
+        }
+        matched
+    }
+
+    fn eval_number(&self, property: &str, comparison: Comparison, target: &str, matches: &mut Vec<MatchDetail>) -> bool {
+        let actual = self.numbers.get(property).map(String::as_str).or_else(|| {
+            self.fields
+                .iter()
+                .find(|field| field.id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property))
+                .map(|field| field.value)
+        });
+        let Some(actual_raw) = actual else { return false };
+        let Ok(normalized) = Quantity::Ratio.parse(actual_raw) else { return false };
+        let Some(ord) = compare_decimals(normalized.value(), target) else { return false };
+        let matched = match comparison {
+            Comparison::Equal => ord == Ordering::Equal,
+            Comparison::NotEqual => ord != Ordering::Equal,
+            Comparison::Less => ord == Ordering::Less,
+            Comparison::LessOrEqual => ord != Ordering::Greater,
+            Comparison::Greater => ord == Ordering::Greater,
+            Comparison::GreaterOrEqual => ord != Ordering::Less,
+        };
+        if matched {
+            push_unique(
+                matches,
+                MatchDetail { source: "property".into(), field_id: None, label: property.into(), value: normalized.value().into(), hidden: false },
+            );
+        }
+        matched
+    }
+
+    fn into_hit(self, matches: Vec<MatchDetail>) -> Hit {
+        let id_form = self.id_form();
+        Hit {
+            sheet: self.sheet_id,
+            sheet_name: self.sheet_name.to_owned(),
+            kind: self.kind,
+            object_id: self.object_id,
+            uuid: self.uuid,
+            id_form,
+            target: self.target,
+            label: self.label,
+            at: self.at,
+            matches,
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<MatchDetail>, detail: MatchDetail) {
+    if !list.contains(&detail) {
+        list.push(detail);
+    }
+}
+
+/// Split a canonical decimal string (`[+-]?digits(.digits)?`) into `(negative, int, frac)`.
+fn parse_canonical_decimal(s: &str) -> Option<(bool, &str, &str)> {
+    let (neg, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (int_raw, frac_raw) = rest.split_once('.').unwrap_or((rest, ""));
+    if int_raw.is_empty() || !int_raw.bytes().all(|b| b.is_ascii_digit()) || !frac_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let int_part = int_raw.trim_start_matches('0');
+    let frac_part = frac_raw.trim_end_matches('0');
+    let is_zero = int_part.is_empty() && frac_part.is_empty();
+    Some((neg && !is_zero, int_part, frac_part))
+}
+
+/// Exact comparison of canonical decimal strings (`[+-]?digits(.digits)?`) without floats.
+fn compare_decimals(lhs: &str, rhs: &str) -> Option<Ordering> {
+    let (l_neg, l_int, l_frac) = parse_canonical_decimal(lhs)?;
+    let (r_neg, r_int, r_frac) = parse_canonical_decimal(rhs)?;
+    if l_neg != r_neg {
+        return Some(if l_neg { Ordering::Less } else { Ordering::Greater });
+    }
+    let mag = l_int.len().cmp(&r_int.len()).then_with(|| l_int.cmp(r_int)).then_with(|| l_frac.cmp(r_frac));
+    Some(if l_neg { mag.reverse() } else { mag })
+}
+
+impl Project {
+    /// Search every sheet in project order without mutating state, revision or history.
+    pub fn search_schematic(&self, revision: u64, request: &Request) -> Result<Report, CommandError> {
+        let trimmed = request.query.trim();
+        if trimmed.is_empty() {
+            return Err(CommandError::InvalidParams("Search query must not be empty.".into()));
+        }
+        if request.query.len() > query::MAX_QUERY_BYTES {
+            return Err(CommandError::InvalidParams(format!("Search query exceeds {} UTF-8 bytes.", query::MAX_QUERY_BYTES)));
+        }
+        let limit = request.limit.clamp(1, MAX_RESULTS);
+        let parsed = match request.mode {
+            Mode::Text => None,
+            Mode::Query => Some(query::parse(trimmed).map_err(|err| CommandError::InvalidParams(format!("Invalid query ({err})")))?),
+            Mode::Auto => query::parse(trimmed).ok(),
+        };
+        let parsed_mode = if parsed.is_some() { ParsedMode::Query } else { ParsedMode::Text };
+        let needle_lower = trimmed.to_lowercase();
+
+        // Share part.inspect_fields' physical-component projection; each placed unit below
+        // still contributes its own destination, displayed value and field visibility.
+        let rows = self.component_rows();
+        let components: BTreeMap<_, _> = rows.iter().map(|row| (row.component.as_str(), row)).collect();
+        let part_group_names: BTreeMap<Uuid, &str> = self.part_groups().groups.iter().map(|group| (group.id, group.name.as_str())).collect();
+        let class_names: BTreeMap<Uuid, &str> = self.net_classes().definitions.iter().map(|def| (def.id, def.name.as_str())).collect();
+        let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { self.classified_terminals().unwrap_or_default() };
+        let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified_terminals.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.net_registry
+                .records
+                .iter()
+                .filter(|record| !record.class_bindings.is_empty())
+                .map(|record| {
+                    let names = record.class_bindings.iter().filter_map(|binding| class_names.get(&binding.class).copied()).collect();
+                    (record.id, names)
+                })
+                .collect()
+        };
+
+        let mut total_hits = 0usize;
+        let mut hits = Vec::new();
+        let mut accept = |candidate: Candidate<'_>| {
+            let matched_details = if let Some(ast) = &parsed {
+                let mut details = Vec::new();
+                if !candidate.eval(&ast.expression, &mut details) {
+                    return;
+                }
+                if details.is_empty() {
+                    details.push(MatchDetail {
+                        source: "query".into(),
+                        field_id: None,
+                        label: "Query".into(),
+                        value: trimmed.to_owned(),
+                        hidden: false,
+                    });
+                }
+                details
+            } else {
+                let details = candidate.text_match(trimmed, &needle_lower, request.case_sensitive);
+                if details.is_empty() {
+                    return;
+                }
+                details
+            };
+            total_hits += 1;
+            if hits.len() < limit {
+                hits.push(candidate.into_hit(matched_details));
+            }
+        };
+
+        for sheet in self.sheets.iter() {
+            let sheet_target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
+            let Some(projected) = self.for_sheet(sheet_target) else { continue };
+            let connectivity = projected.connectivity();
+
+            // 1. Symbols (placed component units): designator, value, visible & hidden fields,
+            //    footprint, part groups, connected nets & net classes.
+            for symbol in sheet.symbols.iter() {
+                let component = components.get(symbol.component_id().as_str());
+                let base_ref = self.reference(symbol);
+                let display_ref = symbol.display_reference(&base_ref);
+                let mut references = vec![display_ref.clone()];
+                if base_ref != display_ref {
+                    references.push(base_ref);
+                }
+                let reference_hidden = symbol.field_layout.get("reference").is_some_and(|layout| !layout.visible);
+                let display_val = projected.display_value(symbol);
+                let value_hidden = symbol.field_layout.get("value").is_some_and(|layout| !layout.visible);
+
+                let fields: Vec<SymbolField<'_>> = component
+                    .map(|part| {
+                        part.fields
+                            .iter()
+                            .map(|(id, field)| SymbolField {
+                                id: id.as_str(),
+                                name: field.name.as_str(),
+                                value: field.value.as_str(),
+                                hidden: !symbol.field_layout.get(id.as_str()).is_some_and(|layout| layout.visible),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut footprint_names = Vec::new();
+                if let Some(assignment) = component.and_then(|row| row.footprint.as_ref()) {
+                    footprint_names.push(assignment.name.clone());
+                    if !footprint_names.iter().any(|n| n == &assignment.definition) {
+                        footprint_names.push(assignment.definition.clone());
+                    }
+                    let qualified = format!("{}/{}", assignment.library, assignment.definition);
+                    if !footprint_names.iter().any(|n| n == &qualified) {
+                        footprint_names.push(qualified);
+                    }
+                }
+
+                let part_groups: Vec<&str> =
+                    self.groups_of_part_instance(symbol.component).filter_map(|group_id| part_group_names.get(&group_id).copied()).collect();
+
+                let mut nets = BTreeSet::new();
+                let mut net_classes = BTreeSet::new();
+                for terminal in symbol.terminals() {
+                    if let Some(net_index) = connectivity.net_index_for(terminal) {
+                        let primary = connectivity.net_name(net_index);
+                        if !primary.is_empty() {
+                            nets.insert(primary);
+                        }
+                        for name in connectivity.net_names(net_index) {
+                            if !name.is_empty() {
+                                nets.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                for pin in symbol.unit_definition().pins() {
+                    if let Some(net_id) = classified_terminals.get(&(symbol.component, pin.number.clone()))
+                        && let Some(names) = net_class_names_by_net.get(net_id)
+                    {
+                        for &name in names {
+                            net_classes.insert(name.to_owned());
+                        }
+                    }
+                }
+
+                let label = if display_val.is_empty() { display_ref.clone() } else { format!("{display_ref} · {display_val}") };
+                let mut numbers = BTreeMap::new();
+                numbers.insert("x_nm", symbol.position.x_nm.to_string());
+                numbers.insert("y_nm", symbol.position.y_nm.to_string());
+                numbers.insert("rotation", (symbol.turns() as i64 * 90).to_string());
+                numbers.insert("pins", symbol.unit_definition().pins().len().to_string());
+
+                accept(Candidate {
+                    sheet_id: sheet.sheet_id,
+                    sheet_name: &sheet.sheet_name,
+                    kind: HitKind::Symbol,
+                    object_id: symbol.id(),
+                    uuid: self.object_uuid(Kind::Symbol, symbol.ordinal),
+                    target: navigation::Target::Symbol(symbol.id()),
+                    label,
+                    at: symbol.position,
+                    references,
+                    reference_hidden,
+                    value: Some(display_val.into_owned()),
+                    value_hidden,
+                    fields,
+                    footprint_names,
+                    part_groups,
+                    authored_net_names: Vec::new(),
+                    nets,
+                    net_classes,
+                    direct_text: None,
+                    numbers,
+                });
+            }
+
+            // 2. Net labels (local, global, bus).
+            for label in sheet.net_labels.iter() {
+                let mut nets = BTreeSet::from([label.name.clone()]);
+                if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::NetLabel(label.id)) {
+                    nets.insert(connectivity.net_name(net_index));
+                    for name in connectivity.net_names(net_index) {
+                        nets.insert(name.clone());
+                    }
+                }
+                let mut numbers = BTreeMap::new();
+                numbers.insert("x_nm", label.at.x_nm.to_string());
+                numbers.insert("y_nm", label.at.y_nm.to_string());
+                numbers.insert("rotation", label.rotation.to_string());
+                accept(Candidate {
+                    sheet_id: sheet.sheet_id,
+                    sheet_name: &sheet.sheet_name,
+                    kind: HitKind::NetLabel,
+                    object_id: label.object_id(),
+                    uuid: self.object_uuid(Kind::NetLabel, label.id),
+                    target: navigation::Target::NetLabel(label.object_id()),
+                    label: label.name.clone(),
+                    at: label.at,
+                    references: Vec::new(),
+                    reference_hidden: false,
+                    value: None,
+                    value_hidden: false,
+                    fields: Vec::new(),
+                    footprint_names: Vec::new(),
+                    part_groups: Vec::new(),
+                    authored_net_names: vec![("net_label", "Net label", label.name.clone())],
+                    nets,
+                    net_classes: BTreeSet::new(),
+                    direct_text: None,
+                    numbers,
+                });
+            }
+
+            // 3. Hierarchical ports (labels).
+            for port in sheet.labels.iter() {
+                let mut nets = BTreeSet::from([port.name.clone()]);
+                if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::Label(port.id)) {
+                    nets.insert(connectivity.net_name(net_index));
+                    for name in connectivity.net_names(net_index) {
+                        nets.insert(name.clone());
+                    }
+                }
+                let mut numbers = BTreeMap::new();
+                numbers.insert("x_nm", port.at.x_nm.to_string());
+                numbers.insert("y_nm", port.at.y_nm.to_string());
+                accept(Candidate {
+                    sheet_id: sheet.sheet_id,
+                    sheet_name: &sheet.sheet_name,
+                    kind: HitKind::Port,
+                    object_id: format!("label-{}", port.id),
+                    uuid: self.object_uuid(Kind::Port, port.id),
+                    target: navigation::Target::Port(port.id),
+                    label: port.name.clone(),
+                    at: port.at,
+                    references: Vec::new(),
+                    reference_hidden: false,
+                    value: None,
+                    value_hidden: false,
+                    fields: Vec::new(),
+                    footprint_names: Vec::new(),
+                    part_groups: Vec::new(),
+                    authored_net_names: vec![("port", "Hierarchical label", port.name.clone())],
+                    nets,
+                    net_classes: BTreeSet::new(),
+                    direct_text: None,
+                    numbers,
+                });
+            }
+
+            // 4. Hierarchical sheet symbols (subsheets & their pins).
+            for block in sheet.subsheets.iter() {
+                let child_name = projected.child_name(block);
+                let mut authored_net_names = Vec::new();
+                let mut nets = BTreeSet::new();
+                for pin in projected.sheet_pins(block) {
+                    authored_net_names.push(("sheet_pin", "Sheet pin", pin.label.name.clone()));
+                    nets.insert(pin.label.name.clone());
+                    if let Some(net_index) = connectivity.overview_net_index(WireEndpoint::SheetPin(pin.label.id)) {
+                        nets.insert(connectivity.net_name(net_index));
+                        for name in connectivity.net_names(net_index) {
+                            nets.insert(name.clone());
+                        }
+                    }
+                }
+                let mut numbers = BTreeMap::new();
+                numbers.insert("x_nm", block.at.x_nm.to_string());
+                numbers.insert("y_nm", block.at.y_nm.to_string());
+                accept(Candidate {
+                    sheet_id: sheet.sheet_id,
+                    sheet_name: &sheet.sheet_name,
+                    kind: HitKind::SheetSymbol,
+                    object_id: format!("sheet-symbol-{}", block.id),
+                    uuid: self.object_uuid(Kind::SheetSymbol, block.id),
+                    target: navigation::Target::SheetSymbol(block.id),
+                    label: child_name.to_owned(),
+                    at: block.at,
+                    references: Vec::new(),
+                    reference_hidden: false,
+                    value: None,
+                    value_hidden: false,
+                    fields: Vec::new(),
+                    footprint_names: Vec::new(),
+                    part_groups: Vec::new(),
+                    authored_net_names,
+                    nets,
+                    net_classes: BTreeSet::new(),
+                    direct_text: Some(("sheet_symbol", "Subsheet", child_name)),
+                    numbers,
+                });
+            }
+
+            // 5. Free text notes.
+            for note in sheet.texts.iter() {
+                let mut numbers = BTreeMap::new();
+                numbers.insert("x_nm", note.at.x_nm.to_string());
+                numbers.insert("y_nm", note.at.y_nm.to_string());
+                numbers.insert("rotation", note.rotation.to_string());
+                numbers.insert("height_nm", note.height_nm.to_string());
+                accept(Candidate {
+                    sheet_id: sheet.sheet_id,
+                    sheet_name: &sheet.sheet_name,
+                    kind: HitKind::Text,
+                    object_id: note.object_id(),
+                    uuid: None,
+                    target: navigation::Target::Text(note.object_id()),
+                    label: note.text.clone(),
+                    at: note.at,
+                    references: Vec::new(),
+                    reference_hidden: false,
+                    value: None,
+                    value_hidden: false,
+                    fields: Vec::new(),
+                    footprint_names: Vec::new(),
+                    part_groups: Vec::new(),
+                    authored_net_names: Vec::new(),
+                    nets: BTreeSet::new(),
+                    net_classes: BTreeSet::new(),
+                    direct_text: Some(("note", "Text note", &note.text)),
+                    numbers,
+                });
+            }
+        }
+
+        Ok(Report {
+            project: self.id(),
+            revision,
+            query: trimmed.to_owned(),
+            mode: request.mode,
+            parsed_mode,
+            total_hits,
+            truncated: total_hits > hits.len(),
+            hits,
+        })
+    }
+}
+
+impl Session {
+    /// Execute `schematic.search` against the open project without changing revision or history.
+    pub(crate) fn search_schematic(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let query = params["query"].as_str().ok_or_else(|| CommandError::InvalidParams("`query` must be a string.".into()))?;
+        let mode = match params.get("mode").and_then(Value::as_str) {
+            Some(mode) => Mode::parse(mode)?,
+            None => Mode::Auto,
+        };
+        let case_sensitive = params.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false);
+        let limit = match params.get("limit").and_then(Value::as_u64) {
+            Some(n) => (n as usize).clamp(1, MAX_RESULTS),
+            None => MAX_RESULTS,
+        };
+        let report = project.search_schematic(self.revision, &Request { query: query.to_owned(), mode, case_sensitive, limit })?;
+        serde_json::to_value(&report).map_err(|err| CommandError::InvalidParams(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PLACE_RESISTOR, SET_SYMBOL_FIELDS, hierarchy, net_labels, persistence::encode_documents, sheet_text, sheets};
+
+    fn multi_sheet_fixture() -> Session {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name": "Search fixture"})).unwrap();
+        for name in ["Power", "Signals"] {
+            let rev = session.revision();
+            session.apply(sheets::CREATE_SHEET, &json!({"name": name, "expected_revision": rev})).unwrap();
+        }
+        let sheet_ids: Vec<_> = session.project().unwrap().sheets().map(|s| s.target).collect();
+        assert_eq!(sheet_ids.len(), 3);
+        for (row, &sheet) in sheet_ids.iter().enumerate() {
+            for col in 0..4 {
+                let x_nm = col * 12_700_000;
+                let y_nm = row as i64 * 5_080_000;
+                let rev = session.revision();
+                session.apply(PLACE_RESISTOR, &json!({"sheet": sheet.id(), "x_nm": x_nm, "y_nm": y_nm, "expected_revision": rev})).unwrap();
+                let proj = session.project().unwrap().for_sheet(sheet).unwrap();
+                let symbol = proj.symbols().last().unwrap();
+                let reference = proj.reference(symbol);
+                let uuid = proj.object_uuid(Kind::Symbol, symbol.ordinal).unwrap().to_string();
+                let rev = session.revision();
+                session
+                    .apply(
+                        SET_SYMBOL_FIELDS,
+                        &json!({
+                            "sheet": sheet.id(),
+                            "symbol": uuid,
+                            "reference": reference,
+                            "value": "10k",
+                            "expected_revision": rev,
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        session
+    }
+
+    /// Done test (engine side): searching `'10k'` across 3 sheets returns all 12 hits across all 3
+    /// sheets in deterministic sheet order, without changing snapshot, revision or undo history.
+    #[test]
+    fn search_10k_returns_all_twelve_hits_across_three_sheets_read_only() {
+        let mut session = multi_sheet_fixture();
+        let before = session.snapshot().unwrap();
+        let before_bytes = encode_documents(before.clone()).unwrap();
+        let revision = session.revision();
+        let history = session.inspect();
+
+        let reply = session.execute(SEARCH, &json!({"query": "10k"})).unwrap();
+        assert_eq!(reply["revision"], revision);
+        assert_eq!(reply["parsed_mode"], "text");
+        assert_eq!(reply["total_hits"], 12);
+        assert_eq!(reply["truncated"], false);
+        let hits = reply["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 12);
+
+        let sheets: BTreeSet<&str> = hits.iter().map(|hit| hit["sheet_name"].as_str().unwrap()).collect();
+        assert_eq!(sheets.len(), 3);
+        assert!(sheets.contains("Power"));
+        assert!(sheets.contains("Signals"));
+        for hit in hits {
+            assert_eq!(hit["kind"], "symbol");
+            assert_eq!(hit["id_form"], "uuid");
+            assert!(hit["uuid"].as_str().is_some());
+            assert!(hit["matches"].as_array().unwrap().iter().any(|m| m["source"] == "value" && m["value"] == "10k"));
+        }
+
+        // Structured query finds the exact same 12 hits via `agents-reliability-02`.
+        let structured = session.execute(SEARCH, &json!({"query": r#"value = "10k""#})).unwrap();
+        assert_eq!(structured["parsed_mode"], "query");
+        assert_eq!(structured["total_hits"], 12);
+
+        // Structured query filtered to one sheet returns exactly 4 hits on Power.
+        let power_only = session.execute(SEARCH, &json!({"query": r#"value = "10k" and sheet = "Power""#, "mode": "query"})).unwrap();
+        assert_eq!(power_only["total_hits"], 4);
+        assert!(power_only["hits"].as_array().unwrap().iter().all(|h| h["sheet_name"] == "Power"));
+
+        // Completely read-only.
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.inspect(), history);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// Unified search covers designators, values, hidden component fields, net labels,
+    /// hierarchical ports and free text notes across sheets in a single query.
+    #[test]
+    fn search_covers_designators_values_hidden_fields_nets_and_notes() {
+        let mut session = multi_sheet_fixture();
+        let sheet_ids: Vec<_> = session.project().unwrap().sheets().map(|s| s.target).collect();
+        let (main_sheet, power, signals) = (sheet_ids[0], sheet_ids[1], sheet_ids[2]);
+
+        // Add hidden optional fields (standard optional fields default to visible = false) on R1.
+        let r1_comp = session.project().unwrap().for_sheet(main_sheet).unwrap().symbols()[0].component_id();
+        let rev = session.revision();
+        session
+            .apply(
+                crate::part_instances::SET_FIELDS,
+                &json!({
+                    "expected_revision": rev,
+                    "edits": [{
+                        "component": r1_comp,
+                        "fields": {
+                            "manufacturer": {"name": "Manufacturer", "value": "Yageo-Alpha"},
+                            "manufacturer_part_number": {"name": "MPN", "value": "RC0603-ALPHA-10K"}
+                        }
+                    }]
+                }),
+            )
+            .unwrap();
+
+        // Add net label on Power, hierarchical port on Signals, free text note on Power.
+        let rev = session.revision();
+        session
+            .apply(
+                net_labels::ADD,
+                &json!({"sheet": power.id(), "name": "ALPHA_NET", "style": "local", "x_nm": 2_540_000, "y_nm": -5_080_000, "expected_revision": rev}),
+            )
+            .unwrap();
+        let rev = session.revision();
+        session
+            .apply(
+                hierarchy::ADD_LABEL,
+                &json!({"sheet": signals.id(), "name": "ALPHA_PORT", "direction": "input", "x_nm": -2_540_000, "y_nm": 7_620_000, "expected_revision": rev}),
+            )
+            .unwrap();
+        let rev = session.revision();
+        session
+            .apply(
+                sheet_text::ADD,
+                &json!({"sheet": power.id(), "text": "Verify ALPHA pullup", "x_nm": 0, "y_nm": -7_620_000, "expected_revision": rev}),
+            )
+            .unwrap();
+
+        // Single case-insensitive plain-text query finds hidden field, net label, port, and note!
+        let reply = session.execute(SEARCH, &json!({"query": "alpha"})).unwrap();
+        assert_eq!(reply["parsed_mode"], "text");
+        assert_eq!(reply["total_hits"], 4);
+        let hits = reply["hits"].as_array().unwrap();
+        let kinds: Vec<&str> = hits.iter().map(|h| h["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, vec!["symbol", "net_label", "text", "port"]);
+
+        // Hidden field hit reports `hidden: true` and both matching fields.
+        let symbol_matches = hits[0]["matches"].as_array().unwrap();
+        assert!(symbol_matches.iter().any(|m| m["field_id"] == "manufacturer" && m["hidden"] == true));
+        assert!(symbol_matches.iter().any(|m| m["field_id"] == "manufacturer_part_number" && m["hidden"] == true));
+
+        // Free text note reports counter identity form and resolves via navigation::locate_object.
+        assert_eq!(hits[2]["id_form"], "counter");
+        assert!(hits[2].get("uuid").is_none());
+        let note_target: navigation::Target = serde_json::from_value(hits[2]["target"].clone()).unwrap();
+        assert!(navigation::locate_object(session.project().unwrap(), power, &note_target).is_some());
+
+        // Structured query over hidden field, note kind, and numeric coordinate!
+        let by_field = session.execute(SEARCH, &json!({"query": r#"field("manufacturer") = "Yageo-Alpha""#, "mode": "query"})).unwrap();
+        assert_eq!(by_field["total_hits"], 1);
+        assert_eq!(by_field["hits"][0]["kind"], "symbol");
+
+        let by_note_kind = session.execute(SEARCH, &json!({"query": r#"kind = "text" and sheet = "Power""#, "mode": "query"})).unwrap();
+        assert_eq!(by_note_kind["total_hits"], 1);
+        assert_eq!(by_note_kind["hits"][0]["label"], "Verify ALPHA pullup");
+
+        let by_coord = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and property("x_nm") >= 25400000"#, "mode": "query"})).unwrap();
+        assert_eq!(by_coord["total_hits"], 6);
+
+        // Strict query mode returns ParseError diagnostic with byte offset on malformed syntax.
+        let err = session.execute(SEARCH, &json!({"query": r#"kind = "symbol" and ("#, "mode": "query"})).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        assert!(err.to_string().contains("byte 21"), "{err}");
+
+        // Text mode forces literal search even for valid query keywords like `true`.
+        let rev = session.revision();
+        session
+            .apply(
+                sheet_text::ADD,
+                &json!({"sheet": main_sheet.id(), "text": "true value note", "x_nm": 0, "y_nm": -5_080_000, "expected_revision": rev}),
+            )
+            .unwrap();
+        let forced_text = session.execute(SEARCH, &json!({"query": "true", "mode": "text"})).unwrap();
+        assert_eq!(forced_text["parsed_mode"], "text");
+        assert_eq!(forced_text["total_hits"], 1);
+        assert_eq!(forced_text["hits"][0]["kind"], "text");
+    }
+
+    /// Limit bounds the returned list while preserving `total_hits` and `truncated`.
+    #[test]
+    fn search_respects_limit_and_truncation() {
+        let mut session = multi_sheet_fixture();
+        let reply = session.execute(SEARCH, &json!({"query": "10k", "limit": 5})).unwrap();
+        assert_eq!(reply["total_hits"], 12);
+        assert_eq!(reply["truncated"], true);
+        assert_eq!(reply["hits"].as_array().unwrap().len(), 5);
+    }
+}

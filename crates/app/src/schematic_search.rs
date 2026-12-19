@@ -1,0 +1,343 @@
+//! Cross-sheet schematic search-results view backed by the engine's `schematic.search` engine.
+//!
+//! Covers designators, values, visible and hidden component fields, net labels, hierarchical
+//! ports, sheet symbols and free text notes across every sheet. Jumping to a hit opens its sheet
+//! through upstream's `open_document` (syncing Browser and breadcrumb), selects the target, and
+//! frames it through upstream's `Camera::request_frame` / `schematic_selection_bounds` path.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use egui::Key;
+use pcbcraft_chrome::{
+    controls,
+    library_workspace::{self as tables, ItemAction, TableEntry},
+    properties, shell,
+};
+use pcbcraft_engine::{
+    Project,
+    schematic::{
+        navigation,
+        search::{Hit, MAX_RESULTS, MatchDetail, Mode, ParsedMode, Report, Request},
+    },
+};
+
+use crate::{Dialog, PcbApp, ViewId};
+
+/// Cached result for one immutable project snapshot, revision and query configuration.
+#[derive(Debug)]
+struct Cached {
+    project: Arc<Project>,
+    revision: u64,
+    query: String,
+    mode: Mode,
+    case_sensitive: bool,
+    outcome: Result<Report, String>,
+}
+
+/// Interactive state of the design-wide schematic search view.
+#[derive(Debug)]
+pub(super) struct Search {
+    pub(crate) query: String,
+    pub(crate) mode: Mode,
+    pub(crate) case_sensitive: bool,
+    pub(crate) selected: usize,
+    focus: bool,
+    reveal_row: bool,
+    source: ViewId,
+    cached: Option<Cached>,
+    notice: Option<String>,
+}
+
+impl Search {
+    fn new(source: ViewId) -> Self {
+        Self {
+            query: String::new(),
+            mode: Mode::Auto,
+            case_sensitive: false,
+            selected: 0,
+            focus: true,
+            reveal_row: false,
+            source,
+            cached: None,
+            notice: None,
+        }
+    }
+
+    /// Re-run the read-only engine search only when the snapshot, revision or query inputs change.
+    fn refresh(&mut self, project: &Arc<Project>, revision: u64) {
+        let trimmed = self.query.trim();
+        if trimmed.is_empty() {
+            self.cached = None;
+            self.selected = 0;
+            return;
+        }
+        let fresh = self.cached.as_ref().is_some_and(|cached| {
+            Arc::ptr_eq(&cached.project, project)
+                && cached.revision == revision
+                && cached.query == self.query
+                && cached.mode == self.mode
+                && cached.case_sensitive == self.case_sensitive
+        });
+        if fresh {
+            return;
+        }
+        let request = Request { query: self.query.clone(), mode: self.mode, case_sensitive: self.case_sensitive, limit: MAX_RESULTS };
+        let outcome = project.search_schematic(revision, &request).map_err(|err| err.to_string());
+        let hit_count = outcome.as_ref().map_or(0, |report| report.hits.len());
+        if hit_count == 0 || self.selected >= hit_count {
+            self.selected = 0;
+        }
+        self.cached = Some(Cached {
+            project: Arc::clone(project),
+            revision,
+            query: self.query.clone(),
+            mode: self.mode,
+            case_sensitive: self.case_sensitive,
+            outcome,
+        });
+        self.notice = None;
+    }
+
+    pub(crate) fn report(&self) -> Option<&Report> {
+        self.cached.as_ref().and_then(|cached| cached.outcome.as_ref().ok())
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.cached.as_ref().and_then(|cached| cached.outcome.as_ref().err()).map(String::as_str)
+    }
+}
+
+/// Format match details concisely for the Matched column, explicitly marking hidden fields.
+fn format_matches(matches: &[MatchDetail]) -> String {
+    matches
+        .iter()
+        .map(
+            |detail| {
+                if detail.hidden { format!("{} (hidden): {}", detail.label, detail.value) } else { format!("{}: {}", detail.label, detail.value) }
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+impl PcbApp {
+    /// Open the design-wide schematic search view over the current project.
+    pub(super) fn open_schematic_search(&mut self) {
+        // Asking again while Find is open returns keyboard focus to its query, keeping the results.
+        if let Dialog::SchematicSearch(search) = &mut self.dialog {
+            search.focus = true;
+            return;
+        }
+        if self.session.project().is_some() {
+            let source = self.views.active.id();
+            self.dialog = Dialog::SchematicSearch(Box::new(Search::new(source)));
+        }
+    }
+
+    /// Jump to one search hit by switching to its sheet (syncing Browser & breadcrumb), selecting
+    /// it, and framing it through upstream's framing path.
+    pub(super) fn jump_to_search_hit(&mut self, ctx: &egui::Context, source: ViewId, hit: &Hit) -> Result<(), String> {
+        let project = self.session.snapshot().ok_or_else(|| "No project is open.".to_owned())?;
+        let dest = navigation::locate_object(&project, hit.sheet_target(&project), &hit.target)
+            .ok_or_else(|| "This search hit no longer exists in the schematic.".to_owned())?;
+        self.open_search_destination(ctx, source, &dest, true)
+    }
+
+    pub(super) fn open_search_destination(
+        &mut self,
+        ctx: &egui::Context,
+        source: ViewId,
+        dest: &navigation::Destination,
+        frame: bool,
+    ) -> Result<(), String> {
+        let target = crate::editor_view::DocumentTarget::Sheet(dest.sheet);
+        let opened = self.views.open_document(source, target, &self.session).ok_or("The originating pane is no longer available.")?;
+        self.views.bind(opened);
+        self.select_schematic_target(opened, &dest.target);
+        self.views.active.camera.request_center(dest.at);
+        if frame {
+            self.frame_browser_pick(ctx);
+        }
+        self.views.bind_main();
+        if let Some(host) = self.views.owner(opened) {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+        }
+        Ok(())
+    }
+
+    /// Draw the cross-sheet schematic search dialog and handle live query updates and jump-to-hit.
+    pub(super) fn schematic_search_dialog(&mut self, ctx: &egui::Context, mut search: Box<Search>) {
+        let Some(project) = self.session.snapshot() else {
+            self.message = Some("The searched project was closed.".into());
+            return;
+        };
+        let revision = self.session.revision();
+        if search.cached.as_ref().is_some_and(|cached| cached.revision != revision || !Arc::ptr_eq(&cached.project, &project))
+            || self.views.view(search.source).is_none_or(|view| view.auxiliary())
+        {
+            self.message = Some("The searched project or pane changed. Open Find again to refresh the results.".into());
+            return;
+        }
+        search.refresh(&project, revision);
+        // `shortcuts` stands down while a dialog is open, so the open Find takes its own chord:
+        // Ctrl+F again returns keyboard focus to the query and keeps the results. While the query
+        // owns the keyboard only command chords are taken, so a rebound plain key (End, Home)
+        // still reaches the text field.
+        if self.keymap.consume_unless_typing(ctx, crate::keymap::SCHEMATIC_SEARCH, ctx.egui_wants_keyboard_input()) {
+            search.focus = true;
+        }
+
+        let mode_options = [("auto", "Auto (query or text)".to_owned()), ("text", "Plain text".to_owned()), ("query", "Object query".to_owned())];
+        let mut mode_key = search.mode.as_str().to_owned();
+        let mut jump_index = None::<usize>;
+        let mut step_delta = 0isize;
+        let mut close = false;
+        let mut clicked = None::<usize>;
+
+        let report_summary = search.report().map(|report| {
+            let sheet_count = report.hits.iter().map(|hit| hit.sheet).collect::<BTreeSet<_>>().len();
+            let mode_label = match report.parsed_mode {
+                ParsedMode::Text => "text search",
+                ParsedMode::Query => "object query",
+            };
+            if report.truncated {
+                format!(
+                    "Showing {} of {} hits · {} sheet{} shown · {}",
+                    report.hits.len(),
+                    report.total_hits,
+                    sheet_count,
+                    if sheet_count == 1 { "" } else { "s" },
+                    mode_label
+                )
+            } else {
+                format!(
+                    "{} hit{} across {} sheet{} · {}",
+                    report.total_hits,
+                    if report.total_hits == 1 { "" } else { "s" },
+                    sheet_count,
+                    if sheet_count == 1 { "" } else { "s" },
+                    mode_label
+                )
+            }
+        });
+
+        let hit_count = search.report().map_or(0, |report| report.hits.len());
+        let entries: Vec<TableEntry> = search
+            .report()
+            .map(|report| {
+                report
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .map(|(index, hit)| TableEntry {
+                        key: format!("{}:{}", hit.sheet, hit.object_id),
+                        cells: vec![hit.sheet_name.clone(), hit.kind.display_name().to_owned(), hit.label.clone(), format_matches(&hit.matches)],
+                        selected: index == search.selected,
+                        branch: None,
+                        nested: false,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let handles: Vec<String> = (0..entries.len()).map(|index| format!("dialog:schematic_search:hit:{index}")).collect();
+        let reveal_row = std::mem::take(&mut search.reveal_row);
+        let can_jump = hit_count > 0;
+
+        let closing = shell::dialog_width(ctx, "schematic_search", "Find in schematic", 860., |ui| {
+            let search_id = ui.make_persistent_id("schematic_search_query");
+            let response = controls::search(
+                ui,
+                search_id,
+                &mut search.query,
+                "Find text or query (e.g. 10k, value = \"10k\", field(\"manufacturer\") = \"Yageo\")",
+                "Find in schematic",
+            );
+            if search.focus {
+                response.request_focus();
+                search.focus = false;
+            }
+            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && can_jump {
+                jump_index = Some(search.selected.min(hit_count.saturating_sub(1)));
+                close = true;
+            }
+            if response.has_focus() && can_jump {
+                if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                    step_delta = 1;
+                } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                    step_delta = -1;
+                }
+            }
+            ui.horizontal(|ui| {
+                properties::choice(ui, "Mode", "schematic_search_mode", &mut mode_key, &mode_options);
+                if search.mode != Mode::Query {
+                    ui.checkbox(&mut search.case_sensitive, "Match case");
+                }
+            });
+            if let Some(error) = search.error() {
+                ui.label(shell::error(error));
+            } else if let Some(summary) = &report_summary {
+                ui.label(summary.as_str());
+            } else {
+                ui.label(shell::dim("Search designators, values, hidden fields, net names and free text notes across all sheets."));
+            }
+            if let Some(notice) = &search.notice {
+                ui.label(shell::error(notice.as_str()));
+            }
+            if !entries.is_empty() {
+                ui.allocate_ui(egui::vec2(ui.available_width(), 320.), |ui| {
+                    tables::table_with_reveal(ui, &["Sheet", "Kind", "Item", "Matched"], &entries, reveal_row, &handles, |action| {
+                        if let ItemAction::Select(index) = action {
+                            clicked = Some(index);
+                        }
+                    });
+                });
+            } else if search.error().is_none() && !search.query.trim().is_empty() {
+                ui.label(shell::dim("No matching schematic objects across any sheet."));
+            }
+            ui.horizontal(|ui| {
+                if controls::named_button(ui, can_jump, "Jump to hit", "dialog:schematic_search:jump").clicked() {
+                    jump_index = Some(search.selected.min(hit_count.saturating_sub(1)));
+                    close = true;
+                }
+                if controls::named_button(ui, can_jump && hit_count > 1, "Previous", "dialog:schematic_search:prev").clicked() {
+                    step_delta = -1;
+                }
+                if controls::named_button(ui, can_jump && hit_count > 1, "Next", "dialog:schematic_search:next").clicked() {
+                    step_delta = 1;
+                }
+                close |= controls::named_button(ui, true, "Close", crate::dialog_target!("schematic_search", "close")).clicked();
+            });
+        });
+
+        if let Ok(next_mode) = Mode::parse(&mode_key) {
+            search.mode = next_mode;
+        }
+        // Input and activation may arrive together. Never jump using the previous query's rows.
+        search.refresh(&project, revision);
+        if let Some(index) = clicked {
+            search.selected = index;
+            jump_index = Some(index);
+        }
+        if step_delta != 0 && hit_count > 0 {
+            let next = (search.selected as isize + step_delta).rem_euclid(hit_count as isize) as usize;
+            search.selected = next;
+            search.reveal_row = true;
+            jump_index = Some(next);
+        }
+        if let Some(index) = jump_index
+            && let Some(hit) = search.report().and_then(|report| report.hits.get(index)).cloned()
+        {
+            match self.jump_to_search_hit(ctx, search.source, &hit) {
+                Ok(()) => search.notice = None,
+                Err(error) => {
+                    search.notice = Some(error);
+                    close = false;
+                }
+            }
+        }
+        if !close && !closing {
+            self.dialog = Dialog::SchematicSearch(search);
+        }
+    }
+}

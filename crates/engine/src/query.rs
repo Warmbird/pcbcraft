@@ -43,6 +43,7 @@ pub enum ExpressionKind {
 #[non_exhaustive]
 pub enum Predicate {
     Text { field: TextField, comparison: Comparison, value: String },
+    Field { name: String, comparison: Comparison, value: String },
     Number { property: String, comparison: Comparison, value: String },
 }
 
@@ -59,6 +60,9 @@ pub enum TextField {
     PartReference,
     PartGroup,
     Footprint,
+    Value,
+    Sheet,
+    Text,
 }
 
 /// Comparisons of numeric values; text predicates permit only equality and inequality.
@@ -298,55 +302,74 @@ impl<'a> Parser<'a> {
             self.advance()?;
             return Ok(expression);
         }
-        let field = match word {
-            "kind" => Some(TextField::Kind),
-            "layer" => Some(TextField::Layer),
-            "net" => Some(TextField::Net),
-            "net_class" => Some(TextField::NetClass),
-            "part_reference" => Some(TextField::PartReference),
-            "part_group" => Some(TextField::PartGroup),
-            "footprint" => Some(TextField::Footprint),
-            "property" => None,
+        enum Selector {
+            Text(TextField),
+            Field,
+            Property,
+        }
+        let selector = match word {
+            "kind" => Selector::Text(TextField::Kind),
+            "layer" => Selector::Text(TextField::Layer),
+            "net" => Selector::Text(TextField::Net),
+            "net_class" => Selector::Text(TextField::NetClass),
+            "part_reference" => Selector::Text(TextField::PartReference),
+            "part_group" => Selector::Text(TextField::PartGroup),
+            "footprint" => Selector::Text(TextField::Footprint),
+            "value" => Selector::Text(TextField::Value),
+            "sheet" => Selector::Text(TextField::Sheet),
+            "text" => Selector::Text(TextField::Text),
+            "field" => Selector::Field,
+            "property" => Selector::Property,
             _ => return Err(error(ParseErrorKind::UnknownField, start, "Unknown selector.")),
         };
         self.advance()?;
-        let property = if field.is_none() {
-            if self.current.kind != TokenKind::Open {
-                return Err(self.expected("Expected '(' after 'property'."));
+        let named = match selector {
+            Selector::Text(_) => String::new(),
+            Selector::Field | Selector::Property => {
+                let kind_name = if matches!(selector, Selector::Field) { "field" } else { "property" };
+                if self.current.kind != TokenKind::Open {
+                    return Err(self.expected(&format!("Expected '(' after '{kind_name}'.")));
+                }
+                self.advance()?;
+                let (name, _) = self.text_value()?;
+                if name.is_empty() {
+                    let label = if matches!(selector, Selector::Field) { "Field" } else { "Property" };
+                    return Err(error(ParseErrorKind::UnexpectedToken, start, format!("{label} identifier must not be empty.")));
+                }
+                if self.current.kind != TokenKind::Close {
+                    return Err(self.expected(&format!("Expected ')' after {kind_name} identifier.")));
+                }
+                self.advance()?;
+                name
             }
-            self.advance()?;
-            let (property, _) = self.text_value()?;
-            if property.is_empty() {
-                return Err(error(ParseErrorKind::UnexpectedToken, start, "Property identifier must not be empty."));
-            }
-            if self.current.kind != TokenKind::Close {
-                return Err(self.expected("Expected ')' after property identifier."));
-            }
-            self.advance()?;
-            property
-        } else {
-            String::new()
         };
         let operator_offset = self.current.span.start;
         let TokenKind::Comparison(comparison) = self.current.kind else {
             return Err(self.expected("Expected a comparison operator."));
         };
-        if field.is_some() && !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
+        if matches!(selector, Selector::Text(_) | Selector::Field) && !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
             return Err(error(ParseErrorKind::InvalidComparison, operator_offset, "Text selectors accept only '=' and '!='."));
         }
         self.advance()?;
-        let (predicate, end) = if let Some(field) = field {
-            let (value, end) = self.text_value()?;
-            (Predicate::Text { field, comparison, value }, end)
-        } else {
-            let TokenKind::Number(number) = self.current.kind else {
-                return Err(self.expected("Expected a decimal number."));
-            };
-            let offset = self.current.span.start;
-            let value = number_value(number).map_err(|message| error(ParseErrorKind::InvalidNumber, offset, message))?;
-            let end = self.current.span.end;
-            self.advance()?;
-            (Predicate::Number { property, comparison, value }, end)
+        let (predicate, end) = match selector {
+            Selector::Text(field) => {
+                let (value, end) = self.text_value()?;
+                (Predicate::Text { field, comparison, value }, end)
+            }
+            Selector::Field => {
+                let (value, end) = self.text_value()?;
+                (Predicate::Field { name: named, comparison, value }, end)
+            }
+            Selector::Property => {
+                let TokenKind::Number(number) = self.current.kind else {
+                    return Err(self.expected("Expected a decimal number."));
+                };
+                let offset = self.current.span.start;
+                let value = number_value(number).map_err(|message| error(ParseErrorKind::InvalidNumber, offset, message))?;
+                let end = self.current.span.end;
+                self.advance()?;
+                (Predicate::Number { property: named, comparison, value }, end)
+            }
         };
         Ok(Expression { span: start..end, kind: ExpressionKind::Predicate(predicate) })
     }

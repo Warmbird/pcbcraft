@@ -9,6 +9,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod candidates;
+
 /// Apply a revision-checked command exactly as GUI and MCP callers do.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
@@ -41,7 +43,8 @@ fn parts(count: usize, board: bool) -> (Session, Vec<String>) {
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({"create_board":board}));
     for index in 0..count {
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
+        let (col, row) = (index % 32, index / 32);
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":col as i64*25_400_000,"y_nm":row as i64*25_400_000}));
     }
     let part_instances = session.project().unwrap().part_instance_addresses().collect();
     (session, part_instances)
@@ -109,7 +112,7 @@ fn three_memberships_survive_save_and_reload_by_part_instance_id() {
         let reopened = decode_documents(&docs).unwrap();
         assert_eq!(memberships(&reopened), before);
         let project = document(&docs, ENTRY_POINT);
-        assert_eq!(project["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(project["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         assert_eq!(project["part_groups"]["format"], FORMAT);
         assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
         assert!(reopened.net_registry.has_generated_numbers());
@@ -149,12 +152,41 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
             }
             assert_eq!(s.project().unwrap().part_group_memberships().len(), count);
             let docs = round_trip(&s);
-            assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             if let Some(path) = s.project().unwrap().instances_document_path() {
                 assert_eq!(document(&docs, &path)["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
+            let current = encode_documents(s.snapshot().unwrap()).unwrap();
+            let mut writer = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
+            assert!((0..256).any(|_| {
+                assert!(writer.step(1).unwrap().is_none());
+                writer.grouped_rows_checked() == Some(0)
+            }));
+            for row in 1..=count.div_ceil(MAX_GROUPS) {
+                assert!(writer.step(1).unwrap().is_none());
+                assert_eq!(writer.grouped_rows_checked(), Some(row));
+            }
+            loop {
+                if let Some(incremental) = writer.step(128).unwrap() {
+                    assert_eq!(incremental, current);
+                    break;
+                }
+            }
         }
     }
+}
+
+/// Place a full sheet, discarding placement history one row at a time.
+fn maximum_parts(board: bool) -> Session {
+    let (mut s, _) = parts(0, board);
+    for index in 0..crate::schematic::MAX_SYMBOLS {
+        let spacing = 12 * crate::schematic::GRID_NM;
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
+        if index % 64 == 63 {
+            s.open_snapshot(s.snapshot().unwrap());
+        }
+    }
+    s
 }
 
 /// Dense accepted membership, including the full 4096-by-256 space, saves through both native
@@ -162,14 +194,7 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
 #[test]
 fn maximum_memberships_save_and_reload_in_both_storage_homes() {
     for board in [false, true] {
-        let (mut s, _) = parts(0, board);
-        for index in 0..crate::schematic::MAX_SYMBOLS {
-            let spacing = 12 * crate::schematic::GRID_NM;
-            apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
-            if index % 64 == 63 {
-                s.open_snapshot(s.snapshot().unwrap());
-            }
-        }
+        let mut s = maximum_parts(board);
         let ids: Vec<_> = s.project().unwrap().part_instance_addresses().collect();
         let groups: Vec<_> = (0..MAX_GROUPS).map(|index| create(&mut s, &format!("Group {index}"))).collect();
         s.open_snapshot(s.snapshot().unwrap());
@@ -182,7 +207,7 @@ fn maximum_memberships_save_and_reload_in_both_storage_homes() {
                 let expected = (index + 1) * MAX_GROUPS;
                 assert_eq!(s.project().unwrap().part_group_memberships().len(), expected);
                 let docs = round_trip(&s);
-                assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+                assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
                 assert!(docs.values().all(|bytes| bytes.len() <= crate::persistence::MAX_DOCUMENT_BYTES));
                 assert!(docs.values().map(Vec::len).sum::<usize>() <= crate::persistence::MAX_DOCUMENTS_BYTES);
                 let home_path = s.project().unwrap().instances_document_path();
@@ -288,11 +313,11 @@ fn untouched_projects_keep_their_bytes_and_headers() {
     for board in [false, true] {
         let (mut s, _) = parts(2, board);
         let untouched = round_trip(&s);
-        assert_eq!(document(&untouched, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(document(&untouched, ENTRY_POINT)["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         assert!(document(&untouched, ENTRY_POINT).get("part_groups").is_none());
         let group = create(&mut s, "Connectors");
         let docs = round_trip(&s);
-        assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if let Some(path) = s.project().unwrap().instances_document_path() {
             assert_eq!(document(&docs, &path)["format"], document(&untouched, &path)["format"]);
             assert!(document(&docs, &path).get("part_group_memberships").is_none());
@@ -684,7 +709,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
         // A catalog without members leaves the registry and its format in place.
         let empty = create(&mut s, "Unused");
         let docs = round_trip(&s);
-        assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+        assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
         if let Some(path) = &path {
             assert_eq!(document(&docs, path)["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             assert!(document(&docs, path).get("net_registry").is_some());
@@ -704,7 +729,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
             let project = s.snapshot().unwrap();
             let docs = round_trip(&s);
             let entry = document(&docs, ENTRY_POINT);
-            assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
+            assert_eq!(entry["format"], crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT);
             let home = match &path {
                 Some(path) => {
                     let instances = document(&docs, path);
@@ -741,6 +766,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
                 assert!(records.get("compact_part_group_memberships").is_none());
                 assert_eq!(records["net_registry"], home["net_registry"]);
             }
+            crate::design_rules::tests::rules_ride_along(&mut s);
         }
     }
 }

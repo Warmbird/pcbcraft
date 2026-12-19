@@ -175,3 +175,78 @@ fn live_uuid_edits_skip_unrelated_sheet_id_collections() {
     assert_eq!(session.project().unwrap().resolve_object_uuid(added_part_uuid), None);
     assert_eq!(session.project().unwrap().resolve_object_uuid(unrelated), Some((Kind::PartInstance, start)));
 }
+
+#[test]
+fn mixed_handle_fields_require_uuid_support_for_every_kind() {
+    let mut schema = serde_json::json!({"type":"string","pattern":"^(net-label|label|text|component)-[1-9][0-9]*$"});
+    let original = schema.clone();
+    assert!(!crate::offer_object_uuids(&mut schema));
+    assert_eq!(schema, original);
+    assert!(handle_kinds(original["pattern"].as_str().unwrap()).is_empty());
+    assert_eq!(handle_kinds("^(sheet-symbol|label)-[1-9][0-9]*$").len(), 2);
+}
+
+#[test]
+fn parse_handle_requires_canonical_positive_display_handles() {
+    assert_eq!(Kind::Symbol.parse_handle("symbol-1"), Some(1));
+    assert_eq!(Kind::Symbol.parse_handle("symbol-9999"), Some(9999));
+    assert_eq!(Kind::Symbol.parse_handle(&format!("symbol-{}", crate::MAX_OBJECT_ID)), Some(crate::MAX_OBJECT_ID));
+    let overflow = format!("symbol-{}", crate::MAX_OBJECT_ID + 1);
+    for malformed in
+        ["symbol-0", "symbol-02", "symbol-0002", "symbol-+2", "symbol--2", "symbol-", "symbol-2a", "symbol- 2", "wire-2", overflow.as_str()]
+    {
+        assert_eq!(Kind::Symbol.parse_handle(malformed), None, "{malformed}");
+    }
+}
+
+/// With no project open, valid schematic UUIDs and derived net-anchor UUIDs return `unavailable`
+/// under both address modes, while strict mode still refuses
+/// display handles and counter-owned anchors with `invalid_params`.
+#[test]
+fn no_project_uuid_and_net_anchor_commands_return_unavailable() {
+    use crate::{DELETE_WIRE, Session, nets};
+    use serde_json::json;
+
+    let uuid = Uuid::from_u128(1).to_string();
+    let project_id = Uuid::from_u128(2).to_string();
+    let anchor = |object: serde_json::Value| {
+        json!({
+            "target": {
+                "kind": "derived",
+                "anchor": {
+                    "kind": "terminal",
+                    "project": project_id,
+                    "scope": {"kind": "schematic", "id": project_id},
+                    "occurrence": Uuid::nil().to_string(),
+                    "object": object,
+                    "terminal": "1"
+                }
+            }
+        })
+    };
+
+    for mode in [AddressMode::HandleOrUuid, AddressMode::UuidOnly] {
+        let mut session = Session::default();
+        let before = session.inspect();
+        session.set_address_mode(mode);
+
+        let wire_uuid = session.apply(DELETE_WIRE, &json!({"wire": uuid, "expected_revision": 0})).unwrap_err();
+        assert!(matches!(wire_uuid, CommandError::Unavailable(_)), "mode {mode:?}: {wire_uuid:?}");
+        assert_eq!(wire_uuid.code().as_str(), "unavailable");
+
+        let net_uuid = session.execute(nets::INSPECT_APPEARANCE, &anchor(json!(uuid))).unwrap_err();
+        assert!(matches!(net_uuid, CommandError::Unavailable(_)), "mode {mode:?}: {net_uuid:?}");
+        assert_eq!(net_uuid.code().as_str(), "unavailable");
+
+        let wire_handle = session.apply(DELETE_WIRE, &json!({"wire": "wire-1", "expected_revision": 0})).unwrap_err();
+        let net_counter = session.execute(nets::INSPECT_APPEARANCE, &anchor(json!(1))).unwrap_err();
+        if mode == AddressMode::HandleOrUuid {
+            assert!(matches!(wire_handle, CommandError::Unavailable(_)), "mode {mode:?}: {wire_handle:?}");
+            assert!(matches!(net_counter, CommandError::Unavailable(_)), "mode {mode:?}: {net_counter:?}");
+        } else {
+            assert!(matches!(wire_handle, CommandError::InvalidParams(_)), "mode {mode:?}: {wire_handle:?}");
+            assert!(matches!(net_counter, CommandError::InvalidParams(_)), "mode {mode:?}: {net_counter:?}");
+        }
+        assert_eq!(session.inspect(), before);
+    }
+}
