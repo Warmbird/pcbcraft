@@ -190,7 +190,7 @@ impl ViaPadStack {
             })
     }
 
-    /// Whether this via pad stack authors an `unconnected_lands` policy (requiring board format 96).
+    /// Whether this via pad stack authors an `unconnected_lands` policy (requiring board format 97).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }
