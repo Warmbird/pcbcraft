@@ -336,18 +336,25 @@ splitting the list into several live requests makes each one its own undo step.
 
 `pcb.clip_dangling_tracks` takes an explicit `board`, `expected_revision`, and 1–2048
 distinct, non-nil straight track UUIDs in lowercase hyphenated form. Uppercase,
-unhyphenated, braced, and URN spellings are refused. It repeatedly clips definite free-end segments until no more are exposed.
-Only selected tracks can be removed; locked tracks, tracks contacting locked copper,
-pads (including test points), and vias are preserved. Ambiguous mid-stroke connections
-are not cut, and the surviving physical copper islands must match the original partition.
+unhyphenated, braced, and URN spellings are refused. It repeatedly removes selected
+segments with a free end and no mid-stroke contact, so each dangling stub is clipped back to
+the first pad (including test points), via, junction or locked track. A selected segment
+whose both ends are free and that one object touches mid-stroke is removed too. Only
+selected unlocked tracks change; pads, vias, locked tracks and unselected tracks are never
+removed, so a branch whose both ends touch copper stays. A kept segment whose one free end
+overhangs its last mid-stroke junction is shortened along its own centreline to the nearest
+whole-nanometre point that still covers every contact; it is kept whole when a contact crosses
+it without an end or corner on it, when a contact is within 1 nm of touching, when both of its
+ends are free and two or more objects touch it mid-stroke, or when no such point is shorter.
+The surviving physical copper islands must match the original partition.
 This command refuses boards with zones, arcs, or teardrops rather than ignoring
 connections it cannot model. Preview with `dry_run` returns the same before/after
-records, removed IDs, and skipped locked IDs without changing the revision or undo
-history. A nonempty clip is one undo step prepared on the copper worker; if no tracks
-are removed, apply leaves the revision and undo history unchanged. The search allows 32,768
-bounding-box hits in total across the selected unlocked tracks. It counts hits from the track's
-layer and the shared spanning-copper index before filtering by physical contact or stopping at a
-protecting pad, via, or locked track. Exceeding that bound or the 1 MiB report cap returns
+records, removed and trimmed IDs, and skipped locked IDs without changing the revision or
+undo history. A nonempty clip is one undo step prepared on the copper worker; if nothing is
+removed or trimmed, apply leaves the revision and undo history unchanged, so running it again
+on the result changes nothing. The search allows 32,768 bounding-box hits in total across the
+selected unlocked tracks. It counts hits from the track's layer and the shared spanning-copper
+index before filtering by physical contact. Exceeding that bound or the 1 MiB report cap returns
 `cap_exceeded` without edits.
 
 `pcb.add_tracks` also accepts optional `remove_loops`, `remove_vias` and `dry_run` booleans.

@@ -119,8 +119,10 @@
 - Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
   segments with tangent arcs in one undo step; differential pairs bend concentrically with a
   constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
-- [`pcb.clip_dangling_tracks`](../automation/headless-mcp.md) removes selected free ends without
-  changing the connectivity of retained copper. Pads, vias and locked copper are protected.
+- [`pcb.clip_dangling_tracks`](../automation/headless-mcp.md) removes selected dangling stubs back
+  to the first pad, via, junction or locked track, and shortens a kept track that overhangs a
+  mid-stroke junction, without changing the connectivity of retained copper. Pads, vias and
+  locked tracks are never removed, and a branch to a pad stays.
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops`,
   optional `remove_vias` (default true) and optional `dry_run` splits straight segments at
   interior loop contacts to keep outer tails, removes redundant arcs whole, works alongside

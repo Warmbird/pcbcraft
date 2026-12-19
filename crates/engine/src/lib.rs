@@ -5795,7 +5795,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: CLIP_DANGLING_TRACKS,
         title: "Clip Dangling Tracks",
-        summary: "Remove selected dangling straight tracks. Preserves surviving copper connectivity, supports dry_run preview, and applies in one undo step.",
+        summary: "Remove selected dangling straight tracks. Clips stubs back to the first pad, via or junction, trims overhangs past a junction, preserves surviving copper connectivity, supports dry_run preview, and applies in one undo step.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,

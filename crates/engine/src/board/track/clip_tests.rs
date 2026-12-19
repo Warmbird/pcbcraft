@@ -8,6 +8,7 @@ use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, CLIP_DANGLING_TRACKS, CommandError, SET_COPPER_LOCKED, SET_TEST_POINT, Session, SessionScope,
     board::{
         arc,
+        route_quality::ROUTE_QUALITY,
         setup::LayerPurpose,
         teardrop::{self, EDIT_TEARDROPS, Length, Parameters, Record},
         zones::ADD_ZONE,
@@ -16,7 +17,10 @@ use crate::{
     schematic::Point,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// A board point in nanometres.
@@ -41,8 +45,36 @@ fn params(s: &Session, selection: &BTreeSet<Uuid>, dry_run: bool) -> Value {
     json!({"board":view(s).target.board,"tracks":selection,"dry_run":dry_run,"expected_revision":s.revision()})
 }
 
-/// Three chained free stubs are clipped; the stub on a test-point pad and its island stay,
-/// and dry run, apply, save/reopen and undo agree.
+/// The fixture's pad centres per net, sorted along x, the net with the most pads first.
+fn net_pads(s: &Session) -> Vec<Vec<Point>> {
+    let mut by_net: BTreeMap<usize, Vec<Point>> = BTreeMap::new();
+    for footprint in view(s).footprints() {
+        for pad in footprint.pads {
+            if let Some(membership) = pad.net_membership {
+                by_net.entry(membership).or_default().push(pad.center);
+            }
+        }
+    }
+    let mut rows: Vec<_> = by_net
+        .into_values()
+        .map(|mut pads| {
+            pads.sort_by_key(|pad| pad.x_nm);
+            pads
+        })
+        .collect();
+    rows.sort_by_key(|pads| std::cmp::Reverse(pads.len()));
+    rows
+}
+
+/// Dangling ends the route-quality report finds on the board.
+fn dangling_ends(s: &mut Session) -> usize {
+    let report = s.execute(ROUTE_QUALITY, &json!({})).unwrap()["route_quality"].clone();
+    report["findings"].as_array().unwrap().iter().filter(|finding| finding["kind"] == "dangling_end").count()
+}
+
+/// Three chained free stubs are clipped, and then the stub they hung from is clipped back to
+/// its test-point pad, which keeps its island; dry run, apply, save/reopen and undo agree.
+/// Selecting the removed tracks again is refused and changes nothing.
 #[test]
 fn clip_three_free_stubs_retains_test_point_and_copper_connectivity() {
     let mut s = routed_fixture();
@@ -59,11 +91,13 @@ fn clip_three_free_stubs_retains_test_point_and_copper_connectivity() {
         "target":{"kind":"pad","footprint":land.key.0,"pad":land.key.1}}),
     )
     .unwrap();
-    let keep = add(&mut s, front, p, root);
-    let drops = BTreeSet::from([add(&mut s, front, root, t0), add(&mut s, front, t0, t1), add(&mut s, front, root, t2)]);
+    let anchored = add(&mut s, front, p, root);
+    let mut drops = BTreeSet::from([add(&mut s, front, root, t0), add(&mut s, front, t0, t1), add(&mut s, front, root, t2)]);
     let before = view(&s).copper().unwrap();
-    assert_eq!(before.tracks[&keep], before.pads[&land.key]);
-    assert!(drops.iter().all(|id| before.tracks[id] == before.tracks[&keep]));
+    assert_eq!(before.tracks[&anchored], before.pads[&land.key]);
+    assert!(drops.iter().all(|id| before.tracks[id] == before.tracks[&anchored]));
+    drops.insert(anchored);
+    assert_eq!(dangling_ends(&mut s), 2, "the tips of the two free branches off root");
     let revision = s.revision();
     let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
     let selection = tracks(&s);
@@ -75,13 +109,12 @@ fn clip_three_free_stubs_retains_test_point_and_copper_connectivity() {
     assert_eq!(s.execute(CLIP_DANGLING_TRACKS, &apply).unwrap()["clip_dangling_tracks"], outcome);
     assert_eq!(s.revision(), revision + 1);
     let after = view(&s).copper().unwrap();
-    assert_eq!(tracks(&s), BTreeSet::from([keep]));
-    assert_eq!(after.tracks[&keep], after.pads[&land.key]);
+    assert!(tracks(&s).is_empty());
+    assert!(after.pads.contains_key(&land.key));
     assert!(same_partition(&before, &after, &drops));
-    let repeat = params(&s, &tracks(&s), false);
-    let unchanged = s.execute(CLIP_DANGLING_TRACKS, &repeat).unwrap();
-    assert_eq!(unchanged["clip_dangling_tracks"]["changed"], false);
-    assert_eq!(unchanged["clip_dangling_tracks"]["removed"], json!([]));
+    assert_eq!(dangling_ends(&mut s), 0);
+    let repeat = params(&s, &drops, false);
+    assert!(matches!(s.execute(CLIP_DANGLING_TRACKS, &repeat), Err(CommandError::InvalidParams(_))));
     assert_eq!(s.revision(), revision + 1);
     let restored = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
     let final_view = restored.board_view(restored.board_target().unwrap()).unwrap();
@@ -90,10 +123,11 @@ fn clip_three_free_stubs_retains_test_point_and_copper_connectivity() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
 }
 
-/// A track touching locked copper is kept and the locked track is reported; an off-layer
-/// crossing is not a contact, so the crossing track is clipped. A stale revision is refused.
+/// A crossbar whose only contact is a locked stem landing mid-stroke dangles on both sides and
+/// is removed, while the locked stem stays and is reported; an off-layer crossing is not a
+/// contact, so the crossing track is clipped too. A stale revision is refused.
 #[test]
-fn clip_protects_locked_and_midspan_contacts_ignores_off_layer_crossing() {
+fn clip_removes_crossbar_on_locked_stem_keeps_locked_ignores_off_layer_crossing() {
     let mut s = routed_fixture();
     let layers = copper_layers(&s);
     let base = at(-30_000_000, -30_000_000);
@@ -104,9 +138,9 @@ fn clip_protects_locked_and_midspan_contacts_ignores_off_layer_crossing() {
     let crossing = add(&mut s, layers[1], at(-29_000_000, -33_000_000), at(-29_000_000, -27_000_000));
     let p = params(&s, &tracks(&s), false);
     let r = s.execute(CLIP_DANGLING_TRACKS, &p).unwrap();
-    assert_eq!(r["clip_dangling_tracks"]["removed"], json!([crossing]));
+    assert_eq!(r["clip_dangling_tracks"]["removed"], json!(BTreeSet::from([crossing, horiz])));
     assert_eq!(r["clip_dangling_tracks"]["locked"], json!([locked]));
-    assert_eq!(tracks(&s), BTreeSet::from([locked, horiz]));
+    assert_eq!(tracks(&s), BTreeSet::from([locked]));
     let history = (s.undo.len(), s.redo.len());
     let revision = s.revision();
     let snapshot = s.snapshot().unwrap();
@@ -130,46 +164,148 @@ fn assert_refused(s: &mut Session, expected: CommandError) {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
 }
 
-/// An unlocked stem whose end lands mid-stroke on `horiz` exercises the `mask == 0` path:
-/// with only `horiz` selected nothing is clipped (`changed: false`, revision and history
-/// unchanged, so no undo step); with the stem selected too, the stem is peeled first and `horiz` follows.
+/// Add a via at `at` with the test size.
+fn add_via(s: &mut Session, at: Point) {
+    s.apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+}
+
+/// A track between two vias with an unlocked stem landing mid-stroke has no free end: with only
+/// it selected nothing is clipped (`changed: false`, revision and history unchanged, so no undo
+/// step). With the stem selected too, the stem is clipped back to the junction and the track stays.
 #[test]
-fn clip_keeps_unlocked_midspan_t_junction_and_noop_leaves_history() {
+fn clip_keeps_track_between_vias_and_noop_leaves_history() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
+    add_via(&mut s, at(-30_000_000, -30_000_000));
+    add_via(&mut s, at(-24_000_000, -30_000_000));
     let stem = add(&mut s, front, at(-27_000_000, -30_000_000), at(-27_000_000, -35_000_000));
-    let before_horiz = encode_documents(s.snapshot().unwrap()).unwrap();
     let horiz = add(&mut s, front, at(-30_000_000, -30_000_000), at(-24_000_000, -30_000_000));
     assert_eq!(tracks(&s), BTreeSet::from([stem, horiz]));
     let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
     let only = params(&s, &BTreeSet::from([horiz]), false);
     let r = s.execute(CLIP_DANGLING_TRACKS, &only).unwrap()["clip_dangling_tracks"].clone();
     assert_eq!(r["removed"], json!([]));
+    assert_eq!(r["trimmed"], json!([]));
     assert_eq!(r["changed"], false);
     assert_eq!(s.revision(), revision);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
-    let both = params(&s, &BTreeSet::from([stem, horiz]), true);
+    let both = params(&s, &BTreeSet::from([stem, horiz]), false);
     let r = s.execute(CLIP_DANGLING_TRACKS, &both).unwrap()["clip_dangling_tracks"].clone();
-    assert_eq!(r["removed"], json!(BTreeSet::from([stem, horiz])));
+    assert_eq!(r["removed"], json!([stem]));
     assert_eq!(r["changed"], true);
+    assert_eq!(tracks(&s), BTreeSet::from([horiz]));
     s.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_horiz);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
 }
 
-/// A via protects the track that touches it; the free track beyond it is clipped.
+/// A stub hanging from a via is clipped back to the via: the free track goes first, then the
+/// track it hung from, which touches only the via; the via stays.
 #[test]
-fn clip_keeps_track_on_via() {
+fn clip_removes_via_stub_back_to_the_via() {
     let mut s = routed_fixture();
     let front = copper_layers(&s)[0];
     let via = at(-30_000_000, -30_000_000);
-    s.apply(ADD_VIA, &json!({"at": via, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
-    let kept = add(&mut s, front, via, at(-27_000_000, -30_000_000));
+    add_via(&mut s, via);
+    let anchored = add(&mut s, front, via, at(-27_000_000, -30_000_000));
     let free = add(&mut s, front, at(-27_000_000, -30_000_000), at(-27_000_000, -33_000_000));
+    let vias = view(&s).vias().to_vec();
     let p = params(&s, &tracks(&s), false);
     let r = s.execute(CLIP_DANGLING_TRACKS, &p).unwrap()["clip_dangling_tracks"].clone();
-    assert_eq!(r["removed"], json!([free]));
-    assert_eq!(tracks(&s), BTreeSet::from([kept]));
+    assert_eq!(r["removed"], json!(BTreeSet::from([anchored, free])));
+    assert!(tracks(&s).is_empty());
+    assert_eq!(view(&s).vias(), vias.as_slice());
+}
+
+/// A trunk between two pads with a branch to a third pad keeps every routed track, while a stub
+/// off the trunk's junction and a stub off another net's pad are removed back to the junction
+/// and the pad. The route-quality report then finds no dangling end, and a second run changes nothing.
+#[test]
+fn clip_keeps_branch_to_pad_and_removes_stubs_off_junction_and_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let pads = net_pads(&s);
+    let (a, b) = (&pads[0], &pads[1]);
+    let up = a[0].y_nm - 3_000_000;
+    let (j0, j1, j2) = (at(a[0].x_nm, up), at(a[1].x_nm, up), at(a[2].x_nm, up));
+    let trunk = [add(&mut s, front, a[0], j0), add(&mut s, front, j0, j1), add(&mut s, front, j1, a[1])];
+    let branch = [add(&mut s, front, j1, j2), add(&mut s, front, j2, a[2])];
+    let junction_stub = add(&mut s, front, j1, at(j1.x_nm, up - 1_000_000));
+    let pad_stub = add(&mut s, front, b[0], at(b[0].x_nm, b[0].y_nm + 2_000_000));
+    assert_eq!(dangling_ends(&mut s), 2);
+    let before = view(&s).copper().unwrap();
+    let revision = s.revision();
+    let r = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &tracks(&s), false)).unwrap()["clip_dangling_tracks"].clone();
+    let stubs = BTreeSet::from([junction_stub, pad_stub]);
+    assert_eq!(r["removed"], json!(stubs));
+    assert_eq!(r["trimmed"], json!([]));
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(tracks(&s), trunk.into_iter().chain(branch).collect::<BTreeSet<_>>());
+    assert!(same_partition(&before, &view(&s).copper().unwrap(), &stubs));
+    assert_eq!(dangling_ends(&mut s), 0);
+    let repeat = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &tracks(&s), false)).unwrap()["clip_dangling_tracks"].clone();
+    assert_eq!(repeat["changed"], false);
+    assert_eq!(repeat["removed"], json!([]));
+    assert_eq!(s.revision(), revision + 1);
+}
+
+/// A run from a pad whose far end overhangs the branch landing on it mid-stroke is shortened
+/// back to that junction on its own centreline: the report lists it before and after, the
+/// route-quality report then finds no dangling end, a second run changes nothing, and one undo
+/// restores the overhang.
+#[test]
+fn clip_trims_overhang_past_midspan_junction() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let a = net_pads(&s).remove(0);
+    let up = a[0].y_nm - 3_000_000;
+    let (corner, junction, overhang) = (at(a[0].x_nm, up), at(a[1].x_nm, up), at(a[1].x_nm + 1_000_000, up));
+    let leg = add(&mut s, front, a[0], corner);
+    let branch = add(&mut s, front, junction, a[1]);
+    let run = add(&mut s, front, corner, overhang);
+    assert_eq!(tracks(&s), BTreeSet::from([leg, branch, run]));
+    assert_eq!(dangling_ends(&mut s), 1);
+    let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let preview = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &tracks(&s), true)).unwrap()["clip_dangling_tracks"].clone();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
+    let r = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &tracks(&s), false)).unwrap()["clip_dangling_tracks"].clone();
+    assert_eq!(r, preview);
+    assert_eq!(r["removed"], json!([]));
+    assert_eq!(r["trimmed"], json!([run]));
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["before"][0]["end"], json!(overhang));
+    assert_eq!(r["after"][0]["end"], json!(junction));
+    assert_eq!(s.revision(), revision + 1);
+    let shortened = view(&s).tracks().iter().find(|track| track.id == run).unwrap().clone();
+    assert_eq!((shortened.start, shortened.end), (corner, junction));
+    assert_eq!(tracks(&s), BTreeSet::from([leg, branch, run]));
+    assert_eq!(dangling_ends(&mut s), 0);
+    let repeat = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &tracks(&s), false)).unwrap()["clip_dangling_tracks"].clone();
+    assert_eq!(repeat["changed"], false);
+    assert_eq!(repeat["trimmed"], json!([]));
+    assert_eq!(s.revision(), revision + 1);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
+}
+
+/// A crossbar with both ends free and two branches landing mid-stroke is kept whole: trimming
+/// both sides is not modelled, and removing it would change which copper joins.
+#[test]
+fn clip_keeps_crossbar_with_two_midspan_branches_whole() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    add(&mut s, front, at(-27_000_000, -30_000_000), at(-27_000_000, -35_000_000));
+    add(&mut s, front, at(-23_000_000, -30_000_000), at(-23_000_000, -35_000_000));
+    let crossbar = add(&mut s, front, at(-30_000_000, -30_000_000), at(-20_000_000, -30_000_000));
+    let snapshot = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let r = s.execute(CLIP_DANGLING_TRACKS, &params(&s, &BTreeSet::from([crossbar]), false)).unwrap()["clip_dangling_tracks"].clone();
+    assert_eq!(r["changed"], false);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), snapshot);
 }
 
 /// Zones, arcs and teardrops are refused before anything changes.
@@ -427,9 +563,10 @@ fn clip_refuses_read_only_and_oversized_report() {
     }
 }
 
-/// All fan-out tracks are pad-protected. Finding that first pad must not hide the cost of collecting each fan's candidates.
+/// Every fan-out track starts on one pad and its far end overlaps its neighbours' ends, so none
+/// dangles. Finding the pad contact must not hide the cost of collecting each fan's candidates.
 #[test]
-fn clip_charges_dense_pad_protected_tracks_before_early_exit() {
+fn clip_charges_dense_pad_fan_contacts() {
     let mut s = routed_fixture();
     let layer = copper_layers(&s)[0];
     let start = lands(view(&s)).into_iter().find(|land| land.layers.contains(&layer)).unwrap().center;
@@ -453,7 +590,7 @@ fn clip_charges_dense_pad_protected_tracks_before_early_exit() {
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
     let history = (s.undo.len(), s.redo.len());
-    // One protected track fits the budget. All 256 produce at least 256 * 257 hits.
+    // One kept track fits the budget. All 256 produce at least 256 * 257 hits.
     let one = params(&s, &BTreeSet::from([*chosen.first().unwrap()]), false);
     assert_eq!(s.execute(CLIP_DANGLING_TRACKS, &one).unwrap()["clip_dangling_tracks"]["changed"], false);
     for dry_run in [true, false] {
