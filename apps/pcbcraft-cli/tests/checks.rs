@@ -10,7 +10,7 @@ use std::{
 };
 
 use pcbcraft_engine::{
-    ADD_TRACKS, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, Session, SessionScope,
+    ADD_TRACKS, ASSIGN_FOOTPRINT, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, Session, SessionScope,
     board::{drawing::ADD_DRAWING, fabrication::review::Package, output_recipe::SET_OUTPUT_RECIPE, setup::LayerPurpose, zones::ADD_ZONE},
     erc,
 };
@@ -48,6 +48,25 @@ fn add_close_tracks(session: &mut Session) {
         let points = [5 * MM, 15 * MM].map(|x_nm| json!({"x_nm": x_nm, "y_nm": y_nm}));
         session.apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 200_000, "points": points, "expected_revision": session.revision()})).unwrap();
     }
+}
+
+/// Leave both pins open, but assign the package so only the pins produce ERC findings.
+fn add_unconnected_resistor(session: &mut Session) {
+    session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    let component = session.project().unwrap().symbols()[0].component_id();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0402",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
 }
 
 /// Write the session's project as a package in `dir`.
@@ -144,7 +163,7 @@ fn warnings_fail_only_when_asked() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": false})).unwrap();
-    session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    add_unconnected_resistor(&mut session);
     save(&session, dir.path());
     let lenient = run(dir.path(), &["check", "board.pc"]);
     assert_eq!(lenient.status.code(), Some(0), "{}", text(&lenient.stderr));
@@ -183,7 +202,7 @@ fn json_report_matches_the_session_commands() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = clean_board();
     add_close_tracks(&mut session);
-    session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    add_unconnected_resistor(&mut session);
     let folder = dir.path().join("board");
     pcbcraft_storage::conversion::create(session.snapshot().unwrap(), &folder, pcbcraft_storage::conversion::encoding_for(&folder)).unwrap();
     let before = contents(&folder);
