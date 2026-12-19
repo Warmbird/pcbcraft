@@ -5109,6 +5109,141 @@ fn rerouting_mid_segment_split_and_remove_vias_over_mcp() {
     assert_eq!(kept["loop_removal"]["removed_vias"], json!([]));
 }
 
+/// Standalone `pcb.remove_loops` is listed by headless MCP and live editor dispatch, returns its
+/// `loop_removal` report with `inspect: false`, leaves state unchanged on `dry_run` and stale
+/// revisions, is idempotent on a second run, and reverts in one `edit.undo`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn standalone_remove_loops_over_mcp_and_live_editor() {
+    use crate::live::{Editor, call_editor};
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board": true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let mut add_route = |points: Value| -> Vec<String> {
+        let before: std::collections::BTreeSet<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.id).collect();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board": board.board, "layer": layer, "width_nm": 250_000, "points": points, "expected_revision": setup.revision()}),
+            )
+            .unwrap();
+        let mut added: Vec<_> = setup
+            .project()
+            .unwrap()
+            .board_view(board)
+            .unwrap()
+            .tracks()
+            .iter()
+            .filter(|t| !before.contains(&t.id))
+            .map(|t| t.id.to_string())
+            .collect();
+        added.sort_unstable();
+        added
+    };
+    let _left = add_route(json!([{"x_nm": -5_000_000, "y_nm": 0}, {"x_nm": 0, "y_nm": 0}]));
+    let _right = add_route(json!([{"x_nm": 10_000_000, "y_nm": 0}, {"x_nm": 15_000_000, "y_nm": 0}]));
+    let upper = add_route(
+        json!([{"x_nm": 0, "y_nm": 0}, {"x_nm": 0, "y_nm": 10_000_000}, {"x_nm": 10_000_000, "y_nm": 10_000_000}, {"x_nm": 10_000_000, "y_nm": 0}]),
+    );
+    let _lower = add_route(
+        json!([{"x_nm": 0, "y_nm": 0}, {"x_nm": 0, "y_nm": -4_000_000}, {"x_nm": 10_000_000, "y_nm": -4_000_000}, {"x_nm": 10_000_000, "y_nm": 0}]),
+    );
+    let snapshot = setup.snapshot().unwrap();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot.clone())));
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+
+    let live_commands = call_editor(&mut editor, &json!({"method": "engine.commands", "params": {}})).unwrap();
+    assert!(live_commands.as_array().unwrap().iter().any(|c| c["id"] == pcbcraft_engine::REMOVE_LOOPS));
+
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let rev = before["revision"].as_u64().unwrap();
+    let stale = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev - 1}}),
+    );
+    assert_eq!(stale["isError"], true, "{stale}");
+
+    let preview = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "dry_run": true, "expected_revision": rev}}),
+    );
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], rev);
+    assert_eq!(preview["loop_removal"]["dry_run"], true);
+    assert_eq!(preview["loop_removal"]["changed"], true);
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!(upper));
+    assert_eq!(preview["loop_removal"]["loops"][0]["tracks"], json!(upper));
+    assert_eq!(preview["loop_removal"]["loops"][0]["length_nm"], 30_000_000);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    let applied = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev}}),
+    );
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["revision"], rev + 1);
+    assert_eq!(applied["loop_removal"]["dry_run"], false);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["loops"], preview["loop_removal"]["loops"]);
+
+    let live_applied = call_editor(
+        &mut editor,
+        &json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev}}}),
+    )
+    .unwrap();
+    assert_eq!(live_applied, applied);
+
+    let again = call(
+        &mut server,
+        "execute",
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev + 1}}),
+    );
+    assert_ne!(again["isError"], true, "{again}");
+    let again = body(&again);
+    assert_eq!(again["revision"], rev + 1);
+    assert_eq!(again["loop_removal"]["changed"], false);
+    assert_eq!(again["loop_removal"]["loops"], json!([]));
+
+    let undone = body(&call(&mut server, "execute", json!({"command": "edit.undo", "params": {}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
 /// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
 /// removed/added report when inspection is suppressed; one Undo restores the original run.
 #[cfg(not(target_arch = "wasm32"))]
