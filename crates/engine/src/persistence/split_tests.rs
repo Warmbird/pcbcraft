@@ -1501,6 +1501,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            castellated: false,
             finished_hole: None,
         })
         .collect();
@@ -1579,6 +1580,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
             RectPad {
@@ -1596,6 +1598,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         ],
