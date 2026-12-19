@@ -8381,6 +8381,8 @@ impl Session {
     }
 
     /// Attach or detach opt-in command recording without changing the ordinary edit observer.
+    /// While attached, [`Self::apply`], [`Self::execute`] and [`Self::execute_without_inspection`]
+    /// draw the new object IDs of each command the recorder seeds from [`edits::recorded_id_scope`], so replay can reproduce them.
     pub fn observe_command_recording(&mut self, observer: Option<Arc<dyn edits::CommandRecordingObserver>>) {
         if let (Some(observer), Some(project)) = (&observer, &self.project) {
             observer.opened(project.clone());
@@ -9081,6 +9083,7 @@ impl Session {
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`
     /// (see [`Self::take_net_names_lost`]).
     pub fn execute_with_inspector(&mut self, id: &str, params: &Value, inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
+        let _ids = self.recording_id_scope(id);
         self.net_names_lost.clear();
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
@@ -9661,6 +9664,7 @@ impl Session {
     /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
     /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let _ids = self.recording_id_scope(id);
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
@@ -9850,6 +9854,7 @@ impl Session {
     /// A label, power symbol or selection edit that leaves a named net connected but unnamed
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        let _ids = self.recording_id_scope(id);
         self.net_names_lost.clear();
         if id == SET_BOARD_SETUP {
             return self.apply_board_setup_with_commit(params, || Ok(()));
@@ -10061,6 +10066,17 @@ impl Session {
             }
             observer.committed(edits::CommittedEdit { command: id.to_owned(), params, revision: self.revision, project: project.clone() });
         }
+    }
+
+    /// While a command recording supplies a seed for `id`, make the object IDs this top-level
+    /// command allocates reproducible on replay (see [`edits::recorded_id_scope`]). A nested
+    /// command, or one inside an import's own seeded scope, keeps drawing from the active stream.
+    fn recording_id_scope(&self, id: &str) -> Option<id_entropy::SeededScope> {
+        if id_entropy::is_seeded() {
+            return None;
+        }
+        let seed = self.recording_observer.as_ref()?.id_seed(id)?;
+        Some(edits::recorded_id_scope(&seed, self.revision, id))
     }
 
     /// Tell the edit observers that the current project is a new base for later edits.

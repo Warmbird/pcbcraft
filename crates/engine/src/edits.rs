@@ -78,6 +78,24 @@ pub trait CommandRecordingObserver: Send + Sync + std::fmt::Debug {
     /// An authored command changed the project. Inspect borrowed inputs before retaining
     /// anything; `None` withholds source text for whole-file imports.
     fn committed(&self, command: &str, params: Option<&Value>, revision: u64);
+
+    /// The seed for object identities `command` allocates while this recording is attached, or
+    /// `None` to keep the system generator (the default). A recorder returns one only for the
+    /// commands it can replay, so their new objects get the same IDs live and on replay; see
+    /// [`recorded_id_scope`].
+    fn id_seed(&self, _command: &str) -> Option<[u8; 32]> {
+        None
+    }
+}
+
+/// The identity stream for one recorded command: seeded by the recording's random seed, the
+/// revision the command starts from and its command ID. The session installs it around a
+/// top-level command while a recorder supplies a seed, and replay installs the same one around
+/// each step, so an edit that allocates objects (a part inserted into a wire run, a wire split)
+/// gets identical UUIDs in both. A failed or no-op attempt publishes nothing, and the next
+/// attempt at the same revision restarts the same stream, as replay does.
+pub fn recorded_id_scope(seed: &[u8; 32], revision: u64, command: &str) -> crate::id_entropy::SeededScope {
+    crate::id_entropy::SeededScope::new(&[b"command-recording", seed, &revision.to_le_bytes(), command.as_bytes()])
 }
 
 #[cfg(test)]
@@ -204,6 +222,62 @@ mod tests {
             crate::persistence::encode_documents(detached.snapshot().unwrap()).unwrap(),
             crate::persistence::encode_documents(live.snapshot().unwrap()).unwrap()
         );
+    }
+
+    /// While a recorder seeds a command, the objects it creates take their IDs from
+    /// [`recorded_id_scope`]: a live `execute` that inserts a part into a wire run and a detached
+    /// `apply` inside the same scope allocate the same wire UUID, while another seed or no
+    /// recorder draws different IDs, and no seeded stream outlives the command.
+    #[test]
+    fn recorded_commands_allocate_the_ids_replay_allocates() {
+        #[derive(Debug)]
+        struct Seeded([u8; 32]);
+        impl CommandRecordingObserver for Seeded {
+            fn opened(&self, _: Arc<Project>) {}
+
+            fn committed(&self, _: &str, _: Option<&Value>, _: u64) {}
+
+            fn id_seed(&self, command: &str) -> Option<[u8; 32]> {
+                (command == crate::MOVE_SYMBOL).then_some(self.0)
+            }
+        }
+        const GRID: i64 = 1_270_000;
+        let mut base = Session::default();
+        base.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        let wire = json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":30 * GRID,"y_nm":0},"bends":[],"expected_revision":base.revision()});
+        base.apply(crate::DRAW_WIRE, &wire).unwrap();
+        base.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":15 * GRID,"y_nm":20 * GRID,"expected_revision":base.revision()})).unwrap();
+        let snapshot = base.snapshot().unwrap();
+        let revision = base.revision();
+        let params = json!({"symbol":snapshot.symbols()[0].id(),"x_nm":15 * GRID,"y_nm":0,"expected_revision":revision});
+        let documents = |session: &Session| {
+            assert_eq!(session.project().unwrap().wires().len(), 2, "the move must split the wire run");
+            assert!(!crate::id_entropy::is_seeded());
+            crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()
+        };
+        let run = |seed: Option<[u8; 32]>, inspect: bool| {
+            let mut session = Session::for_replay(snapshot.clone(), revision).unwrap();
+            if let Some(seed) = seed {
+                session.observe_command_recording(Some(Arc::new(Seeded(seed))));
+            }
+            if inspect {
+                session.execute(crate::MOVE_SYMBOL, &params).unwrap();
+            } else {
+                session.execute_without_inspection(crate::MOVE_SYMBOL, &params).unwrap();
+            }
+            documents(&session)
+        };
+        let live = |seed| run(seed, true);
+        let mut replay = Session::for_replay(snapshot.clone(), revision).unwrap();
+        {
+            let _ids = recorded_id_scope(&[7; 32], revision, crate::MOVE_SYMBOL);
+            replay.apply(crate::MOVE_SYMBOL, &params).unwrap();
+        }
+        let replayed = documents(&replay);
+        assert_eq!(live(Some([7; 32])), replayed);
+        assert_eq!(run(Some([7; 32]), false), replayed);
+        assert_ne!(live(Some([8; 32])), replayed);
+        assert_ne!(live(None), live(None));
     }
 
     /// Remote Undo/Redo moves the original metadata; reopening clears it and a no-op cannot tag

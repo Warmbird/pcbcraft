@@ -8,7 +8,10 @@ use std::{
 };
 
 use pcbcraft_engine::{
-    MAX_PROJECT_NAME_CHARS, Project, Session, command_api::COMMAND_API_VERSION, edits::CommandRecordingObserver, normalize_project_name,
+    MAX_PROJECT_NAME_CHARS, Project, Session,
+    command_api::COMMAND_API_VERSION,
+    edits::{CommandRecordingObserver, recorded_id_scope},
+    id_entropy, normalize_project_name,
     persistence::encode_packed,
 };
 use serde::{Deserialize, Serialize};
@@ -241,7 +244,33 @@ struct Script {
     base_revision: u64,
     base_sha256: String,
     result_sha256: String,
+    /// The recording's random object-identity seed, as 64 lowercase hex digits.
+    id_seed: String,
     steps: Vec<Step>,
+}
+
+/// Encode an identity seed as 64 lowercase hex digits.
+fn seed_hex(seed: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(64);
+    for byte in seed {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    text
+}
+
+/// Decode exactly 64 lowercase hex digits; anything else is not a seed this build wrote.
+fn parse_seed(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 || !digits.iter().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut seed = [0; 32];
+    for (byte, pair) in seed.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(seed)
 }
 
 impl<'de> Deserialize<'de> for Script {
@@ -253,6 +282,7 @@ impl<'de> Deserialize<'de> for Script {
             base_revision: u64,
             base_sha256: String,
             result_sha256: String,
+            id_seed: String,
             steps: Vec<Step>,
         }
 
@@ -272,6 +302,7 @@ impl<'de> Deserialize<'de> for Script {
                     base_revision: raw.base_revision,
                     base_sha256: raw.base_sha256,
                     result_sha256: raw.result_sha256,
+                    id_seed: raw.id_seed,
                     steps: raw.steps,
                 })
             }
@@ -292,13 +323,19 @@ struct State {
 #[derive(Debug)]
 pub struct Capture {
     base_revision: u64,
+    /// Random per recording, so recorded edits still get unpredictable object IDs; `None` only
+    /// when the system generator failed, which also makes the capture non-exportable.
+    id_seed: Option<[u8; 32]>,
     state: Mutex<State>,
 }
 
 impl Capture {
     /// Create a recorder with the revision at which it will be attached to an open project.
     pub fn new(base_revision: u64) -> Self {
-        Self { base_revision, state: Mutex::default() }
+        let mut seed = [0; 32];
+        let id_seed = id_entropy::fill(&mut seed).is_ok().then_some(seed);
+        let error = id_seed.is_none().then(|| "Command recording could not create its object identity seed.".to_owned());
+        Self { base_revision, id_seed, state: Mutex::new(State { error, ..State::default() }) }
     }
 
     /// Freeze an exact base, command sequence and end snapshot for off-thread export. A missing
@@ -311,8 +348,9 @@ impl Capture {
         if state.steps.last().map(|step| step.revision) != Some(revision) {
             return Err("No complete command sequence was recorded.".into());
         }
+        let id_seed = self.id_seed.ok_or("Command recording could not create its object identity seed.")?;
         let base = state.base.take().ok_or("Recording has no open project")?;
-        Ok(Recording { base, base_revision: self.base_revision, steps: std::mem::take(&mut state.steps), end })
+        Ok(Recording { base, base_revision: self.base_revision, id_seed, steps: std::mem::take(&mut state.steps), end })
     }
 }
 
@@ -346,6 +384,12 @@ impl CommandRecordingObserver for Capture {
             state.steps.push(Step { command: command.to_owned(), params, revision });
         }
     }
+
+    /// Seed only the commands a recording can replay; every other command keeps the system
+    /// generator (and makes the capture non-exportable anyway).
+    fn id_seed(&self, command: &str) -> Option<[u8; 32]> {
+        self.id_seed.filter(|_| supports(command))
+    }
 }
 
 /// A finished recording ready for export. It holds only the two snapshots, not each intermediate file.
@@ -353,6 +397,7 @@ impl CommandRecordingObserver for Capture {
 pub struct Recording {
     base: Arc<Project>,
     base_revision: u64,
+    id_seed: [u8; 32],
     steps: Vec<Step>,
     end: Arc<Project>,
 }
@@ -366,6 +411,7 @@ impl Recording {
             base_revision: self.base_revision,
             base_sha256: digest(&encode_packed(self.base.clone())?),
             result_sha256: digest(&encode_packed(self.end.clone())?),
+            id_seed: seed_hex(&self.id_seed),
             steps: self.steps.clone(),
         };
         replay(&script, self.base.clone())?;
@@ -395,7 +441,8 @@ pub fn replay_file(source: &Path, recording: &Path, destination: &Path) -> Resul
 }
 
 /// Use the ordinary engine handlers and require every recorded revision to be reached. No
-/// relaxed parameter checks or regenerated addresses are used during replay.
+/// relaxed parameter checks or regenerated addresses are used during replay. Each step draws
+/// its new object IDs from the same seeded stream it used while recording.
 fn replay(script: &Script, base: Arc<Project>) -> Result<Vec<u8>, String> {
     if script.command_api_version != COMMAND_API_VERSION {
         return Err(format!("Command API version {} is not supported by this build.", script.command_api_version));
@@ -403,6 +450,7 @@ fn replay(script: &Script, base: Arc<Project>) -> Result<Vec<u8>, String> {
     if script.steps.is_empty() || script.steps.len() > MAX_STEPS {
         return Err("A command recording must contain 1–256 edits.".into());
     }
+    let seed = parse_seed(&script.id_seed).ok_or("Recording identity seed is not valid.")?;
     if digest(&encode_packed(base.clone())?) != script.base_sha256 {
         return Err("Recording base does not match the original project.".into());
     }
@@ -413,7 +461,11 @@ fn replay(script: &Script, base: Arc<Project>) -> Result<Vec<u8>, String> {
             return Err(format!("Recording step {number} is not a supported project edit."));
         }
         let before = session.revision();
-        let revision = session.apply(&step.command, &step.params).map_err(|error| format!("Recording step {number}: {error}"))?;
+        let revision = {
+            let _ids = recorded_id_scope(&seed, before, &step.command);
+            session.apply(&step.command, &step.params)
+        }
+        .map_err(|error| format!("Recording step {number}: {error}"))?;
         if revision <= before || revision != step.revision {
             return Err(format!("Recording step {number} did not produce its recorded revision."));
         }
@@ -517,6 +569,7 @@ mod tests {
             base_revision: revision,
             base_sha256: digest(&encode_packed(base.clone())?),
             result_sha256: digest(&encode_packed(end)?),
+            id_seed: seed_hex(&recording.id_seed),
             steps: recording.steps,
         };
         assert!(replay(&script, base.clone()).unwrap_err().contains("is not supported by this build"));
@@ -595,6 +648,76 @@ mod tests {
         assert_eq!(fs::read(&output).map_err(io_error)?, expected);
         assert!(!bounded_params(&json!({"offset":{"x_nm":1,"y_nm":2,"extra":3}})));
         assert!(!bounded_params(&json!({"offset":{"x_nm":1,"y_nm":{"nested":2}}})));
+        Ok(())
+    }
+
+    /// A symbol moved into a wire run splits that wire, so the move allocates a new wire UUID.
+    /// The recording seeds that allocation: export and replay reproduce the identical archive,
+    /// another recording of the same move draws different IDs, and a script whose seed was
+    /// changed or is not 64 lowercase hex digits is refused without writing an output.
+    #[test]
+    fn symbol_moved_into_a_wire_run_replays_its_allocated_ids() -> Result<(), String> {
+        let grid = 1_270_000_i64;
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Fixture"})).unwrap();
+        session
+            .apply(
+                pcbcraft_engine::DRAW_WIRE,
+                &json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":30 * grid,"y_nm":0},"bends":[],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                pcbcraft_engine::PLACE_SYMBOL,
+                &json!({"definition":"resistor","x_nm":15 * grid,"y_nm":20 * grid,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let symbol = session.project().unwrap().symbols()[0].id();
+        let base = session.snapshot().unwrap();
+        let base_bytes = encode_packed(base.clone())?;
+        let base_revision = session.revision();
+
+        let record = |session: &mut Session| -> Result<(Recording, Vec<u8>), String> {
+            let capture = Arc::new(Capture::new(session.revision()));
+            session.observe_command_recording(Some(capture.clone()));
+            session
+                .apply(pcbcraft_engine::MOVE_SYMBOL, &json!({"symbol":symbol,"x_nm":15 * grid,"y_nm":0,"expected_revision":session.revision()}))
+                .map_err(io_error)?;
+            assert_eq!(session.project().unwrap().wires().len(), 2, "the move must split the wire run");
+            assert!(!id_entropy::is_seeded(), "the seeded scope ends with the command");
+            let end = session.snapshot().unwrap();
+            Ok((capture.finish(end.clone(), session.revision())?, encode_packed(end)?))
+        };
+        let (recording, expected) = record(&mut session)?;
+        let mut again = Session::for_replay(base.clone(), base_revision).map_err(io_error)?;
+        let (_, other) = record(&mut again)?;
+        assert_ne!(expected, other, "each recording draws its own object IDs");
+
+        let dir = tempfile::tempdir().map_err(io_error)?;
+        let source = dir.path().join("base.pc");
+        let script = dir.path().join("commands.json");
+        let output = dir.path().join("output.pc");
+        fs::write(&source, &base_bytes).map_err(io_error)?;
+        recording.save(&script)?;
+        replay_file(&source, &script, &output)?;
+        assert_eq!(fs::read(&output).map_err(io_error)?, expected);
+
+        let mut changed: Script = serde_json::from_slice(&fs::read(&script).map_err(io_error)?).map_err(io_error)?;
+        let seed = changed.id_seed.clone();
+        assert!(parse_seed(&seed).is_some());
+        let tampered = dir.path().join("tampered.json");
+        let replayed = dir.path().join("tampered.pc");
+        for (bad, error) in [
+            ("0".repeat(64), "Replayed archive does not match the recorded result."),
+            ("g".repeat(64), "Recording identity seed is not valid."),
+            (seed[..62].to_owned(), "Recording identity seed is not valid."),
+            (format!("{seed}00"), "Recording identity seed is not valid."),
+        ] {
+            changed.id_seed = bad;
+            fs::write(&tampered, serde_json::to_vec(&changed).map_err(io_error)?).map_err(io_error)?;
+            assert_eq!(replay_file(&source, &tampered, &replayed).unwrap_err(), error);
+            assert!(!replayed.exists());
+        }
         Ok(())
     }
 
@@ -739,6 +862,7 @@ mod tests {
                 base_revision,
                 base_sha256: digest(&base_bytes),
                 result_sha256: digest(&expected),
+                id_seed: "0".repeat(64),
                 steps: vec![Step { command: "project.rename".into(), params: bad, revision: base_revision + 1 }],
             };
             assert_eq!(replay(&invalid, base.clone()).unwrap_err(), "Recording step 1 is not a supported project edit.");

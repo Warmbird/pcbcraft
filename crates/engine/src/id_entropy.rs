@@ -4,7 +4,8 @@
 //! default that is the operating system's generator, so interactive edits keep receiving
 //! unpredictable IDs. An import that must give the same output for the same source installs a
 //! [`SeededScope`] for its duration; while it is alive, [`fill`] on that thread instead draws
-//! from a SHA-256 counter stream seeded by the source content.
+//! from a SHA-256 counter stream seeded by the source content. A command recording does the
+//! same per recorded command, from its own random seed (see `edits::recorded_id_scope`).
 //!
 //! The override is thread-local: other sessions, worker threads and concurrent imports keep
 //! their own state and are never affected. Scopes nest; dropping one restores the stream (and
@@ -46,6 +47,12 @@ impl Stream {
 pub fn fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
     let seeded = SEEDED.with(|cell| cell.borrow_mut().as_mut().map(|stream| stream.fill(bytes)).is_some());
     if seeded { Ok(()) } else { getrandom::fill(bytes) }
+}
+
+/// Whether a [`SeededScope`] is active on this thread, so a nested caller can keep drawing from
+/// the enclosing stream instead of restarting one.
+pub fn is_seeded() -> bool {
+    SEEDED.with(|cell| cell.borrow().is_some())
 }
 
 /// While alive, makes [`fill`] on the creating thread deterministic. Dropping it restores the
@@ -111,6 +118,7 @@ mod tests {
         let (a, b) = (draw(), draw());
         assert_ne!(a, b);
         assert!(!seeded.contains(&a) && !seeded.contains(&b));
+        assert!(!is_seeded());
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
     }
 
@@ -121,6 +129,7 @@ mod tests {
             [draw(), draw()]
         };
         let _outer = SeededScope::new(&[b"outer"]);
+        assert!(is_seeded());
         let first = draw();
         {
             let _inner = SeededScope::new(&[b"inner"]);

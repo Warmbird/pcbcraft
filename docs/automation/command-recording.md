@@ -19,8 +19,12 @@ output path. The CLI opens the original read-only and refuses an existing
 output. It validates the whole replay before publishing the output.
 
 The recording contains the shared command IDs and parameters, their resulting
-revisions, the command API version, and SHA-256 hashes of the original and
-final canonical project archives. At export and replay, each command must
+revisions, the command API version, SHA-256 hashes of the original and
+final canonical project archives, and a random seed for new object IDs. While
+recording, each supported edit draws the IDs of objects it creates (for example
+the wire pieces left when a moved part is inserted into a wire run) from that
+seed, its starting revision and its command ID, and replay draws the same ones.
+At export and replay, each command must
 produce its recorded revision and the final archive must match the recorded
 hash. No changes are applied to the editor or the original files as part of
 replay. A recording is not a signed artifact and its parameters can contain
