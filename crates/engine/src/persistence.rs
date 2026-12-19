@@ -33,7 +33,7 @@ pub(crate) use documents::{
     BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, check_board_document_size, check_documents_size,
     document_row_framing_bytes,
 };
-pub use documents::{IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT};
+pub use documents::{IMPEDANCE_BINDING_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, STALE_IMPEDANCE_BOARD_FORMAT};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{

@@ -357,6 +357,8 @@ pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 pub const IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/96";
 /// Profile records bound to project net classes.
 pub const IMPEDANCE_BINDING_BOARD_FORMAT: &str = "pcbcraft-board/97";
+/// Board with stale impedance declarations, optionally bound to classes.
+pub const STALE_IMPEDANCE_BOARD_FORMAT: &str = "pcbcraft-board/98";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -1091,7 +1093,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// saved before format 72 existed.
 /// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
 /// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
-/// 97 permit one, and formats 85 to 97 accept reference intent optionally.
+/// 97 permit one, and formats 85 to 98 accept reference intent optionally.
 /// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
 /// zones, matching groups and solder mask entries each optional), and requires a driving
 /// relation. Board format 82 accepts every format 80 record with driving relations optional,
@@ -1099,21 +1101,21 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
 /// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
 /// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
-/// formats 86 to 97 accept; a board whose vias carry one is also refused unless it has a board
+/// formats 86 to 98 accept; a board whose vias carry one is also refused unless it has a board
 /// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
 /// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
 /// requires a solder mask rule. Format 89 accepts every format 88 record, each optional, and
 /// requires a matching-group path member. Format 90 accepts every format 89 record, each
 /// optional, and requires `dimension_follow` as `keep_layout`. Format 91 accepts every format 90
-/// record, each optional, and requires a code drawing, which only formats 91 to 97 accept. Format
+/// record, each optional, and requires a code drawing, which only formats 91 to 98 accept. Format
 /// 92 accepts every format 91 record, each optional, and requires a parallel run limit, which only
-/// formats 92 to 97 accept. Format 93 accepts every format 92 record, each optional, and requires
+/// formats 92 to 98 accept. Format 93 accepts every format 92 record, each optional, and requires
 /// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
 /// non-default text readability to the optional format 93 vocabulary. Format 95 accepts every
 /// format 94 record, each optional, and requires a hatched zone. Format 96 accepts every format 95
 /// record, each optional, and requires nonempty `impedance_profiles`. Format 97 extends format 96
-/// and requires at least one profile with class bindings. Only formats 88 to 97 accept the solder
-/// mask rule, only formats 89 to 97 accept path members, and only formats 87 to 97 accept slanted
+/// and requires at least one profile with class bindings. Format 98 requires stale status with optional class bindings. Only formats 88 to 98 accept the solder
+/// mask rule, only formats 89 to 98 accept path members, and only formats 87 to 98 accept slanted
 /// witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
@@ -2028,14 +2030,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
     let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
     let binding_format = board.format == IMPEDANCE_BINDING_BOARD_FORMAT;
-    let impedance_format = binding_format || board.format == IMPEDANCE_BOARD_FORMAT;
+    let stale_format = board.format == STALE_IMPEDANCE_BOARD_FORMAT;
+    let impedance_format = stale_format || binding_format || board.format == IMPEDANCE_BOARD_FORMAT;
     if impedance_format != board.impedance_profiles.is_some() || board.impedance_profiles.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!(
-            "board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT} or {IMPEDANCE_BINDING_BOARD_FORMAT} and a nonempty array."
+            "board.json: impedance profiles require {IMPEDANCE_BOARD_FORMAT}, {IMPEDANCE_BINDING_BOARD_FORMAT} or {STALE_IMPEDANCE_BOARD_FORMAT} and a nonempty array."
         ));
     }
     let mut impedance_profiles = board.impedance_profiles.take().unwrap_or_default();
-    if binding_format != crate::board::impedance::has_bindings(&impedance_profiles) {
+    if stale_format != impedance_profiles.iter().any(|profile| profile.is_stale()) {
+        return Err(format!("board.json: stale impedance profiles require {STALE_IMPEDANCE_BOARD_FORMAT}, and that format requires stale status."));
+    }
+    if !stale_format && binding_format != crate::board::impedance::has_bindings(&impedance_profiles) {
         return Err(format!(
             "board.json: impedance profile class bindings require {IMPEDANCE_BINDING_BOARD_FORMAT}, and that format requires a binding."
         ));
@@ -2598,6 +2604,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | READABLE_TEXT_BOARD_FORMAT
             | IMPEDANCE_BOARD_FORMAT
             | IMPEDANCE_BINDING_BOARD_FORMAT
+            | STALE_IMPEDANCE_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
             | MASK_RULE_BOARD_FORMAT
@@ -2639,6 +2646,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | READABLE_TEXT_BOARD_FORMAT
             | IMPEDANCE_BOARD_FORMAT
             | IMPEDANCE_BINDING_BOARD_FORMAT
+            | STALE_IMPEDANCE_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
             | PATH_MEMBER_BOARD_FORMAT
             | MASK_RULE_BOARD_FORMAT
@@ -3191,7 +3199,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_hatched_zone = zones.iter().any(|zone| zone.options.hatch.is_some());
     if (board.format == HATCHED_ZONE_BOARD_FORMAT && !has_hatched_zone) || (has_hatched_zone && !hatch_format) {
         return Err(format!(
-            "board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT}, {IMPEDANCE_BOARD_FORMAT} or {IMPEDANCE_BINDING_BOARD_FORMAT}, and {HATCHED_ZONE_BOARD_FORMAT} requires one."
+            "board.json: hatched zones require board format {HATCHED_ZONE_BOARD_FORMAT}, {IMPEDANCE_BOARD_FORMAT}, {IMPEDANCE_BINDING_BOARD_FORMAT} or {STALE_IMPEDANCE_BOARD_FORMAT}, and {HATCHED_ZONE_BOARD_FORMAT} requires one."
         ));
     }
     if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
@@ -3233,9 +3241,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
 /// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96 or 97) and a minimum width only when `supports_min_width` (format 69, 75, 80,
-/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96 or 97); each is omitted, never stored as 0, when disabled. A `layers` list needs
-/// board format 70, 75 or 79–97 (`supports_multi_layer`); the shared record refuses it with fewer
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97 or 98) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97 or 98); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–98 (`supports_multi_layer`); the shared record refuses it with fewer
 /// than two layers, so a one-layer zone has the single `layer` encoding only.
 fn decode_zone(
     raw: &serde_json::value::RawValue,
@@ -3400,7 +3408,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = IMPEDANCE_BINDING_BOARD_FORMAT;
+    const NEWEST: &'static str = STALE_IMPEDANCE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -5721,7 +5729,13 @@ fn board_write_format(
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
     if !board.impedance_profiles.is_empty() {
-        if crate::board::impedance::has_bindings(&board.impedance_profiles) { IMPEDANCE_BINDING_BOARD_FORMAT } else { IMPEDANCE_BOARD_FORMAT }
+        if board.impedance_profiles.iter().any(|profile| profile.is_stale()) {
+            STALE_IMPEDANCE_BOARD_FORMAT
+        } else if crate::board::impedance::has_bindings(&board.impedance_profiles) {
+            IMPEDANCE_BINDING_BOARD_FORMAT
+        } else {
+            IMPEDANCE_BOARD_FORMAT
+        }
     } else if board.zones.iter().any(|zone| zone.options.hatch.is_some()) {
         HATCHED_ZONE_BOARD_FORMAT
     } else if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {

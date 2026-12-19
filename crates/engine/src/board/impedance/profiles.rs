@@ -71,8 +71,23 @@ pub struct Layer {
     pub dimensions: Option<Dimensions>,
 }
 
-/// A versioned board record. The only supported status is target-only: neither dimensions
-/// nor a nominal target certify electrical behavior.
+/// Engine-owned warning, not a measurement or a qualification.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+enum Status {
+    #[serde(rename = "stale")]
+    Stale,
+}
+
+impl<'de> Deserialize<'de> for Status {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "stale" => Ok(Self::Stale),
+            other => Err(serde::de::Error::unknown_variant(other, &["stale"])),
+        }
+    }
+}
+
+/// A board-owned target and its declared geometry.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Profile {
     pub id: Uuid,
@@ -83,6 +98,8 @@ pub struct Profile {
     /// dimensions. The binding lives with the board because each board has its own stack.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classes: Option<Vec<Uuid>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
 }
 
 impl Profile {
@@ -94,7 +111,16 @@ impl Profile {
 
     /// Start a target-only draft with a fresh stable identity and no layer declarations.
     pub fn new_target(name: String, target: Target) -> Result<Self, CommandError> {
-        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new(), classes: None })
+        Ok(Self { id: crate::fresh_id()?, name, target, layers: Vec::new(), classes: None, status: None })
+    }
+
+    /// Has a physical edit invalidated this profile's stack context?
+    pub fn is_stale(&self) -> bool {
+        self.status.is_some()
+    }
+
+    pub(crate) fn mark_stale(&mut self) {
+        self.status = Some(Status::Stale);
     }
 
     /// Bound class identities; an unbound profile has none.
@@ -110,6 +136,8 @@ pub struct Binding {
     pub profile: Uuid,
     pub name: String,
     pub layers: BTreeMap<Uuid, Dimensions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Status>,
 }
 
 /// Index one canonical board snapshot's class bindings. Only matched profiles materialize
@@ -150,6 +178,7 @@ impl BindingIndex {
                         let profile = &profiles[index];
                         Arc::new(Binding {
                             profile: profile.id,
+                            status: profile.status,
                             name: profile.name.clone(),
                             layers: profile.layers.iter().filter_map(|row| Some((row.signal, row.dimensions.clone()?))).collect(),
                         })
@@ -158,6 +187,42 @@ impl BindingIndex {
             })
             .collect()
     }
+}
+
+/// Reference selection is a calculation input, not owned by a profile. Without a
+/// pinned reference, a signal row can span the stack. Cover affects only its surface.
+pub(crate) fn affected_profiles(profiles: &[Profile], before: &BoardSetup, after: &BoardSetup) -> BTreeSet<Uuid> {
+    let old = before.stackup();
+    let new = after.stackup();
+    let changed = old.strata != new.strata;
+    let front = old.front_solder_mask != new.front_solder_mask;
+    let back = old.back_solder_mask != new.back_solder_mask;
+    profiles
+        .iter()
+        .filter(|profile| {
+            profile.layers.iter().any(|row| {
+                changed
+                    || (front && matches!(old.strata.first(), Some(Stratum::Copper {layer,..}) if *layer == row.signal))
+                    || (back && matches!(old.strata.last(), Some(Stratum::Copper {layer,..}) if *layer == row.signal))
+            })
+        })
+        .map(|profile| profile.id)
+        .collect()
+}
+
+/// Attach matching declared trials to the result, not a second copy of solver data.
+/// A stale declaration never promotes the calculation to a qualification.
+pub(super) fn matches_for_trial(project: &Project, signal: Uuid, width: i64, gap: Option<i64>) -> Vec<Value> {
+    project
+        .impedance_profiles()
+        .iter()
+        .filter_map(|profile| {
+            let row = profile.layers.binary_search_by_key(&signal, |row| row.signal).ok()?;
+            let dimensions = profile.layers[row].dimensions.as_ref()?;
+            (i64::from(dimensions.width_nm) == width && dimensions.gap_nm.map(i64::from) == gap)
+                .then(|| json!({"profile":profile.id,"target":profile.target,"stale":profile.is_stale()}))
+        })
+        .collect()
 }
 
 /// Refuse class bindings that name no class in the project catalog. Kept apart from `validate`
@@ -258,9 +323,11 @@ impl<'de> Deserialize<'de> for Profile {
             layers: Vec<Layer>,
             #[serde(default, deserialize_with = "optional_profile_ids")]
             classes: Option<Vec<Uuid>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            status: Option<Status>,
         }
         let fields: Fields = object(de)?;
-        Ok(Self { id: fields.id, name: fields.name, target: fields.target, layers: fields.layers, classes: fields.classes })
+        Ok(Self { id: fields.id, name: fields.name, target: fields.target, layers: fields.layers, classes: fields.classes, status: fields.status })
     }
 }
 
@@ -553,10 +620,20 @@ async fn prepare(source: Source, params: Value) -> Result<PreparedProfiles, Comm
                 crate::net_classes::MAX_CLASSES
             )));
         }
+        if row.get("status").is_some() {
+            return Err(CommandError::InvalidParams("impedance profile status is read-only".into()));
+        }
         profiles.push(Profile::deserialize(row).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     }
     canonicalize(&mut profiles, project.board.setup.as_ref()).map_err(CommandError::InvalidParams)?;
     validate_bindings(&profiles, &project.net_classes).map_err(CommandError::InvalidParams)?;
+    for profile in &mut profiles {
+        if let Some(old) = project.board.impedance_profiles.iter().find(|old| old.id == profile.id)
+            && (old.is_stale() || old.layers != profile.layers || old.target != profile.target)
+        {
+            profile.mark_stale();
+        }
+    }
     let changed = profiles != project.board.impedance_profiles;
     let preview = params["dry_run"].as_bool() == Some(true);
     let report = if preview {

@@ -1,5 +1,7 @@
 use super::*;
-use crate::persistence::{CURRENT_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+use crate::persistence::{
+    CURRENT_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, STALE_IMPEDANCE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path,
+};
 
 fn fixture() -> (Session, Vec<Uuid>, Value) {
     let mut session = Session::default();
@@ -152,6 +154,35 @@ fn board_setup_cannot_remove_a_declared_signal_layer() {
 }
 
 #[test]
+fn stack_and_profile_edits_invalidate_matching_trials_without_changing_solver_status() {
+    let (mut s, copper, mut records) = fixture();
+    records[0]["layers"] = json!([]);
+    set(&mut s, &records).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let trial = json!({"board":board,"signal_layer":copper[0],"reference_layers":[copper[1]],
+        "topology":"surface_microstrip","mode":"forward","width_nm":150000});
+    let estimate = json!({"board":board,"side":"front","width_nm":150000});
+    let calculate = super::super::CALCULATE_IMPEDANCE;
+    let outer = super::super::ESTIMATE_IMPEDANCE;
+    let original = s.execute(calculate, &trial).unwrap();
+    let bindings = &original["impedance"]["profile_bindings"];
+    assert_eq!(bindings, &json!([{"profile":records[1]["id"],"target":records[1]["target"],"stale":false}]));
+    assert_eq!(&s.execute(outer, &estimate).unwrap()["impedance"]["profile_bindings"], bindings);
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    setup["stackup"]["strata"][1]["thickness_nm"] = json!(230000);
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let report = s.execute(calculate, &trial).unwrap();
+    assert_eq!(report["impedance"]["profile_bindings"][0]["stale"], true);
+    assert_eq!(report["impedance"]["status"], original["impedance"]["status"]);
+    assert!(!s.project().unwrap().impedance_profiles()[1].is_stale());
+    s.apply("edit.undo", &json!({})).unwrap();
+    records[1]["layers"][1]["dimensions"]["width_nm"] = json!(160000);
+    set(&mut s, &records).unwrap();
+    assert!(s.project().unwrap().impedance_profiles()[0].is_stale());
+    assert!(s.execute(outer, &estimate).unwrap()["impedance"].get("profile_bindings").is_none());
+}
+
+#[test]
 fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();
@@ -180,6 +211,9 @@ fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
         },
         "require board setup",
     );
+    check(&|board| board["format"] = json!(STALE_IMPEDANCE_BOARD_FORMAT), "requires stale status");
+    check(&|board| board["impedance_profiles"][0]["status"] = json!("stale"), "stale impedance profiles require");
+    check(&|board| board["impedance_profiles"][0]["status"] = json!("verified"), "unknown variant");
     check(&|board| board["impedance_profiles"][1]["layers"][0]["signal"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
 }
 
@@ -825,6 +859,62 @@ mod bindings {
         assert_eq!(view(&s).tracks().len(), tracks);
         let widths = route(&mut s, &copper, Some(250000)).unwrap();
         assert!(widths.iter().all(|(_, width)| *width == 250000), "an explicit width wins: {widths:?}");
+    }
+
+    #[test]
+    fn dielectric_edit_marks_profiles_stale_without_resizing_copper() {
+        let (mut s, copper, class) = routed();
+        let profiles = json!([profile(&copper, Some(vec![class]))]);
+        set(&mut s, &profiles).unwrap();
+        route(&mut s, &copper, None).unwrap();
+        let tracks = view(&s).tracks().to_vec();
+        assert!(!tracks.is_empty());
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+        setup["stackup"]["strata"][1]["thickness_nm"] = json!(230_000);
+        let mut params = json!({"setup":setup,"expected_revision":s.revision()});
+        let preview = s.execute(crate::PREVIEW_BOARD_SETUP, &params).unwrap();
+        let report = &preview["board_setup_preview"];
+        assert_eq!(report["can_apply"], true, "{report}");
+        assert_eq!(
+            report["changes"]["stale_impedance_profiles"],
+            json!([
+                {"id":profiles[0]["id"],"name":profiles[0]["name"]}
+            ])
+        );
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        params["plan_token"] = report["plan_token"].clone();
+        s.apply(crate::SET_BOARD_SETUP, &params).unwrap();
+        assert_eq!(view(&s).tracks(), tracks.as_slice());
+        let query =
+            s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
+        let binding = &query["route_rules"]["applied"]["impedance"][0];
+        assert_eq!(binding["status"], "stale");
+        assert_eq!(binding["layers"][copper[2].to_string()], json!({"width_nm":160000,"gap_nm":180000}));
+        let applied = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&applied);
+        let mut board: Value = serde_json::from_slice(&applied[&path]).unwrap();
+        assert_eq!(board["format"], STALE_IMPEDANCE_BOARD_FORMAT);
+        let original: Value = serde_json::from_slice(&before[&path]).unwrap();
+        let mut unchanged = original["impedance_profiles"].clone();
+        unchanged[0]["status"] = json!("stale");
+        assert_eq!(board["impedance_profiles"], unchanged);
+        let mut wrong_header = applied.clone();
+        board["format"] = json!(IMPEDANCE_BINDING_BOARD_FORMAT);
+        wrong_header.insert(path, serde_json::to_vec(&board).unwrap());
+        assert!(decode_documents(&wrong_header).is_err());
+        assert_eq!(encode_documents(decode_documents(&applied).unwrap()).unwrap(), applied);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), applied);
+        let revision = s.revision();
+        assert_eq!(set(&mut s, &profiles).unwrap(), revision);
+        let snapshot = s.inspect();
+        for dry_run in [true, false] {
+            assert!(s.execute(SET, &json!({"profiles":unchanged,"expected_revision":revision,"dry_run":dry_run})).is_err());
+            assert_eq!(s.inspect(), snapshot);
+        }
     }
 
     #[test]

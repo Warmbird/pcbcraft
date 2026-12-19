@@ -95,7 +95,7 @@ fn profile_editor_preserves_stale_warning_when_renaming() {
     h.state_mut().run(SET_BOARD_SETUP, &json!({"expected_revision":revision,"setup":setup}));
     h.run();
     click(&mut h, "Impedance Profiles");
-    h.get_by_label("Stale: the physical stack changed. Review this profile's declared dimensions.");
+    h.get_by_label("Stale: stack or profile inputs changed. Review this profile's declared dimensions.");
     replace(&mut h, "Profile name", "Updated target");
     click(&mut h, "Preview");
     h.run();

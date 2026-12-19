@@ -150,7 +150,7 @@ impl Draft {
         let (before, rest) = self.profiles.split_at_mut(self.selected);
         let Some((profile, after)) = rest.split_first_mut() else { return changed };
         if profile.is_stale() {
-            ui.label("Stale: the physical stack changed. Review this profile's declared dimensions.");
+            ui.label("Stale: stack or profile inputs changed. Review this profile's declared dimensions.");
         }
         if !self.classes.is_empty() {
             let owners: HashMap<_, _> =

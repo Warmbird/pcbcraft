@@ -433,6 +433,10 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         "copper_layer": layer,
         "width_nm": {"value": width_nm, "source": width_source},
     });
+    let bindings = super::profiles::matches_for_trial(project, layer, width_nm, None);
+    if !bindings.is_empty() {
+        report["profile_bindings"] = json!(bindings);
+    }
     let undecided = |reason: &str| target.map(|_| json!({"target": params["target"], "decision": null, "reason": reason}));
     let side = setup.layers().iter().find(|record| record.id == layer && record.purpose == LayerPurpose::Copper).and_then(|record| record.side);
     let Some(side) = side else {

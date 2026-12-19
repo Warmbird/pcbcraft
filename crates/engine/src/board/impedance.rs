@@ -39,7 +39,7 @@ mod profiles;
 pub use profiles::{
     Binding, Dimensions, Layer, MAX_DIMENSION_NM, MAX_LAYERS, MAX_PROFILES, Mode, PreparedProfiles, Profile, ProfileJob, SET, Target,
 };
-pub(crate) use profiles::{BindingIndex, canonicalize, has_bindings, schema, validate, validate_bindings};
+pub(crate) use profiles::{BindingIndex, affected_profiles, canonicalize, has_bindings, schema, validate, validate_bindings};
 mod stripline;
 
 pub use stripline::Stripline;
@@ -1900,6 +1900,7 @@ impl Session {
             target_z0_milliohm: parsed.target_z0_milliohm,
             target_zdiff_milliohm: parsed.target_zdiff_milliohm,
         };
+        let mut matches = Vec::new();
         let mut result = if let Some(section) = parsed.cross_section {
             let stack_fields = [
                 ("signal_layer", parsed.signal_layer.is_some()),
@@ -1936,13 +1937,21 @@ impl Session {
                 cover_dk_millionths: parsed.cover_dk_millionths,
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
-            calculate_impedance(project.board_setup(), &request, command_solver(request.topology))?
+            let result = calculate_impedance(project.board_setup(), &request, command_solver(request.topology))?;
+            if request.mode == CalculationMode::Forward
+                && let Some(width) = request.width_nm
+                && request.topology.is_differential() == request.gap_nm.is_some()
+            {
+                matches = profiles::matches_for_trial(project, request.signal_layer, width, request.gap_nm);
+            }
+            result
         };
         result.board = Some(target);
-        Ok(json!({
-            "revision": self.revision(),
-            "impedance": result,
-        }))
+        let mut report = json!({"revision": self.revision(), "impedance": result});
+        if !matches.is_empty() {
+            report["impedance"]["profile_bindings"] = json!(matches);
+        }
+        Ok(report)
     }
 }
 

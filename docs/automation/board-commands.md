@@ -184,6 +184,22 @@ width or gap. Finish the pair first, or choose the width and gap explicitly to
 route through. These defaults neither resize
 existing copper nor calculate impedance or qualify a design.
 
+For a board-stack forward trial, `pcb.calculate_impedance` and
+`pcb.estimate_impedance` include `impedance.profile_bindings` when a declared
+signal layer, width and gap match. Each entry gives the profile UUID (`profile`),
+`target` and a `stale` boolean. This links the trial to the current board revision;
+it does not prove that a routed net belongs to a class or qualify the profile.
+Explicit cross sections and inverse solves do not match board geometry this way.
+
+Setup preview lists `changes.stale_impedance_profiles`. Changing a stratum
+marks profiles with signal rows stale because profiles do not pin a reference
+span. A solder mask change affects only rows on that surface. Changing a
+profile's target or layer declarations also marks it stale. Review `status: "stale"`
+in inspection, the profile editor or applied route rules. Omit this read-only
+field from edits. The warning survives resubmission; undo the change or replace
+the reviewed profile with a new identity. Routing still uses declared dimensions.
+
+
 ## Test-point marks
 
 Use `pcb.set_test_point` with the board UUID and `expected_revision` from
