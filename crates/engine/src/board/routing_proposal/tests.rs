@@ -467,10 +467,21 @@ fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
     drc.baseline.counts.insert(Kind::Unconnected, MAX_LISTED + 1);
     assert!(drc.checks_complete());
     assert!(drc.introduces_no_new_findings());
+    assert!(drc.confirmed_new_violations().unwrap().is_empty());
     let mut nonempty = drc.clone();
     nonempty.candidate.total = 1;
     nonempty.candidate.counts.insert(Kind::Unconnected, 1);
     assert!(!nonempty.introduces_no_new_findings());
+    assert!(nonempty.confirmed_new_violations().is_none());
+    // A page shift can also produce an apparent addition that must not be shown.
+    nonempty.new_violations.push(nonempty.baseline.violations[0].clone());
+    assert!(nonempty.confirmed_new_violations().is_none());
+    nonempty.candidate.next = nonempty.baseline.next.clone();
+    assert!(nonempty.confirmed_new_violations().is_none());
+    nonempty.baseline.next = None;
+    assert!(nonempty.confirmed_new_violations().is_none());
+    nonempty.candidate.next = None;
+    assert_eq!(nonempty.confirmed_new_violations().unwrap().len(), 1);
     nonempty.baseline.counts.insert(Kind::UnconnectedUnavailable, 1);
     assert!(!nonempty.checks_complete());
     let run = example_run(RoutingJobOutcome::Finished);

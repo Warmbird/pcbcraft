@@ -77,6 +77,7 @@ impl ProposalOverlayReport {
 pub struct ProposalDrcReport {
     pub baseline: DrcReport,
     pub candidate: DrcReport,
+    /// Raw page difference. Use [`Self::confirmed_new_violations`] for display.
     pub new_violations: Vec<DrcViolation>,
     connectivity_before_after: [Option<super::drc::ConnectivityCounts>; 2],
 }
@@ -89,6 +90,15 @@ impl ProposalDrcReport {
         Self { baseline, candidate, new_violations, connectivity_before_after: [before, after] }
     }
 
+    /// Exact new findings, or `None` when comparing only the listed pages could
+    /// miss a finding or mistake an existing one for a new one.
+    pub fn confirmed_new_violations(&self) -> Option<&[DrcViolation]> {
+        if self.candidate.total == 0 {
+            return Some(&[]);
+        }
+        (self.baseline.next.is_none() && self.candidate.next.is_none()).then_some(&self.new_violations)
+    }
+
     /// True when the proposal introduces zero DRC findings beyond the captured baseline.
     ///
     /// A clean candidate needs no baseline listing. Otherwise require both full listings
@@ -97,9 +107,7 @@ impl ProposalDrcReport {
         if self.candidate.total == 0 {
             return true;
         }
-        self.new_violations.is_empty()
-            && self.baseline.next.is_none()
-            && self.candidate.next.is_none()
+        self.confirmed_new_violations().is_some_and(<[_]>::is_empty)
             && self.candidate.counts.iter().all(|(kind, &count)| count <= self.baseline.counts.get(kind).copied().unwrap_or(0))
     }
 }

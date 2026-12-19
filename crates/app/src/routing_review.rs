@@ -122,7 +122,14 @@ impl Review {
         if let Some(report) = &preview.report
             && let Some(drc) = report.drc()
         {
-            ui.label(format!("DRC: {} → {} findings · {} new", drc.baseline.total, drc.candidate.total, drc.new_violations.len()));
+            let totals = format!("DRC: {} → {} findings", drc.baseline.total, drc.candidate.total);
+            let confirmed = drc.confirmed_new_violations();
+            if let Some(findings) = confirmed {
+                ui.label(format!("{totals} · {} new", findings.len()));
+            } else {
+                ui.label(totals);
+                ui.label("Incomplete comparison: the DRC list is truncated. Apply is disabled because new findings cannot be determined.");
+            }
             let rules = &drc.candidate.rules;
             ui.label(format!(
                 "Board rules: {:.3} mm clearance · {:.3} mm minimum width · {} parallel-run limits",
@@ -139,9 +146,9 @@ impl Review {
                 ui.label("Remaining connections unavailable");
             }
             ui.label(format!("Not checked: {}", report.unsupported_checks().join(", ")));
-            if !drc.new_violations.is_empty() {
+            if let Some(findings) = confirmed.filter(|items| !items.is_empty()) {
                 egui::ScrollArea::vertical().max_height(100.).show(ui, |ui| {
-                    for finding in &drc.new_violations {
+                    for finding in findings {
                         ui.label(&finding.message);
                     }
                 });
