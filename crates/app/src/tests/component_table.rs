@@ -772,3 +772,110 @@ fn query_predicate_filtering_and_locate_stay_read_only() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// F1: Distinct symbol definitions with identical Value, empty footprint and empty metadata
+/// must stay separate in grouped mode rather than collapsing into one editable row.
+#[test]
+fn grouped_mode_separates_distinct_definitions_with_equal_display_fields() {
+    let mut h = editor();
+    let ids: Vec<String> = h.state().session.project().unwrap().components().map(|p| p.id()).collect();
+    // Give R4 (resistor) and U1 (dual-amplifier) the exact same Value and no footprint/fields.
+    h.state_mut().run(
+        "part.set_fields",
+        &json!({
+            "edits": [
+                {"component": ids[3], "value": "SAME"},
+                {"component": ids[4], "value": "SAME"},
+            ],
+            "expected_revision": h.state().session.revision(),
+        }),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    open(&mut h);
+    click(&mut h, "Group identical parts");
+    // R1 (unique fields), R2+R3 (grouped), R4 (resistor "SAME"), U1 (dual-amplifier "SAME") -> 4 groups.
+    h.get_by_label("5 components · 4 groups shown · 0 selected");
+    h.get_by_label("R4");
+    h.get_by_label("U1");
+}
+
+/// F2: Staging an edit on one member, regrouping so the cell is mixed `(varies)`, then opening
+/// and leaving the inline editor unchanged via Tab or focus loss must preserve the staged edit.
+#[test]
+fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    open(&mut h);
+
+    // Stage a new Value on R2 alone (R2 and R3 start identical at 1k).
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("2.2k".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    h.get_by_label("Preview 1 cell edit");
+
+    // Switch to grouped mode: R2 and R3 collapse into one group whose Value cell shows "(varies)".
+    click(&mut h, "Group identical parts");
+    h.get_by_label("R2, R3");
+    h.get_by_label("(varies)");
+
+    // Open the mixed Value cell and immediately press Tab without typing.
+    click(&mut h, "(varies)");
+    click(&mut h, "(varies)");
+    h.key_press(Key::Tab);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+
+    // R2's staged edit must still be pending and apply only to R2.
+    h.get_by_label("Preview 1 cell edit");
+    click(&mut h, "Preview 1 cell edit");
+    h.get_by_label("1 field changes on 1 components");
+    click(&mut h, "Apply");
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.components().find(|p| p.reference() == "R2").unwrap().value(), "2.2k");
+    assert_eq!(project.components().find(|p| p.reference() == "R3").unwrap().value(), "1k");
+}
+
+/// F3: If the active cell's row is hidden by a filter, pasting must be refused visibly rather
+/// than silently retargeting row 0.
+#[test]
+fn paste_refuses_when_active_cell_is_hidden_by_filter() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+
+    // Select R2's Value cell.
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+
+    // Filter down to R1 only, then leave the filter box.
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.get_by_label("Filter components").type_text("R1");
+    h.run();
+    h.get_by_label("5 components · 1 shown · 0 selected");
+    h.key_press(Key::Tab);
+    h.run();
+
+    // Paste must be refused visibly and leave R1 untouched.
+    h.event(egui::Event::Paste("99k".into()));
+    h.run();
+    h.get_by_label_contains("Selected cell is hidden by the current filter");
+    assert!(h.query_by_label("Apply").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(bytes(&h), before);
+}

@@ -13,7 +13,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     Project,
     library::parts::PadIds,
-    part_instances::{ComponentRow, SET_FIELDS},
+    part_instances::{ComponentFilterError, ComponentIdentity, ComponentRow, SET_FIELDS},
     schematic::{
         fields::{self, STANDARD},
         navigation,
@@ -215,8 +215,21 @@ struct InlineEdit {
     col_key: String,
     /// Working text buffer for text cells.
     draft: String,
+    /// Initial text when the editor opened, used to detect unchanged commits.
+    initial_draft: String,
+    /// Whether the opened grouped cell had differing member values before editing.
+    mixed: bool,
+    /// Whether the user explicitly edited the text buffer since opening.
+    touched: bool,
     /// Focus/open the widget on its first frame.
     just_opened: bool,
+}
+
+/// Displayed text and state for one table cell.
+struct CellDisplay {
+    text: String,
+    modified: bool,
+    mixed: bool,
 }
 
 /// One displayed row in the table: either a single physical component or a group of identical
@@ -241,11 +254,11 @@ impl<'a> DisplayRow<'a> {
         self.members.len() > 1
     }
 
-    /// Cell text for `column`, applying any staged pending edits for the row's members.
-    fn cell_text(&self, column: &Column, pending: &BTreeMap<(String, String), PendingValue>) -> (String, bool) {
+    /// Cell text and state for `column`, applying any staged pending edits for the row's members.
+    fn cell_display(&self, column: &Column, pending: &BTreeMap<(String, String), PendingValue>) -> CellDisplay {
         match column {
-            Column::Quantity => (self.quantity.clone(), false),
-            Column::Reference if self.is_multi() => (self.references.clone(), false),
+            Column::Quantity => CellDisplay { text: self.quantity.clone(), modified: false, mixed: false },
+            Column::Reference if self.is_multi() => CellDisplay { text: self.references.clone(), modified: false, mixed: false },
             _ => {
                 let col_key = column.key();
                 let mut values = Vec::with_capacity(self.members.len());
@@ -263,66 +276,75 @@ impl<'a> DisplayRow<'a> {
                     }
                 }
                 let first = values.first().cloned().unwrap_or_default();
-                if values.iter().all(|v| v == &first) { (first, modified) } else { ("(varies)".into(), modified) }
+                if values.iter().all(|v| v == &first) {
+                    CellDisplay { text: first, modified, mixed: false }
+                } else {
+                    CellDisplay { text: "(varies)".into(), modified, mixed: true }
+                }
             }
-        }
-    }
-
-    /// Base (unmodified) cell text from the project snapshot for `column`.
-    fn base_cell_text(&self, column: &Column) -> String {
-        match column {
-            Column::Quantity => self.quantity.clone(),
-            Column::Reference if self.is_multi() => self.references.clone(),
-            _ => column.cell(self.representative()).to_owned(),
         }
     }
 }
 
-/// Grouping signature for identical parts: exact value, assigned footprint identity, tolerance,
-/// and all component field values (excluding Reference, which identifies each instance).
-fn group_signature(row: &ComponentRow, data_cols: &[Column]) -> Vec<String> {
-    let mut key = Vec::with_capacity(data_cols.len() + 2);
-    key.push(row.value.clone());
-    key.push(row.tolerance.clone().unwrap_or_default());
-    match &row.footprint {
-        Some(fp) => key.push(footprint_key(&fp.library, &fp.definition, fp.definition_revision)),
-        None => key.push(String::new()),
-    }
-    for col in data_cols {
-        if !matches!(col, Column::Reference | Column::Quantity | Column::Value | Column::Footprint) {
-            key.push(col.cell(row).to_owned());
+/// Sparse grouping key for identical parts: engine-provided symbol and pinned part-selection
+/// identity, exact value, tolerance, assigned footprint identity, and only the component's own
+/// non-empty fields (excluding Reference). Avoids materializing a component-by-column matrix.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GroupKey {
+    identity: ComponentIdentity,
+    value: String,
+    tolerance: Option<String>,
+    footprint: Option<(String, String, u32)>,
+    fields: BTreeMap<String, String>,
+}
+
+fn group_key(row: &ComponentRow) -> GroupKey {
+    let mut fields = BTreeMap::new();
+    for (id, field) in &row.fields {
+        if field.value.is_empty() {
+            continue;
         }
+        let key = if STANDARD.iter().any(|(std_id, _)| std_id == id) { format!("s:{id}") } else { format!("c:{}", field.name.to_lowercase()) };
+        fields.insert(key, field.value.clone());
     }
-    key
+    GroupKey {
+        identity: row.identity.clone(),
+        value: row.value.clone(),
+        tolerance: row.tolerance.clone(),
+        footprint: row.footprint.as_ref().map(|fp| (fp.library.clone(), fp.definition.clone(), fp.definition_revision)),
+        fields,
+    }
 }
 
 /// Build displayed rows from filtered physical components. When `grouped` is true, identical parts
 /// collapse into one editable row whose References list joins members in natural order.
-fn build_display_rows<'a>(filtered: &[&'a ComponentRow], data_cols: &[Column], grouped: bool) -> Vec<DisplayRow<'a>> {
+fn build_display_rows<'a>(filtered: &[&'a ComponentRow], grouped: bool) -> Vec<DisplayRow<'a>> {
     if !grouped {
         return filtered
             .iter()
             .map(|&row| DisplayRow { key: row.component.clone(), members: vec![row], references: row.reference.clone(), quantity: "1".into() })
             .collect();
     }
-    let mut order: Vec<Vec<String>> = Vec::new();
-    let mut buckets: BTreeMap<Vec<String>, Vec<&'a ComponentRow>> = BTreeMap::new();
+    let mut groups: Vec<Vec<&'a ComponentRow>> = Vec::new();
+    let mut index: BTreeMap<GroupKey, usize> = BTreeMap::new();
     for &row in filtered {
-        let sig = group_signature(row, data_cols);
-        if !buckets.contains_key(&sig) {
-            order.push(sig.clone());
+        let key = group_key(row);
+        if let Some(&slot) = index.get(&key) {
+            groups[slot].push(row);
+        } else {
+            let slot = groups.len();
+            index.insert(key, slot);
+            groups.push(vec![row]);
         }
-        buckets.entry(sig).or_default().push(row);
     }
-    order
+    groups
         .into_iter()
-        .filter_map(|sig| {
-            let mut members = buckets.remove(&sig)?;
+        .map(|mut members| {
             members.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.reference, &b.reference));
             let references = members.iter().map(|m| m.reference.as_str()).collect::<Vec<_>>().join(", ");
             let quantity = members.len().to_string();
             let key = format!("group:{}", members[0].component);
-            Some(DisplayRow { key, members, references, quantity })
+            DisplayRow { key, members, references, quantity }
         })
         .collect()
 }
@@ -514,8 +536,15 @@ impl Table {
     }
 
     /// Commit the open inline text editor's draft into `self.pending` and close the editor.
+    /// Leaving a mixed grouped cell untouched preserves its existing per-member staged edits.
     fn commit_inline_edit(&mut self, displayed: &[DisplayRow<'_>], cols: &[Column]) {
         let Some(edit) = self.editing.take() else { return };
+        if edit.mixed && !edit.touched && edit.draft == edit.initial_draft {
+            return;
+        }
+        if !edit.mixed && edit.draft == edit.initial_draft {
+            return;
+        }
         if let Some(row) = displayed.iter().find(|r| r.key == edit.row_key)
             && let Some(col) = cols.iter().find(|c| c.key() == edit.col_key)
             && *col != Column::Footprint
@@ -532,10 +561,18 @@ impl Table {
         if !col.is_editable(row.is_multi()) {
             return;
         }
-        let (current, _) = row.cell_text(col, &self.pending);
-        let original = if current == "(varies)" { row.base_cell_text(col) } else { current };
+        let cell = row.cell_display(col, &self.pending);
+        let initial = if cell.mixed { String::new() } else { cell.text };
         self.active_cell = Some((row.key.clone(), col.key()));
-        self.editing = Some(InlineEdit { row_key: row.key.clone(), col_key: col.key(), draft: original, just_opened: true });
+        self.editing = Some(InlineEdit {
+            row_key: row.key.clone(),
+            col_key: col.key(),
+            draft: initial.clone(),
+            initial_draft: initial,
+            mixed: cell.mixed,
+            touched: false,
+            just_opened: true,
+        });
         self.reveal_active = true;
         self.error = None;
     }
@@ -711,15 +748,7 @@ impl Table {
                         if needle.is_empty() {
                             return Err(format!("Row {}: footprint cell cannot be cleared by paste; choose a footprint.", row.references));
                         }
-                        let found = catalog
-                            .iter()
-                            .find(|d| {
-                                d.name.eq_ignore_ascii_case(needle)
-                                    || d.id.eq_ignore_ascii_case(needle)
-                                    || format!("{}/{}", d.library, d.id).eq_ignore_ascii_case(needle)
-                                    || footprint_key(&d.library, &d.id, d.revision).eq_ignore_ascii_case(needle)
-                            })
-                            .ok_or_else(|| format!("Row {}: unknown footprint `{needle}`.", row.references))?;
+                        let found = resolve_footprint_paste(&catalog, needle, &row.references)?;
                         PendingValue::Footprint { key: footprint_key(&found.library, &found.id, found.revision), label: found.name.clone() }
                     }
                     _ => PendingValue::Text(raw_cell.clone()),
@@ -732,6 +761,34 @@ impl Table {
             self.stage_cell(&displayed[r], &cols[c], value);
         }
         Ok(count)
+    }
+}
+
+/// Resolve a pasted footprint cell against the project's pinned catalog.
+/// Prefers an exact immutable `library/id/revision` key; otherwise requires a unique match across
+/// `library/id`, `id`, or `name` and rejects ambiguous aliases with a qualification hint.
+fn resolve_footprint_paste<'a>(
+    catalog: &'a [pcbcraft_engine::board::definition::FootprintDefinition],
+    needle: &str,
+    row_label: &str,
+) -> Result<&'a pcbcraft_engine::board::definition::FootprintDefinition, String> {
+    let exact: Vec<_> = catalog.iter().filter(|d| footprint_key(&d.library, &d.id, d.revision).eq_ignore_ascii_case(needle)).collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    let matches: Vec<_> = catalog
+        .iter()
+        .filter(|d| {
+            d.name.eq_ignore_ascii_case(needle) || d.id.eq_ignore_ascii_case(needle) || format!("{}/{}", d.library, d.id).eq_ignore_ascii_case(needle)
+        })
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!("Row {row_label}: unknown footprint `{needle}`.")),
+        many => {
+            let candidates = many.iter().map(|d| footprint_key(&d.library, &d.id, d.revision)).collect::<Vec<_>>().join(", ");
+            Err(format!("Row {row_label}: ambiguous footprint `{needle}` matches {candidates}; specify library/id/revision."))
+        }
     }
 }
 
@@ -923,8 +980,12 @@ impl PcbApp {
                         active_query_filter = true;
                         indices.into_iter().filter_map(|i| rows.get(i)).collect()
                     }
-                    Err(err) => {
+                    Err(ComponentFilterError::Parse(err)) => {
                         query_error = Some(format!("Query error ({err})"));
+                        Vec::new()
+                    }
+                    Err(ComponentFilterError::Unavailable(err)) => {
+                        query_error = Some(format!("Query unavailable ({err})"));
                         Vec::new()
                     }
                 },
@@ -933,12 +994,16 @@ impl PcbApp {
                         active_query_filter = true;
                         indices.into_iter().filter_map(|i| rows.get(i)).collect()
                     }
-                    Err(_) => rows.iter().filter(|row| matches_text(row, &data_cols, &table.filter)).collect(),
+                    Err(ComponentFilterError::Parse(_)) => rows.iter().filter(|row| matches_text(row, &data_cols, &table.filter)).collect(),
+                    Err(ComponentFilterError::Unavailable(err)) => {
+                        query_error = Some(format!("Query unavailable ({err})"));
+                        Vec::new()
+                    }
                 },
             }
         };
 
-        let mut displayed = build_display_rows(&filtered, &data_cols, table.grouped);
+        let mut displayed = build_display_rows(&filtered, table.grouped);
         if let Some(sort_col) = table.sort.column()
             && sort_col < cols.len()
         {
@@ -947,7 +1012,7 @@ impl PcbApp {
             let mut keyed: Vec<(DisplayRow<'_>, String)> = displayed
                 .into_iter()
                 .map(|row| {
-                    let key = row.cell_text(col, pending).0;
+                    let key = row.cell_display(col, pending).text;
                     (row, key)
                 })
                 .collect();
@@ -1012,19 +1077,20 @@ impl PcbApp {
                 table.notice = None;
                 match parse_spreadsheet_range(&text) {
                     Ok(grid) => {
-                        let start_row = table
-                            .active_cell
-                            .as_ref()
-                            .and_then(|(rk, _)| displayed.iter().position(|r| r.key == *rk))
-                            .or_else(|| displayed.iter().position(|r| table.selected.contains(&r.key)))
-                            .unwrap_or(0);
-                        let default_col = cols.iter().position(|c| *c == Column::Value).unwrap_or(0);
-                        let start_col =
-                            table.active_cell.as_ref().and_then(|(_, ck)| cols.iter().position(|c| c.key() == *ck)).unwrap_or(default_col);
                         if displayed.is_empty() {
                             table.error = Some("No matching components to paste into.".into());
                         } else {
-                            match table.apply_paste_grid(&project, &displayed, &cols, start_row, start_col, &grid) {
+                            let default_col = cols.iter().position(|c| *c == Column::Value).unwrap_or(0);
+                            let target = match &table.active_cell {
+                                Some((rk, ck)) => match (displayed.iter().position(|r| r.key == *rk), cols.iter().position(|c| c.key() == *ck)) {
+                                    (Some(r), Some(c)) => Ok((r, c)),
+                                    _ => Err("Selected cell is hidden by the current filter; select a visible cell before pasting.".to_owned()),
+                                },
+                                None => Ok((displayed.iter().position(|r| table.selected.contains(&r.key)).unwrap_or(0), default_col)),
+                            };
+                            match target
+                                .and_then(|(start_row, start_col)| table.apply_paste_grid(&project, &displayed, &cols, start_row, start_col, &grid))
+                            {
                                 Ok(count) => {
                                     table.notice = Some(format!(
                                         "Pasted {count} cell{} ({}×{}). Review the dry-run preview and Apply to commit.",
@@ -1268,15 +1334,18 @@ impl PcbApp {
                             }
                         } else if let Some(edit) = &mut table.editing {
                             let response = tables::cell_field(ui, &mut edit.draft, opened, &handle);
+                            if response.changed() {
+                                edit.touched = true;
+                            }
                             if response.lost_focus() {
                                 inline_finished = true;
                             }
                         }
                     } else {
-                        let (text, modified) = row.cell_text(col, &table.pending);
+                        let cell = row.cell_display(col, &table.pending);
                         let focused = table.active_cell.as_ref().is_some_and(|(rk, ck)| rk == &row.key && ck == &col_key);
                         let empty_label = format!("{} — {}", row.references, col.label());
-                        let click_info = tables::selectable_cell(ui, &text, &empty_label, selected, focused, modified, editable, &handle);
+                        let click_info = tables::selectable_cell(ui, &cell.text, &empty_label, selected, focused, cell.modified, editable, &handle);
                         if click_info.double_clicked || click_info.clicked {
                             cell_clicked = Some((r_idx, c_idx, click_info.double_clicked, click_info.modifiers));
                         }
@@ -1365,7 +1434,7 @@ impl PcbApp {
             } else {
                 table.selected.clone()
             };
-            let next_displayed = build_display_rows(&filtered, &data_cols, table.grouped);
+            let next_displayed = build_display_rows(&filtered, table.grouped);
             table.selected = next_displayed
                 .iter()
                 .filter(|row| row.members.iter().any(|m| selected_components.contains(&m.component)))
@@ -1473,5 +1542,95 @@ impl PcbApp {
         if !close && !closing {
             self.dialog = Dialog::ComponentTable(table);
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use pcbcraft_engine::board::definition::{FootprintDefinition, Source};
+
+    fn stub_footprint(library: &str, id: &str, revision: u32, name: &str) -> FootprintDefinition {
+        FootprintDefinition {
+            format: "pcbcraft-footprint/26".into(),
+            library: library.into(),
+            id: id.into(),
+            revision,
+            name: name.into(),
+            license: "CC0-1.0".into(),
+            source: Source { origin: String::new(), datasheet: None, note: None },
+            pads: Vec::new(),
+            non_plated_holes: Vec::new(),
+            mechanical_slots: Vec::new(),
+            user_layers: Vec::new(),
+            layer_artwork: Vec::new(),
+            fields: Vec::new(),
+            process: None,
+            net_ties: Vec::new(),
+            jumper_groups: Vec::new(),
+            rule_areas: Vec::new(),
+            assets: Vec::new(),
+            imported_body_models: Vec::new(),
+            reference_images: Vec::new(),
+            cutouts: Vec::new(),
+            courtyard: None,
+            silkscreen: Vec::new(),
+            fabrication: Vec::new(),
+            model: None,
+            models: Vec::new(),
+        }
+    }
+
+    /// F4: Ambiguous footprint aliases across two revisions sharing one name are rejected with
+    /// a qualification hint, while an exact `library/id/revision` key resolves uniquely.
+    #[test]
+    fn resolve_footprint_paste_rejects_ambiguous_revisions_and_accepts_exact_key() {
+        let catalog = vec![
+            stub_footprint("basic-components", "resistor-0402", 3, "0402 Resistor"),
+            stub_footprint("basic-components", "resistor-0402", 4, "0402 Resistor"),
+        ];
+        let err = resolve_footprint_paste(&catalog, "0402 Resistor", "R1").unwrap_err();
+        assert!(err.contains("ambiguous footprint"), "{err}");
+        assert!(err.contains("basic-components/resistor-0402/3"), "{err}");
+        assert!(err.contains("basic-components/resistor-0402/4"), "{err}");
+
+        let err_id = resolve_footprint_paste(&catalog, "basic-components/resistor-0402", "R1").unwrap_err();
+        assert!(err_id.contains("ambiguous footprint"), "{err_id}");
+
+        let exact = resolve_footprint_paste(&catalog, "basic-components/resistor-0402/4", "R1").unwrap();
+        assert_eq!(exact.revision, 4);
+    }
+
+    /// F6: Grouping many components with disjoint custom field names stays sparse (each key holds
+    /// only that component's own non-empty fields, never a component-by-column dense matrix).
+    #[test]
+    fn build_display_rows_stays_sparse_with_disjoint_custom_fields() {
+        let mut rows = Vec::with_capacity(256);
+        for i in 0..256usize {
+            let mut fields = BTreeMap::new();
+            fields.insert(format!("custom-{i}"), pcbcraft_engine::schematic::fields::Field { name: format!("Attr{i}"), value: "yes".into() });
+            rows.push(ComponentRow {
+                component: format!("component-{i}"),
+                identity: ComponentIdentity {
+                    symbol_library: "starter".into(),
+                    symbol_id: "resistor".into(),
+                    symbol_revision: 1,
+                    ..Default::default()
+                },
+                reference: format!("R{}", i + 1),
+                value: "10k".into(),
+                tolerance: None,
+                units: 1,
+                fields,
+                alternates: Vec::new(),
+                footprint: None,
+            });
+        }
+        for row in &rows {
+            assert_eq!(group_key(row).fields.len(), 1);
+        }
+        let refs: Vec<&ComponentRow> = rows.iter().collect();
+        let displayed = build_display_rows(&refs, true);
+        assert_eq!(displayed.len(), 256);
     }
 }

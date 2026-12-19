@@ -91,3 +91,44 @@ fn query_predicate_filters_component_rows_read_only() {
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// A failing classified-terminal projection must propagate as `ComponentFilterError::Unavailable`
+/// rather than silently returning an empty index (which would make negated `net_class` predicates
+/// falsely match every component).
+#[test]
+fn query_predicate_propagates_net_class_projection_errors() {
+    use crate::{
+        nets::{Anchor, AnchorKind, ClassBinding, ClassDefinition, NetRecord, State},
+        part_instances::ComponentFilterError,
+    };
+    use uuid::Uuid;
+
+    let s = fixture();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let class_id = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    std::sync::Arc::make_mut(&mut project.net_classes).definitions.push(ClassDefinition {
+        id: class_id,
+        name: "Power".into(),
+        description: String::new(),
+        clearance_nm: None,
+        track_width_nm: None,
+        via_drill_nm: None,
+        via_diameter_nm: None,
+        diff_pair_gap_nm: None,
+        thermal: None,
+    });
+    let net_id = Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
+    std::sync::Arc::make_mut(&mut project.net_registry).records.push(NetRecord {
+        id: net_id,
+        name: "VCC".into(),
+        primary: Anchor { project: project.id(), scope: project.net_scope(), kind: AnchorKind::Terminal, object: 999_999, terminal: "1".into() },
+        state: State::Active {},
+        class_bindings: vec![ClassBinding { class: class_id }],
+    });
+
+    let rows = project.component_rows();
+    let err = project.filter_component_rows(&rows, r#"not (net_class = "Power")"#).unwrap_err();
+    assert!(matches!(err, ComponentFilterError::Unavailable(_)), "expected Unavailable, got {err:?}");
+    let parse_err = project.filter_component_rows(&rows, "value > 10").unwrap_err();
+    assert!(matches!(parse_err, ComponentFilterError::Parse(_)), "expected Parse, got {parse_err:?}");
+}

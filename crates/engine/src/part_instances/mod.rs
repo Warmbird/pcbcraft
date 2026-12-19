@@ -19,7 +19,7 @@ pub use fields::SET_FIELDS;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, sync::Arc};
-pub use table::{ComponentRow, FootprintRow, INSPECT_FIELDS};
+pub use table::{ComponentFilterError, ComponentIdentity, ComponentRow, FootprintRow, INSPECT_FIELDS};
 
 /// Project selection pins every required native record; source locations and provider state stay outside.
 #[derive(Clone, Debug, PartialEq, Eq)]

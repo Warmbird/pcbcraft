@@ -317,7 +317,7 @@ impl State {
         if !same_cache {
             let mut net_names = BTreeMap::new();
             if let Ok(rows) = view.inspect_zone_nets() {
-                for choice in net_choices(&rows) {
+                for choice in net_choices(&rows, |anchor| view.parse_net_anchor(anchor).ok()) {
                     if let Some(id) = choice.id {
                         net_names.insert(id, choice.label);
                     }

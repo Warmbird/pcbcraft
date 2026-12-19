@@ -25,11 +25,47 @@ pub(crate) const COMMAND: Command = Command {
     params: &[],
 };
 
+/// Stable engine-provided definition and part-selection identity for grouping identical parts.
+/// Omitted from `part.inspect_fields` JSON output so the wire schema stays unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ComponentIdentity {
+    pub symbol_library: String,
+    pub symbol_id: String,
+    pub symbol_revision: u32,
+    pub part_definition: Option<(String, String, u32)>,
+    pub part_package: Option<String>,
+    pub part_manufacturer: Option<(String, String, u32)>,
+    pub part_requirements: Option<String>,
+}
+
+/// Error returned when evaluating an object-query filter over component rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentFilterError {
+    /// The query string failed to parse as an object-query expression.
+    Parse(ParseError),
+    /// The query parsed, but a required project index (such as classified nets) could not be built.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for ComponentFilterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "{err}"),
+            Self::Unavailable(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for ComponentFilterError {}
+
 /// One physical component, however many schematic units of it are placed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ComponentRow {
     /// Stable `component-N` identity that `part.set_fields` addresses.
     pub component: String,
+    /// Stable symbol and pinned part-selection identity for grouping identical parts.
+    #[serde(skip)]
+    pub identity: ComponentIdentity,
     pub reference: String,
     /// The value as the symbol inspector shows it; submitting it unchanged keeps the value.
     pub value: String,
@@ -71,6 +107,26 @@ impl Project {
             .values()
             .map(|part| ComponentRow {
                 component: part.id(),
+                identity: ComponentIdentity {
+                    symbol_library: part.definition.library.clone(),
+                    symbol_id: part.definition.id.clone(),
+                    symbol_revision: part.definition.revision(),
+                    part_definition: part.part.as_ref().map(|sel| {
+                        let r = sel.resolved.definition.reference();
+                        (r.library, r.id, r.revision)
+                    }),
+                    part_package: part.part.as_ref().and_then(|sel| sel.package.clone()),
+                    part_manufacturer: part.part.as_ref().and_then(|sel| {
+                        sel.manufacturer.as_ref().map(|m| {
+                            let r = m.reference();
+                            (r.library, r.id, r.revision)
+                        })
+                    }),
+                    part_requirements: part
+                        .part
+                        .as_ref()
+                        .and_then(|sel| (!sel.requirements.is_empty()).then(|| serde_json::to_string(&sel.requirements).unwrap_or_default())),
+                },
                 reference: part.reference.clone(),
                 value: part.display_value().into_owned(),
                 tolerance: part.part.as_ref().and_then(super::Selection::tolerance),
@@ -89,11 +145,12 @@ impl Project {
 
     /// Filter `rows` (from [`Self::component_rows`]) using an object-query expression parsed by
     /// `crate::query::parse`. Returns matching indices in `rows`'s order without mutating project
-    /// state, revision or undo history.
-    pub fn filter_component_rows(&self, rows: &[ComponentRow], query_text: &str) -> Result<Vec<usize>, ParseError> {
-        let parsed = query::parse(query_text.trim())?;
+    /// state, revision or undo history. Propagates index-construction errors instead of treating
+    /// failed lookups as empty sets.
+    pub fn filter_component_rows(&self, rows: &[ComponentRow], query_text: &str) -> Result<Vec<usize>, ComponentFilterError> {
+        let parsed = query::parse(query_text.trim()).map_err(ComponentFilterError::Parse)?;
         let needs = QueryNeeds::from_expression(&parsed.expression);
-        let index = ComponentQueryIndex::build(self, needs);
+        let index = ComponentQueryIndex::build(self, needs).map_err(ComponentFilterError::Unavailable)?;
         Ok(rows.iter().enumerate().filter_map(|(i, row)| index.matches_expression(row, &parsed.expression).then_some(i)).collect())
     }
 }
@@ -151,7 +208,7 @@ struct ComponentQueryIndex<'a> {
 }
 
 impl<'a> ComponentQueryIndex<'a> {
-    fn build(project: &'a Project, needs: QueryNeeds) -> Self {
+    fn build(project: &'a Project, needs: QueryNeeds) -> Result<Self, String> {
         let mut sheets = BTreeMap::<u64, BTreeSet<String>>::new();
         let mut unit_references = BTreeMap::<u64, Vec<String>>::new();
         let mut nets = BTreeMap::<u64, BTreeSet<String>>::new();
@@ -165,7 +222,8 @@ impl<'a> ComponentQueryIndex<'a> {
             } else {
                 BTreeMap::new()
             };
-            let classified_terminals = if class_names.is_empty() { BTreeMap::new() } else { project.classified_terminals().unwrap_or_default() };
+            let classified_terminals =
+                if class_names.is_empty() { BTreeMap::new() } else { project.classified_terminals().map_err(|err| err.to_string())? };
             let net_class_names_by_net: BTreeMap<Uuid, Vec<&str>> = if classified_terminals.is_empty() {
                 BTreeMap::new()
             } else {
@@ -245,7 +303,7 @@ impl<'a> ComponentQueryIndex<'a> {
             }
         }
 
-        Self { sheets, unit_references, nets, net_classes, part_groups, layers }
+        Ok(Self { sheets, unit_references, nets, net_classes, part_groups, layers })
     }
 
     fn ordinal(component: &str) -> Option<u64> {
