@@ -909,7 +909,6 @@ impl BoardView<'_> {
         }
 
         push_unrouted(self, self.ratsnest(), &mut found);
-        length::check_net_lengths(self, &geometry, &mut found);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -932,6 +931,8 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
+        let mut lengths = length::LengthCheck::new(self, &geometry);
+        while !lengths.step(self, &geometry, fill.as_ref(), 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
