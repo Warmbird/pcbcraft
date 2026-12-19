@@ -107,6 +107,7 @@ impl Session {
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
         let mut board_rules = None;
+        let mut rebound_pair_classes = false;
         let id = if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
@@ -156,6 +157,7 @@ impl Session {
                     if class.net_class == Some(id) {
                         class.net_class = Some(replacement);
                         class.bump_revision()?;
+                        rebound_pair_classes = true;
                     }
                 }
                 board_rules = original.board.rules.as_ref().and_then(|rules| rules.with_class_replaced(id, replacement));
@@ -218,7 +220,8 @@ impl Session {
             candidate.net_registry.validate_after_catalog_edit(original, &candidate).map_err(CommandError::InvalidParams)?;
         }
         let prepared = self.prepare_change(candidate)?;
-        if command != REMOVE {
+        if command != REMOVE || rebound_pair_classes {
+            // Extra revision digits across rebound pair classes can outweigh the removed definition.
             // Net classes live in project.json, which the board-size preflight does not cover.
             // Check the native writer's exact limits before publishing so a saved project always
             // reopens, reusing the exact net-records proof refreshed above.
