@@ -1216,6 +1216,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         net_registry: Arc::new(crate::nets::Registry { records: Arc::new(net_records), pairs: Arc::default() }),
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),
