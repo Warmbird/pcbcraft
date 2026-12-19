@@ -362,9 +362,7 @@ pub(crate) fn section_schema() -> Value {
 
 /// Validate the optional section selector independently of any current project.
 pub(crate) fn validate_section(value: &Value) -> Result<(), &'static str> {
-    serde_json::from_value::<IntentSection>(value.clone())
-        .map(|_| ())
-        .map_err(|_| "must be working_voltage or length_limits")
+    serde_json::from_value::<IntentSection>(value.clone()).map(|_| ()).map_err(|_| "must be working_voltage or length_limits")
 }
 
 impl ExactDecimal {

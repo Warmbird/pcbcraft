@@ -816,9 +816,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
     let historical = edit.owners.get(draft.owner).is_some_and(|owner| owner.historical);
     form::section(ui, "Requirement", |ui| {
         if historical {
-            let removed = draft.voltage_requirement["reasons"]
-                .as_array()
-                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "net_retired"));
+            let removed = draft.voltage_requirement["reasons"].as_array().is_some_and(|reasons| reasons.iter().any(|reason| reason == "net_retired"));
             ui.label(shell::dim(if removed {
                 "This net is no longer in the design. Its declaration can be reviewed or cleared, not changed."
             } else {

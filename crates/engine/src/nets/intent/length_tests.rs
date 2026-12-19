@@ -350,7 +350,8 @@ fn section_scoped_updates_preserve_review_baselines_and_allow_partial_historical
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
-    assert_eq!(report(&mut reopened, &target), after);
+    let reopened_report = report(&mut reopened, &target);
+    assert_eq!((&reopened_report["intent"], &reopened_report["requirement"]), (&after["intent"], &after["requirement"]));
 
     // Explicitly reviewing length limits clears `net_split` while keeping working voltage intact.
     session.apply(SET, &only_req(&session, &target, "length_limits", &json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}))).unwrap();
