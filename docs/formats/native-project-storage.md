@@ -1664,8 +1664,9 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. Projects with page references or fabrication profiles
-use formats 78 or 79 respectively, which accept alternates optionally. Otherwise,
+component with alternates. Projects with page references, review comments or
+fabrication profiles use formats 78, 79 or 80 respectively, which accept
+alternates optionally. Otherwise,
 clearing the last list returns to the earlier header. Earlier headers refuse the field, and earlier releases report
 the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)

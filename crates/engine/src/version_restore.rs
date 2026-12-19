@@ -46,6 +46,7 @@ impl PreparedRestore {
         next.sheet_index = next.sheets.iter().position(|candidate| Some(candidate.sheet_id) == sheet).unwrap_or(0);
         let next = Project::with_allocation_watermark(Arc::new(next), current.numeric_id_high_water);
         let next = Project::with_assembly_profile_watermarks(next, &current);
+        let next = Project::with_fabrication_profile_watermarks(next, &current);
         let encode = |project: &Arc<Project>| encode_documents(project.clone()).map_err(CommandError::InvalidParams);
         let candidate = (encode(&next)? != encode(&current)?).then_some(next);
         Ok(Self { source: current, candidate })

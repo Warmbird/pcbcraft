@@ -772,3 +772,55 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("document count or total size limit")), "{err:?}");
     assert_unchanged(&tight, &before);
 }
+
+/// Restoring an earlier version via `file.restore_version` retains fabrication profile revision
+/// watermarks from the current project, refuses reissuing revision 1, and treats a repeat restore
+/// as a no-op.
+#[test]
+fn version_restore_retains_fabrication_profile_revision_watermarks() {
+    let (mut session, board) = project_with_board();
+    let earlier = session.snapshot().unwrap();
+    let id = install_test_profile(&mut session);
+    pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
+    let pinned = session.snapshot().unwrap();
+
+    let prepared = crate::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &earlier).unwrap();
+    assert!(prepared.is_effectful());
+    let before_rev = session.revision();
+    assert!(session.restore_version(prepared, "v1").unwrap() > before_rev);
+
+    let restored = session.project().unwrap();
+    assert!(restored.fabrication_profiles().heads.is_empty());
+    assert!(restored.fabrication_profiles().revisions.is_empty());
+    assert_eq!(restored.fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+    assert!(board_view(&session).fabrication_profile().is_none());
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], FABRICATION_PROFILE_PROJECT_FORMAT);
+    assert_eq!(entry["fabrication_profiles"]["heads"], json!([]));
+    assert_eq!(entry["fabrication_profiles"]["revisions"], json!([]));
+    assert_eq!(entry["fabrication_profiles"]["revision_watermarks"], json!([{"profile": id, "revision": 1}]));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+
+    let repeat_before = state(&session);
+    let repeat = crate::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &earlier).unwrap();
+    assert!(!repeat.is_effectful());
+    assert_eq!(session.restore_version(repeat, "v1").unwrap(), repeat_before.1);
+    assert_unchanged(&session, &repeat_before);
+
+    let before_reissue = state(&session);
+    let err = set_profile(&mut session, id, sample_profile_json(id, 1, "Reissued", 120_000)).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("revision conflict")), "{err:?}");
+    assert_unchanged(&session, &before_reissue);
+
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()), encode_documents(pinned));
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().fabrication_profiles().revision_watermarks, [RevisionWatermark { profile: id, revision: 1 }]);
+
+    set_profile(&mut session, id, sample_profile_json(id, 2, "Next", 120_000)).unwrap();
+    assert_eq!(session.project().unwrap().fabrication_profiles().heads, [ProfileHead { profile: id, revision: 2, removed: false }]);
+    assert!(session.project().unwrap().fabrication_profiles().revision_watermarks.is_empty());
+}
