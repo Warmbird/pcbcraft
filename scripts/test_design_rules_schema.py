@@ -54,6 +54,10 @@ class DesignRulesSchemaTests(unittest.TestCase):
             command: Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
             for command, schema in cls.schemas.items()
         }
+        cls.inspect_validator = Draft202012Validator(
+            contracts["commands"]["rules.inspect"]["params"],
+            format_checker=Draft202012Validator.FORMAT_CHECKER,
+        )
 
     def test_scope_sets_enforce_non_empty_bounds_uniqueness_and_non_null(self):
         """Empty lists, over-limit lists, duplicates and explicit nulls fail; 1..256 unique UUIDs pass."""
@@ -114,6 +118,40 @@ class DesignRulesSchemaTests(unittest.TestCase):
                 for rejected in (min_nm - 1, max_nm + 1, 1.5, True, False, "100", None):
                     with self.subTest(command=command, kind=kind, rejected=rejected):
                         self.assertFalse(validator.is_valid(make_definition(kind=kind, value_nm=rejected)))
+
+    def test_layer_and_layer_group_selectors_validate_mutually_exclusively(self):
+        """Layer and layer-group selectors enforce non-nil canonical IDs, mutual exclusion and class-pair refusal."""
+        nil_id = str(uuid.UUID(int=0))
+        pair = [str(uuid.UUID(int=1)), str(uuid.UUID(int=2))]
+        for command, validator in self.validators.items():
+            for scope in (
+                {"layer": SAMPLE_ID},
+                {"layer_group": "outer"},
+                {"layer_group": "inner"},
+                {"layer_group": "plane"},
+                {"layer_group": "signal"},
+                {"layer_group": SAMPLE_ID},
+            ):
+                with self.subTest(command=command, valid=scope):
+                    self.assertTrue(validator.is_valid(make_definition(scope=scope)))
+            for scope in (
+                {"layer": nil_id},
+                {"layer": None},
+                {"layer_group": "mixed"},
+                {"layer_group": nil_id},
+                {"layer_group": SAMPLE_ID.upper()},
+                {"layer_group": None},
+                {"layer": SAMPLE_ID, "layer_group": "outer"},
+                {"class_pair": pair, "layer": SAMPLE_ID},
+                {"class_pair": pair, "layer_group": "outer"},
+            ):
+                with self.subTest(command=command, invalid=scope):
+                    self.assertFalse(validator.is_valid(make_definition(scope=scope)))
+
+        base = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
+        self.assertTrue(self.inspect_validator.is_valid({"resolve": {**base, "layer": SAMPLE_ID}}))
+        self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": nil_id}}))
+        self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": None}}))
 
 
 if __name__ == "__main__":

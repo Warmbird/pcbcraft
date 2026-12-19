@@ -408,9 +408,9 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
             let targets = if kind == "clearance_nm" {
-                json!(["project", "board", "net_class", "net", "class_pair"])
+                json!(["project", "board", "net_class", "net", "layer", "layer_group", "class_pair"])
             } else {
-                json!(["project", "board", "net_class", "net"])
+                json!(["project", "board", "net_class", "net", "layer", "layer_group"])
             };
             assert_eq!(row["targets"], targets);
         }
