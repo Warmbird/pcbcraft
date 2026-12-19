@@ -1886,8 +1886,11 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         structured.as_object_mut().unwrap().remove("commands");
         structured
     };
+    // Compact lists may include transport `next_cursor` once tier 1 reaches `COMPACT_LIST_BUDGET`.
     let mut compact_meta = without_commands(&compact);
-    compact_meta.as_object_mut().unwrap().remove("next_cursor");
+    if let Some(cursor) = compact_meta.as_object_mut().unwrap().remove("next_cursor") {
+        assert!(cursor.is_string(), "{cursor}");
+    }
     assert_eq!(compact_meta, without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
