@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Shared Craft plugin contracts and native WASM execution (docs/RFC/plugin-host.md); off by default.
+plugins = ["pcbcraft-app/plugins", "pcbcraft-cli/plugins"]
+
 [dependencies]
 pcbcraft-cli = { path = "../pcbcraft-cli" }
 pcbcraft-app = { workspace = true }

@@ -13,7 +13,7 @@ use std::{
 use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
-use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_comparison, render_layout};
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
@@ -24,11 +24,11 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
-use pcbcraft_storage::in_place::Baseline;
+use pcbcraft_storage::{in_place::Baseline, versions::History};
 use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
@@ -36,7 +36,10 @@ const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
 const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
+mod inspection;
 mod new_output;
+#[cfg(all(test, feature = "plugins"))]
+mod plugin_tests;
 mod recovery;
 
 use new_output::NewOutput;
@@ -47,8 +50,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        save back to its --project with file.save, and compare its board with
-                        another saved copy of the project with file.compare_board.
+                        save back to its --project with file.save, list and restore the
+                        project's Git versions with file.versions and file.restore_version,
+                        and compare its board with another saved copy of the project with
+                        file.compare_board.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -89,6 +94,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         ZIP. Copper zones are poured in memory first. The project is never changed.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
+       pcbcraft-cli plugin.inspect PACKAGE_DIR
+                        Inspect a plugin package directory without instantiating its WebAssembly module and print its manifest and approval hash as JSON.
+       pcbcraft-cli plugin.run PROJECT PACKAGE_DIR --approval HASH --entry NAME [--params JSON] [--output DEST] [--read-only]
+                        Run an approved WebAssembly plugin synchronously against PROJECT and print the result and run_usage as JSON.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -130,6 +139,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
+        [command, package] if command == "plugin.inspect" => cli_plugin_inspect(Path::new(package)),
+        [command, project, package, options @ ..] if command == "plugin.run" => {
+            let Some(opts) = plugin_run_options(options) else {
+                return usage_error();
+            };
+            cli_plugin_run(Path::new(project), Path::new(package), opts)
+        }
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
                 return usage_error();
@@ -289,8 +305,8 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
     Ok(reply)
 }
 
-/// Headless MCP backend that augments `Headless` with the read-only picture commands
-/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`), keeping live
+/// Headless MCP backend that augments `Headless` with read-only picture and
+/// mechanical inspection commands, keeping live
 /// `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
@@ -384,6 +400,11 @@ impl CliHeadless {
 
     fn render_layout_descriptor() -> Value {
         let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.insert(
+            "compare_to".to_owned(),
+            json!({"type": "string", "minLength": 1, "maxLength": 4096,
+            "description": "Mark changes since this earlier project folder or .pc archive (absolute path, edit scope only)"}),
+        );
         properties.extend([
             ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
             (
@@ -406,7 +427,8 @@ impl CliHeadless {
     /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
     fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
-        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let params =
+            picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height", "compare_to"])?;
         let size = picture_size(&params, LAYOUT_SIZE)?;
         let layers = params
             .get("layers")
@@ -422,7 +444,20 @@ impl CliHeadless {
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
-        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let snapshot = if let Some(path) = params.get("compare_to").filter(|value| !value.is_null()) {
+            if self.scope() != Some(SessionScope::Edit) {
+                return Err(pcbcraft_engine::CommandError::OutOfScope { command: RENDER_LAYOUT_COMMAND }.into());
+            }
+            let path = path
+                .as_str()
+                .filter(|path| path.chars().count() <= 4096 && Path::new(path).is_absolute())
+                .ok_or_else(|| invalid("`compare_to` must be an absolute path of at most 4096 characters".into()))?;
+            let earlier = read_copy(Path::new(path))?;
+            render_comparison(&earlier, &project, target, &view, size)
+        } else {
+            render_layout(board, &view, size)
+        }
+        .map_err(invalid)?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let [min, max] = snapshot.region;
         let mut reply = json!({
@@ -479,6 +514,7 @@ impl CliHeadless {
     /// Run `command` if it is one of the picture commands, or return `None`.
     fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
         match command.as_str()? {
+            id @ (inspection::MEASURE | inspection::SECTION) => Some(self.inspect_board(id, request)),
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
             RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
@@ -490,6 +526,7 @@ impl CliHeadless {
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
             list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
+            list.extend(inspection::descriptors());
         }
         commands
     }
@@ -515,7 +552,8 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND) || self.inner.admits_command(id)
+        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION)
+            || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
@@ -533,6 +571,14 @@ impl Backend for CliHeadless {
             return reply.map(|reply| (reply, Vec::new()));
         }
         self.inner.execute(request)
+    }
+
+    /// Forward cancellation and progress callbacks to the inner headless backend.
+    fn execute_with_context(&mut self, request: Value, context: &pcbcraft_mcp::CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        if let Some(reply) = self.picture(&request["command"], &request) {
+            return reply.map(|reply| (reply, Vec::new()));
+        }
+        self.inner.execute_with_context(request, context)
     }
 
     fn set_timing_enabled(&mut self, enabled: bool) {
@@ -677,21 +723,45 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`].
-/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
-/// three only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
+/// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
+/// reads other copies through [`read_copy`]. Read-only sessions keep all of these only so that they
+/// refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
-    Headless::with_scope(scope, project)
+    let source = source.and_then(|source| std::path::absolute(source).ok());
+    let backend = Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
-        .with_read_copy(ReadCopy::new(read_copy))
+        .with_versions(project_versions(source))
+        .with_read_copy(ReadCopy::new(read_copy));
+    #[cfg(feature = "plugins")]
+    let backend = backend.with_plugins();
+    backend
+}
+
+/// Read the Git versions of the project opened from `source` for `file.versions` and
+/// `file.restore_version`. Every failure is `unavailable`, as is a session without a project file.
+fn project_versions(source: Option<PathBuf>) -> ProjectVersions {
+    let unavailable = |message: String| Failure::new(ErrorCode::Unavailable, message);
+    let reader = source.clone();
+    let open = move |source: &Option<PathBuf>| match source {
+        Some(path) => History::open(path).map_err(unavailable),
+        None => Err(unavailable("This session was started without a project file, so it has no versions.".into())),
+    };
+    ProjectVersions::new(
+        move |limit| {
+            let listed = open(&source)?.versions(limit).map_err(unavailable)?;
+            serde_json::to_value(listed).map_err(|error| unavailable(error.to_string()))
+        },
+        move |commit| open(&reader)?.read(commit).map_err(unavailable),
+    )
 }
 
 /// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
@@ -937,11 +1007,128 @@ fn timing_summary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Parsed options for `pcbcraft-cli plugin.run`.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
+struct PluginRunOptions {
+    approval: String,
+    entry: String,
+    params: Value,
+    output: Option<PathBuf>,
+    scope: SessionScope,
+}
+
+/// Parse options for `pcbcraft-cli plugin.run`.
+fn plugin_run_options(mut options: &[OsString]) -> Option<PluginRunOptions> {
+    let mut approval: Option<String> = None;
+    let mut entry: Option<String> = None;
+    let mut params: Option<Value> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut scope = SessionScope::Edit;
+    while let Some((flag, rest)) = options.split_first() {
+        match (flag, rest) {
+            (flag, [value, tail @ ..]) if flag == "--approval" && approval.is_none() => {
+                approval = Some(value.to_str()?.to_owned());
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--entry" && entry.is_none() => {
+                entry = Some(value.to_str()?.to_owned());
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--params" && params.is_none() => {
+                let text = value.to_str()?;
+                params = Some(serde_json::from_str(text).ok()?);
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--output" && output.is_none() => {
+                output = Some(PathBuf::from(value));
+                options = tail;
+            }
+            (flag, tail) if flag == "--read-only" && scope == SessionScope::Edit => {
+                scope = SessionScope::ReadOnly;
+                options = tail;
+            }
+            _ => return None,
+        }
+    }
+    if scope == SessionScope::ReadOnly && output.is_some() {
+        return None;
+    }
+    Some(PluginRunOptions { approval: approval?, entry: entry?, params: params.unwrap_or_else(|| json!({})), output, scope })
+}
+
+/// Inspect a plugin package directory and return its manifest and approval JSON.
+fn inspect_plugin_package(package: &Path) -> Result<Value, String> {
+    #[cfg(feature = "plugins")]
+    {
+        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
+        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path})).map_err(|failure| failure.message().to_owned())
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = package;
+        Err("this build was compiled without the `plugins` feature".to_owned())
+    }
+}
+
+/// CLI handler for `pcbcraft-cli plugin.inspect`.
+fn cli_plugin_inspect(package: &Path) -> Result<(), String> {
+    let value = inspect_plugin_package(package)?;
+    let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    println!("{encoded}");
+    Ok(())
+}
+
+/// Run an approved plugin synchronously against `project` and return the result JSON.
+fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOptions) -> Result<Value, String> {
+    #[cfg(feature = "plugins")]
+    {
+        let opened = load_project(project_path, opts.scope)?;
+        let mut session = pcbcraft_engine::Session::with_scope(opts.scope);
+        session.open_snapshot(opened.project);
+        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
+        let params = json!({
+            "path": path,
+            "approval": opts.approval,
+            "entry": opts.entry,
+            "params": opts.params,
+        });
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0.message().to_owned())?;
+        if let Some(destination) = opts.output {
+            let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
+            let encoding = pcbcraft_storage::conversion::encoding_for(&destination);
+            pcbcraft_storage::conversion::create(snapshot, &destination, encoding)?;
+        }
+        Ok(value)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = (project_path, package, opts);
+        Err("this build was compiled without the `plugins` feature".to_owned())
+    }
+}
+
+/// CLI handler for `pcbcraft-cli plugin.run`.
+fn cli_plugin_run(project: &Path, package: &Path, opts: PluginRunOptions) -> Result<(), String> {
+    let value = run_plugin_package(project, package, opts)?;
+    let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    println!("{encoded}");
+    Ok(())
+}
+
 /// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
 /// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     let timing = TimingSink::from_env()?;
-    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let mut server = Server::new(backend).with_optional_timing(timing);
+    #[cfg(feature = "plugins")]
+    {
+        server.serve_cancellable(io::BufReader::new(io::stdin()), io::stdout()).map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        server.serve(io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -1130,6 +1317,75 @@ mod tests {
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
     }
 
+    /// Commits of the opened project are listed and restored as an undoable edit, and neither
+    /// the repository nor the saved files change. Wrong parameters, a commit that does not exist
+    /// and a session that may only read are refused with their codes.
+    #[test]
+    fn versions_are_listed_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let open = |scope| headless(scope, Some(entry.as_path()), Some(load_project(&entry, scope).unwrap()));
+        let run = |session: &mut Headless, command: &str, params: serde_json::Value| {
+            pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": command, "params": params}), None)
+        };
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let git = |arguments: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            // A repository named by the environment, as in a Git hook, is never touched.
+            for name in pcbcraft_storage::versions::REDIRECTING_ENVIRONMENT {
+                command.env_remove(name);
+            }
+            let status = command
+                .current_dir(&root)
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+                .args(["-c", "core.autocrlf=false"])
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{arguments:?}");
+        };
+        let mut session = open(SessionScope::Edit);
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({}))), "unavailable");
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "First"]);
+        let before = files(&root);
+
+        let listed = read(&run(&mut session, "file.versions", serde_json::json!({"limit": 5})));
+        assert_eq!((&listed["versions"][0]["message"], &listed["truncated"]), (&serde_json::json!("First"), &serde_json::json!(false)));
+        let commit = &listed["versions"][0]["commit"];
+        let revision = session.revision();
+        let same = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!((&same["changed"], &same["revision"]), (&serde_json::json!(false), &serde_json::json!(revision)));
+
+        let renamed = run(&mut session, "project.rename", serde_json::json!({"name": "Later"}));
+        assert_ne!(renamed["isError"], true, "{renamed}");
+        let stale = serde_json::json!({"commit": commit, "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", stale)), "stale_revision");
+        let revision = session.revision();
+        let restored = read(&run(&mut session, "file.restore_version", serde_json::json!({"commit": commit, "expected_revision": revision})));
+        assert_eq!(restored["changed"], true);
+        assert_ne!(session.project().unwrap().name, "Later");
+        assert_ne!(run(&mut session, "edit.undo", serde_json::json!({}))["isError"], true);
+        assert_eq!(session.project().unwrap().name, "Later");
+        assert_eq!(files(&root), before);
+
+        let revision = session.revision();
+        for params in [
+            serde_json::json!({"commit": "HEAD", "expected_revision": revision}),
+            serde_json::json!({"commit": commit}),
+            serde_json::json!({"commit": commit, "expected_revision": revision, "x": 1}),
+        ] {
+            assert_eq!(error_code(&run(&mut session, "file.restore_version", params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&run(&mut session, "file.versions", serde_json::json!({"limit": 0}))), "invalid_params");
+        let missing = serde_json::json!({"commit": "0".repeat(40), "expected_revision": revision});
+        assert_eq!(error_code(&run(&mut session, "file.restore_version", missing)), "unavailable");
+        assert_eq!(error_code(&run(&mut open(SessionScope::ReadOnly), "file.versions", serde_json::json!({}))), "out_of_scope");
+    }
+
     /// Run `file.compare_board` through the MCP `execute` tool.
     fn compare_board(session: &mut Headless, params: serde_json::Value) -> serde_json::Value {
         pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
@@ -1162,6 +1418,76 @@ mod tests {
         let row = &report["comparison"]["changes"][0];
         assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
         assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
+        assert_eq!(files(&root), before);
+    }
+
+    /// The headless image matches the marked reference picture, not the plain layout, even
+    /// when the new part is smaller than a pixel. Neither project on disk changes.
+    #[test]
+    fn comparison_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(&entry), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+        let place = json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let min = Point { x_nm: -500_000_000, y_nm: -500_000_000 };
+        let max = Point { x_nm: 500_000_000, y_nm: 500_000_000 };
+        let view = LayoutView { region: Some([min, max]), ..Default::default() };
+        let original = read_copy(&earlier).unwrap();
+        let added = render_comparison(&original, &project, target, &view, [160, 160]).unwrap();
+        let plain = render_layout(project.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        // Sample the mark and its surroundings against a fixed reference mask.
+        let samples = [74, 80, 86];
+        let mask = samples.map(|y| samples.map(|x| if added.image.pixel(x, y) == plain.image.pixel(x, y) { b'.' } else { b'+' }));
+        assert_eq!(mask, [*b"...", *b".+.", *b"..."]);
+        // Reverse the comparison: the old location has a visible rim and an empty centre.
+        let removed = render_comparison(&project, &original, target, &view, [160, 160]).unwrap();
+        let empty = render_layout(original.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        assert_eq!(removed.image.pixel(80, 80), empty.image.pixel(80, 80));
+        assert_ne!(removed.image.pixel(82, 80), empty.image.pixel(82, 80));
+        let mut cli = CliHeadless::new(session);
+        let request = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": earlier, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        let reply = pcbcraft_mcp::call_tool(&mut cli, "execute", &request, None);
+        assert_eq!(
+            reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+            Some(&json!(added.image.to_png_base64().unwrap()))
+        );
+        // The reply above encodes these exact pixels. Check against a hand-authored light
+        // canvas and green dot, allowing antialiasing only around the dot's solid core.
+        let reference = board_snapshot::Image::from_png(include_bytes!("../tests/snapshots/added-0402.png")).unwrap();
+        for y in 0..160 {
+            for x in 0..160 {
+                let core = (79..=80).contains(&x) && (79..=80).contains(&y);
+                if !core && (78..=81).contains(&x) && (78..=81).contains(&y) {
+                    continue;
+                }
+                let actual = added.image.pixel(x, y).unwrap();
+                let expected = reference.pixel(x, y).unwrap();
+                assert!(actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 12), "at {x},{y}: {actual:?} vs {expected:?}");
+            }
+        }
+        let mut reader =
+            CliHeadless::new(headless(SessionScope::ReadOnly, Some(&entry), Some(load_project(&entry, SessionScope::ReadOnly).unwrap())));
+        assert_eq!(error_code(&pcbcraft_mcp::call_tool(&mut reader, "execute", &request, None)), "out_of_scope");
+        // A null optional path requests the ordinary layout in either scope.
+        let ordinary = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": null, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        for (client, expected) in [(&mut reader, &empty), (&mut cli, &plain)] {
+            let reply = pcbcraft_mcp::call_tool(client, "execute", &ordinary, None);
+            assert_eq!(
+                reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+                Some(&json!(expected.image.to_png_base64().unwrap()))
+            );
+        }
         assert_eq!(files(&root), before);
     }
 

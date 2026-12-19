@@ -99,3 +99,16 @@ pub fn pcbcraft_fill_worker(request: &str, progress: &js_sys::Function) -> Strin
 fn main() {
     eprintln!("pcbcraft-web only runs in a browser. Build it with `trunk build --release` from apps/pcbcraft-web.");
 }
+
+#[cfg(test)]
+mod tests {
+    /// Browser builds enable plugin description/inspection without pulling Wasmtime into wasm32.
+    #[test]
+    fn web_manifest_enables_plugins_without_wasmtime() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.contains("pcbcraft-app = { workspace = true, features = [\"plugins\"] }"));
+        assert!(manifest.contains("pcbcraft-engine = { workspace = true, features = [\"plugins\"] }"));
+        assert!(!manifest.contains("craft-plugin-wasm"));
+        assert!(!manifest.contains("wasmtime"));
+    }
+}

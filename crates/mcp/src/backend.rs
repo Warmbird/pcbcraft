@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use pcbcraft_engine::{
@@ -17,6 +17,7 @@ use pcbcraft_engine::{
     error_codes::ErrorCode,
     persistence::Encoding,
     schematic::Terminal,
+    version_restore::PreparedRestore,
 };
 use serde_json::{Value, json};
 
@@ -164,6 +165,19 @@ impl Catalog {
     }
 }
 
+/// Callback invoked when a long-running command (such as `plugin.run`) reports progress.
+pub type ProgressCallback = Arc<dyn Fn(f32, &str) + Send + Sync>;
+
+/// Per-call cancellation flag and optional progress callback forwarded into long-running
+/// commands such as `plugin.run`.
+#[derive(Clone, Default)]
+pub struct CallContext {
+    /// Set by MCP `notifications/cancelled` or a live Stop button to abort an active run.
+    pub cancelled: Arc<AtomicBool>,
+    /// Optional progress sink receiving `(fraction, message)` updates during execution.
+    pub on_progress: Option<ProgressCallback>,
+}
+
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
 /// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
@@ -203,6 +217,11 @@ pub trait Backend {
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
     }
+    /// Execute a command with an explicit cancellation flag and progress callback.
+    /// The default delegates to [`Backend::execute`].
+    fn execute_with_context(&mut self, request: Value, _context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        self.execute(request)
+    }
     /// Enable or disable per-phase backend timing. Off by default.
     fn set_timing_enabled(&mut self, _enabled: bool) {}
     /// Take and clear the phase timings recorded during the most recent backend call, if any.
@@ -241,6 +260,17 @@ pub const SAVE_AS: &str = "file.save_as";
 /// The `file.` command that writes the session back to the project it opened when the host
 /// supplies [`Save`].
 pub const SAVE: &str = "file.save";
+
+/// The `file.` command that lists the commits of the opened project when the host supplies
+/// [`ProjectVersions`].
+pub const VERSIONS: &str = "file.versions";
+
+/// The `file.` command that restores one of them when the host supplies [`ProjectVersions`].
+pub const RESTORE_VERSION: &str = pcbcraft_engine::version_restore::RESTORE_VERSION;
+
+/// The most commits `file.versions` lists, and how many it lists unless told otherwise.
+const MAX_VERSIONS: u64 = 1000;
+const DEFAULT_VERSIONS: u64 = 50;
 
 /// The `file.` command that compares the session's board with another saved copy of the project
 /// when the host supplies [`ReadCopy`].
@@ -418,6 +448,126 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
     Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
 }
 
+/// A host's way to read earlier versions of the project the session opened from the repository
+/// it is saved in. Neither side writes to the repository or the saved files. Errors are coded
+/// tool failures.
+pub struct ProjectVersions {
+    list: Box<VersionList>,
+    read: Box<VersionReader>,
+}
+
+/// The list behind [`ProjectVersions`]: the most commits to list in, `versions` and `truncated` out.
+type VersionList = dyn Fn(usize) -> Result<Value, Failure> + Send;
+/// The reader behind [`ProjectVersions`]: a full commit ID in, a validated snapshot out.
+type VersionReader = dyn Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send;
+
+impl ProjectVersions {
+    /// Wrap the host's readers. Nothing is read until an edit-scope session runs a command.
+    pub fn new(
+        list: impl Fn(usize) -> Result<Value, Failure> + Send + 'static,
+        read: impl Fn(&str) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static,
+    ) -> Self {
+        Self { list: Box::new(list), read: Box::new(read) }
+    }
+}
+
+impl std::fmt::Debug for ProjectVersions {
+    /// The readers are opaque; say only that they are installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProjectVersions(..)")
+    }
+}
+
+/// `file.versions` and `file.restore_version` as a headless session describes them.
+fn version_descriptors() -> [Value; 2] {
+    [
+        json!({
+            "id": VERSIONS,
+            "title": "Version History",
+            "summary": "List the commits of the checked-out Git branch that changed the project this session opened, newest first, each with its full commit ID, date, author, first message line and tags. `truncated` says that older ones were left out. Only reads the repository. Fails with `unavailable` when Git is not installed or the project is not in a repository. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_VERSIONS, "description": "Most commits to list, 50 by default"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "id": RESTORE_VERSION,
+            "title": "Restore Version",
+            "summary": "Replace the session's project with its content in one commit, as one edit that edit.undo takes back. Edits that are not saved are replaced too. Repository and saved files stay as they are until file.save. `changed` is false, and the revision stays, when the content is already the same. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "commit": {"type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "description": "Full commit ID from file.versions"},
+                    "expected_revision": {"type": "integer", "minimum": 0, "description": "The session revision the restore is meant for"},
+                },
+                "required": ["commit", "expected_revision"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+/// The fields of `params`, which may only be the ones in `known`.
+fn known_fields(command: &str, params: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = match params {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(fields) => fields.clone(),
+        _ => return Err(invalid(format!("`{command}` params must be an object"))),
+    };
+    match fields.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(invalid(format!("`{command}` has no parameter `{key}`"))),
+        None => Ok(fields),
+    }
+}
+
+/// List the commits of the session's project through the host. Scope and parameters are checked
+/// before the host reads anything.
+fn list_versions(session: &Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: VERSIONS }));
+    }
+    let fields = known_fields(VERSIONS, params, &["limit"])?;
+    let limit = match fields.get("limit") {
+        None => DEFAULT_VERSIONS,
+        Some(limit) => limit
+            .as_u64()
+            .filter(|limit| (1..=MAX_VERSIONS).contains(limit))
+            .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`limit` must be a whole number from 1 to {MAX_VERSIONS}")))?,
+    };
+    let mut listed = (versions.list)(limit as usize)?;
+    listed["revision"] = json!(session.revision());
+    Ok(listed)
+}
+
+/// Restore one commit of the session's project. Scope, parameters, the open project and its
+/// revision are checked before the host reads anything, and a failure changes nothing.
+fn restore_version(session: &mut Session, versions: &ProjectVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: RESTORE_VERSION }));
+    }
+    let invalid = |message: &str| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = known_fields(RESTORE_VERSION, params, &["commit", "expected_revision"])?;
+    let commit = fields
+        .get("commit")
+        .and_then(Value::as_str)
+        .filter(|commit| matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| invalid("`commit` must be a full commit ID from `file.versions`"))?;
+    let expected = fields.get("expected_revision").and_then(Value::as_u64).ok_or_else(|| invalid("`expected_revision` must be a revision"))?;
+    let current = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    if expected != session.revision() {
+        return Err(Failure::from(CommandError::StaleRevision { current: session.revision() }));
+    }
+    let version = (versions.read)(commit)?;
+    let prepared = PreparedRestore::new(current, &version).map_err(Failure::from)?;
+    let changed = prepared.is_effectful();
+    let revision = session.restore_version(prepared, commit).map_err(Failure::from)?;
+    Ok(json!({"commit": commit, "changed": changed, "revision": revision}))
+}
+
 /// A host's way to read another saved project without locking, recovering or writing it.
 /// Errors are coded tool failures.
 pub struct ReadCopy(Box<CopyReader>);
@@ -509,7 +659,10 @@ pub struct Headless {
     deprecations: &'static [Deprecation],
     save_as: Option<SaveAs>,
     save: Option<Save>,
+    versions: Option<ProjectVersions>,
     read_copy: Option<ReadCopy>,
+    #[cfg(feature = "plugins")]
+    plugins_enabled: bool,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
 }
@@ -522,7 +675,10 @@ impl Default for Headless {
             deprecations: DEPRECATIONS,
             save_as: None,
             save: None,
+            versions: None,
             read_copy: None,
+            #[cfg(feature = "plugins")]
+            plugins_enabled: false,
             timing_enabled: false,
             last_timing: None,
         }
@@ -565,6 +721,14 @@ impl Headless {
         self
     }
 
+    /// Offer `file.versions` and `file.restore_version` through the host's repository reader.
+    /// Discovery then lists them; an edit-scope session runs them and a read-only one refuses
+    /// them with `out_of_scope`. Without this, they are refused like every other window command.
+    pub fn with_versions(mut self, versions: ProjectVersions) -> Self {
+        self.versions = Some(versions);
+        self
+    }
+
     /// Offer `file.compare_board` through the host's project reader. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without this, `file.compare_board` is refused like every other window command.
     pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
@@ -572,10 +736,73 @@ impl Headless {
         self
     }
 
-    /// Run `file.save_as`, `file.save` or `file.compare_board` when the host offered it, else
-    /// `None` so ordinary dispatch refuses it like any other window command. A stated command API
-    /// `version` is checked first, as for every other command, so a call pinned to another
-    /// version reads and writes nothing.
+    /// Expose `plugin.inspect` and `plugin.run` on this headless backend, executing plugins
+    /// synchronously under the session's existing scope.
+    #[cfg(feature = "plugins")]
+    pub fn with_plugins(mut self) -> Self {
+        self.plugins_enabled = true;
+        self
+    }
+
+    /// Run `plugin.inspect` or `plugin.run` when plugins are enabled on this headless backend.
+    fn try_plugin_command(&mut self, request: &Value, context: &CallContext, timing: Option<&mut PhaseDetails>) -> Option<Result<Value, Failure>> {
+        #[cfg(not(feature = "plugins"))]
+        {
+            let _ = (request, context, timing);
+            None
+        }
+        #[cfg(feature = "plugins")]
+        {
+            if !self.plugins_enabled {
+                return None;
+            }
+            let id = request["command"].as_str()?;
+            if !crate::plugin::is_plugin_command(id) {
+                return None;
+            }
+            let api_version = self.api_version;
+            if let Err(error) = command_api::check_version(id, &request["version"], api_version) {
+                return Some(Err(Failure::from(error)));
+            }
+            let params = &request["params"];
+            if id == pcbcraft_engine::plugin_host::INSPECT_COMMAND {
+                #[cfg(not(target_arch = "wasm32"))]
+                let started = Instant::now();
+                let outcome = crate::plugin::inspect_from_params(params);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(details) = timing {
+                    details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = timing;
+                return Some(outcome);
+            }
+            let result = crate::plugin::run_on_session(&mut self.session, params, Arc::clone(&context.cancelled), context.on_progress.clone());
+            let (outcome, report) = match result {
+                Ok((value, report)) => (Ok(value), report),
+                Err(boxed) => {
+                    let (error, report) = *boxed;
+                    (Err(error), report)
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(details) = timing {
+                details.check_args_ns = details.check_args_ns.saturating_add(crate::timing::duration_ns(report.begin));
+                details.plugin_compile_ns = details.plugin_compile_ns.saturating_add(crate::timing::duration_ns(report.compile));
+                details.plugin_instantiate_ns = details.plugin_instantiate_ns.saturating_add(crate::timing::duration_ns(report.instantiate));
+                details.plugin_commands_ns = details.plugin_commands_ns.saturating_add(crate::timing::duration_ns(report.commands));
+                details.plugin_adoption_ns = details.plugin_adoption_ns.saturating_add(crate::timing::duration_ns(report.commit));
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (timing, report);
+            Some(outcome)
+        }
+    }
+
+    /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
+    /// refuses it like any other window command. A stated command API `version` is checked
+    /// first, as for every other command, so a call pinned to another version reads and writes
+    /// nothing.
     fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
         let params = &request["params"];
         let api_version = self.api_version;
@@ -588,6 +815,14 @@ impl Headless {
             SAVE => {
                 let write = self.save.as_mut()?;
                 Some(pinned(SAVE).and_then(|()| save_in_place(&mut self.session, write, params)))
+            }
+            VERSIONS => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(VERSIONS).and_then(|()| list_versions(&self.session, versions, params)))
+            }
+            RESTORE_VERSION => {
+                let versions = self.versions.as_ref()?;
+                Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
             }
             COMPARE_BOARD => {
                 let read = self.read_copy.as_ref()?;
@@ -602,7 +837,12 @@ impl Headless {
         let mut commands = describe_engine_commands(self.deprecations);
         commands.extend(self.save.is_some().then(save_descriptor));
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
+        commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
+        #[cfg(feature = "plugins")]
+        if self.plugins_enabled {
+            commands.extend(pcbcraft_engine::plugin_host::plugin_descriptors());
+        }
         commands
     }
 
@@ -662,12 +902,24 @@ impl Backend for Headless {
     /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
     /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        self.execute_with_context(request, &CallContext::default())
+    }
+
+    fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
         let revision = self.session.revision();
-        let (result, mut warnings) = self.execute_unwarned(request)?;
+        let (result, mut warnings) = self.execute_unwarned(request, context)?;
         if self.session.revision() != revision {
             warnings.extend_from_slice(self.session.model_notices());
         }
         Ok((result, warnings))
+    }
+
+    fn admits_command(&self, id: &str) -> bool {
+        #[cfg(feature = "plugins")]
+        if self.plugins_enabled && crate::plugin::is_plugin_command(id) {
+            return true;
+        }
+        self.scope().is_none_or(|scope| scope.admits(id))
     }
 
     /// Enable or disable per-phase timing on this headless backend.
@@ -689,10 +941,13 @@ impl Backend for Headless {
     }
 
     /// Describe this headless process, the scope it actually enforces and which file commands
-    /// its host offers: `file.save`, `file.save_as` and `file.compare_board`.
+    /// its host offers: `file.save`, `file.save_as`,
+    /// `file.versions`, `file.restore_version` and `file.compare_board`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
+        let versions =
+            if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
         let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
         let duplicates = self
             .session
@@ -711,7 +966,7 @@ impl Backend for Headless {
             })
             .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}{duplicates}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}{duplicates}",
             self.session.scope().as_str()
         )
     }
@@ -724,10 +979,13 @@ impl Headless {
         if method == "engine.commands" {
             return Ok(Value::Array(self.described_commands()));
         }
-        if method == "engine.execute"
-            && let Some(result) = self.try_file_command(&params)
-        {
-            return result;
+        if method == "engine.execute" {
+            if let Some(result) = self.try_plugin_command(&params, &CallContext::default(), None) {
+                return result;
+            }
+            if let Some(result) = self.try_file_command(&params) {
+                return result;
+            }
         }
         serve_session(&mut self.session, method, &params, self.api_version)
     }
@@ -735,6 +993,12 @@ impl Headless {
     /// Execute a backend call while populating per-phase durations in `details`.
     #[cfg(not(target_arch = "wasm32"))]
     fn call_timed(&mut self, method: &str, params: &Value, details: &mut PhaseDetails) -> Result<Value, Failure> {
+        self.call_timed_with_context(method, params, &CallContext::default(), details)
+    }
+
+    /// Execute a backend call with explicit cancellation/progress context while populating `details`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn call_timed_with_context(&mut self, method: &str, params: &Value, context: &CallContext, details: &mut PhaseDetails) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let started = Instant::now();
             let commands = self.described_commands();
@@ -742,6 +1006,9 @@ impl Headless {
             return Ok(Value::Array(commands));
         }
         if method == "engine.execute" {
+            if let Some(result) = self.try_plugin_command(params, context, Some(details)) {
+                return result;
+            }
             let started = Instant::now();
             if let Some(result) = self.try_file_command(params) {
                 details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
@@ -799,6 +1066,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
         && !matches!(
             id,
             pcbcraft_engine::nets::INSPECT_CLASSES
+                | pcbcraft_engine::design_rules::INSPECT
+                | pcbcraft_engine::design_rules::KINDS
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
@@ -811,6 +1080,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::statistics::STATISTICS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
@@ -818,6 +1088,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::route::PLAN_ROUTE
                 | pcbcraft_engine::board::route_quality::ROUTE_QUALITY
                 | pcbcraft_engine::UNROUTE_CONNECTION
+                | pcbcraft_engine::ESCAPE_PADS
                 | pcbcraft_engine::FANOUT_PADS
                 | pcbcraft_engine::net_classes::INSPECT
                 | pcbcraft_engine::net_classes::RESOLVE
@@ -829,6 +1100,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::PREVIEW_UPDATE
                 | pcbcraft_engine::annotation::PREVIEW
                 | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
+                | pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
@@ -848,6 +1120,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
+                | pcbcraft_engine::CHECK_HEIGHTS
                 | pcbcraft_engine::board::drc::capability::CHECK_CAPABILITY
                 | pcbcraft_engine::REFILL_ZONES
                 | pcbcraft_engine::UNFILL_ZONES
@@ -888,6 +1161,12 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::review_comments::ADD
+                | pcbcraft_engine::review_comments::REPLY
+                | pcbcraft_engine::review_comments::SET_RESOLVED
+                | pcbcraft_engine::review_comments::DELETE
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
@@ -1108,11 +1387,14 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
 
 impl Headless {
     /// Execute a command with only its deprecation warnings.
-    fn execute_unwarned(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+    fn execute_unwarned(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
         if !self.timing_enabled {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            let result = if let Some(result) = self.try_plugin_command(&request, context, None) {
+                result?
+            } else if let Some(result) = self.try_file_command(&request) {
+                result?
+            } else {
+                serve_session(&mut self.session, "engine.execute", &request, self.api_version)?
             };
             return Ok((result, execute_warnings(&request, self.deprecations)));
         }
@@ -1120,7 +1402,7 @@ impl Headless {
         {
             self.last_timing = None;
             let mut details = PhaseDetails::default();
-            let result = self.call_timed("engine.execute", &request, &mut details);
+            let result = self.call_timed_with_context("engine.execute", &request, context, &mut details);
             let output = match result {
                 Ok(value) => {
                     let warnings_start = Instant::now();

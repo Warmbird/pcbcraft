@@ -155,10 +155,11 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl
     }
 }
 
-/// Commands that touch files, replace the project or close a window: they ask even under Edits.
+/// Commands that touch files, replace the project, invoke plugins or close a window: they ask even under Edits.
 fn asks_under_edits(command: &str) -> bool {
     command.starts_with("file.")
         || command.starts_with("ui.")
+        || command.starts_with("plugin.")
         || pcbcraft_engine::replaces_project(command)
         || matches!(command, "window.close" | "arrangement.delete")
 }

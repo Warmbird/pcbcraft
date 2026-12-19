@@ -112,6 +112,18 @@ pub struct PhaseDetails {
     pub deferred_queue_wait_ns: u64,
     /// Deferred background job worker execution time.
     pub deferred_run_ns: u64,
+    /// WebAssembly plugin compilation and validation time.
+    #[serde(default)]
+    pub plugin_compile_ns: u64,
+    /// WebAssembly plugin instantiation and guest execution time (excluding host commands).
+    #[serde(default)]
+    pub plugin_instantiate_ns: u64,
+    /// Time spent inside host `commands.run` calls made by a WebAssembly plugin.
+    #[serde(default)]
+    pub plugin_commands_ns: u64,
+    /// Live or headless session adoption time for a completed plugin transaction.
+    #[serde(default)]
+    pub plugin_adoption_ns: u64,
     /// Post-edit project or editor inspection (`session.inspect()` / `editor.inspect()`).
     pub post_edit_inspect_ns: u64,
     /// Live reply-size budget checks before publication or sending.
@@ -134,7 +146,14 @@ impl PhaseDetails {
                 .saturating_add(self.send_ns)
                 .saturating_add(self.receive_ns),
             dispatch_ns: self.parse_ns.saturating_add(self.check_args_ns).saturating_add(self.ui_wait_ns).saturating_add(self.editor_dispatch_ns),
-            command_execution_ns: self.execute_ns.saturating_add(self.deferred_queue_wait_ns).saturating_add(self.deferred_run_ns),
+            command_execution_ns: self
+                .execute_ns
+                .saturating_add(self.deferred_queue_wait_ns)
+                .saturating_add(self.deferred_run_ns)
+                .saturating_add(self.plugin_compile_ns)
+                .saturating_add(self.plugin_instantiate_ns)
+                .saturating_add(self.plugin_commands_ns)
+                .saturating_add(self.plugin_adoption_ns),
             response_preparation_ns: self
                 .post_edit_inspect_ns
                 .saturating_add(self.reply_size_check_ns)
@@ -158,6 +177,10 @@ impl PhaseDetails {
         self.execute_ns = self.execute_ns.saturating_add(other.execute_ns);
         self.deferred_queue_wait_ns = self.deferred_queue_wait_ns.saturating_add(other.deferred_queue_wait_ns);
         self.deferred_run_ns = self.deferred_run_ns.saturating_add(other.deferred_run_ns);
+        self.plugin_compile_ns = self.plugin_compile_ns.saturating_add(other.plugin_compile_ns);
+        self.plugin_instantiate_ns = self.plugin_instantiate_ns.saturating_add(other.plugin_instantiate_ns);
+        self.plugin_commands_ns = self.plugin_commands_ns.saturating_add(other.plugin_commands_ns);
+        self.plugin_adoption_ns = self.plugin_adoption_ns.saturating_add(other.plugin_adoption_ns);
         self.post_edit_inspect_ns = self.post_edit_inspect_ns.saturating_add(other.post_edit_inspect_ns);
         self.reply_size_check_ns = self.reply_size_check_ns.saturating_add(other.reply_size_check_ns);
         self.catalog_hash_ns = self.catalog_hash_ns.saturating_add(other.catalog_hash_ns);
@@ -190,6 +213,10 @@ impl PhaseDetails {
         scale(&mut self.execute_ns);
         scale(&mut self.deferred_queue_wait_ns);
         scale(&mut self.deferred_run_ns);
+        scale(&mut self.plugin_compile_ns);
+        scale(&mut self.plugin_instantiate_ns);
+        scale(&mut self.plugin_commands_ns);
+        scale(&mut self.plugin_adoption_ns);
         scale(&mut self.post_edit_inspect_ns);
         scale(&mut self.reply_size_check_ns);
         scale(&mut self.catalog_hash_ns);
@@ -213,6 +240,18 @@ pub struct EditorTiming {
     pub deferred_queue_wait_ns: u64,
     /// Deferred background job worker run time.
     pub deferred_run_ns: u64,
+    /// WebAssembly plugin compilation and validation time.
+    #[serde(default)]
+    pub plugin_compile_ns: u64,
+    /// WebAssembly plugin instantiation and guest execution time (excluding host commands).
+    #[serde(default)]
+    pub plugin_instantiate_ns: u64,
+    /// Time spent inside host `commands.run` calls made by a WebAssembly plugin.
+    #[serde(default)]
+    pub plugin_commands_ns: u64,
+    /// UI-thread adoption time for a completed plugin transaction.
+    #[serde(default)]
+    pub plugin_adoption_ns: u64,
     /// Post-edit project or editor inspection on the editor.
     pub post_edit_inspect_ns: u64,
     /// Reply-size budget checks on the editor.
@@ -230,6 +269,10 @@ impl EditorTiming {
             .saturating_add(self.execute_ns)
             .saturating_add(self.deferred_queue_wait_ns)
             .saturating_add(self.deferred_run_ns)
+            .saturating_add(self.plugin_compile_ns)
+            .saturating_add(self.plugin_instantiate_ns)
+            .saturating_add(self.plugin_commands_ns)
+            .saturating_add(self.plugin_adoption_ns)
             .saturating_add(self.post_edit_inspect_ns)
             .saturating_add(self.reply_size_check_ns)
             .saturating_add(self.serialize_ns)
@@ -258,6 +301,10 @@ impl EditorTiming {
         details.execute_ns = details.execute_ns.saturating_add(editor.execute_ns);
         details.deferred_queue_wait_ns = details.deferred_queue_wait_ns.saturating_add(editor.deferred_queue_wait_ns);
         details.deferred_run_ns = details.deferred_run_ns.saturating_add(editor.deferred_run_ns);
+        details.plugin_compile_ns = details.plugin_compile_ns.saturating_add(editor.plugin_compile_ns);
+        details.plugin_instantiate_ns = details.plugin_instantiate_ns.saturating_add(editor.plugin_instantiate_ns);
+        details.plugin_commands_ns = details.plugin_commands_ns.saturating_add(editor.plugin_commands_ns);
+        details.plugin_adoption_ns = details.plugin_adoption_ns.saturating_add(editor.plugin_adoption_ns);
         details.post_edit_inspect_ns = details.post_edit_inspect_ns.saturating_add(editor.post_edit_inspect_ns);
         details.reply_size_check_ns = details.reply_size_check_ns.saturating_add(editor.reply_size_check_ns);
         details.serialize_ns = details.serialize_ns.saturating_add(editor.serialize_ns);
