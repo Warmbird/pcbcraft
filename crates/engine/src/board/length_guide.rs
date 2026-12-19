@@ -355,7 +355,13 @@ fn resolve_authored_limits(
         return (Vec::new(), warnings);
     }
 
-    let mut far_pads: BTreeMap<usize, Vec<(String, Option<String>, String, Point)>> = BTreeMap::new();
+    struct FarPad {
+        footprint: String,
+        reference: Option<String>,
+        pad: String,
+        center: Point,
+    }
+    let mut far_pads: BTreeMap<usize, Vec<FarPad>> = BTreeMap::new();
     for fp in view.footprints() {
         if fp.id == target_id {
             continue;
@@ -367,7 +373,12 @@ fn resolve_authored_limits(
             if !near_pads.contains_key(&membership) {
                 continue;
             }
-            far_pads.entry(membership).or_default().push((fp.id.clone(), Some(fp.reference.as_ref().to_owned()), pad.number.clone(), pad.center));
+            far_pads.entry(membership).or_default().push(FarPad {
+                footprint: fp.id.clone(),
+                reference: Some(fp.reference.as_ref().to_owned()),
+                pad: pad.number.clone(),
+                center: pad.center,
+            });
         }
     }
 
@@ -385,16 +396,16 @@ fn resolve_authored_limits(
         };
         for (net_id, net_name, max_length_nm) in rules {
             for (near_pad, near_local) in near_list {
-                for (far_footprint, far_reference, far_pad, far_position) in far_list {
+                for far in far_list {
                     limits.push(ResolvedLimit {
                         net: Some(*net_id),
                         net_name: net_name.clone(),
                         near_pad: near_pad.clone(),
                         near_local: *near_local,
-                        far_footprint: far_footprint.clone(),
-                        far_reference: far_reference.clone(),
-                        far_pad: far_pad.clone(),
-                        far_position: *far_position,
+                        far_footprint: far.footprint.clone(),
+                        far_reference: far.reference.clone(),
+                        far_pad: far.pad.clone(),
+                        far_position: far.center,
                         max_length_nm: *max_length_nm,
                     });
                 }
@@ -481,15 +492,15 @@ fn clip_half_plane(polygon: &[[f64; 2]], nx: f64, ny: f64, rhs: f64) -> Vec<[f64
     // 0.01 nm tolerance avoids dropping exact boundary vertices from floating-point rounding
     // while cleanly separating infeasible constraints (>= 0.5 nm apart).
     const EPS: f64 = 1e-2;
-    if polygon.is_empty() {
+    let Some(&last_pt) = polygon.last() else {
         return Vec::new();
-    }
+    };
     let eval = |p: [f64; 2]| nx * p[0] + ny * p[1] - rhs;
     if polygon.len() == 1 {
         return if eval(polygon[0]) <= EPS { vec![polygon[0]] } else { Vec::new() };
     }
     let mut out = Vec::with_capacity(polygon.len() + 1);
-    let mut prev = *polygon.last().unwrap();
+    let mut prev = last_pt;
     let mut prev_d = eval(prev);
     let mut prev_in = prev_d <= EPS;
     for &curr in polygon {
@@ -522,10 +533,8 @@ fn clip_half_plane(polygon: &[[f64; 2]], nx: f64, ny: f64, rhs: f64) -> Vec<[f64
             cleaned.push(pt);
         }
     }
-    while cleaned.len() > 1 {
-        let first = cleaned[0];
-        let last = *cleaned.last().unwrap();
-        if (first[0] - last[0]).abs() <= 1e-3 && (first[1] - last[1]).abs() <= 1e-3 {
+    while let (Some(&first), Some(&last)) = (cleaned.first(), cleaned.last()) {
+        if cleaned.len() > 1 && (first[0] - last[0]).abs() <= 1e-3 && (first[1] - last[1]).abs() <= 1e-3 {
             cleaned.pop();
         } else {
             break;
