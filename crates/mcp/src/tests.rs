@@ -779,6 +779,18 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     assert_eq!(finding["target"]["pin_name"], "D-");
     assert_eq!(crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap(), ran);
 
+    // The pair's inversion choice is set through the public pair command: allowed makes the
+    // same swap a note, and the rule then reports no error.
+    let update = json!({
+        "pair": "00000000-0000-0000-0000-000000009100", "name": "USB", "positive": pos_id, "negative": neg_id,
+        "inversion": "allowed", "expected_revision": s.revision()
+    });
+    crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update})).unwrap();
+    let noted = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    let noted = &noted["erc_report"]["rules"][1]["result"]["differential_pair_check"];
+    assert_eq!(noted["polarity_findings"][0]["severity"], "note");
+    assert_eq!((noted["total_findings"].clone(), noted["total_errors"].clone()), (json!(1), json!(0)));
+
     s.apply(
         net_labels::SET,
         &json!({"id": pos_label, "name": "USB_P", "style": "local", "x_nm": d_plus.x_nm, "y_nm": d_plus.y_nm, "expected_revision": s.revision()}),
