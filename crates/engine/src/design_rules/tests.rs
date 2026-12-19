@@ -304,19 +304,23 @@ fn format_of(documents: &crate::persistence::Documents) -> String {
     serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].as_str().unwrap().to_owned()
 }
 
-/// Add one rule to a session with other optional records, and check that its envelope (the
-/// current format, or project/68 for a project without held schematic UUIDs) keeps its header
-/// and every record: only the entry point changes, the bytes are stable on re-encode and in the
+/// Add one rule to a session with other optional records, and check that the current format
+/// keeps every one: only the entry point changes, the bytes are stable on re-encode and in the
 /// packed archive, an earlier header refuses the record, and removing the rule from the reopened
 /// project, or from the session, saves the earlier bytes again. Other modules call this from
 /// their own record fixtures.
 pub(crate) fn rules_ride_along(session: &mut Session) {
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let format = format_of(&before);
-    assert!([CURRENT_PROJECT_FORMAT, crate::persistence::PRE_OBJECT_ID_PROJECT_FORMAT].contains(&format.as_str()), "{format}");
+    assert_eq!(format_of(&before), CURRENT_PROJECT_FORMAT);
     let rule = create(session, definition("Ride along", "clearance_nm", json!({}), 100_000));
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(format_of(&documents), format);
+    assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
+    // Without held schematic UUIDs, the same rule saves and reopens in the pre-UUID envelope.
+    let pre_uuid = encode_documents(session.snapshot().unwrap().without_held_ids()).unwrap();
+    assert_ne!(format_of(&pre_uuid), CURRENT_PROJECT_FORMAT);
+    let reopened_pre_uuid = decode_documents(&pre_uuid).unwrap();
+    assert_eq!(reopened_pre_uuid.design_rules(), session.project().unwrap().design_rules());
+    assert_eq!(encode_documents(reopened_pre_uuid).unwrap(), pre_uuid);
     let mut earlier = documents.clone();
     let mut entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
     entry["format"] = json!("pcbcraft-project/56");

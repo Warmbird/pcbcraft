@@ -819,8 +819,9 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
             if board {
                 // Rules ride along the assembly-profile project and leave it unchanged when removed.
+                // Give the pre-UUID project its schematic UUIDs, as opening does.
                 let mut profiled = Session::default();
-                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                profiled.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&lower).unwrap()).unwrap());
                 crate::design_rules::tests::rules_ride_along(&mut profiled);
             }
         }
