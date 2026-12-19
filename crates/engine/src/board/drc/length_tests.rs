@@ -1,0 +1,356 @@
+//! Authored net length limits in the design check. Every net, footprint, track and limit enters
+//! through the ordinary commands, and the synchronous check and the resumable job agree.
+
+use super::{Kind, LengthRule, LengthTarget, Report, Rules, Violation};
+use crate::{
+    ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        power::resolve_net_membership,
+        track::tests::{copper_layers, view},
+        update::INITIALIZE_BASELINE,
+    },
+    nets::{ClassTarget, NetAddress, State, intent},
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// One two-pad net of the fixture: its project-qualified address and its two pad centers, left
+/// first.
+struct PadNet {
+    address: NetAddress,
+    ends: [Point; 2],
+}
+
+/// Four placed resistors in a row on a two-layer board, each neighbouring pair joined by one
+/// two-pad net. Returns the session and the two nets from left to right.
+fn two_nets() -> (Session, Vec<PadNet>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for pair in [[0, 1], [2, 3]] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[pair[0]].0,"terminal":"2"},"to":{"symbol":symbols[pair[1]].0,"terminal":"1"},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let mut by_membership: BTreeMap<usize, Vec<Point>> = BTreeMap::new();
+    for footprint in view(&session).footprints() {
+        for pad in footprint.pads {
+            if let Some(membership) = pad.net_membership {
+                by_membership.entry(membership).or_default().push(pad.center);
+            }
+        }
+    }
+    let project = session.project().unwrap();
+    let board_view = view(&session);
+    let mut nets: Vec<PadNet> = by_membership
+        .into_iter()
+        .filter(|(_, pads)| pads.len() == 2)
+        .map(|(membership, mut pads)| {
+            pads.sort_by_key(|pad| pad.x_nm);
+            let net = project
+                .net_registry
+                .records
+                .iter()
+                .filter(|record| matches!(record.state, State::Active {}))
+                .find(|record| {
+                    let target = ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: record.id };
+                    matches!(resolve_net_membership(project, board_view, &target), Ok((resolved, _)) if resolved == membership)
+                })
+                .expect("the pads belong to an active net")
+                .id;
+            PadNet { address: NetAddress { project: project.id(), scope: project.net_scope(), net }, ends: [pads[0], pads[1]] }
+        })
+        .collect();
+    nets.sort_by_key(|net| net.ends[0].x_nm);
+    assert_eq!(nets.len(), 2, "the fixture has two two-pad nets");
+    (session, nets)
+}
+
+/// Route a net on front copper to exactly `length_nm`: up from the left pad, across, and down to
+/// the right pad. Returns the routed length, which is what the path measurement reports.
+fn route(session: &mut Session, net: &PadNet, length_nm: i64) -> i64 {
+    let layer = copper_layers(session)[0];
+    let [a, b] = net.ends;
+    assert_eq!(a.y_nm, b.y_nm, "the fixture's pads are in one row");
+    let rise = (length_nm - (b.x_nm - a.x_nm)) / 2;
+    let top = a.y_nm - rise;
+    let points = [a, Point { x_nm: a.x_nm, y_nm: top }, Point { x_nm: b.x_nm, y_nm: top }, b];
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    let routed = 2 * rise + (b.x_nm - a.x_nm);
+    assert_eq!(routed, length_nm, "the fixture can route the requested length exactly");
+    routed
+}
+
+/// Author the length limits of one net through the shared command, keeping no working voltage.
+fn limit(session: &mut Session, net: &PadNet, limits: Value) {
+    let target = json!({"kind":"net","address":net.address});
+    let args = json!({"version":intent::CONTRACT_VERSION,"expected_revision":session.revision(),"target":target,"intent":limits});
+    session.apply(intent::SET, &args).unwrap();
+}
+
+/// The synchronous design check with default rules.
+fn check(session: &Session) -> Report {
+    view(session).check_design(Rules::default())
+}
+
+/// The listed findings of the two net length kinds.
+fn length_findings(report: &Report) -> Vec<&Violation> {
+    report.violations.iter().filter(|v| matches!(v.kind, Kind::NetLength | Kind::NetLengthUnchecked)).collect()
+}
+
+/// The rule identifier a finding for `net` and `kind` carries.
+fn rule(net: &PadNet, kind: intent::LengthKind) -> LengthRule {
+    LengthRule { owner: "electrical_intent", kind, target: LengthTarget::Net { address: net.address } }
+}
+
+/// A net routed to 30 mm against a 25 mm maximum is reported once, with the measured length,
+/// the limit, a 5 mm deviation and the rule that names the limit's net and kind.
+#[test]
+fn routed_net_over_its_maximum_reports_the_deviation_and_rule() {
+    let (mut session, nets) = two_nets();
+    let length = route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[0], json!({"max_length_nm":25_000_000}));
+
+    let report = check(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let finding = found[0];
+    assert_eq!(finding.kind, Kind::NetLength);
+    assert_eq!(report.counts.get(&Kind::NetLength), Some(&1));
+    let detail = finding.length.as_ref().unwrap();
+    assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Maximum));
+    assert_eq!((detail.limit_nm, detail.length_nm, detail.deviation_nm), (25_000_000, Some(length), Some(5_000_000)));
+    assert_eq!(detail.with_vias_nm, Some(length), "the route crosses no via");
+    assert!(finding.message.contains("30.000 mm") && finding.message.contains("5.000 mm over its maximum of 25.000 mm"), "{}", finding.message);
+    assert!(nets[0].ends.contains(&finding.at), "the finding sits on an end pad: {:?}", finding.at);
+    let tracks: Vec<String> = view(&session).tracks().iter().map(|track| track.id.to_string()).collect();
+    let (pads, path) = finding.items.split_at(2);
+    assert!(pads.iter().all(|pad| pad.starts_with("footprint-") && pad.contains(':')), "{pads:?}");
+    assert!(!path.is_empty() && path.iter().all(|item| tracks.contains(item)), "the measured route follows the pads: {path:?}");
+
+    let reply = serde_json::to_value(finding).unwrap();
+    assert_eq!(reply["kind"], "net_length");
+    assert_eq!(reply["length"]["deviation_nm"], 5_000_000);
+    assert_eq!(
+        reply["length"]["rule"],
+        json!({"owner":"electrical_intent","kind":"max_length_nm","target":{"kind":"net","address":nets[0].address}})
+    );
+    let command = session.check_design(&json!({})).unwrap();
+    assert_eq!(command["counts"]["net_length"], 1);
+}
+
+/// A net shorter than its minimum is reported with a negative deviation; a net within both
+/// limits, including one exactly at a limit, is not reported.
+#[test]
+fn minimum_is_checked_and_lengths_within_limits_pass() {
+    let (mut session, nets) = two_nets();
+    let length = route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[0], json!({"min_length_nm":35_000_000}));
+    let report = check(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(found[0].kind, Kind::NetLength);
+    assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Minimum));
+    assert_eq!((detail.length_nm, detail.deviation_nm), (Some(length), Some(-5_000_000)));
+    assert!(found[0].message.contains("5.000 mm under its minimum of 35.000 mm"), "{}", found[0].message);
+
+    for limits in [
+        json!({"min_length_nm":25_000_000,"max_length_nm":35_000_000}),
+        json!({"min_length_nm":30_000_000,"max_length_nm":30_000_000}),
+        json!({"max_length_nm":30_000_000}),
+    ] {
+        limit(&mut session, &nets[0], limits.clone());
+        assert!(length_findings(&check(&session)).is_empty(), "{limits}");
+    }
+}
+
+/// An unrouted net's limit is reported as not checked, with the measurement's status and no
+/// lengths, instead of passing; a net without limits adds nothing.
+#[test]
+fn unrouted_limited_net_is_reported_as_unchecked() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[1], json!({"max_length_nm":25_000_000}));
+    let report = check(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].kind, Kind::NetLengthUnchecked);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(detail.rule, rule(&nets[1], intent::LengthKind::Maximum));
+    assert_eq!((detail.limit_nm, detail.length_nm, detail.with_vias_nm, detail.deviation_nm), (25_000_000, None, None, None));
+    assert!(found[0].message.contains("was not checked (not_connected)"), "{}", found[0].message);
+    assert_eq!(found[0].items.len(), 2, "only the two end pads: {:?}", found[0].items);
+}
+
+/// The resumable job reports exactly what the synchronous check reports, at any step budget.
+#[test]
+fn design_check_job_reports_the_same_length_findings() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[0], json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
+    limit(&mut session, &nets[1], json!({"min_length_nm":1_000_000}));
+    let report = check(&session);
+    assert_eq!(report.counts.get(&Kind::NetLength), Some(&1));
+    assert_eq!(report.counts.get(&Kind::NetLengthUnchecked), Some(&1));
+    for budget in [1, 3, 100_000] {
+        let mut job = session.design_check_job(&json!({})).unwrap();
+        let mut steps = 0;
+        while !job.step(budget) {
+            steps += 1;
+            assert!(steps < 100_000, "bounded small fixture did not complete");
+        }
+        assert_eq!(job.take_report().unwrap(), report, "budget {budget}");
+    }
+}
+
+/// A net with three pads cannot be measured between two pads and is reported as not checked,
+/// with the reason and rule ID, never passed or failed by guess.
+#[test]
+fn three_pad_limited_net_is_reported_as_unchecked() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..3 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":index as i64 * 8_000_000,"y_nm":2_000_000,
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for pair in [[0, 1], [1, 2]] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[pair[0]].0,"terminal":"1"},"to":{"symbol":symbols[pair[1]].0,"terminal":"1"},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, State::Active {})).unwrap().id;
+    let address = NetAddress { project: project.id(), scope: project.net_scope(), net };
+    let target = json!({"kind":"net","address":address});
+    let args =
+        json!({"version":intent::CONTRACT_VERSION,"expected_revision":session.revision(),"target":target,"intent":{"max_length_nm":25_000_000}});
+    session.apply(intent::SET, &args).unwrap();
+
+    let report = check(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].kind, Kind::NetLengthUnchecked);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(detail.rule, LengthRule { owner: "electrical_intent", kind: intent::LengthKind::Maximum, target: LengthTarget::Net { address } });
+    assert_eq!((detail.limit_nm, detail.length_nm, detail.with_vias_nm, detail.deviation_nm), (25_000_000, None, None, None));
+    assert!(found[0].message.contains("was not checked (unsupported)") && found[0].message.contains("3 pads"), "{}", found[0].message);
+}
+
+/// An ambiguous limited net (split with no surviving identity) is reported as not checked rather
+/// than silently passed.
+#[test]
+fn ambiguous_limited_net_is_reported_as_unchecked() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut pins = Vec::new();
+    for index in 0..6 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    let connect = |session: &mut Session, a: &Value, b: &Value| {
+        session.apply(CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":session.revision()})).unwrap();
+    };
+    connect(&mut session, &pins[0], &pins[1]);
+    session.apply(crate::nets::PROMOTE, &json!({"anchor":pins[0],"expected_revision":session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let net = project.net_registry.records.iter().find(|record| matches!(record.state, State::Active {})).unwrap().id;
+    let address = NetAddress { project: project.id(), scope: project.net_scope(), net };
+    connect(&mut session, &pins[0], &pins[2]);
+    connect(&mut session, &pins[2], &pins[3]);
+    connect(&mut session, &pins[0], &pins[4]);
+    connect(&mut session, &pins[4], &pins[5]);
+    let target = json!({"kind":"net","address":address});
+    let args =
+        json!({"version":intent::CONTRACT_VERSION,"expected_revision":session.revision(),"target":target,"intent":{"max_length_nm":25_000_000}});
+    session.apply(intent::SET, &args).unwrap();
+    let selected = crate::selection::Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    session.apply(crate::DELETE_ITEMS, &json!({"items":selected,"expected_revision":session.revision()})).unwrap();
+    assert!(matches!(session.project().unwrap().net_registry.record(net).unwrap().state, State::Ambiguous { .. }));
+
+    let report = check(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].kind, Kind::NetLengthUnchecked);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(detail.rule, LengthRule { owner: "electrical_intent", kind: intent::LengthKind::Maximum, target: LengthTarget::Net { address } });
+    assert_eq!((detail.limit_nm, detail.length_nm, detail.with_vias_nm, detail.deviation_nm), (25_000_000, None, None, None));
+    assert!(found[0].message.contains("was not checked (unavailable)"), "{}", found[0].message);
+}
+
+/// Without authored limits the report has no length findings and lists nothing new, so boards
+/// saved before length limits check exactly as before.
+#[test]
+fn board_without_limits_reports_no_length_findings() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 30_000_000);
+    let before = check(&session);
+    assert!(length_findings(&before).is_empty());
+    assert!(!before.counts.contains_key(&Kind::NetLength) && !before.counts.contains_key(&Kind::NetLengthUnchecked));
+    assert!(before.violations.iter().all(|v| v.length.is_none()));
+    let reply = serde_json::to_value(&before).unwrap();
+    assert!(reply["violations"].as_array().unwrap().iter().all(|v| v.get("length").is_none()));
+
+    limit(&mut session, &nets[0], json!({"max_length_nm":25_000_000}));
+    limit(&mut session, &nets[0], json!({}));
+    assert_eq!(check(&session), before);
+}

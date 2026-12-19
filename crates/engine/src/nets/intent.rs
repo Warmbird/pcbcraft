@@ -1,6 +1,7 @@
-//! One authored working-voltage requirement per net or net class. Ownership and transaction
-//! policy stay separate from future rule resolution; neither class membership nor connectivity
-//! derives values here, and no checker verifies them yet.
+//! One authored working-voltage requirement per net or net class, and the minimum and maximum
+//! routed length of a net. Ownership and transaction policy stay separate from future rule
+//! resolution; neither class membership nor connectivity derives values here. No checker
+//! verifies the voltage yet; the design check measures length limits on the board.
 
 use super::{NetAddress, Record, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Session};
@@ -11,13 +12,16 @@ use serde_json::{Value, json};
 use std::{fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
-/// Replace the authored working voltage on one existing net or net-class record.
+/// Replace the authored working voltage and length limits on one existing net or net-class record.
 pub const SET: &str = "electrical_intent.set";
-/// Read the authored working voltage with its source, verification and review state, not
-/// effective or inherited values.
+/// Read the authored working voltage with its source, verification and review state, and the
+/// authored length limits, not effective or inherited values.
 pub const INSPECT: &str = "electrical_intent.inspect";
 /// Revision of the authored-value contract, not a native document format number.
 pub const CONTRACT_VERSION: u8 = 1;
+/// Longest length limit accepted, 10 m: far beyond any routed board net, and small enough that
+/// a measured length minus a limit cannot overflow.
+pub const MAX_LENGTH_NM: i64 = 10_000_000_000;
 
 /// The authored requirement. Nothing here denotes a board default or an effective rule.
 /// Saved records are read through `stored`, which accepts named fields only.
@@ -26,6 +30,37 @@ pub const CONTRACT_VERSION: u8 = 1;
 pub struct IntentV1 {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_named")]
     voltage: Option<WorkingVoltage>,
+    /// Shortest routed length allowed between the net's pads; only a net carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    min_length_nm: Option<i64>,
+    /// Longest routed length allowed between the net's pads; only a net carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    max_length_nm: Option<i64>,
+    /// Split branches of the owning net known when the length limits were last saved.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    length_splits_seen: u32,
+}
+
+/// Which authored length limit a value or a design-check finding is about. The serialized
+/// names are the rule kinds `rules.kinds` lists and the fields `electrical_intent.set` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum LengthKind {
+    /// The routed length must be at least the limit.
+    #[serde(rename = "min_length_nm")]
+    Minimum,
+    /// The routed length must be at most the limit.
+    #[serde(rename = "max_length_nm")]
+    Maximum,
+}
+
+impl LengthKind {
+    /// The rule kind name, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimum => "min_length_nm",
+            Self::Maximum => "max_length_nm",
+        }
+    }
 }
 
 /// Validated exact decimal; the containing field supplies the dimension.
@@ -143,12 +178,16 @@ struct VoltageInput {
 }
 
 /// Decoded only through [`named`]; positional arrays are refused. An absent or null working
-/// voltage is unset; any other field is refused.
+/// voltage or length limit is unset; any other field is refused.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntentInput {
     #[serde(default, deserialize_with = "named_or_null")]
     working_voltage: Option<VoltageInput>,
+    #[serde(default)]
+    min_length_nm: Option<i64>,
+    #[serde(default)]
+    max_length_nm: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -226,6 +265,24 @@ pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de
     named(de).map(Some)
 }
 
+/// Decode a saved scalar that is present only when authored; null is refused.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+/// Check one length limit pair: each limit from 1 nm to [`MAX_LENGTH_NM`], and a minimum no
+/// longer than the maximum. Equal limits ask for one exact length.
+fn valid_lengths(min: Option<i64>, max: Option<i64>) -> Result<(), &'static str> {
+    let in_range = |limit: Option<i64>| limit.is_none_or(|limit| (1..=MAX_LENGTH_NM).contains(&limit));
+    if !in_range(min) || !in_range(max) {
+        return Err("A length limit must be a whole number of nanometres from 1 to 10000000000.");
+    }
+    if min.zip(max).is_some_and(|(min, max)| min > max) {
+        return Err("The minimum length cannot exceed the maximum length.");
+    }
+    Ok(())
+}
+
 /// Describe the closed object shape shared by authoring and inspection targets.
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
@@ -247,7 +304,8 @@ pub(crate) fn target_schema() -> Value {
     ]})
 }
 
-/// Publish the exact decimal working voltage with its explicit unit, basis and reference.
+/// Publish the exact decimal working voltage with its explicit unit, basis and reference, and the
+/// optional length limits in whole nanometres.
 pub(crate) fn intent_schema() -> Value {
     let quantity = |unit| object(json!({"value":{"type":"string","maxLength":38},"unit":{"const":unit}}), &["value", "unit"]);
     let optional = |field| json!({"oneOf":[field,{"type":"null"}]});
@@ -257,7 +315,8 @@ pub(crate) fn intent_schema() -> Value {
     ]});
     let voltage =
         object(json!({"magnitude":quantity("V"),"basis":{"enum":["dc","peak_ac"]},"reference":reference}), &["magnitude", "basis", "reference"]);
-    object(json!({"working_voltage":optional(voltage)}), &[])
+    let length = json!({"type":"integer","minimum":1,"maximum":MAX_LENGTH_NM});
+    object(json!({"working_voltage":optional(voltage),"min_length_nm":optional(length.clone()),"max_length_nm":optional(length)}), &[])
 }
 
 /// Validate the target shape independently of any current project.
@@ -267,7 +326,9 @@ pub(crate) fn validate_target(value: &Value) -> Result<(), &'static str> {
 
 /// Validate the input shape. Units, canonical decimals and ownership are checked by the edit.
 pub(crate) fn validate_intent(value: &Value) -> Result<(), &'static str> {
-    named::<_, IntentInput>(value.clone()).map(|_| ()).map_err(|_| "requires an object with only an optional working_voltage")
+    named::<_, IntentInput>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "requires an object with only optional working_voltage, min_length_nm and max_length_nm fields")
 }
 
 impl ExactDecimal {
@@ -299,12 +360,23 @@ impl ExactDecimal {
 impl IntentV1 {
     /// Empty intent is omitted from native storage; explicit zero is not empty.
     pub(crate) fn is_empty(&self) -> bool {
-        self.voltage.is_none()
+        self.voltage.is_none() && self.min_length_nm.is_none() && self.max_length_nm.is_none()
+    }
+
+    /// The authored length limits in nanometres, minimum first; empty when none is set.
+    pub(crate) fn length_limits(&self) -> impl Iterator<Item = (LengthKind, i64)> {
+        [(LengthKind::Minimum, self.min_length_nm), (LengthKind::Maximum, self.max_length_nm)]
+            .into_iter()
+            .filter_map(|(kind, limit)| limit.map(|limit| (kind, limit)))
     }
 
     /// Validate saved references using the local registry, retaining historical IDs but refusing
-    /// foreign/missing/self references instead of guessing from labels or descendants.
+    /// foreign/missing/self references instead of guessing from labels or descendants. A class
+    /// owner (`owner` is `None`) cannot carry length limits, which belong to one net.
     pub(crate) fn validate_reference(&self, owner: Option<Uuid>, mut contains: impl FnMut(Uuid) -> bool) -> Result<(), String> {
+        if owner.is_none() && self.length_limits().next().is_some() {
+            return Err("Authored length limits belong to a net, not a net class.".into());
+        }
         if let Some(Reference::Net { net }) = self.reference()
             && (net.is_nil() || owner == Some(net) || !contains(net))
         {
@@ -323,21 +395,38 @@ impl IntentV1 {
 
     /// Share the baseline checks with incremental registry validation's indexed counts.
     pub(super) fn validate_split_baselines_with(&self, owner: Option<Uuid>, mut splits: impl FnMut(Uuid) -> u32) -> Result<(), String> {
-        let Some(voltage) = &self.voltage else { return Ok(()) };
+        if self.voltage.is_none() && self.length_splits_seen == 0 {
+            return Ok(());
+        }
         let owner_splits = owner.map_or(0, &mut splits);
-        let reference_splits = match voltage.reference {
-            Reference::Net { net } => splits(net),
-            Reference::Earth {} => 0,
-        };
-        if voltage.net_splits_seen > owner_splits || voltage.reference_splits_seen > reference_splits {
-            return Err("Authored voltage records more net splits than the local net registry.".into());
+        if self.length_splits_seen > owner_splits {
+            return Err("Authored length limits record more net splits than the local net registry.".into());
+        }
+        if let Some(voltage) = &self.voltage {
+            let reference_splits = match voltage.reference {
+                Reference::Net { net } => splits(net),
+                Reference::Earth {} => 0,
+            };
+            if voltage.net_splits_seen > owner_splits || voltage.reference_splits_seen > reference_splits {
+                return Err("Authored voltage records more net splits than the local net registry.".into());
+            }
         }
         Ok(())
     }
 
     /// Validate local values and foreign scopes before creating a candidate snapshot. The split
     /// baselines come from the current registry, so saving marks the declaration as reviewed.
+    /// Length limits are refused on a net-class target and outside [`valid_lengths`].
     fn checked(input: IntentInput, project: &Project, target: Target) -> Result<Self, CommandError> {
+        let (min_length_nm, max_length_nm) = (input.min_length_nm, input.max_length_nm);
+        if (min_length_nm.is_some() || max_length_nm.is_some()) && matches!(target, Target::NetClass { .. }) {
+            return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
+        }
+        valid_lengths(min_length_nm, max_length_nm).map_err(|error| CommandError::InvalidParams(error.into()))?;
+        let length_splits_seen = match target {
+            Target::Net { address } if min_length_nm.is_some() || max_length_nm.is_some() => splits_of(project, address.net),
+            _ => 0,
+        };
         let voltage = input
             .working_voltage
             .map(|input| {
@@ -357,11 +446,13 @@ impl IntentV1 {
                 Ok::<_, CommandError>(WorkingVoltage { magnitude_volts, basis: input.basis, reference, net_splits_seen, reference_splits_seen })
             })
             .transpose()?;
-        Ok(Self { voltage })
+        Ok(Self { voltage, min_length_nm, max_length_nm, length_splits_seen })
     }
 
-    /// Read only authored intent. Null is explicitly unset, including on a historical net.
-    /// The address of a reference is qualified for the current registry without following lineage.
+    /// Read only authored intent. A null working voltage is explicitly unset, including on a
+    /// historical net; a length limit is listed only when authored, so the reply of a net without
+    /// limits keeps its earlier shape. The address of a reference is qualified for the current
+    /// registry without following lineage.
     fn inspect(&self, project: &Project) -> Value {
         let voltage = self.voltage.as_ref().map(|voltage| {
             let reference = match voltage.reference {
@@ -370,15 +461,23 @@ impl IntentV1 {
             };
             json!({"magnitude": voltage.magnitude_volts.inspect(Quantity::Voltage), "basis": voltage.basis, "reference": reference})
         });
-        json!({"working_voltage": voltage})
+        let mut intent = json!({"working_voltage": voltage});
+        for (kind, limit) in self.length_limits() {
+            intent[kind.as_str()] = json!(limit);
+        }
+        intent
     }
 
     /// Report where an authored requirement came from and whether it still describes current
-    /// nets. Nothing verifies the value yet. An owner or reference that was split (even when
-    /// one branch kept its UUID), merged, left ambiguous, retired by resolution or removed
-    /// keeps the original declaration and reference but flags it for review; nothing is redirected.
+    /// nets. Inspection itself does not verify board compliance (the design check measures length
+    /// limits on a board, while working voltage has no checker yet). An owner or reference that
+    /// was split (even when one branch kept its UUID), merged, left ambiguous, retired by
+    /// resolution or removed keeps the original declaration and reference but flags it for review;
+    /// nothing is redirected.
     fn requirement(&self, project: &Project, target: Target) -> Value {
-        let Some(voltage) = &self.voltage else { return Value::Null };
+        if self.is_empty() {
+            return Value::Null;
+        }
         let mut reasons = Vec::new();
         let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
             Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
@@ -390,12 +489,20 @@ impl IntentV1 {
         };
         let source = match target {
             Target::Net { address } => {
-                check(address.net, voltage.net_splits_seen, "net");
+                let seen = match (&self.voltage, self.length_limits().next().is_some()) {
+                    (Some(voltage), true) => voltage.net_splits_seen.min(self.length_splits_seen),
+                    (Some(voltage), false) => voltage.net_splits_seen,
+                    (None, true) => self.length_splits_seen,
+                    (None, false) => 0,
+                };
+                check(address.net, seen, "net");
                 "authored_on_net"
             }
             Target::NetClass { .. } => "authored_on_net_class",
         };
-        if let Reference::Net { net } = voltage.reference {
+        if let Some(voltage) = &self.voltage
+            && let Reference::Net { net } = voltage.reference
+        {
             check(net, voltage.reference_splits_seen, "reference");
         }
         json!({
@@ -563,7 +670,11 @@ impl Project {
 /// additionally refuse its presence, and older builds refuse it as an unknown field.
 pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(de: D) -> Result<IntentV1, D::Error> {
     let intent: IntentV1 = named(de)?;
-    if intent.is_empty() || intent.voltage.as_ref().is_some_and(|v| !v.magnitude_volts.valid(v.basis == VoltageBasis::Dc)) {
+    if intent.is_empty()
+        || intent.voltage.as_ref().is_some_and(|v| !v.magnitude_volts.valid(v.basis == VoltageBasis::Dc))
+        || valid_lengths(intent.min_length_nm, intent.max_length_nm).is_err()
+        || (intent.length_splits_seen > 0 && intent.length_limits().next().is_none())
+    {
         return Err(serde::de::Error::custom("Saved electrical intent must be nonempty and contain canonical values."));
     }
     Ok(intent)
@@ -571,3 +682,6 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(de: D) -> Result<IntentV1
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod length_tests;

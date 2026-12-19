@@ -194,6 +194,7 @@ impl SliverCheck {
             at: sliver.at,
             items: names(sliver.openings),
             nets: Vec::new(),
+            length: None,
         })
     }
 }
@@ -206,5 +207,6 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         at,
         items,
         nets: Vec::new(),
+        length: None,
     }
 }

@@ -182,6 +182,7 @@ impl ParallelCheck {
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
                     nets: Vec::new(),
+                    length: None,
                 });
                 continue;
             }
@@ -292,6 +293,7 @@ impl ParallelCheck {
             at,
             items: items.into_iter().collect(),
             nets: nets.into(),
+            length: None,
         })
     }
 }

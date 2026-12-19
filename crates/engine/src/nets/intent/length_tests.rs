@@ -1,0 +1,311 @@
+//! Authored minimum and maximum net lengths: one shared command with a dry run and one undo step,
+//! sparse inspection, strict validation and saved round trips.
+
+use super::{INSPECT, LengthKind, MAX_LENGTH_NM, SET};
+use crate::persistence::{Documents, ENTRY_POINT, decode_documents, encode_documents};
+use crate::{
+    CommandError, Session, net_classes, net_labels,
+    nets::{AnchorKind, NetAddress},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+/// Author every fixture object using the existing revision-checked Session path.
+fn apply(session: &mut Session, command: &str, mut args: Value) {
+    args["expected_revision"] = json!(session.revision());
+    session.apply(command, &args).unwrap();
+}
+
+/// A schematic-only project with one named net, returning the session and the net's target.
+fn named_net() -> (Session, NetAddress, Value) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    apply(&mut session, net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let label = project.net_labels().iter().find(|label| label.name == "CLK").unwrap();
+    let net = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+    let address = NetAddress { project: project.id(), scope: project.net_scope(), net };
+    (session, address, json!({"kind":"net","address":address}))
+}
+
+/// Supply a request against the session's current revision.
+fn request(session: &Session, target: &Value, intent: &Value) -> Value {
+    json!({"version":1,"expected_revision":session.revision(),"target":target,"intent":intent})
+}
+
+/// Query authored data through the shared command adapter.
+fn inspect(session: &mut Session, target: &Value) -> Value {
+    session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap()["intent"].clone()
+}
+
+/// Both limits are set, previewed, inspected and undone through the one shared command. The
+/// reply lists a limit only when it is authored, beside the explicit null working voltage.
+#[test]
+fn length_limits_set_preview_inspect_and_undo() {
+    let (mut session, _, target) = named_net();
+    let unset = json!({"working_voltage":null});
+    assert_eq!(inspect(&mut session, &target), unset);
+    let limits = json!({"min_length_nm":20_000_000,"max_length_nm":25_000_000});
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let undo = session.undo.len();
+    let mut preview = request(&session, &target, &limits);
+    preview["dry_run"] = json!(true);
+    assert_eq!(session.apply(SET, &preview).unwrap(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.undo.len(), undo);
+
+    assert_eq!(session.apply(SET, &request(&session, &target, &limits)).unwrap(), revision + 1);
+    assert_eq!(session.undo.len(), undo + 1);
+    let both = json!({"working_voltage":null,"min_length_nm":20_000_000,"max_length_nm":25_000_000});
+    assert_eq!(inspect(&mut session, &target), both);
+    let edited = session.snapshot().unwrap();
+    assert_eq!(session.apply(SET, &request(&session, &target, &limits)).unwrap(), revision + 1, "an equal write changes nothing");
+    assert!(Arc::ptr_eq(&edited, &session.snapshot().unwrap()));
+
+    let max_only = json!({"max_length_nm":30_000_000,"min_length_nm":null});
+    session.apply(SET, &request(&session, &target, &max_only)).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":null,"max_length_nm":30_000_000}));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(inspect(&mut session, &target), both);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(inspect(&mut session, &target), unset);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(inspect(&mut session, &target), both);
+
+    let voltage = json!({"magnitude":{"value":"3.3","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+    let together = json!({"working_voltage":voltage,"max_length_nm":MAX_LENGTH_NM});
+    session.apply(SET, &request(&session, &target, &together)).unwrap();
+    assert_eq!(inspect(&mut session, &target)["max_length_nm"], MAX_LENGTH_NM);
+    assert_eq!(inspect(&mut session, &target)["working_voltage"]["magnitude"]["value"], "3.3");
+    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert_eq!(inspect(&mut session, &target), unset);
+}
+
+/// Out-of-range, inverted, fractional, textual and class-owned limits are refused without
+/// changing the snapshot or either history stack. Equal limits ask for one exact length.
+#[test]
+fn invalid_length_limits_are_refused_without_mutation() {
+    let (mut session, address, target) = named_net();
+    apply(&mut session, net_classes::CREATE, json!({"name":"Clock class","rules":{}}));
+    let class = session.project().unwrap().net_classes().definitions[0].id;
+    let class_target = json!({"kind":"net_class","project":address.project,"class":class});
+    let before = session.snapshot().unwrap();
+    let history = (session.undo.len(), session.redo.len());
+    for (owner, intent) in [
+        (&target, json!({"max_length_nm":0})),
+        (&target, json!({"min_length_nm":-1})),
+        (&target, json!({"max_length_nm":MAX_LENGTH_NM + 1})),
+        (&target, json!({"min_length_nm":25_000_001,"max_length_nm":25_000_000})),
+        (&target, json!({"max_length_nm":25.5})),
+        (&target, json!({"max_length_nm":"25000000"})),
+        (&target, json!({"length_nm":25_000_000})),
+        (&class_target, json!({"max_length_nm":25_000_000})),
+    ] {
+        let args = request(&session, owner, &intent);
+        assert!(matches!(session.apply(SET, &args), Err(CommandError::InvalidParams(_))), "{intent}");
+        let mut preview = args.clone();
+        preview["dry_run"] = json!(true);
+        assert!(matches!(session.apply(SET, &preview), Err(CommandError::InvalidParams(_))), "{intent}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+    let exact = json!({"min_length_nm":25_000_000,"max_length_nm":25_000_000});
+    session.apply(SET, &request(&session, &target, &exact)).unwrap();
+    assert_eq!(inspect(&mut session, &target)["min_length_nm"], 25_000_000);
+}
+
+/// The net's saved registry record, in the schematic-only project's entry document.
+fn saved_record(docs: &Documents, net: uuid::Uuid) -> Value {
+    let document: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    document["schematic_instances"]["net_registry"]["records"].as_array().unwrap().iter().find(|record| record["id"] == json!(net)).unwrap().clone()
+}
+
+/// Replace one saved value and return the altered documents.
+fn altered(docs: &Documents, change: impl FnOnce(&mut Value)) -> Documents {
+    let mut document: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    change(&mut document);
+    let mut result = docs.clone();
+    result.insert(ENTRY_POINT.into(), serde_json::to_vec(&document).unwrap());
+    result
+}
+
+/// Check the named failure, not merely that decoding failed.
+fn refused(docs: &Documents, reason: &str) {
+    let error = decode_documents(docs).unwrap_err();
+    assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
+}
+
+/// Limits are saved as named integers on the net's record and reopen byte for byte. Saved
+/// nulls, out-of-range or inverted limits and limits on a class are refused.
+#[test]
+fn saved_length_limits_round_trip_and_refuse_invalid_values() {
+    let (mut session, address, target) = named_net();
+    apply(&mut session, net_classes::CREATE, json!({"name":"Clock class","rules":{}}));
+    let without = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply(SET, &request(&session, &target, &json!({"min_length_nm":1,"max_length_nm":25_000_000}))).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(saved_record(&saved, address.net)["authored_intent"], json!({"min_length_nm":1,"max_length_nm":25_000_000}));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(inspect(&mut reader, &target), json!({"working_voltage":null,"min_length_nm":1,"max_length_nm":25_000_000}));
+
+    let record = |change: fn(&mut Value)| {
+        altered(&saved, |document| {
+            let records = document["schematic_instances"]["net_registry"]["records"].as_array_mut().unwrap();
+            change(&mut records.iter_mut().find(|record| record["id"] == json!(address.net)).unwrap()["authored_intent"]);
+        })
+    };
+    refused(&record(|intent| intent["max_length_nm"] = Value::Null), "invalid type");
+    refused(&record(|intent| intent["max_length_nm"] = json!("25000000")), "invalid type");
+    refused(&record(|intent| intent["max_length_nm"] = json!(0)), "canonical");
+    refused(&record(|intent| intent["max_length_nm"] = json!(MAX_LENGTH_NM + 1)), "canonical");
+    refused(&record(|intent| intent["min_length_nm"] = json!(25_000_001)), "canonical");
+    refused(
+        &altered(&saved, |document| document["net_classes"]["definitions"][0]["authored_intent"] = json!({"max_length_nm":25_000_000})),
+        "belong to a net",
+    );
+
+    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), without, "clearing the limits restores the earlier bytes");
+}
+
+/// The rule kinds catalogue lists both limits with their authoring command and range.
+#[test]
+fn rule_kinds_list_both_length_limits() {
+    let (mut session, _, _) = named_net();
+    let reply = session.execute(crate::design_rules::KINDS, &json!({})).unwrap();
+    for kind in [LengthKind::Minimum, LengthKind::Maximum] {
+        let row = reply["kinds"].as_array().unwrap().iter().find(|row| row["kind"] == kind.as_str()).unwrap();
+        assert_eq!(
+            row,
+            &json!({"kind":kind.as_str(),"owner":"electrical_intent","targets":["net"],"unit":"nm","minimum":1,
+                "maximum":MAX_LENGTH_NM,"authoring_command":SET})
+        );
+    }
+}
+
+/// Place unnamed resistor terminals through the shared command path.
+fn pin_circuit(count: usize) -> (Session, Vec<Value>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let mut pins = Vec::new();
+    for index in 0..count {
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64 * 25_400_000,"y_nm":0}));
+        pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    (session, pins)
+}
+
+/// Connect two terminals and return the new wire ID.
+fn wire(session: &mut Session, a: &Value, b: &Value) -> String {
+    apply(session, crate::CONNECT_PINS, json!({"from":a,"to":b}));
+    session.project().unwrap().wires().last().unwrap().id()
+}
+
+/// Promote one terminal's network and return its persistent net target.
+fn promoted(session: &mut Session, pin: &Value) -> Value {
+    apply(session, crate::nets::PROMOTE, json!({"anchor":pin}));
+    let project = session.project().unwrap();
+    let graph = crate::nets::graph::Graph::build(project).unwrap();
+    let network = graph.network(&graph.target(project.sheet_target(), pin).unwrap());
+    let net = project
+        .net_registry
+        .records
+        .iter()
+        .find(|record| matches!(record.state, crate::nets::State::Active {}) && graph.network(&record.primary) == network)
+        .unwrap()
+        .id;
+    json!({"kind":"net","address":NetAddress { project: project.id(), scope: project.net_scope(), net }})
+}
+
+/// Length limits follow the same split, ambiguous-split and merge review rules as working
+/// voltage: splits that keep the net's UUID flag `net_split`, merges retire the net and flag
+/// `net_merged`, ambiguous splits flag `net_ambiguous`, reaffirming clears a split review in
+/// one undo step, and saved `length_splits_seen` cannot exceed registry lineage or appear
+/// without limits.
+#[test]
+fn length_limits_follow_split_ambiguous_and_merge_review_rules() {
+    let report = |session: &mut Session, target: &Value| session.execute(INSPECT, &json!({"version":1,"target":target})).unwrap();
+    let review = |reasons: Value| json!({"source":"authored_on_net","verification":"unverified","review":"needs_review","reasons":reasons});
+    let current = json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]});
+    let limits = json!({"max_length_nm":25_000_000});
+
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+    let net: uuid::Uuid = serde_json::from_value(target["address"]["net"].clone()).unwrap();
+    session.apply(SET, &request(&session, &target, &limits)).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], current);
+    let unsplit = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(!saved_record(&unsplit, net)["authored_intent"].to_string().contains("splits_seen"));
+
+    let with_splits = |docs: &Documents, splits: u32| {
+        altered(docs, |document| {
+            let records = document["schematic_instances"]["net_registry"]["records"].as_array_mut().unwrap();
+            let record = records.iter_mut().find(|record| record["id"] == json!(net)).unwrap();
+            record["authored_intent"]["length_splits_seen"] = json!(splits);
+        })
+    };
+    refused(&with_splits(&unsplit, 1), "more net splits than the local net registry");
+    refused(
+        &altered(&unsplit, |document| {
+            let records = document["schematic_instances"]["net_registry"]["records"].as_array_mut().unwrap();
+            let record = records.iter_mut().find(|record| record["id"] == json!(net)).unwrap();
+            record["authored_intent"] = json!({"length_splits_seen":1});
+        }),
+        "canonical",
+    );
+
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    assert!(matches!(session.project().unwrap().net_registry.record(net).unwrap().state, crate::nets::State::Active {}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_split"])));
+    let split = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&split).unwrap());
+    assert_eq!(report(&mut reader, &target)["requirement"], review(json!(["net_split"])));
+    refused(&with_splits(&split, 2), "more net splits than the local net registry");
+
+    let revision = session.revision();
+    session.apply(SET, &request(&session, &target, &limits)).unwrap();
+    assert_eq!(session.revision(), revision + 1, "reaffirming after split is one undo step");
+    assert_eq!(report(&mut session, &target)["requirement"], current);
+    session.apply(SET, &request(&session, &target, &limits)).unwrap();
+    assert_eq!(session.revision(), revision + 1, "an already reviewed limit is a no-op");
+    let reviewed = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reader = Session::default();
+    reader.open_snapshot(decode_documents(&reviewed).unwrap());
+    assert_eq!(report(&mut reader, &target)["requirement"], current);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_split"])));
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], current);
+
+    wire(&mut session, &pins[1], &pins[2]);
+    assert!(matches!(session.project().unwrap().net_registry.record(net).unwrap().state, crate::nets::State::Retired { .. }));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_merged"])));
+    assert!(matches!(session.apply(SET, &request(&session, &target, &limits)), Err(CommandError::Unavailable(_))));
+    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
+
+    let (mut session, pins) = pin_circuit(6);
+    wire(&mut session, &pins[0], &pins[1]);
+    let target = promoted(&mut session, &pins[0]);
+    wire(&mut session, &pins[0], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    wire(&mut session, &pins[0], &pins[4]);
+    wire(&mut session, &pins[4], &pins[5]);
+    session.apply(SET, &request(&session, &target, &limits)).unwrap();
+    let selected = crate::selection::Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    apply(&mut session, crate::DELETE_ITEMS, json!({"items":selected}));
+    assert_eq!(report(&mut session, &target)["requirement"], review(json!(["net_ambiguous"])));
+    assert!(matches!(session.apply(SET, &request(&session, &target, &limits)), Err(CommandError::Unavailable(_))));
+    session.apply(SET, &request(&session, &target, &json!({}))).unwrap();
+    assert_eq!(report(&mut session, &target)["requirement"], Value::Null);
+}

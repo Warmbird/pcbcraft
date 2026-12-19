@@ -12,6 +12,12 @@ pub fn catalogue() -> Value {
         "kind":"working_voltage", "owner":"electrical_intent", "targets":["net","net_class"],
         "unit":"V", "authoring_command":intent::SET
     }));
+    for kind in [intent::LengthKind::Minimum, intent::LengthKind::Maximum] {
+        kinds.push(json!({
+            "kind":kind, "owner":"electrical_intent", "targets":["net"],
+            "unit":"nm", "minimum":1, "maximum":intent::MAX_LENGTH_NM, "authoring_command":intent::SET
+        }));
+    }
     for (kind, maximum) in [("tolerance", matching_groups::MAX_TOLERANCE_NM), ("max_pair_skew_nm", matching_groups::MAX_PAIR_SKEW_NM)] {
         kinds.push(json!({
             "kind":kind, "owner":"matching_group", "targets":["board_matching_group"],
@@ -24,7 +30,6 @@ pub fn catalogue() -> Value {
         ("reference_net", "routing_policy", "net", None),
         ("impedance_target", "electrical_intent", "net", Some("ohm")),
         ("impedance_tolerance", "electrical_intent", "net", Some("ohm")),
-        ("max_length_nm", "electrical_intent", "net", Some("nm")),
         ("max_delay_ps", "electrical_intent", "net", Some("ps")),
         ("pair_gap_nm", "pair_class", "differential_pair", Some("nm")),
         ("pair_width_nm", "pair_class", "differential_pair", Some("nm")),

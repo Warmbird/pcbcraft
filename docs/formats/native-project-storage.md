@@ -270,22 +270,27 @@ only while a class has them, with a nested `pcbcraft-net-classes/2` header unles
 class-to-class clearance entries select `pcbcraft-net-classes/6`. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
-The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
-`reference`. The magnitude is an exact canonical decimal string, including `"0"`.
-`net_splits_seen` and `reference_splits_seen` are present only when nonzero: the
+The payload contains up to three fields: `voltage`, with `magnitude_volts`, `basis` and
+`reference`, and on a net record only the [length limits](electrical-intent.md#net-length-limits)
+`min_length_nm` and `max_length_nm`, each an integer from 1 to 10000000000 with the
+minimum no longer than the maximum. Each field is present only when set. The magnitude is an exact canonical decimal string, including `"0"`.
+`net_splits_seen`, `reference_splits_seen` and (on a net with length limits)
+`length_splits_seen` are present only when nonzero: the
 number of registry records whose lineage named the owning or reference net when
 the declaration was saved or reaffirmed, so a later split is reported for review.
 Saving the project does not update those counts or acknowledge a split. A smaller
 count than the registry records opens as needing review; a larger one is refused.
 A net-class owner and an Earth reference have no lineage, so `net_splits_seen` on a
-class and `reference_splits_seen` on an Earth reference must be 0. A class with a net
+class, `length_splits_seen` without length limits or on a class, and
+`reference_splits_seen` on an Earth reference must be 0. A class with a net
 reference keeps a valid `reference_splits_seen`, up to that net's lineage count. A `reference` is
 `{"kind":"earth"}` or `{"kind":"net","net":UUID}` in the same persistent net
 registry. An existing historical reference is retained, not resolved to a new
 net. The payload, its `voltage` and its `reference` are objects with named
 fields; positional arrays, unknown or duplicate fields (including a `net` on an Earth reference
-and any field other than `voltage`),
-null, empty objects and dangling references are refused. A file whose project
+and any field other than `voltage` and the length limits),
+null values, empty objects, length limits on a class or outside their range and
+dangling references are refused. A file whose project
 header is older than the current format and that carries `authored_intent` is
 refused. Earlier builds that do not support the new envelopes refuse them rather
 than dropping the intent.

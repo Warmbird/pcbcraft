@@ -129,6 +129,26 @@ limits can.
 
 This is a limit on geometry. It does not estimate crosstalk, and routing does not enforce it.
 
+## Net length limits
+
+A net can carry a minimum and a maximum routed length, authored with
+[`electrical_intent.set`](../formats/electrical-intent.md#net-length-limits) rather than
+on this form. DRC and `pcb.check_design` measure each limited active net between its two pads,
+along the same path `pcb.measure_routes` reports: tracks and arcs count; via barrels are
+reported beside the length but not compared. A length equal to a limit passes.
+
+A broken limit gives a `net_length` finding at the net's first pad. It names both end pads and
+the measured tracks, arcs and vias, and its `length` object gives `limit_nm`, the measured
+`length_nm`, `with_vias_nm` and `deviation_nm`, the measured length minus the limit: positive
+over a maximum and negative under a minimum. `length.rule` identifies the limit with its
+`owner` (`electrical_intent`), `kind` (`min_length_nm` or `max_length_nm`) and `target`,
+the net selector that `electrical_intent.inspect` and `electrical_intent.set` take.
+
+A limit that cannot be measured, for example on a net with other than two pads,
+with unrouted, branched or ambiguous copper, or on an ambiguous net identity, gives a
+`net_length_unchecked` finding with the reason and the same `length.rule`, so an
+incomplete check never looks clean.
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise

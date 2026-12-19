@@ -71,8 +71,8 @@ and cleared, but not changed. If resolving a split restored the original net,
 declare the voltage on that net or select it as a reference if it still applies.
 Only named nets are offered as references. Each save is
 one Undo step and uses
-`electrical_intent.set`, and the page reads the same report as
-`electrical_intent.inspect`.
+`electrical_intent.set`, keeping any authored length limits on the net, and the page
+reads the same report as `electrical_intent.inspect`.
 
 Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted

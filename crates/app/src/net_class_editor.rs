@@ -430,16 +430,27 @@ impl Edit {
         self.error = None;
         Ok(())
     }
-    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
-    fn voltage_intent(&self, fields: &VoltageFields) -> Value {
-        if !fields.declared {
-            return json!({"working_voltage": null});
-        }
-        let reference = match fields.reference {
-            Reference::Earth => json!({"kind":"earth"}),
-            Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
+    /// Build the `electrical_intent.set` replacement. An undeclared requirement clears the
+    /// working voltage. The replacement keeps the length limits the draft's inspected report
+    /// lists, because this page does not edit them and the command replaces the whole intent.
+    fn voltage_intent(&self, draft: &VoltageDraft) -> Value {
+        let fields = &draft.fields;
+        let mut intent = if fields.declared {
+            let reference = match fields.reference {
+                Reference::Earth => json!({"kind":"earth"}),
+                Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
+            };
+            json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        } else {
+            json!({"working_voltage": null})
         };
-        json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        for limit in ["min_length_nm", "max_length_nm"] {
+            let saved = &draft.report["intent"][limit];
+            if !saved.is_null() {
+                intent[limit] = saved.clone();
+            }
+        }
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -874,7 +885,7 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         });
     });
     form::section(ui, "Status", |ui| {
-        let requirement = &draft.report["requirement"];
+        let requirement = if draft.report["intent"]["working_voltage"].is_null() { &Value::Null } else { &draft.report["requirement"] };
         let source = match requirement["source"].as_str() {
             Some("authored_on_net") => "Entered on this net",
             Some("authored_on_net_class") => "Entered on this class",
@@ -1295,7 +1306,7 @@ impl PcbApp {
                 Page::Voltage => {
                     if let (Some(draft), Some(target)) = (&edit.voltage, &chosen_owner) {
                         let params = json!({"version":intent::CONTRACT_VERSION,"expected_revision":edit.source.revision,"target":target,
-                            "intent":edit.voltage_intent(&draft.fields)});
+                            "intent":edit.voltage_intent(draft)});
                         self.run(intent::SET, &params);
                     }
                 }

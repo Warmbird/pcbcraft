@@ -144,6 +144,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::ParallelRun => "Parallel run",
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::RuleArea => "Rule area",
+        Kind::NetLength => "Net length",
+        Kind::NetLengthUnchecked => "Net length not checked",
     }
 }
 

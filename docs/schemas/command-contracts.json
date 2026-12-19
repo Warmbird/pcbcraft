@@ -220,6 +220,30 @@
           "intent": {
             "additionalProperties": false,
             "properties": {
+              "max_length_nm": {
+                "oneOf": [
+                  {
+                    "maximum": 10000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "min_length_nm": {
+                "oneOf": [
+                  {
+                    "maximum": 10000000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "working_voltage": {
                 "oneOf": [
                   {

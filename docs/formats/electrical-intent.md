@@ -1,6 +1,6 @@
-# Declare a working voltage
+# Declare a working voltage and net length limits
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no ERC, DRC or solver checks or uses it yet, so every report calls it unverified. Requirements for current, temperature rise and isolation are outside this first slice.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against, and optional minimum and maximum routed length limits on a persistent net. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence. No ERC, DRC or solver checks or uses the working voltage yet, while the design check measures authored net length limits on a board; `electrical_intent.inspect` itself reports `verification: "unverified"`. Requirements for current, temperature rise and isolation are outside this first slice.
 
 ## In Rules
 
@@ -10,7 +10,7 @@ Record the working DC or peak AC voltage of an existing persistent net or net cl
 
 Use `electrical_intent.inspect` and `electrical_intent.set` through the shared command API, including headless and live MCP. Use `project.inspect` or `nets.inspect_classes` to find persistent net addresses, and `net_classes.inspect` for class UUIDs. A net selector is `{"kind":"net","address":{"project":"…","scope":{"kind":"schematic","id":"…"},"net":"…"}}`; use the returned `board` scope on a physical project. A class selector is `{"kind":"net_class","project":"…","class":"…"}`.
 
-Inspect takes `version: 1` and `target`. Set takes those parameters plus `expected_revision` and `intent`. The version inside `params` identifies this authored-data contract; it is separate from an optional [MCP command API pin](../automation/command-api.md#command-api-version), which sits beside `command`. The intent object has one field, `working_voltage`; an omitted or null value, or an empty `intent`, clears the requirement, and any other field is refused. The target, intent, voltage, reference, magnitude, net address and its scope are objects with named fields; positional arrays are refused. Over MCP, a Set request that repeats a member anywhere in its parameters is refused with `invalid_params`, rather than keeping only its last copy; Inspect requests are not checked for repeated members. This intent declares an explicit zero:
+Inspect takes `version: 1` and `target`. Set takes those parameters plus `expected_revision` and `intent`. The version inside `params` identifies this authored-data contract; it is separate from an optional [MCP command API pin](../automation/command-api.md#command-api-version), which sits beside `command`. The intent object has up to three fields: `working_voltage`, and on a net the [length limits](#net-length-limits) `min_length_nm` and `max_length_nm`. Set replaces the whole intent: an omitted or null field, or an empty `intent`, clears that value, and any other field is refused. The target, intent, voltage, reference, magnitude, net address and its scope are objects with named fields; positional arrays are refused. Over MCP, a Set request that repeats a member anywhere in its parameters is refused with `invalid_params`, rather than keeping only its last copy; Inspect requests are not checked for repeated members. This intent declares an explicit zero:
 
 ```json
 {
@@ -48,3 +48,15 @@ Inspect returns the session `revision`, the authored `intent` and a `requirement
 A flagged declaration keeps its original value and reference; it is not redirected to a replacement net. A split that kept both identities is cleared by setting the declaration again after review, even unchanged; that save is one Undo step. When a reference is no longer current, setting a new value with the same retained reference keeps the flag. Choosing a current reference, such as the restored net if it still applies, clears it. A declaration on an ambiguous or retired net can be inspected and cleared, but not given a new value. After resolution, re-declare on the restored identity if needed.
 
 Set returns the session revision. A successful change is one Undo step, and Undo restores the earlier report. A stale or invalid request changes neither the document nor history. MCP reports a stale revision as `stale_revision`, with `current_revision` in the error details. `dry_run: true` performs the same validation but does not publish; an unchanged edit is a no-op. Declarations are saved in [native projects and archives](native-project-storage.md#authored-electrical-intent).
+
+## Net length limits
+
+`min_length_nm` and `max_length_nm` set the shortest and longest routed length allowed on one net, in whole nanometres from 1 to 10000000000 (10 m). Either can be set alone. A minimum longer than the maximum is refused, and equal limits ask for one exact length. Limits belong to a net: a class target that carries one is refused. Set them in the same request as the working voltage, or alone, since an omitted voltage is cleared too:
+
+```json
+{"working_voltage": null, "max_length_nm": 25000000}
+```
+
+Inspect lists a limit only while it is set, beside the `working_voltage` field. Length limits share the same split and merge review rules as working voltage: `requirement` reports `source: "authored_on_net"`, `verification: "unverified"`, and `review` (`current` or `needs_review` with `net_split`, `net_ambiguous`, `net_merged`, `net_resolved` or `net_retired`) whenever a net carries a working voltage, a length limit, or both. Re-saving the limit after a split that kept the net's identity records the review in one Undo step. [`rules.kinds`](../pcb/design-rules.md#find-the-owner-of-a-rule-kind) lists both kinds with their range and this command.
+
+The [design check](../pcb/board-rules.md#net-length-limits) measures each limited active net between its two pads with the same path measurement as `pcb.measure_routes`, and reports a broken limit as a `net_length` finding with the measured length, the limit, the deviation and the rule that names the net and kind. A limit it cannot measure (including on a net with other than two pads, unrouted or ambiguous copper, or an ambiguous net identity) is reported as `net_length_unchecked`, never passed.

@@ -6626,7 +6626,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
+        summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, authored net length limits, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
             Param {
@@ -7326,7 +7326,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
+        summary: "Replace the working-voltage requirement on one net or class, and the minimum and maximum routed length of a net, in one undo step, or validate it without changing it.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -7343,7 +7343,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::INSPECT,
         title: "Inspect Authored Electrical Intent",
-        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class; unset is null.",
+        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class, and any authored length limits; an unset voltage is null.",
         params: &[INTENT_VERSION, INTENT_TARGET],
     },
     Command {

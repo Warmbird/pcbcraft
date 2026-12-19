@@ -733,3 +733,40 @@ fn working_voltage_references_offer_only_named_nets() {
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
 }
+
+/// Saving or clearing a working voltage on the Working voltage page preserves authored net
+/// length limits, and a length-only net still reports no declared working voltage on that page.
+#[test]
+fn working_voltage_page_preserves_authored_length_limits() {
+    use pcbcraft_engine::{net_labels, nets::intent};
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_labels::ADD, &json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let project = app.session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "CLK").unwrap()["id"].clone();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":net}});
+    app.run(
+        intent::SET,
+        &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"min_length_nm":10_000_000,"max_length_nm":25_000_000}}),
+    );
+    assert!(app.message.is_none());
+    app.begin_rules();
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
+    h.run();
+    {
+        let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+        let index = edit.owners.iter().position(|owner| owner.target == target).unwrap();
+        edit.load_voltage(index).unwrap();
+    }
+    h.run();
+    assert!(status_shown(&h, "Requirement source: Not declared"));
+    click(&mut h, "Declare working voltage");
+    replace(&mut h, "Working voltage value", "3.3");
+    click(&mut h, "Save working voltage");
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"]["min_length_nm"], 10_000_000);
+    assert_eq!(report["intent"]["max_length_nm"], 25_000_000);
+    assert_eq!(report["intent"]["working_voltage"]["magnitude"]["value"], "3.3");
+}

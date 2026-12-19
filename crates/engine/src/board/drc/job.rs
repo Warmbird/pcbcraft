@@ -375,6 +375,7 @@ impl CheckJob {
                                 at: super::clearance_marker(a, b),
                                 items: names,
                                 nets: Vec::new(),
+                                length: None,
                             });
                         }
                     }
@@ -387,6 +388,9 @@ impl CheckJob {
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
+                if let Some(g) = &self.geometry {
+                    super::length::check_net_lengths(view, g, &mut self.found);
+                }
             }
             7 => {
                 if let Some(g) = &self.geometry {
@@ -692,6 +696,7 @@ mod tests {
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                length: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -720,6 +725,7 @@ mod tests {
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
                 items: Vec::new(),
                 nets: Vec::new(),
+                length: None,
             });
             assert!(findings.listed.len() <= bound);
         }
