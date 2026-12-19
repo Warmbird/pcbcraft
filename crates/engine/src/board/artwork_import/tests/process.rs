@@ -387,7 +387,7 @@ fn straightening_antenna_joined_to_unassigned_tracks_keeps_net() {
     let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
     assert_eq!(tracks.len(), 5);
 
-    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}))["straighten_tracks"].clone();
+    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks})).unwrap()["straighten_tracks"].clone();
     assert_eq!(report["changed"], true, "{report}");
     let kept: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
     assert_eq!(kept.len(), 1);
@@ -464,7 +464,7 @@ fn straightening_respects_floating_artwork_pour_holding_back_a_zone() {
     let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
     assert!(joined(&s), "cutting the floating pour below its island area limit lets the active zone join");
 
-    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}))["straighten_tracks"].clone();
+    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks})).unwrap()["straighten_tracks"].clone();
     assert_eq!(report["changed"], false, "{report}");
     assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
     assert!(joined(&s), "the active zone remains joined");

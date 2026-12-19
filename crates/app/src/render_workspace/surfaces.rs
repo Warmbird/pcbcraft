@@ -758,7 +758,7 @@ mod tests {
         );
         session
             .apply(
-                pcbcraft_engine::IMPORT_ARTWORK,
+                "pcb.import_artwork",
                 &serde_json::json!({
                     "format": "dxf",
                     "layer": front_mask,
