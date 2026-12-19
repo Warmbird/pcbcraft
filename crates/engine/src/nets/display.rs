@@ -58,11 +58,16 @@ async fn sheet_paths_batched(project: &Project, batch: &mut crate::erc::Batch) -
     resolved
 }
 
+/// Use the same naming pass for synchronous topology transactions and ERC.
+pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
+    crate::erc::finish(assign_batched(project, graph, &mut crate::erc::Batch::default()));
+}
+
 /// Derive all primary names together so qualification is project-wide, before sheet projection.
 /// Stored net numbers own generated names. Legacy graphs project the same numbers that their
 /// next topology transaction will adopt, without mutating the document during inspection.
-/// Yields at cooperative batch boundaries so cold ERC preparation and lazy conflict naming do
-/// not block browser frames or cancellation.
+/// Yields at cooperative batch boundaries so cold ERC preparation and lazy conflict naming
+/// do not block browser frames or cancellation.
 pub(crate) async fn assign_batched(project: &Project, graph: &mut Connectivity, batch: &mut crate::erc::Batch) {
     let sheet_paths = sheet_paths_batched(project, batch).await;
     let mut endpoints = BTreeMap::new();
@@ -83,16 +88,16 @@ pub(crate) async fn assign_batched(project: &Project, graph: &mut Connectivity, 
         for label in own.net_labels() {
             batch.item().await;
             if label.style.contact() {
-                named.insert(WireEndpoint::NetLabel(label.id), label.name.clone());
+                named.insert(WireEndpoint::NetLabel(label.id), own.resolved_net_name(&label.name).into_owned());
             }
         }
         for label in own.hierarchical_labels() {
             batch.item().await;
-            named.insert(WireEndpoint::Label(label.id), label.name.clone());
+            named.insert(WireEndpoint::Label(label.id), own.resolved_net_name(&label.name).into_owned());
         }
         for (end, name, _) in own.power_terminals() {
             batch.item().await;
-            named.insert(end, name.to_owned());
+            named.insert(end, own.resolved_net_name(name).into_owned());
         }
         for symbol in own.symbols() {
             batch.item().await;

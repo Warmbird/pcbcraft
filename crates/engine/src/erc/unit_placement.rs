@@ -62,6 +62,9 @@ pub struct Report {
     pub revision: u64,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
 }
 
@@ -69,6 +72,7 @@ impl Report {
     /// Record one finding while capping retained detail at [`MAX_FINDINGS`].
     fn push(&mut self, finding: Finding) {
         self.total_findings += 1;
+        self.total_errors += usize::from(finding.severity == "error");
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(finding);
         } else {
@@ -77,8 +81,9 @@ impl Report {
     }
 
     /// Record a finding beyond [`MAX_FINDINGS`] without building retained detail.
-    fn record_overflow(&mut self) {
+    fn record_overflow(&mut self, is_error: bool) {
         self.total_findings += 1;
+        self.total_errors += usize::from(is_error);
         self.truncated = true;
     }
 
@@ -167,7 +172,7 @@ async fn check_group(
             continue;
         }
         if !report.keeps_detail() {
-            report.record_overflow();
+            report.record_overflow(true);
             continue;
         }
         let ordinals: BTreeSet<u64> = claimants.iter().map(|(part, _)| part.ordinal).collect();
@@ -217,7 +222,7 @@ async fn check_group(
         };
         if !report.keeps_detail() {
             if unit.pins().iter().any(|pin| !drawn.contains(pin.number.as_str()) && needs_placement(project.effective_pin(part, pin).1)) {
-                report.record_overflow();
+                report.record_overflow(false);
             }
             continue;
         }
@@ -253,7 +258,7 @@ async fn check_group(
 /// Read-only: changes no project data, revision or history. Single-unit parts are ignored.
 /// Two runs on one revision produce identical findings in identical order.
 pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
-    let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
+    let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
     let mut annotated: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
     let mut unannotated: Vec<&PartInstance> = Vec::new();
     let mut multi_unit_ordinals: HashSet<u64> = HashSet::new();

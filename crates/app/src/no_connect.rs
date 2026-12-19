@@ -4,26 +4,20 @@ use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
     Project, SheetTarget, erc,
-    no_connect::{Appearance, Attachment, Report, WireAppearance},
-    schematic::{PartInstance, Point, Shape, Terminal},
+    no_connect::{Appearance, Attachment, Report, WireAppearance, WireTarget},
+    schematic::{PartInstance, Point, Shape, SymbolPlacement, Terminal},
 };
 use serde_json::json;
 use std::{cell::OnceCell, collections::HashMap, sync::Arc, time::Duration};
 
 pub(crate) mod work;
 
-/// Cached resolved pin row labels for one immutable ERC report and project snapshot so visible
-/// rows look up each component once via keyed lookup and unchanged repaints do zero lookups.
+/// Cached resolved pin row labels for one immutable ERC report so visible rows look up each
+/// component once via keyed lookup and unchanged repaints do zero component lookups.
+#[derive(Debug)]
 struct CachedPinLabels {
     report: Arc<erc::Report>,
-    project: Option<Arc<Project>>,
     labels: HashMap<usize, String>,
-}
-
-impl std::fmt::Debug for CachedPinLabels {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedPinLabels").field("revision", &self.report.revision).field("labels", &self.labels.len()).finish()
-    }
 }
 
 /// The ERC dialog remembers the view that asked for it and the lazy visible-row label cache for
@@ -33,11 +27,39 @@ impl std::fmt::Debug for CachedPinLabels {
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
     cached: Option<CachedPinLabels>,
+    #[cfg(test)]
+    pub(super) row_builds: usize,
+}
+
+/// Bus findings shown in the ERC dialog before the no-connect rows.
+const BUS_ROWS: usize = 20;
+
+/// List the bus rule's findings as plain lines: severity, rule and the bus or entry. Their
+/// positions and names stay in the shared report and in `schematic.inspect_buses`.
+fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
+    ui.label(shell::dim(format!("{} · Findings: {}", erc::BUS.title, report.total_findings)));
+    for finding in report.findings.iter().take(BUS_ROWS) {
+        let names = if finding.names.is_empty() { String::new() } else { format!(" ({})", finding.names.join(", ")) };
+        ui.label(format!("{} · {} · {}{names}", finding.severity, finding.rule.replace('_', " "), finding.object));
+    }
+    if report.total_findings > BUS_ROWS {
+        ui.label(shell::dim(format!("{} more bus findings", report.total_findings - BUS_ROWS)));
+    }
 }
 
 impl Inspection {
     pub(super) fn new(source: ViewInput) -> Self {
-        Self { source, cached: None }
+        Self {
+            source,
+            cached: None,
+            #[cfg(test)]
+            row_builds: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_cached_rows(&self) -> bool {
+        self.cached.is_some()
     }
 }
 
@@ -67,12 +89,6 @@ impl From<&erc::references::Appearance> for Navigation {
     }
 }
 
-/// One user click from a visible pin or wire-end ERC row.
-enum RowAction {
-    Navigate(Navigation),
-    Remove(Attachment),
-}
-
 impl From<&erc::multi_unit::Appearance> for Navigation {
     fn from(at: &erc::multi_unit::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
@@ -83,6 +99,18 @@ impl From<&erc::unit_placement::Appearance> for Navigation {
     fn from(at: &erc::unit_placement::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
     }
+}
+
+impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
+    fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
+        Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
+    }
+}
+
+/// One user click from a visible pin or wire-end ERC row.
+enum RowAction {
+    Navigate(Navigation),
+    Remove(Attachment),
 }
 
 /// Borrow the capped marker and finding records in their original display order. Only
@@ -308,6 +336,8 @@ fn show_unit_placement_row(
     row: UnitPlacementRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         UnitPlacementRow::Finding(finding) => {
@@ -329,8 +359,8 @@ fn show_unit_placement_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -345,11 +375,14 @@ fn show_multi_unit_row(
     row: MultiUnitRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         MultiUnitRow::Finding(finding) => {
             let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
             let detail = match finding.rule {
+                erc::multi_unit::UNIT_PART_MISMATCH => format!("{name} ({})", finding.part_labels.join(" vs ")),
                 erc::multi_unit::UNIT_VALUE_MISMATCH => {
                     let values =
                         finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
@@ -381,8 +414,8 @@ fn show_multi_unit_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -397,6 +430,8 @@ fn show_reference_row(
     row: ReferenceRow<'_>,
     sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
     can_show: bool,
+    revision: u64,
+    index: usize,
 ) -> Option<Navigation> {
     match row {
         ReferenceRow::Finding(finding) => {
@@ -414,8 +449,8 @@ fn show_reference_row(
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
             let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
             report_label(ui, location.clone());
-            let show = ui.add_enabled_ui(can_show, |ui| controls::button(ui, format!("Show {}", at.symbol)));
-            if show.inner.on_hover_text(location).clicked() {
+            let handle = format!("erc_report:report:{revision}:row:{index}:show");
+            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
                 return Some(Navigation::from(at));
             }
         }
@@ -528,11 +563,43 @@ fn selection_outline(painter: &Painter, center: Pos2, step: f32, ink: egui::Colo
     );
 }
 
+/// A painted no-connect mark and its screen position.
+#[derive(Clone, Copy)]
+pub(super) enum Mark<'a> {
+    Pin { symbol: &'a SymbolPlacement, terminal: &'a str, project: &'a Project, center: Pos2 },
+    WireEnd { target: &'a WireTarget, center: Pos2 },
+}
+
+impl Mark<'_> {
+    /// Add a hoverable label to the mark for assistive technology and live MCP.
+    pub(super) fn announce(self, ui: &Ui) {
+        let (center, size, id) = match self {
+            Self::Pin { symbol, terminal, center, .. } => (center, 12., ui.scope_id().with(("no_connect", symbol.id(), terminal))),
+            Self::WireEnd { target, center } => (center, 20., ui.scope_id().with(("no_connect_end", &target.junction))),
+        };
+        ui.interact(Rect::from_center_size(center, vec2(size, size)), id, egui::Sense::hover()).widget_info(|| match self {
+            Self::Pin { symbol, terminal, project, .. } => {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, format!("No connect {} pin {terminal}", project.reference(symbol)))
+            }
+            Self::WireEnd { .. } => egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"),
+        });
+    }
+}
+
 /// Paint only authored markers on this projection, resolving coordinates from current
 /// terminal and endpoint geometry. Connected flags stay visible in error ink instead of hiding the wire.
 /// The connectivity projection retains logical aliases wired on another sheet, so repeated
 /// appearances of the same pin share their conflict color.
-pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &Camera, rect: Rect, selected: &Selection, highlighted: &Selection) {
+/// `painted` receives each mark as it is drawn, so the editor can name it for accessibility.
+pub(super) fn paint(
+    painter: &Painter,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    selected: &Selection,
+    highlighted: &Selection,
+    mut painted: impl FnMut(Mark<'_>),
+) {
     for symbol in project.symbols() {
         let Some(part) = project.component(symbol).filter(|part| !part.no_connects.is_empty()) else { continue };
         for (index, (terminal, at)) in symbol.terminals().into_iter().zip(symbol.pins()).enumerate() {
@@ -547,22 +614,15 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
                 painter,
                 center,
                 camera.unit_step(),
-                if connected || incompatible { Tokens::get().error } else { Tokens::get().schematic_no_connect },
+                if connected || incompatible { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect },
             );
             let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
             if selected.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
             } else if highlighted.no_connects.contains(&target) {
-                selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+                selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
             }
-            ui.interact(
-                Rect::from_center_size(center, vec2(12., 12.)),
-                ui.scope_id().with(("no_connect", symbol.id(), terminal.number())),
-                egui::Sense::hover(),
-            )
-            .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, true, format!("No connect {} pin {}", project.reference(symbol), terminal.number()))
-            });
+            painted(Mark::Pin { symbol, terminal: terminal.number(), project, center });
         }
     }
     for (target, at, conflict) in project.wire_end_marks() {
@@ -570,14 +630,13 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         if !rect.contains(center) {
             continue;
         }
-        cross(painter, center, camera.unit_step(), if conflict { Tokens::get().error } else { Tokens::get().schematic_no_connect });
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect });
         if selected.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().accent);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
-            selection_outline(painter, center, camera.unit_step(), Tokens::get().schematic_highlight);
+            selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
         }
-        ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));
+        painted(Mark::WireEnd { target: &target, center });
     }
 }
 
@@ -601,11 +660,13 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::references::DUPLICATE_REFERENCE => "Duplicate reference designator",
         erc::references::UNANNOTATED_REFERENCE => "Unannotated reference designator",
+        erc::multi_unit::UNIT_PART_MISMATCH => "Unit part mismatch",
         erc::multi_unit::UNIT_VALUE_MISMATCH => "Unit value mismatch",
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Unit footprint mismatch",
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin wired to conflicting nets",
         erc::unit_placement::DUPLICATE_UNIT => "Unit placed more than once",
         erc::unit_placement::UNPLACED_UNIT => "Unit with inputs not placed",
+        erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         _ => "Unconnected pin",
     }
 }
@@ -689,8 +750,9 @@ impl PcbApp {
 
     /// Present the report without recomputing it. A stale report shows no rows and asks for
     /// a rerun. Show, Remove marker and Run again require current sheet input, preferring the
-    /// source, then the active view, then another open schematic. The report stays visible without
-    /// sheet input. Only the explicit Remove marker action can edit the document, with a revision check.
+    /// source, then the active view, then another open schematic. The report stays visible
+    /// without sheet input. Only the explicit Remove marker action can edit the document, with
+    /// a revision check.
     pub(super) fn show_erc_report(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>, ran: Option<(&Arc<erc::Report>, erc::Status)>) {
         let input = self
             .views
@@ -731,19 +793,19 @@ impl PcbApp {
         let references = ReferenceRows::new(ref_report);
         let multi_unit = MultiUnitRows::new(multi_unit_report);
         let unit_placement = UnitPlacementRows::new(unit_placement_report);
-        let snapshot = self.session.snapshot();
+        let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        let undriven = current_report.and_then(|r| r.undriven_input()).map_or(&[][..], |r| r.findings.as_slice());
+        let driven = current_report.and_then(|r| r.multiply_driven()).map_or(&[][..], |r| r.findings.as_slice());
+        let labels = pairing.map_or(&[][..], |report| report.findings.as_slice());
         match current_arc {
             Some(arc) => {
-                let reuse = inspection.cached.as_ref().is_some_and(|cached| {
-                    Arc::ptr_eq(&cached.report, arc)
-                        && match (&cached.project, &snapshot) {
-                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                });
+                let reuse = inspection.cached.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.report, arc));
                 if !reuse {
-                    inspection.cached = Some(CachedPinLabels { report: Arc::clone(arc), project: snapshot.clone(), labels: HashMap::new() });
+                    #[cfg(test)]
+                    {
+                        inspection.row_builds += 1;
+                    }
+                    inspection.cached = Some(CachedPinLabels { report: Arc::clone(arc), labels: HashMap::new() });
                 }
             }
             None => inspection.cached = None,
@@ -771,6 +833,9 @@ impl PcbApp {
                     if ran.total_findings == 0 && total_markers == 0 {
                         ui.label("No problems found.");
                     }
+                    if let Some(buses) = ran.bus().filter(|report| report.total_findings > 0) {
+                        bus_findings(ui, buses);
+                    }
                 }
                 (Some((ran, _)), None) => {
                     ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
@@ -788,12 +853,16 @@ impl PcbApp {
             {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+                    + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
+                    + labels.len()
                     + ref_report.map_or(0, |report| report.findings.len())
                     + multi_unit_report.map_or(0, |report| report.findings.len())
-                    + unit_placement_report.map_or(0, |report| report.findings.len());
+                    + unit_placement_report.map_or(0, |report| report.findings.len())
+                    + undriven.len()
+                    + driven.len();
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = references.len() + multi_unit.len() + unit_placement.len() + rows.len();
+            let count = references.len() + multi_unit.len() + unit_placement.len() + rows.len() + labels.len() + undriven.len() + driven.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
@@ -802,7 +871,7 @@ impl PcbApp {
                         if let Some(row) = references.get(index) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_reference_row(ui, row, sheet_name, input.is_some())
+                                show_reference_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);
@@ -815,7 +884,7 @@ impl PcbApp {
                         if let Some(row) = multi_unit.get(offset) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_multi_unit_row(ui, row, sheet_name, input.is_some())
+                                show_multi_unit_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);
@@ -828,7 +897,7 @@ impl PcbApp {
                         if let Some(row) = unit_placement.get(offset) {
                             let action = ui.push_id(index, |ui| {
                                 ui.set_min_height(row_height);
-                                show_unit_placement_row(ui, row, sheet_name, input.is_some())
+                                show_unit_placement_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
                             if let Some(target) = action.inner {
                                 navigate = Some(target);
@@ -836,7 +905,43 @@ impl PcbApp {
                         }
                         continue;
                     }
-                    if let Some(row) = rows.get(offset - unit_placement.len()) {
+                    let row_index = offset - unit_placement.len();
+                    if row_index >= rows.len() + labels.len() {
+                        let offset = row_index - rows.len() - labels.len();
+                        let (label, summary, at) = if let Some(f) = undriven.get(offset) {
+                            (
+                                &f.net_name,
+                                format!("No driver for {} input pin(s) (warning)", f.total_receivers),
+                                f.receivers.iter().flat_map(|p| &p.appearances).next(),
+                            )
+                        } else {
+                            let f = &driven[offset - undriven.len()];
+                            (
+                                &f.net_name,
+                                format!("{} conflicting drivers ({})", f.total_drivers, f.severity.as_str()),
+                                f.drivers.iter().flat_map(|p| &p.appearances).next(),
+                            )
+                        };
+                        report_label(ui, format!("{label} · {summary}"));
+                        let handle = format!("erc_report:report:{revision}:row:{index}:show");
+                        if let Some(at) = at
+                            && controls::named_button(ui, input.is_some(), format!("Show {label}"), handle).clicked()
+                        {
+                            navigate = Some(Navigation::from(at));
+                        }
+                        continue;
+                    }
+                    if row_index >= rows.len() {
+                        let finding = &labels[row_index - rows.len()];
+                        let label = format!("{} ({})", finding.name, finding.child.sheet.path);
+                        report_label(ui, format!("{label} · {}", rule_label(finding.rule)));
+                        let handle = format!("erc_report:report:{revision}:row:{index}:show");
+                        if controls::named_button(ui, input.is_some(), format!("Show {label}"), handle).clicked() {
+                            navigate = Some(Navigation::from(&finding.appearance));
+                        }
+                        continue;
+                    }
+                    if let Some(row) = rows.get(row_index) {
                         let action = ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);
                             row.show(ui, project, cached_labels, input.is_some(), revision, index)
@@ -851,7 +956,7 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = controls::named_button(ui, input.is_some() && !self.erc_jobs.busy(), "Run again", "erc_report:run_again").clicked();
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
+                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
             });
         });
         if rerun && input.is_some() {
@@ -870,6 +975,8 @@ impl PcbApp {
             {
                 view.schematic.selection = at.selection;
                 view.camera.center_on(at.at);
+                // Recenter after the destination sheet lays out its floating panels.
+                view.camera.request_center(at.at);
                 if let Some(host) = self.views.owner(id) {
                     ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
                 }

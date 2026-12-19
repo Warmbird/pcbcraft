@@ -5,7 +5,6 @@ use std::{
     future::Future,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::Instant,
 };
 
 /// The two-unit amplifier: unit a draws pins 1 (output), 2 (input), unit b draws pins 5
@@ -84,11 +83,12 @@ fn duplicate_unit_and_unplaced_input_unit_are_reported() {
     assert_eq!(serde_json::to_vec(&ran).unwrap(), serde_json::to_vec(&s.execute(erc::RUN, &json!({})).unwrap()).unwrap());
 
     let (report, _) = s.erc_report().unwrap();
-    let run = &report.rules[3];
-    assert_eq!(run.rule, erc::UNIT_PLACEMENT.id);
+    let run = report.rules.iter().find(|run| run.rule == erc::UNIT_PLACEMENT.id).unwrap();
     assert_eq!(run.total_findings, 2);
+    assert_eq!(run.result.total_errors(), 1);
     let placement = report.unit_placement().unwrap();
     assert_eq!(placement.total_findings, 2);
+    assert_eq!(placement.total_errors, 1);
     assert!(!placement.truncated);
 
     let duplicate = &placement.findings[0];
@@ -111,10 +111,69 @@ fn duplicate_unit_and_unplaced_input_unit_are_reported() {
     assert_eq!(unplaced.key, format!("unplaced_unit/{first},{second}/b"));
     assert_eq!(unplaced.appearances.len(), 2);
 
-    let reply = &ran["erc_report"]["rules"][3]["result"]["unit_placement"]["findings"];
+    let reply = &ran["erc_report"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["rule"] == erc::UNIT_PLACEMENT.id)
+        .unwrap()["result"]["unit_placement"]["findings"];
     assert_eq!(reply[0]["rule"], DUPLICATE_UNIT);
     assert_eq!(reply[1]["pins"], json!(["5"]));
     assert!(reply[0].get("pins").is_none(), "an empty pin list is omitted");
+}
+
+/// One annotated part U1 that draws unit a twice and never draws unit b, whose pin 5 is an
+/// input, gives exactly one finding each: a duplicate-unit error naming the part and both
+/// drawings, and an unplaced-unit warning that locates the part through its placed drawings.
+#[test]
+fn unit_a_placed_twice_and_unit_b_unplaced_give_one_finding_each() {
+    let mut s = amplifier(&[]);
+    let part = place_part(&mut s, "a", 0);
+    set_reference(&mut s, &part, "U1");
+
+    // Model a second drawing of the same unit of the same part directly in the snapshot.
+    let mut project = s.project().unwrap().clone();
+    let sheet = Arc::make_mut(&mut project.sheets).iter_mut().next().unwrap();
+    let symbols = Arc::make_mut(&mut sheet.symbols);
+    assert_eq!(symbols.len(), 1);
+    let mut extra = symbols[0].clone();
+    extra.ordinal = 99;
+    extra.position.x_nm = 50_800_000;
+    symbols.push(extra);
+    let mut drawings = sheet.symbols.iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    drawings.sort();
+    assert_eq!(drawings.len(), 2);
+    assert_ne!(drawings[0], drawings[1]);
+
+    let report = erc::run(&project, s.revision());
+    let run = report.rules.iter().find(|run| run.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    assert_eq!(run.total_findings, 2);
+    assert_eq!(run.result.total_errors(), 1);
+    let placement = report.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 2, "{placement:?}");
+    assert_eq!(placement.total_errors, 1, "only duplicate_unit counts as an error: {placement:?}");
+    assert!(!placement.truncated);
+    let [duplicate, unplaced] = placement.findings.as_slice() else { panic!("one finding each expected: {placement:?}") };
+
+    assert_eq!((duplicate.rule, duplicate.severity), (DUPLICATE_UNIT, "error"));
+    assert_eq!(duplicate.reference, "U1");
+    assert_eq!(duplicate.parts, std::slice::from_ref(&part));
+    assert_eq!(duplicate.unit, "a");
+    assert_eq!(duplicate.key, format!("duplicate_unit/{part}/a"));
+    assert!(duplicate.pins.is_empty());
+    let mut shown = duplicate.appearances.iter().map(|at| at.symbol.clone()).collect::<Vec<_>>();
+    shown.sort();
+    assert_eq!(shown, drawings, "the error lists both drawings of unit a");
+    assert!(duplicate.appearances.iter().all(|at| at.part == part && at.unit == "a"));
+
+    assert_eq!((unplaced.rule, unplaced.severity), (UNPLACED_UNIT, "warning"));
+    assert_eq!(unplaced.reference, "U1");
+    assert_eq!(unplaced.parts, std::slice::from_ref(&part));
+    assert_eq!(unplaced.unit, "b");
+    assert_eq!(unplaced.pins, ["5"]);
+    assert_eq!(unplaced.key, format!("unplaced_unit/{part}/b"));
+    assert_eq!(unplaced.appearances.len(), 2, "the warning locates the part through its placed drawings");
+    assert!(unplaced.appearances.iter().all(|at| at.part == part));
 }
 
 /// Placing every unit of a part, or the missing unit through the shared Place Unit command,
@@ -242,8 +301,10 @@ fn unit_placement_report_truncates_at_max_findings_with_exact_total() {
         symbols.push(drawing);
     }
     let at_cap = erc::run(&project, s.revision());
-    assert_eq!(at_cap.rules[3].total_findings, MAX_FINDINGS);
-    assert!(!at_cap.rules[3].truncated);
+    let at_cap_run = at_cap.rules.iter().find(|run| run.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    assert_eq!(at_cap_run.total_findings, MAX_FINDINGS);
+    assert_eq!(at_cap_run.result.total_errors(), 0);
+    assert!(!at_cap_run.truncated);
     assert_eq!(at_cap.unit_placement().unwrap().findings.len(), MAX_FINDINGS);
     assert!(!at_cap.unit_placement().unwrap().truncated);
 
@@ -261,12 +322,20 @@ fn unit_placement_report_truncates_at_max_findings_with_exact_total() {
         drawing.ordinal = i;
         symbols.push(drawing);
     }
+    // Add one duplicate unit on "U99" (lexicographically last, past MAX_FINDINGS) so overflow
+    // error counting is also exercised.
+    let mut dup_overflow = symbol.clone();
+    dup_overflow.component = 99;
+    dup_overflow.ordinal = (count as u64) + 100;
+    symbols.push(dup_overflow);
     let report = erc::run(&project, s.revision());
-    let run = &report.rules[3];
-    assert_eq!(run.total_findings, count);
+    let run = report.rules.iter().find(|run| run.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    assert_eq!(run.total_findings, count + 1);
+    assert_eq!(run.result.total_errors(), 1, "overflow duplicate_unit still counts as an error while unplaced warnings do not");
     assert!(run.truncated);
     let placement = report.unit_placement().unwrap();
-    assert_eq!(placement.total_findings, count);
+    assert_eq!(placement.total_findings, count + 1);
+    assert_eq!(placement.total_errors, 1);
     assert_eq!(placement.findings.len(), MAX_FINDINGS);
     assert!(placement.truncated);
 }
@@ -351,8 +420,7 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
         symbols.push(drawing);
     }
     let mut cx = Context::from_waker(Waker::noop());
-    let (report, polls, elapsed) = {
-        let start = Instant::now();
+    let (report, polls) = {
         let mut batch = Batch::default();
         let mut future = std::pin::pin!(check(&project, s.revision(), &mut batch));
         let mut polls = 0usize;
@@ -362,13 +430,8 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
                 break report;
             }
         };
-        (report, polls, start.elapsed())
+        (report, polls)
     };
-    eprintln!(
-        "unit_placement 10,000 multi-unit parts: total_findings={}, retained={}, polls={polls}, elapsed={elapsed:?}",
-        report.total_findings,
-        report.findings.len()
-    );
     assert!(polls >= 1_000, "expected cooperative batching across 10,000 parts, got {polls} polls");
     assert_eq!(report.total_findings, count);
     assert_eq!(report.findings.len(), MAX_FINDINGS);

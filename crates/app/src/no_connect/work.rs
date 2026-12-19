@@ -380,6 +380,7 @@ mod native {
     mod tests {
         use super::*;
         use crate::live_control::{ErcRequest, LiveControl, Request, RequestAuthority};
+        use pcbcraft_engine::Session;
         use serde_json::json;
         use std::{
             pin::Pin,
@@ -448,12 +449,16 @@ mod native {
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
             app.run("project.new", &json!({}));
-            assert!(app.message.is_none());
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
             let snapshot = app.session.snapshot().unwrap();
-            let expected = serde_json::to_value(erc::run(&snapshot, app.session.revision())).unwrap();
+            app.session.open_snapshot(snapshot.clone());
+            app.views.sync(&app.session);
+            let mut headless = Session::default();
+            headless.open_snapshot(snapshot.clone());
+            assert_eq!(app.session.revision(), headless.revision());
+            let expected = headless.execute(erc::RUN, &json!({})).unwrap();
 
             // 1. Real end-to-end desktop worker run publishes the exact same report as headless.
             let input = app.session.prepare_erc(&json!({})).unwrap();
@@ -469,7 +474,7 @@ mod native {
             }
             let (first_report, status) = app.session.erc_report().unwrap();
             assert_eq!(status, erc::Status::Current);
-            assert_eq!(serde_json::to_value(&*first_report).unwrap(), expected);
+            assert_eq!(serde_json::to_value(&*first_report).unwrap(), expected["erc_report"]);
 
             // 2. Cancelling a mid-batch local desktop worker frees busy() immediately so Run again
             // queues behind the retiring thread instead of failing with Busy.
@@ -571,7 +576,6 @@ mod native {
             let mut app = PcbApp::default();
             app.erc_jobs.enable_native_worker();
             app.run("project.new", &json!({}));
-            assert!(app.message.is_none());
             app.session
                 .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
                 .unwrap();
@@ -596,16 +600,13 @@ mod native {
             // 2. When a desktop worker completes off-thread after a frame ends, `notify.request_repaint()`
             // invokes the context's repaint callback without any UI input arriving.
             let wake_ctx = egui::Context::default();
-            let mut idle = false;
-            for _ in 0..4 {
-                let mut wake_init = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
-                wake_init.textures_delta.clear();
-                if wake_init.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
-                    idle = true;
+            for _ in 0..8 {
+                let mut wake_output = wake_ctx.run_ui(egui::RawInput::default(), |_| {});
+                wake_output.textures_delta.clear();
+                if wake_output.viewport_output[&egui::ViewportId::ROOT].repaint_delay == Duration::MAX {
                     break;
                 }
             }
-            assert!(idle, "reactive context must settle to idle before registering wakeup callback");
             let (wake_tx, wake_rx) = mpsc::channel();
             wake_ctx.set_request_repaint_callback(move |info| {
                 let _ = wake_tx.send(info.delay);

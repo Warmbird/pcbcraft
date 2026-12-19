@@ -6,9 +6,11 @@
 //! editor and MCP read the same results; once the project changes, that run is reported as
 //! stale and only a new run produces current results. The first rule reuses the existing
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
-//! `schematic.check_no_connects` response stay as they were.
+//! `schematic.check_no_connects` response stay as they were. The second rule checks bus
+//! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
+//! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
-use crate::{CommandError, Project, Session, no_connect};
+use crate::{CommandError, Project, Session, buses, no_connect, schematic::Connectivity};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +22,13 @@ use std::{
 pub mod multi_unit;
 pub mod references;
 pub mod unit_placement;
+
+pub mod conflict_table;
+pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
+pub mod undriven_input;
+pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
 pub const RUN: &str = "schematic.run_erc";
@@ -38,22 +47,33 @@ pub struct Rule {
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, &mut Batch::default()))
+        finish(self.evaluate_batched(project, revision, None, &mut Batch::default()))
     }
 
-    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`. Read-only.
-    async fn evaluate_batched(&self, project: &Project, revision: u64, batch: &mut Batch) -> RuleResult {
+    /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
+    async fn evaluate_batched(&self, project: &Project, revision: u64, graph: Option<&Connectivity>, batch: &mut Batch) -> RuleResult {
         match self.kind {
-            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, batch).await),
-            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
+            Kind::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::check(project, revision)),
+            Kind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision)),
+            Kind::NoConnect => RuleResult::NoConnectCheck(project.check_no_connects_batched(revision, graph, batch).await),
+            Kind::Bus => RuleResult::BusCheck(match graph {
+                Some(graph) => project.check_buses_batched(Some(graph), batch).await,
+                None => project.check_buses(),
+            }),
+            Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
             Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, batch).await),
+            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
             Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, batch).await),
         }
     }
 }
 
 enum Kind {
+    UndrivenInput,
+    MultiplyDriven,
     NoConnect,
+    Bus,
+    HierarchyPairing,
     ReferenceDesignators,
     MultiUnitConsistency,
     UnitPlacement,
@@ -63,15 +83,9 @@ enum Kind {
 #[derive(Default)]
 pub(crate) struct Batch {
     items: usize,
-    independent_graph: bool,
 }
 
 impl Batch {
-    /// A worker must not hold the live editor's lazy connectivity initializer.
-    pub(crate) fn independent_graph(&self) -> bool {
-        self.independent_graph
-    }
-
     /// Count one unit of work and yield after 64 items so cancellation and browser frames run.
     pub(crate) async fn item(&mut self) {
         self.items += 1;
@@ -114,14 +128,28 @@ pub const NO_CONNECT: Rule = Rule { id: "no_connect", title: "No-connect and unc
 pub const REFERENCE_DESIGNATORS: Rule =
     Rule { id: "reference_designators", title: "Duplicate and unannotated references", kind: Kind::ReferenceDesignators };
 
-/// The multi-unit consistency rule: value, footprint and shared-pin agreement across units.
+/// The bus rule: unnamed buses, buses whose labels disagree, and entries that reach no single
+/// member of their bus.
+pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: Kind::Bus };
+
+/// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
+pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: Kind::HierarchyPairing };
+
+/// The multi-unit consistency rule: part, value, footprint and shared-pin agreement across units.
 pub const MULTI_UNIT_CONSISTENCY: Rule = Rule { id: "multi_unit_consistency", title: "Multi-unit consistency", kind: Kind::MultiUnitConsistency };
 
 /// The unit placement rule: a unit placed twice, or a unit with inputs left unplaced.
 pub const UNIT_PLACEMENT: Rule = Rule { id: "unit_placement", title: "Unit placement", kind: Kind::UnitPlacement };
 
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", kind: Kind::UndrivenInput };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", kind: Kind::MultiplyDriven };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY, UNIT_PLACEMENT];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, REFERENCE_DESIGNATORS, MULTI_UNIT_CONSISTENCY, UNIT_PLACEMENT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -134,12 +162,20 @@ pub fn rules() -> &'static [Rule] {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Duplicate and unannotated reference designator findings.
+    /// The bus rule's findings.
+    BusCheck(buses::Report),
+    /// Unmatched hierarchical label findings for sheets without a parent placement.
+    HierarchyPairing(hierarchy_pairing::Report),
+    /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
-    /// Multi-unit value, footprint and shared-pin consistency findings.
+    /// Multi-unit part, value, footprint and shared-pin consistency findings.
     MultiUnitConsistency(multi_unit::Report),
     /// Duplicate and unplaced unit findings.
     UnitPlacement(unit_placement::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
 }
 
 impl RuleResult {
@@ -147,9 +183,28 @@ impl RuleResult {
     pub fn total_findings(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_findings,
+            Self::BusCheck(report) => report.total_findings,
+            Self::HierarchyPairing(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
             Self::MultiUnitConsistency(report) => report.total_findings,
             Self::UnitPlacement(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
+        }
+    }
+
+    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
+    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    pub fn total_errors(&self) -> usize {
+        match self {
+            Self::NoConnectCheck(report) => report.total_errors,
+            Self::BusCheck(report) => report.total_errors,
+            Self::HierarchyPairing(report) => report.total_findings,
+            Self::ReferenceDesignators(report) => report.total_findings,
+            Self::MultiUnitConsistency(report) => report.total_findings,
+            Self::UnitPlacement(report) => report.total_errors,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
         }
     }
 
@@ -157,9 +212,13 @@ impl RuleResult {
     pub fn truncated(&self) -> bool {
         match self {
             Self::NoConnectCheck(report) => report.truncated,
+            Self::BusCheck(report) => report.truncated,
+            Self::HierarchyPairing(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
             Self::MultiUnitConsistency(report) => report.truncated,
             Self::UnitPlacement(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
         }
     }
 
@@ -167,15 +226,31 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) | Self::UnitPlacement(_) => None,
+            _ => None,
         }
     }
 
-    /// This result as the reference designator report, when it is that rule's result.
+    /// This result as the bus report, when it is the bus rule's result.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        match self {
+            Self::BusCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the hierarchy pairing report, when it is that rule's result.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        match self {
+            Self::HierarchyPairing(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the reference designator report.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         match self {
             Self::ReferenceDesignators(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::MultiUnitConsistency(_) | Self::UnitPlacement(_) => None,
+            _ => None,
         }
     }
 
@@ -183,7 +258,7 @@ impl RuleResult {
     pub fn multi_unit_consistency(&self) -> Option<&multi_unit::Report> {
         match self {
             Self::MultiUnitConsistency(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) | Self::UnitPlacement(_) => None,
+            _ => None,
         }
     }
 
@@ -191,7 +266,23 @@ impl RuleResult {
     pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
         match self {
             Self::UnitPlacement(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::ReferenceDesignators(_) | Self::MultiUnitConsistency(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            _ => None,
         }
     }
 }
@@ -233,11 +324,25 @@ impl Report {
         if self.project == project && self.revision == revision { Status::Current } else { Status::Stale }
     }
 
+    /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
+    pub fn total_errors(&self) -> usize {
+        self.rules.iter().map(|run| run.result.total_errors()).sum()
+    }
+
     /// The no-connect rule's report, which the schematic findings list navigates.
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         self.rules.iter().find_map(|run| run.result.no_connect())
     }
 
+    /// The bus rule's report.
+    pub fn bus(&self) -> Option<&buses::Report> {
+        self.rules.iter().find_map(|run| run.result.bus())
+    }
+
+    /// The hierarchy pairing rule's report, which the schematic findings list navigates.
+    pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
+        self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
     /// The reference designator rule's report, which the schematic findings list navigates.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         self.rules.iter().find_map(|run| run.result.reference_designators())
@@ -252,19 +357,29 @@ impl Report {
     pub fn unit_placement(&self) -> Option<&unit_placement::Report> {
         self.rules.iter().find_map(|run| run.result.unit_placement())
     }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
+    }
 }
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    finish(run_batched(project, revision, Batch::default()))
+    finish(run_batched(project, revision, None, Batch::default()))
 }
 
 /// Evaluate every registered rule in registry order with cooperative batch yields.
-async fn run_batched(project: &Project, revision: u64, mut batch: Batch) -> Report {
+async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, mut batch: Batch) -> Report {
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         batch.pause().await;
-        let result = rule.evaluate_batched(project, revision, &mut batch).await;
+        let result = rule.evaluate_batched(project, revision, graph, &mut batch).await;
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
@@ -281,8 +396,16 @@ pub struct Input {
 impl Input {
     /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
     pub async fn compute(self) -> Prepared {
-        let batch = Batch { independent_graph: true, ..Batch::default() };
-        let report = Arc::new(run_batched(&self.project, self.revision, batch).await);
+        // Driver rules need generated names as well as topology. Keep cold builds private
+        // so cancellation neither waits on nor initializes the editor's shared cache.
+        let mut batch = Batch::default();
+        let mut project = self.project.as_ref().clone();
+        if project.named_graph.get().is_none() {
+            let mut graph = project.build_topology_batched(None, &mut batch).await;
+            crate::nets::display::assign_batched(&project, &mut graph, &mut batch).await;
+            project.named_graph = Arc::new(std::sync::OnceLock::from(graph));
+        }
+        let report = Arc::new(run_batched(&project, self.revision, project.named_graph.get(), batch).await);
         Prepared { input: self, report }
     }
 }
