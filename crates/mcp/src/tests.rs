@@ -1886,7 +1886,11 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         structured.as_object_mut().unwrap().remove("commands");
         structured
     };
-    assert_eq!(without_commands(&compact), without_commands(&listed));
+    assert!(listed["structuredContent"].get("next_cursor").is_none(), "the detailed list is complete");
+    // A catalog too long for one compact page continues at `next_cursor`.
+    let mut compact_reply = without_commands(&compact);
+    compact_reply.as_object_mut().unwrap().remove("next_cursor");
+    assert_eq!(compact_reply, without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
     let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
@@ -5958,6 +5962,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         copper: CopperBinding::ComponentSide,
         corner_radius_nm,
         drill_nm: None,
+        castellated: false,
         plated_slot: None,
         finished_hole: None,
         machining: Vec::new(),
@@ -7200,7 +7205,7 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }
 
-/// The shared report exposes the missing input unit to MCP, matches `erc::run` identically,
+/// The shared report exposes the unplaced unit to MCP, matches `erc::run` identically,
 /// leaves project state and revision unchanged, and clears the finding after placing the unit.
 #[test]
 fn erc_unit_placement_rule_is_shared_with_mcp() {

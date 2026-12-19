@@ -4,22 +4,21 @@
 //! annotated parts by reference, each unannotated part on its own.
 //! - `duplicate_unit`: one unit of a reference placed by two or more drawings produces one
 //!   error naming the claimant parts and every appearance of that unit.
-//! - `unplaced_unit`: a unit that no drawing of a placed group shows, and whose own terminals
-//!   include an input or bidirectional pin, produces one warning naming those pins. Pins
-//!   that also appear on a placed unit (shared supply pins) are already drawn and do not
-//!   count, and a unit with only supply, output or passive pins left is not reported.
+//! - `unplaced_unit`: a declared unit that no drawing of a placed group shows produces one
+//!   warning locating the part through its placed drawings. Any of the unit's own input or
+//!   bidirectional pins not already drawn on a placed unit are optionally listed in `pins`.
 
 use super::{Batch, references};
 use crate::{
     PartInstance, Project, SheetTarget,
-    schematic::{ElectricalType, Point, SymbolPlacement},
+    schematic::{ElectricalType, Point, SymbolPlacement, SymbolUnit},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Rule id for one unit of a reference placed more than once.
 pub const DUPLICATE_UNIT: &str = "duplicate_unit";
-/// Rule id for a unit with input or bidirectional pins that no drawing places.
+/// Rule id for a declared unit of a placed multi-unit group that no drawing places.
 pub const UNPLACED_UNIT: &str = "unplaced_unit";
 /// Maximum detailed findings retained in one report; `total_findings` is always exact.
 pub const MAX_FINDINGS: usize = 256;
@@ -47,7 +46,8 @@ pub struct Finding {
     pub reference: String,
     pub parts: Vec<String>,
     pub unit: String,
-    /// For `unplaced_unit`: the unit's own input and bidirectional terminals.
+    /// For `unplaced_unit`: optional list of the unit's own input and bidirectional terminals
+    /// not already drawn on a placed unit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<String>,
     /// For `duplicate_unit`: every placed drawing of the unit. For `unplaced_unit`: the
@@ -132,8 +132,8 @@ async fn placed_by_part<'a>(project: &'a Project, multi_unit_ordinals: &HashSet<
     by_part
 }
 
-/// Whether an unplaced pin of this type leaves a signal the circuit needs undriven or unread.
-fn needs_placement(kind: ElectricalType) -> bool {
+/// Whether an unplaced pin is an input or bidirectional terminal highlighted in optional pin detail.
+fn is_input_or_bidirectional(kind: ElectricalType) -> bool {
     matches!(kind, ElectricalType::Input | ElectricalType::Bidirectional)
 }
 
@@ -190,40 +190,38 @@ async fn check_group(
         });
     }
 
-    // Terminals already drawn on some placed unit, such as shared supply pins.
+    // Terminals already drawn on some placed unit, such as shared supply pins. Used only for
+    // optional input/bidirectional pin detail on retained unplaced-unit findings.
     let mut drawn: HashSet<&str> = HashSet::new();
-    for &(part, at) in &placed {
-        batch.item().await;
-        if let Some(unit) = part.definition.unit(at.symbol.unit_id()) {
-            for pin in unit.pins() {
-                drawn.insert(pin.number.as_str());
+    if report.keeps_detail() {
+        for &(part, at) in &placed {
+            batch.item().await;
+            if let Some(unit) = part.definition.unit(at.symbol.unit_id()) {
+                for pin in unit.pins() {
+                    drawn.insert(pin.number.as_str());
+                }
             }
         }
     }
 
     // The first part (in component order) whose definition declares a unit speaks for it.
-    let mut declared: BTreeMap<&str, &PartInstance> = BTreeMap::new();
+    let mut declared: BTreeMap<&str, (&PartInstance, &SymbolUnit)> = BTreeMap::new();
     for &part in parts {
         batch.item().await;
         for unit in part.definition.units() {
-            declared.entry(unit.unit_id()).or_insert(part);
+            declared.entry(unit.unit_id()).or_insert((part, unit));
         }
     }
 
     let mut group_ids: Option<Vec<String>> = None;
     let mut group_appearances: Option<Vec<Appearance>> = None;
-    for (unit_id, part) in declared {
+    for (unit_id, (part, unit)) in declared {
         batch.item().await;
         if by_unit.contains_key(unit_id) {
             continue;
         }
-        let Some(unit) = part.definition.unit(unit_id) else {
-            continue;
-        };
         if !report.keeps_detail() {
-            if unit.pins().iter().any(|pin| !drawn.contains(pin.number.as_str()) && needs_placement(project.effective_pin(part, pin).1)) {
-                report.record_overflow(false);
-            }
+            report.record_overflow(false);
             continue;
         }
         let mut seen_pins: HashSet<&str> = HashSet::new();
@@ -231,13 +229,12 @@ async fn check_group(
             .pins()
             .iter()
             .filter(|pin| {
-                !drawn.contains(pin.number.as_str()) && needs_placement(project.effective_pin(part, pin).1) && seen_pins.insert(pin.number.as_str())
+                !drawn.contains(pin.number.as_str())
+                    && is_input_or_bidirectional(project.effective_pin(part, pin).1)
+                    && seen_pins.insert(pin.number.as_str())
             })
             .map(|pin| pin.number.clone())
             .collect();
-        if pins.is_empty() {
-            continue;
-        }
         let ids = group_ids.get_or_insert_with(|| parts.iter().map(|part| part.id()).collect());
         let appearances = group_appearances.get_or_insert_with(|| placed.iter().map(|(_, at)| at.appearance()).collect());
         report.push(Finding {

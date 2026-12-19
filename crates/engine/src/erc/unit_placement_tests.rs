@@ -190,30 +190,85 @@ fn fully_placed_parts_and_distinct_references_report_nothing() {
     assert_eq!(report.total_findings, 0, "{report:?}");
 }
 
-/// Only input and bidirectional pins make an unplaced unit a warning; every other electrical
-/// type is ignored, and shared pins already drawn on a placed unit never count.
+/// One annotated part U1 that draws unit a twice and leaves an output-only unit b unplaced
+/// still gives exactly one finding of each kind: a duplicate-unit error and an unplaced-unit
+/// warning with `pins` omitted from JSON.
 #[test]
-fn only_input_and_bidirectional_pins_make_an_unplaced_unit_a_warning() {
-    for (kind, expected) in [
-        ("power_in", 0),
-        ("power_out", 0),
-        ("passive", 0),
-        ("output", 0),
-        ("unspecified", 0),
-        ("tri_state", 0),
-        ("open_collector", 0),
-        ("open_emitter", 0),
-        ("no_connect", 0),
-        ("bidirectional", 1),
-        ("input", 1),
+fn duplicate_unit_a_and_output_only_unplaced_unit_b_give_one_finding_each() {
+    let mut s = amplifier(&[("5", "output")]);
+    let part = place_part(&mut s, "a", 0);
+    set_reference(&mut s, &part, "U1");
+
+    let mut project = s.project().unwrap().clone();
+    let sheet = Arc::make_mut(&mut project.sheets).iter_mut().next().unwrap();
+    let symbols = Arc::make_mut(&mut sheet.symbols);
+    assert_eq!(symbols.len(), 1);
+    let mut extra = symbols[0].clone();
+    extra.ordinal = 99;
+    extra.position.x_nm = 50_800_000;
+    symbols.push(extra);
+
+    let report = erc::run(&project, s.revision());
+    let run = report.rules.iter().find(|run| run.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    assert_eq!(run.total_findings, 2);
+    assert_eq!(run.result.total_errors(), 1);
+    let placement = report.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 2, "{placement:?}");
+    assert_eq!(placement.total_errors, 1, "{placement:?}");
+    assert!(!placement.truncated);
+    let [duplicate, unplaced] = placement.findings.as_slice() else { panic!("one finding each expected: {placement:?}") };
+
+    assert_eq!((duplicate.rule, duplicate.severity), (DUPLICATE_UNIT, "error"));
+    assert_eq!(duplicate.reference, "U1");
+    assert_eq!(duplicate.parts, std::slice::from_ref(&part));
+    assert_eq!(duplicate.unit, "a");
+    assert_eq!(duplicate.appearances.len(), 2);
+
+    assert_eq!((unplaced.rule, unplaced.severity), (UNPLACED_UNIT, "warning"));
+    assert_eq!(unplaced.reference, "U1");
+    assert_eq!(unplaced.parts, std::slice::from_ref(&part));
+    assert_eq!(unplaced.unit, "b");
+    assert!(unplaced.pins.is_empty(), "output-only unit b has no input or bidirectional pins");
+    assert_eq!(unplaced.key, format!("unplaced_unit/{part}/b"));
+    assert_eq!(unplaced.appearances.len(), 2);
+    let json = serde_json::to_value(unplaced).unwrap();
+    assert!(json.get("pins").is_none(), "an empty pin list is omitted from serialized JSON");
+}
+
+/// Every missing declared unit of a placed multi-unit group produces one unplaced-unit warning
+/// regardless of pin electrical types. Optional `pins` detail lists only the unit's own input and
+/// bidirectional pins not already drawn on a placed unit (shared pins never appear in `pins`).
+#[test]
+fn unplaced_unit_is_reported_for_all_pin_types_with_optional_input_pin_detail() {
+    for (kind, expected_pins) in [
+        ("power_in", &[][..]),
+        ("power_out", &[][..]),
+        ("passive", &[][..]),
+        ("output", &[][..]),
+        ("unspecified", &[][..]),
+        ("tri_state", &[][..]),
+        ("open_collector", &[][..]),
+        ("open_emitter", &[][..]),
+        ("no_connect", &[][..]),
+        ("bidirectional", &["5"][..]),
+        ("input", &["5"][..]),
     ] {
         let mut s = amplifier(&[("5", kind)]);
         let part = place_part(&mut s, "a", 0);
         set_reference(&mut s, &part, "U1");
         let report = findings(&s);
-        assert_eq!(report.total_findings, expected, "pin 5 as {kind}");
-        if expected == 1 {
-            assert_eq!(report.findings[0].pins, ["5"]);
+        assert_eq!(report.total_findings, 1, "pin 5 as {kind}");
+        assert_eq!(report.total_errors, 0, "pin 5 as {kind}");
+        let finding = &report.findings[0];
+        assert_eq!((finding.rule, finding.severity), (UNPLACED_UNIT, "warning"), "pin 5 as {kind}");
+        assert_eq!(finding.unit, "b", "pin 5 as {kind}");
+        assert_eq!(finding.pins, expected_pins, "pin 5 as {kind}");
+        assert_eq!(finding.appearances.len(), 1, "pin 5 as {kind}");
+        let json = serde_json::to_value(finding).unwrap();
+        if expected_pins.is_empty() {
+            assert!(json.get("pins").is_none(), "empty pins omitted for {kind}");
+        } else {
+            assert_eq!(json["pins"], json!(expected_pins), "pin detail present for {kind}");
         }
     }
     // Unit a left unplaced while b is placed: a's own input pin 2 is named, the shared
@@ -334,6 +389,37 @@ fn unit_placement_report_truncates_at_max_findings_with_exact_total() {
     assert_eq!(placement.total_errors, 1);
     assert_eq!(placement.findings.len(), MAX_FINDINGS);
     assert!(placement.truncated);
+
+    // Output-only unplaced units also count identically before and after MAX_FINDINGS.
+    let mut s_out = amplifier(&[("5", "output")]);
+    place_part(&mut s_out, "a", 0);
+    let mut out_project = s_out.project().unwrap().clone();
+    let out_template = out_project.components().next().unwrap().clone();
+    let out_sheet = Arc::make_mut(&mut out_project.sheets).iter_mut().next().unwrap();
+    let out_symbol = out_sheet.symbols[0].clone();
+    let out_parts = Arc::make_mut(&mut out_project.components);
+    out_parts.clear();
+    let out_symbols = Arc::make_mut(&mut out_sheet.symbols);
+    out_symbols.clear();
+    let out_count = MAX_FINDINGS + 3;
+    for i in 1..=(out_count as u64) {
+        let mut part = out_template.clone();
+        part.ordinal = i;
+        part.reference_number = i as usize;
+        part.reference = format!("U{i}");
+        out_parts.insert(i, part);
+        let mut drawing = out_symbol.clone();
+        drawing.component = i;
+        drawing.ordinal = i;
+        out_symbols.push(drawing);
+    }
+    let out_report = erc::run(&out_project, s_out.revision());
+    let out_placement = out_report.unit_placement().unwrap();
+    assert_eq!(out_placement.total_findings, out_count);
+    assert_eq!(out_placement.total_errors, 0);
+    assert_eq!(out_placement.findings.len(), MAX_FINDINGS);
+    assert!(out_placement.truncated);
+    assert!(out_placement.findings.iter().all(|finding| finding.rule == UNPLACED_UNIT && finding.pins.is_empty()));
 }
 
 /// Batched compute yields across unit placement work, honours cancellation without mutating the
