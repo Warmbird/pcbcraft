@@ -275,7 +275,7 @@ impl<'a> ComponentQueryIndex<'a> {
                     .iter()
                     .find(|(id, field)| id.eq_ignore_ascii_case(name) || field.name.eq_ignore_ascii_case(name))
                     .map(|(_, field)| field.value.as_str())
-                    .or_else(|| name.eq_ignore_ascii_case("tolerance").then(|| row.tolerance.as_deref()).flatten())
+                    .or_else(|| name.eq_ignore_ascii_case("tolerance").then_some(row.tolerance.as_deref()).flatten())
                     .unwrap_or("");
                 let is_equal = actual == value;
                 if *comparison == Comparison::Equal { is_equal } else { !is_equal }

@@ -1284,8 +1284,7 @@ impl PcbApp {
                                 .and_then(|v| match v {
                                     PendingValue::Footprint { key, .. } => Some(key.as_str()),
                                     PendingValue::Text(_) => None,
-                                })
-                                .or_else(|| None);
+                                });
                             let base_key = row
                                 .representative()
                                 .footprint
