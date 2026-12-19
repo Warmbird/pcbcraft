@@ -49,29 +49,30 @@ fn routed() -> (Session, Uuid, Uuid, String, String, Vec<Uuid>) {
 }
 
 /// The routed fixture with its tracks replaced by one continuous chain of `count` default-width
-/// segments: the first leaves the first track's start pad vertically, the rest run along a row
+/// segments: the first leaves the bound pad's center vertically, the rest run along a row
 /// 2 mm above every pad, so every segment is on the bound pad's net, never touches another pad,
 /// and fails a 0.3 mm profile row. Track IDs run in reverse input order so report sorting is
 /// exercised. Returns the session and the bound pad address.
 fn chained(count: usize) -> (Session, String) {
     let (mut s, front, _, pad, _, tracks) = routed();
     set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let start = lands(view(&s)).into_iter().find(|land| format!("{}:{}", land.key.0, land.key.1) == pad).unwrap().center;
     let snapshot = s.snapshot().unwrap();
     let path = snapshot.board_document_path().unwrap();
     let mut docs = encode_documents(snapshot).unwrap();
     let mut native: Value = serde_json::from_slice(&docs[&path]).unwrap();
     let seed: Track = serde_json::from_value(native["tracks"][0].clone()).unwrap();
-    let row = seed.start.y_nm + 2_000_000;
+    let row = start.y_nm + 2_000_000;
     let chain: Vec<Track> = (0..count)
         .map(|i| {
             let mut track = seed.clone();
             track.id = Uuid::from_u128((count - i) as u128);
             track.width_nm = DEFAULT_WIDTH_NM;
             if i == 0 {
-                track.start = seed.start;
-                track.end = Point { x_nm: seed.start.x_nm, y_nm: row };
+                track.start = start;
+                track.end = Point { x_nm: start.x_nm, y_nm: row };
             } else {
-                let x0 = seed.start.x_nm + (i as i64 - 1) * 50_000;
+                let x0 = start.x_nm + (i as i64 - 1) * 50_000;
                 track.start = Point { x_nm: x0, y_nm: row };
                 track.end = Point { x_nm: x0 + 50_000, y_nm: row };
             }

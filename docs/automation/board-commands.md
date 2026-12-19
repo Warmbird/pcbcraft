@@ -170,7 +170,9 @@ connectivity needs review even if the measured width matches a profile row.
 Unknown profiles or copper
 return `not_found`. Copper with no intended net, malformed bindings, or two
 bindings that give one net different profiles are refused as `invalid_params`.
-Shorted bindings and boards with arc tracks or teardrops return `unavailable`.
+Shorted bindings, boards with arc tracks or teardrops, and boards whose
+post-machining, pad groups or land material the design check cannot model return
+`unavailable`.
 Only geometry is compared: no impedance is calculated or verified.
 
 ## Test-point marks
