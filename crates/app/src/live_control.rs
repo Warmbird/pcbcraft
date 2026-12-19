@@ -73,6 +73,13 @@ const _: () = assert!(DEFERRED_JOB_TIMEOUT.as_secs() < CLIENT_WAIT_S && CLIENT_W
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_PEERS: usize = 4;
 
+/// Shared slot holding the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
+type PluginCancelSlot = Mutex<Option<Arc<AtomicBool>>>;
+
+/// Shared slot holding the active plugin run's latest `(fraction, message)` progress update.
+#[cfg(feature = "plugins")]
+type PluginProgressSlot = Arc<Mutex<Option<(f32, String)>>>;
+
 /// One editor window's local endpoint. Dropping it revokes the port and credential.
 pub(super) struct LiveControl {
     port: u16,
@@ -84,7 +91,7 @@ pub(super) struct LiveControl {
     generation: Arc<AtomicU64>,
     /// Active plugin run's cancellation flag so an MCP `plugin.cancel` message can stop a running
     /// plugin immediately from the socket thread without blocking on the UI thread.
-    plugin_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    plugin_cancel: Arc<PluginCancelSlot>,
     worker: Thread,
     /// Keeps the startup descriptor alive until the listener is revoked.
     _connection_file: Option<tempfile::TempPath>,
@@ -602,7 +609,7 @@ impl LiveControl {
         let (send, requests) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         let generation = Arc::new(AtomicU64::new(0));
-        let plugin_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let plugin_cancel: Arc<PluginCancelSlot> = Arc::new(Mutex::new(None));
         let worker_token = Arc::clone(&token);
         let worker_stop = Arc::clone(&stop);
         let worker_generation = Arc::clone(&generation);
@@ -1009,7 +1016,7 @@ type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun
 struct PendingPluginRun {
     cancel: Arc<AtomicBool>,
     _cancel_on_drop: CancelOnDrop,
-    progress: Arc<Mutex<Option<(f32, String)>>>,
+    progress: PluginProgressSlot,
     result: Receiver<PluginRunOutcome>,
     request: Request,
     chat: bool,
@@ -1869,7 +1876,7 @@ impl PcbApp {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
-        let progress: Arc<Mutex<Option<(f32, String)>>> = Arc::new(Mutex::new(Some((0.0, "Starting plugin...".to_owned()))));
+        let progress: PluginProgressSlot = Arc::new(Mutex::new(Some((0.0, "Starting plugin...".to_owned()))));
         let worker_progress = Arc::clone(&progress);
         let worker_ctx = ctx.clone();
         let (tx, result) = mpsc::sync_channel(1);
@@ -2161,7 +2168,7 @@ fn listen(
     token: &Token,
     stop: &AtomicBool,
     generation: &AtomicU64,
-    plugin_cancel: &Mutex<Option<Arc<AtomicBool>>>,
+    plugin_cancel: &PluginCancelSlot,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,
@@ -2364,7 +2371,7 @@ fn serve_peer(
     token: &Token,
     stop: &AtomicBool,
     generation: &AtomicU64,
-    plugin_cancel: &Mutex<Option<Arc<AtomicBool>>>,
+    plugin_cancel: &PluginCancelSlot,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,

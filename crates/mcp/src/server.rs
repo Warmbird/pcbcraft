@@ -16,7 +16,7 @@ use std::sync::{Mutex, mpsc};
 use craft_control::read_frame_timed;
 use craft_control::{Frame, read_frame, write_frame};
 
-use crate::backend::{Backend, CallContext};
+use crate::backend::{Backend, CallContext, ProgressCallback};
 use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -339,11 +339,11 @@ impl Server {
     /// `notifications/progress` frames on `output`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn serve_cancellable<R: BufRead + Send + 'static, W: Write + Send + 'static>(&mut self, mut input: R, output: W) -> std::io::Result<()> {
-        let active: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>> = Arc::new(Mutex::new(None));
-        let pre_cancelled: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let active: ActiveRequestSlot = Arc::new(Mutex::new(None));
+        let pre_cancelled: PreCancelledSet = Arc::new(Mutex::new(BTreeSet::new()));
         let active_reader = Arc::clone(&active);
         let pre_reader = Arc::clone(&pre_cancelled);
-        let (tx, rx) = mpsc::channel::<std::io::Result<(Frame, CallStart, u64, usize)>>();
+        let (tx, rx) = mpsc::channel::<FrameEnvelope>();
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
             loop {
                 match read_frame_timed(&mut input, MAX_LINE) {
@@ -383,7 +383,7 @@ impl Server {
             }
         });
 
-        let shared_out: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(output)));
+        let shared_out: SharedOutput = Arc::new(Mutex::new(Box::new(output)));
         let mut loop_result: std::io::Result<()> = Ok(());
         for item in rx {
             let (frame, started, read_ns, payload_bytes) = match item {
@@ -415,9 +415,9 @@ impl Server {
         started: CallStart,
         stdio_read_ns: u64,
         payload_bytes: usize,
-        active: &Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
-        pre_cancelled: &Arc<Mutex<BTreeSet<String>>>,
-        shared_out: &Arc<Mutex<Box<dyn Write + Send>>>,
+        active: &ActiveRequestSlot,
+        pre_cancelled: &PreCancelledSet,
+        shared_out: &SharedOutput,
     ) -> std::io::Result<()> {
         let write_shared = |bytes: &[u8]| -> std::io::Result<()> {
             let mut guard = shared_out.lock().map_err(|_| std::io::Error::other("stdout lock poisoned"))?;
@@ -474,9 +474,9 @@ impl Server {
             }
         }
         let progress_token = msg.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).cloned();
-        let on_progress: Option<Arc<dyn Fn(f32, &str) + Send + Sync>> = progress_token.map(|token| {
+        let on_progress: Option<ProgressCallback> = progress_token.map(|token| {
             let out = Arc::clone(shared_out);
-            let cb: Arc<dyn Fn(f32, &str) + Send + Sync> = Arc::new(move |fraction, message| {
+            let cb: ProgressCallback = Arc::new(move |fraction, message| {
                 let frame = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/progress",
@@ -1237,9 +1237,25 @@ impl Write for WriteRef<'_> {
     }
 }
 
+/// Shared slot holding the currently executing JSON-RPC request id and its cancellation flag.
+#[cfg(not(target_arch = "wasm32"))]
+type ActiveRequestSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
+
+/// Shared set of request ids cancelled before dispatch reached them.
+#[cfg(not(target_arch = "wasm32"))]
+type PreCancelledSet = Arc<Mutex<BTreeSet<String>>>;
+
+/// Shared stdout writer protected by a mutex for progress notifications and responses.
+#[cfg(not(target_arch = "wasm32"))]
+type SharedOutput = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Message passed from the background stdin frame reader to [`Server::serve_cancellable`].
+#[cfg(not(target_arch = "wasm32"))]
+type FrameEnvelope = std::io::Result<(Frame, CallStart, u64, usize)>;
+
 /// Adapter so a shared output mutex can be passed into timed handlers.
 #[cfg(not(target_arch = "wasm32"))]
-struct SharedWriter(Arc<Mutex<Box<dyn Write + Send>>>);
+struct SharedWriter(SharedOutput);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Write for SharedWriter {

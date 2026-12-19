@@ -165,6 +165,9 @@ impl Catalog {
     }
 }
 
+/// Callback invoked when a long-running command (such as `plugin.run`) reports progress.
+pub type ProgressCallback = Arc<dyn Fn(f32, &str) + Send + Sync>;
+
 /// Per-call cancellation flag and optional progress callback forwarded into long-running
 /// commands such as `plugin.run`.
 #[derive(Clone, Default)]
@@ -172,7 +175,7 @@ pub struct CallContext {
     /// Set by MCP `notifications/cancelled` or a live Stop button to abort an active run.
     pub cancelled: Arc<AtomicBool>,
     /// Optional progress sink receiving `(fraction, message)` updates during execution.
-    pub on_progress: Option<Arc<dyn Fn(f32, &str) + Send + Sync>>,
+    pub on_progress: Option<ProgressCallback>,
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
