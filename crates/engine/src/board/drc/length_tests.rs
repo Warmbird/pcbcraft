@@ -214,25 +214,130 @@ fn unrouted_limited_net_is_reported_as_unchecked() {
     assert_eq!(found[0].items.len(), 2, "only the two end pads: {:?}", found[0].items);
 }
 
-/// The resumable job reports exactly what the synchronous check reports, at any step budget.
+/// The resumable job reports exactly what the synchronous check reports, at any step budget,
+/// without rebuilding board geometry inside `BoardCopper` and while respecting `budget` across
+/// the `"Net lengths"` stage.
 #[test]
 fn design_check_job_reports_the_same_length_findings() {
+    use crate::board::power::voltage_drop::graph::PREPARED;
     let (mut session, nets) = two_nets();
     route(&mut session, &nets[0], 30_000_000);
     limit(&mut session, &nets[0], json!({"min_length_nm":10_000_000,"max_length_nm":25_000_000}));
     limit(&mut session, &nets[1], json!({"min_length_nm":1_000_000}));
+    PREPARED.with(|count| count.set(0));
     let report = check(&session);
+    assert_eq!(PREPARED.with(std::cell::Cell::get), 0, "sync DRC reuses its prepared BoardGeometry");
     assert_eq!(report.counts.get(&Kind::NetLength), Some(&1));
     assert_eq!(report.counts.get(&Kind::NetLengthUnchecked), Some(&1));
-    for budget in [1, 3, 100_000] {
+    for budget in [1, 2, 3, 100_000] {
         let mut job = session.design_check_job(&json!({})).unwrap();
         let mut steps = 0;
+        let mut length_progress = Vec::new();
         while !job.step(budget) {
             steps += 1;
             assert!(steps < 100_000, "bounded small fixture did not complete");
+            let progress = job.progress();
+            if progress.stage == "Net lengths" {
+                length_progress.push((progress.completed, progress.total));
+                if budget == 1 && progress.completed == 1 {
+                    assert!(!job.step(0), "a zero budget must not advance Net lengths");
+                    let after_zero = job.progress();
+                    assert_eq!((after_zero.stage, after_zero.completed, after_zero.total), ("Net lengths", 1, 2));
+                }
+            }
+        }
+        if budget == 1 {
+            assert!(length_progress.contains(&(1, 2)), "budget=1 must yield after checking 1 of 2 limited nets: {length_progress:?}");
         }
         assert_eq!(job.take_report().unwrap(), report, "budget {budget}");
     }
+    assert_eq!(PREPARED.with(std::cell::Cell::get), 0, "resumable DRC never calls BoardCopper::prepare");
+}
+
+/// Phase 14 length checking reuses the job's captured zone fill instead of reading live
+/// `project.board_fill`, so calling `pcb.unfill_zones` after phase 4 captures `zone_fill` does
+/// not alter the in-flight job's length findings.
+#[test]
+fn design_check_job_length_uses_captured_fill_snapshot_and_prepared_geometry() {
+    use crate::{
+        ADD_DRAWING, REFILL_ZONES, UNFILL_ZONES,
+        board::{
+            fill::RemovalReason,
+            power::voltage_drop::graph::PREPARED,
+            setup::LayerPurpose,
+            zones::{ADD_ZONE, Options},
+        },
+    };
+    let (mut session, nets) = two_nets();
+    let length = route(&mut session, &nets[0], 30_000_000);
+    limit(&mut session, &nets[0], json!({"max_length_nm":25_000_000}));
+
+    let board = view(&session).target.board;
+    let front = copper_layers(&session)[0];
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-30_000_000,"y_nm":-30_000_000},{"x_nm":40_000_000,"y_nm":-30_000_000},
+                {"x_nm":40_000_000,"y_nm":30_000_000},{"x_nm":-30_000_000,"y_nm":30_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // Place a 2 mm x 2 mm same-net zone over the top segment of nets[0]'s route with a 5 mm^2
+    // minimum island area so the completed fill drops its island (leaving the route measured),
+    // whereas an unfilled board falls back to the zone outline (making the route ambiguous).
+    let [a, b] = nets[0].ends;
+    let rise = (length - (b.x_nm - a.x_nm)) / 2;
+    let mid = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm - rise };
+    let options = Options { min_island_area_nm2: 5_000_000_000_000, ..Options::default() };
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({"board":board,"layer":front,"net":nets[0].address.net,"options":options,"points":[
+                {"x_nm":mid.x_nm - 1_000_000,"y_nm":mid.y_nm - 1_000_000},{"x_nm":mid.x_nm + 1_000_000,"y_nm":mid.y_nm - 1_000_000},
+                {"x_nm":mid.x_nm + 1_000_000,"y_nm":mid.y_nm + 1_000_000},{"x_nm":mid.x_nm - 1_000_000,"y_nm":mid.y_nm + 1_000_000}],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
+    let (_, fill) = view(&session).completed_zone_fill().expect("refill completed");
+    assert!(fill.zones[0].islands.is_empty() && fill.zones[0].removed.iter().all(|island| island.reason == RemovalReason::MinimumArea));
+
+    PREPARED.with(|count| count.set(0));
+    let filled_report = check(&session);
+    assert_eq!(PREPARED.with(std::cell::Cell::get), 0);
+    let filled_length = length_findings(&filled_report);
+    assert_eq!(filled_length.len(), 1, "{filled_length:#?}");
+    assert_eq!(filled_length[0].kind, Kind::NetLength);
+
+    // Step a CheckJob past phase 4 so it has captured `self.zone_fill`, before phase 14 runs.
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    let mut steps = 0;
+    while job.progress().stage != "Copper clearance" {
+        assert!(!job.step(1), "job finished before reaching Copper clearance");
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+
+    // Mutate live `project.board_fill` to unfilled and confirm a fresh check flips to unchecked.
+    session.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_none());
+    let unfilled_report = check(&session);
+    let unfilled_length = length_findings(&unfilled_report);
+    assert_eq!(unfilled_length.len(), 1, "{unfilled_length:#?}");
+    assert_eq!(unfilled_length[0].kind, Kind::NetLengthUnchecked);
+    assert!(unfilled_length[0].message.contains("was not checked (ambiguous)"), "{}", unfilled_length[0].message);
+
+    // Finishing the earlier job must still use its captured fill snapshot, matching `filled_report`.
+    while !job.step(1) {
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    let job_report = job.take_report().unwrap();
+    assert_eq!(job_report, filled_report);
+    assert_eq!(PREPARED.with(std::cell::Cell::get), 0, "no BoardCopper::prepare during DRC");
 }
 
 /// A net with three pads cannot be measured between two pads and is reported as not checked,

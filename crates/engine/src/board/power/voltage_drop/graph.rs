@@ -19,7 +19,6 @@ use crate::{
         fill::{self, ZoneFill},
         track::{Track, Via},
         view::BoardView,
-        zones::Zone,
     },
     schematic::Point,
 };
@@ -422,8 +421,66 @@ pub(crate) fn topology(view: BoardView<'_>, membership: usize, persistent_net: O
     topology_in(&BoardCopper::prepare(view)?, membership, persistent_net, zones)
 }
 
-/// One authored zone with its outline material, or the kernel's refusal of that outline.
-type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
+/// Reusable per-board copper lookup tables shared across multiple net topologies without holding
+/// any borrow of [`BoardView`] or [`BoardGeometry`]. Zone outlines are built on first use, once
+/// per preparation.
+pub(crate) struct BoardCopperIndex {
+    tracks: BTreeMap<Uuid, usize>,
+    arcs: BTreeMap<Uuid, usize>,
+    vias: BTreeMap<Uuid, usize>,
+    /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
+    by_membership: BTreeMap<usize, Vec<usize>>,
+    /// Every authored zone's outline material, parallel to `view.zones()`, built on first use
+    /// when a net without a current fill needs [`ZoneCopper::TouchedFillOrOutline`] contacts.
+    outlines: OnceCell<Vec<Result<Regions, String>>>,
+}
+
+impl BoardCopperIndex {
+    /// Index the board's tracks, arcs, vias and non-mechanical geometry items by membership once.
+    pub(crate) fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
+        let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
+            for &net in &item.intended_nets {
+                by_membership.entry(net).or_default().push(index);
+            }
+        }
+        Self {
+            tracks: view.tracks().iter().enumerate().map(|(index, track)| (track.id, index)).collect(),
+            arcs: view.arc_tracks().iter().enumerate().map(|(index, arc)| (arc.id, index)).collect(),
+            vias: view.vias().iter().enumerate().map(|(index, via)| (via.id, index)).collect(),
+            by_membership,
+            outlines: OnceCell::new(),
+        }
+    }
+}
+
+enum PreparedGeometry<'a> {
+    Owned(BoardGeometry),
+    Borrowed(&'a BoardGeometry),
+}
+
+impl PreparedGeometry<'_> {
+    fn as_ref(&self) -> &BoardGeometry {
+        match self {
+            Self::Owned(geometry) => geometry,
+            Self::Borrowed(geometry) => geometry,
+        }
+    }
+}
+
+enum PreparedIndex<'a> {
+    Owned(BoardCopperIndex),
+    Borrowed(&'a BoardCopperIndex),
+}
+
+impl PreparedIndex<'_> {
+    fn as_ref(&self) -> &BoardCopperIndex {
+        match self {
+            Self::Owned(index) => index,
+            Self::Borrowed(index) => index,
+        }
+    }
+}
 
 /// Board-wide inputs of [`topology`], prepared once and shared by every net a request
 /// examines: the board geometry with its routed items, the zone fill, the authored copper by
@@ -432,16 +489,9 @@ type ZoneOutline<'a> = (&'a Zone, Result<Regions, String>);
 /// per preparation; the cache makes this type single-threaded.
 pub(crate) struct BoardCopper<'a> {
     view: BoardView<'a>,
-    geometry: BoardGeometry,
+    geometry: PreparedGeometry<'a>,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
-    tracks: BTreeMap<Uuid, &'a Track>,
-    arcs: BTreeMap<Uuid, &'a ArcTrack>,
-    vias: BTreeMap<Uuid, &'a Via>,
-    /// Indices of the non-mechanical geometry items of each intended net membership, ascending.
-    by_membership: BTreeMap<usize, Vec<usize>>,
-    /// Every authored zone's outline, built by [`BoardCopper::outlines`] when a net without a
-    /// current fill first needs [`ZoneCopper::TouchedFillOrOutline`] contacts.
-    outlines: OnceCell<Vec<ZoneOutline<'a>>>,
+    index: PreparedIndex<'a>,
 }
 
 impl<'a> BoardCopper<'a> {
@@ -450,28 +500,51 @@ impl<'a> BoardCopper<'a> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
         let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
-        let mut by_membership: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (index, item) in geometry.items.iter().enumerate().filter(|(_, item)| !item.mechanical) {
-            for &net in &item.intended_nets {
-                by_membership.entry(net).or_default().push(index);
-            }
-        }
+        let index = BoardCopperIndex::new(view, &geometry);
         Ok(Self {
             view,
             fill: view.filled_zones().and_then(|result| result.ok()),
-            tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
-            arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
-            vias: view.vias().iter().map(|via| (via.id, via)).collect(),
-            geometry,
-            by_membership,
-            outlines: OnceCell::new(),
+            geometry: PreparedGeometry::Owned(geometry),
+            index: PreparedIndex::Owned(index),
         })
     }
 
-    /// Every authored zone with its outline material, built on the first call. A refused
-    /// outline is kept as its error so only a net that owns that zone reports it.
-    fn outlines(&self) -> &[ZoneOutline<'a>] {
-        self.outlines.get_or_init(|| self.view.zones().iter().map(|zone| (zone, fill::zone_material(zone))).collect())
+    /// Reuse an already-built [`BoardGeometry`], captured zone fill and [`BoardCopperIndex`]
+    /// without rebuilding board geometry or reading live zone fill state.
+    pub(crate) fn from_prepared(
+        view: BoardView<'a>,
+        geometry: &'a BoardGeometry,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        index: &'a BoardCopperIndex,
+    ) -> Self {
+        Self { view, geometry: PreparedGeometry::Borrowed(geometry), fill, index: PreparedIndex::Borrowed(index) }
+    }
+
+    fn geometry(&self) -> &BoardGeometry {
+        self.geometry.as_ref()
+    }
+
+    fn index(&self) -> &BoardCopperIndex {
+        self.index.as_ref()
+    }
+
+    fn track(&self, id: &Uuid) -> Option<&'a Track> {
+        self.index().tracks.get(id).and_then(|&index| self.view.tracks().get(index))
+    }
+
+    fn arc(&self, id: &Uuid) -> Option<&'a ArcTrack> {
+        self.index().arcs.get(id).and_then(|&index| self.view.arc_tracks().get(index))
+    }
+
+    fn via(&self, id: &Uuid) -> Option<&'a Via> {
+        self.index().vias.get(id).and_then(|&index| self.view.vias().get(index))
+    }
+
+    /// Every authored zone's outline material, parallel to `self.view.zones()`, built on the
+    /// first call. A refused outline is kept as its error so only a net that owns that zone
+    /// reports it.
+    fn outlines(&self) -> &[Result<Regions, String>] {
+        self.index().outlines.get_or_init(|| self.view.zones().iter().map(fill::zone_material).collect())
     }
 
     /// Indices of the `membership` items that an authored outline of a `net` zone touches on
@@ -481,11 +554,12 @@ impl<'a> BoardCopper<'a> {
     /// outline or contact test of a `net` zone is an `Unavailable` error.
     fn outline_contacts(&self, membership: usize, net: Uuid) -> Result<BTreeSet<usize>, CommandError> {
         let mut touched = BTreeSet::new();
-        let items = self.by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default();
-        for (zone, outline) in self.outlines().iter().filter(|(zone, _)| zone.net == net) {
+        let items = self.index().by_membership.get(&membership).map(Vec::as_slice).unwrap_or_default();
+        let geometry = self.geometry();
+        for (zone, outline) in self.view.zones().iter().zip(self.outlines()).filter(|(zone, _)| zone.net == net) {
             let outline = outline.as_ref().map_err(|error| CommandError::Unavailable(error.clone()))?;
             for &index in items {
-                let item = &self.geometry.items[index];
+                let item = &geometry.items[index];
                 if touched.contains(&index) || !item.layers.iter().any(|layer| zone.layers.contains(layer)) {
                     continue;
                 }
@@ -512,10 +586,12 @@ pub(crate) fn topology_in(
     persistent_net: Option<Uuid>,
     zones: ZoneCopper,
 ) -> Result<Topology, CommandError> {
-    let BoardCopper { view, geometry, fill, tracks, arcs, vias, by_membership, outlines: _ } = copper;
+    let view = copper.view;
+    let geometry = copper.geometry();
+    let by_membership = &copper.index().by_membership;
     let fill = match zones {
         ZoneCopper::Ignore => None,
-        _ => fill.as_ref(),
+        _ => copper.fill.as_ref(),
     };
     let project = view.project();
     let mut builder = Builder { nodes: BTreeMap::new(), parent: Vec::new(), splits: BTreeMap::new(), refusals: Vec::new(), reasons: Vec::new() };
@@ -567,17 +643,17 @@ pub(crate) fn topology_in(
         match item.kind {
             ObjectKind::Track => {
                 let id = identity(&item.name)?;
-                if let Some(track) = tracks.get(&id) {
+                if let Some(track) = copper.track(&id) {
                     let length_nm = track_length_nm(track);
                     member_tracks.push(MemberTrack { layer: track.layer, kind: EdgeKind::Track, length_nm });
-                } else if let Some(arc) = arcs.get(&id) {
+                } else if let Some(arc) = copper.arc(&id) {
                     let length_nm = item.contour.arc_geometry().map_or(0., |geometry| geometry.radius() * geometry.sweep());
                     member_tracks.push(MemberTrack { layer: arc.layer, kind: EdgeKind::Arc, length_nm });
                 }
             }
             ObjectKind::Via => {
                 let id = identity(&item.name)?;
-                if let Some(via) = vias.get(&id) {
+                if let Some(via) = copper.via(&id) {
                     member_vias.push(MemberVia { id, drill_nm: via.drill_nm, contacted: Vec::new() });
                 }
             }
@@ -608,7 +684,7 @@ pub(crate) fn topology_in(
             }
             ObjectKind::Track => {
                 let id = identity(&item.name)?;
-                let (start, end, layer) = match (tracks.get(&id), arcs.get(&id)) {
+                let (start, end, layer) = match (copper.track(&id), copper.arc(&id)) {
                     (Some(track), _) => (track.start, track.end, track.layer),
                     (_, Some(arc)) => (arc.start, arc.end, arc.layer),
                     _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
@@ -644,7 +720,7 @@ pub(crate) fn topology_in(
             if !left.contour.overlaps(&right.contour) {
                 continue;
             }
-            join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
+            join_pair(&mut builder, copper, a, b)?;
         }
     }
 
@@ -668,7 +744,7 @@ pub(crate) fn topology_in(
                 }
                 ObjectKind::Track => {
                     let id = identity(&item.name)?;
-                    let (start, end, layer) = match (tracks.get(&id), arcs.get(&id)) {
+                    let (start, end, layer) = match (copper.track(&id), copper.arc(&id)) {
                         (Some(track), _) => (track.start, track.end, track.layer),
                         (_, Some(arc)) => (arc.start, arc.end, arc.layer),
                         _ => continue,
@@ -712,7 +788,7 @@ pub(crate) fn topology_in(
             barrel_to: None,
             height_nm: None,
         };
-        if let Some(track) = tracks.get(&id) {
+        if let Some(track) = copper.track(&id) {
             let mut points: Vec<(f64, i64, i64, usize)> = Vec::new();
             let start_node = builder.nodes[&NodeKey::Point { layer, x: track.start.x_nm, y: track.start.y_nm }];
             let end_node = builder.nodes[&NodeKey::Point { layer, x: track.end.x_nm, y: track.end.y_nm }];
@@ -740,7 +816,7 @@ pub(crate) fn topology_in(
                 }
                 edges.push(edge(a.3, b.3, EdgeKind::Track, length_nm, track.width_nm));
             }
-        } else if let Some(arc) = arcs.get(&id) {
+        } else if let Some(arc) = copper.arc(&id) {
             let Some(arc_geometry) = item.contour.arc_geometry() else { continue };
             // Sub-arcs between the endpoints and any junction splits, each at its
             // true swept length; coincident splits join like the trunk rule.
@@ -859,14 +935,13 @@ fn core_pair(a: (Point, Point), b: (Point, Point)) -> ((f64, f64), (f64, f64), f
 fn junction(
     left: &crate::board::clearance::Object,
     right: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
+    copper: &BoardCopper<'_>,
 ) -> ((Point, Point), f64, bool) {
     let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
     if left_arc.is_none() && right_arc.is_none() {
         let straight = |item: &crate::board::clearance::Object| -> Option<(Point, Point)> {
             let id = item.name.parse::<Uuid>().ok()?;
-            tracks.get(&id).map(|track| (track.start, track.end))
+            copper.track(&id).map(|track| (track.start, track.end))
         };
         if let (Some(a), Some(b)) = (straight(left), straight(right)) {
             let ((ax, ay), (bx, by), gap) = core_pair(a, b);
@@ -919,7 +994,7 @@ fn junction(
     }
     let identity = other.name.parse::<Uuid>().ok();
     let witnesses: Vec<(f64, f64)> = match other.kind {
-        ObjectKind::Track => match identity.map(|id| (tracks.get(&id), arcs.get(&id))) {
+        ObjectKind::Track => match identity.map(|id| (copper.track(&id), copper.arc(&id))) {
             Some((Some(track), _)) => {
                 let mut points = vec![(track.start.x_nm as f64, track.start.y_nm as f64), (track.end.x_nm as f64, track.end.y_nm as f64)];
                 // A straight centerline crossing the arc meets it exactly at the
@@ -1014,12 +1089,8 @@ fn arcs_overlap_on_one_circle(first: &ArcGeometry, second: &ArcGeometry) -> bool
 /// The two boundaries of a positive-length overlap between two collinear straight
 /// tracks, on the first track's core; `None` for any other pair, including collinear
 /// tracks that only touch end to end.
-fn collinear_overlap(
-    left: &crate::board::clearance::Object,
-    right: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
-) -> Option<[Point; 2]> {
-    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| tracks.get(&id).copied());
+fn collinear_overlap(left: &crate::board::clearance::Object, right: &crate::board::clearance::Object, copper: &BoardCopper<'_>) -> Option<[Point; 2]> {
+    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| copper.track(&id));
     let (first, second) = (straight(left)?, straight(right)?);
     let (dx, dy) = ((first.end.x_nm - first.start.x_nm) as f64, (first.end.y_nm - first.start.y_nm) as f64);
     let length = dx.hypot(dy);
@@ -1048,11 +1119,11 @@ fn straight_node(
     builder: &mut Builder,
     item_index: usize,
     item: &crate::board::clearance::Object,
-    tracks: &BTreeMap<Uuid, &Track>,
+    copper: &BoardCopper<'_>,
     point: Point,
 ) -> Result<usize, CommandError> {
     let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
-    let track = tracks.get(&id).ok_or_else(|| CommandError::InvalidParams("unknown copper identity".into()))?;
+    let track = copper.track(&id).ok_or_else(|| CommandError::InvalidParams("unknown copper identity".into()))?;
     let layer = item.layers[0];
     for end in [track.start, track.end] {
         let (dx, dy) = ((point.x_nm - end.x_nm) as f64, (point.y_nm - end.y_nm) as f64);
@@ -1075,14 +1146,8 @@ fn straight_node(
 /// contact joins there, and otherwise splits at the contact; a mid-arc contact cannot place its split and becomes a reason. Pads
 /// and vias never split: the pad joins its node and the via joins one layer node
 /// per shared layer, which also marks those layers as contacted.
-fn join_pair(
-    builder: &mut Builder,
-    geometry: &BoardGeometry,
-    a: usize,
-    b: usize,
-    tracks: &BTreeMap<Uuid, &Track>,
-    arcs: &BTreeMap<Uuid, &ArcTrack>,
-) -> Result<(), CommandError> {
+fn join_pair(builder: &mut Builder, copper: &BoardCopper<'_>, a: usize, b: usize) -> Result<(), CommandError> {
+    let geometry = copper.geometry();
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
     // Two arcs overlapping along one circle share a positive span: one contact would
     // leave the overlapped copper as a dead end, so refuse the pair as parallel copper.
@@ -1092,7 +1157,7 @@ fn join_pair(
         builder.refusal("two arcs overlap along the same circle, forming parallel copper paths");
         return Ok(());
     }
-    let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
+    let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, copper);
     if parallel_pair {
         builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");
         return Ok(());
@@ -1100,10 +1165,10 @@ fn join_pair(
     // Collinear straight tracks that overlap over a length share that whole span:
     // join both of its boundaries, so the overlapped copper surfaces as parallel paths
     // instead of one contact that leaves part of a track dangling as a stub.
-    if let Some(boundaries) = collinear_overlap(left, right, tracks) {
+    if let Some(boundaries) = collinear_overlap(left, right, copper) {
         for point in boundaries {
-            let first = straight_node(builder, a, &geometry.items[a], tracks, point)?;
-            let second = straight_node(builder, b, &geometry.items[b], tracks, point)?;
+            let first = straight_node(builder, a, &geometry.items[a], copper, point)?;
+            let second = straight_node(builder, b, &geometry.items[b], copper, point)?;
             builder.join(first, second);
         }
         return Ok(());
@@ -1116,7 +1181,7 @@ fn join_pair(
             ObjectKind::Track => {
                 let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
                 let layer = item.layers[0];
-                let (start, end) = match (tracks.get(&id), arcs.get(&id)) {
+                let (start, end) = match (copper.track(&id), copper.arc(&id)) {
                     (Some(track), _) => (track.start, track.end),
                     (_, Some(arc)) => (arc.start, arc.end),
                     _ => return Err(CommandError::InvalidParams("unknown copper identity".into())),
@@ -1152,7 +1217,7 @@ fn join_pair(
                 if near(end) {
                     return Ok(Some(builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm })));
                 }
-                if let Some(arc_geometry) = arcs.get(&id).and_then(|_| item.contour.arc_geometry()) {
+                if let Some(arc_geometry) = copper.arc(&id).and_then(|_| item.contour.arc_geometry()) {
                     // The junction sits beyond both endpoints: split at the junction's
                     // angle when the centerlines meet, and refuse a width-only
                     // overlap as ambiguous.

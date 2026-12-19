@@ -12,13 +12,15 @@ use super::{Findings, Kind, Point, Violation, mm};
 use crate::{
     board::{
         clearance::BoardGeometry,
-        power::voltage_drop::graph::BoardCopper,
+        fill::Fill,
+        power::voltage_drop::graph::{BoardCopper, BoardCopperIndex},
         route_length::{MemberLength, measure_two_pad_net_in},
-        view::BoardView,
+        view::{BoardView, NetCounterparts},
     },
     nets::{NetAddress, State, intent::LengthKind},
 };
 use serde::Serialize;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The record family that owns length limits, as `rules.kinds` names it.
@@ -66,36 +68,88 @@ pub enum LengthTarget {
     },
 }
 
-/// Report every authored length limit of the project's active and ambiguous nets that the routed
-/// copper of this board breaks, or that cannot be checked. A board whose nets carry no limit does
-/// no measurement work; otherwise the board copper is prepared once for every limited net. Nets
-/// are visited in registry order and a net's minimum before its maximum, so the synchronous
-/// check and the resumable job discover the findings in the same order. `geometry` places each
-/// finding at the net's first pad.
-pub(super) fn check_net_lengths(view: BoardView<'_>, geometry: &BoardGeometry, found: &mut Findings) {
-    let project = view.project();
-    let limited: Vec<(Uuid, Vec<(LengthKind, i64)>)> = project
-        .net_registry
-        .records
-        .iter()
-        .filter(|record| matches!(record.state, State::Active {} | State::Ambiguous { .. }))
-        .map(|record| (record.id, record.authored_intent.length_limits().collect::<Vec<_>>()))
-        .filter(|(_, limits)| !limits.is_empty())
-        .collect();
-    if limited.is_empty() {
-        return;
+/// Shared per-board inputs built once when at least one net carries a length limit.
+struct PreparedLengthInputs {
+    copper: BoardCopperIndex,
+    counterparts: NetCounterparts,
+}
+
+/// Resumable pass over every active or ambiguous net with an authored length limit, shared by
+/// the synchronous checker and [`super::CheckJob`].
+///
+/// A board whose nets carry no length limit does no copper indexing or net-correspondence work
+/// and finishes on the first step. Otherwise the lookup tables are built once and each step
+/// measures at most `budget` limited nets in registry order (minimum before maximum), reusing
+/// the caller's prepared [`BoardGeometry`] and captured zone fill.
+pub(super) struct LengthCheck {
+    limited: Vec<(Uuid, Vec<(LengthKind, i64)>)>,
+    next: usize,
+    prepared: Option<PreparedLengthInputs>,
+}
+
+impl LengthCheck {
+    /// Collect limited active and ambiguous nets in registry order and prepare shared lookup
+    /// tables when at least one net has a length limit.
+    pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
+        let limited: Vec<(Uuid, Vec<(LengthKind, i64)>)> = view
+            .project()
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {} | State::Ambiguous { .. }))
+            .map(|record| (record.id, record.authored_intent.length_limits().collect::<Vec<_>>()))
+            .filter(|(_, limits)| !limits.is_empty())
+            .collect();
+        let prepared = (!limited.is_empty())
+            .then(|| PreparedLengthInputs { copper: BoardCopperIndex::new(view, geometry), counterparts: view.net_counterparts() });
+        Self { limited, next: 0, prepared }
     }
-    let copper = BoardCopper::prepare(view);
-    let counterparts = view.net_counterparts();
-    let (id, scope) = (project.id(), project.net_scope());
-    for (net, limits) in limited {
-        let measured = measure_two_pad_net_in(project, view, copper.as_ref(), &counterparts, net);
-        for (kind, limit_nm) in limits {
-            let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: NetAddress { project: id, scope, net } } };
-            if let Some(finding) = finding(geometry, &measured, net, rule, limit_nm) {
-                found.push(finding);
+
+    /// Limited nets this pass inspects, for progress reporting.
+    pub(super) fn len(&self) -> usize {
+        self.limited.len()
+    }
+
+    /// Limited nets already inspected, for progress reporting.
+    pub(super) fn done(&self) -> usize {
+        self.next.min(self.limited.len())
+    }
+
+    /// Measure at most `budget` limited nets using the caller's prepared `geometry` and captured
+    /// zone `fill`, returning `true` once every limited net has been checked. A zero budget does
+    /// no work. Findings and their order do not depend on the budget.
+    pub(super) fn step(
+        &mut self,
+        view: BoardView<'_>,
+        geometry: &BoardGeometry,
+        fill: Option<&Arc<Fill>>,
+        budget: usize,
+        found: &mut Findings,
+    ) -> bool {
+        if budget == 0 {
+            return false;
+        }
+        if self.next >= self.limited.len() {
+            return true;
+        }
+        let Some(prepared) = &self.prepared else {
+            return true;
+        };
+        let project = view.project();
+        let copper = BoardCopper::from_prepared(view, geometry, fill.cloned(), &prepared.copper);
+        let (id, scope) = (project.id(), project.net_scope());
+        let end = self.next.saturating_add(budget).min(self.limited.len());
+        for (net, limits) in &self.limited[self.next..end] {
+            let measured = measure_two_pad_net_in(project, view, Ok(&copper), &prepared.counterparts, *net);
+            for &(kind, limit_nm) in limits {
+                let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: NetAddress { project: id, scope, net: *net } } };
+                if let Some(finding) = finding(geometry, &measured, *net, rule, limit_nm) {
+                    found.push(finding);
+                }
             }
         }
+        self.next = end;
+        self.next >= self.limited.len()
     }
 }
 
