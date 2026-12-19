@@ -665,7 +665,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => "Unit footprint mismatch",
         erc::multi_unit::SHARED_PIN_NET_CONFLICT => "Shared pin wired to conflicting nets",
         erc::unit_placement::DUPLICATE_UNIT => "Unit placed more than once",
-        erc::unit_placement::UNPLACED_UNIT => "Unit with inputs not placed",
+        erc::unit_placement::UNPLACED_UNIT => "Unit not placed",
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         _ => "Unconnected pin",
     }

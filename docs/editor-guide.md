@@ -505,7 +505,7 @@ MCP reads the same report. ERC checks no-connect markers and open endpoints,
 and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
 ERC also reports duplicate references (case-sensitive) and references left blank or ending in `?`.
 For multi-unit parts, ERC flags conflicting parts, values, assigned footprints and shared-pin nets,
-as well as units placed more than once and unplaced units with input or bidirectional pins.
+as well as units placed more than once and declared units left unplaced.
 Each affected part lists its placed units. Choose **Show** beside a unit to select and center it
 on its sheet, or beside an unmatched label to navigate to that label. **Cancel** stops a running
 check and keeps the last completed report. Parent sheet-pin mismatch,

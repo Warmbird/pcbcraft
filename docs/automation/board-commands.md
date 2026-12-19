@@ -301,11 +301,12 @@ The rules, in this order, are:
 - `unit_placement`: `result.unit_placement` checks multi-unit parts grouped by
   reference (and each unannotated part on its own). A unit placed more than once
   is an error (`duplicate_unit/<part_1>[,<part_2>,...]/<unit>`) naming every
-  drawing of that unit in `appearances`. An unplaced unit whose own terminals
-  include an input or bidirectional pin not already drawn on a placed unit is a
-  warning (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`) naming those `pins`
-  and the group's placed drawings. Groups with no placed unit are skipped. At
-  most 256 detailed findings are retained; `total_findings` is exact.
+  drawing of that unit in `appearances`. Any declared unit that no drawing in a
+  placed group shows is a warning (`unplaced_unit/<part_1>[,<part_2>,...]/<unit>`)
+  naming the group's placed drawings, with optional `pins` listing any of the
+  unit's own input or bidirectional pins not already drawn on a placed unit.
+  Groups with no placed unit are skipped. At most 256 detailed findings are
+  retained; `total_findings` is exact.
 
 Two runs on one revision return identical bytes. The live editor prepares a run
 on a snapshot while other requests can proceed. If the project changes or is

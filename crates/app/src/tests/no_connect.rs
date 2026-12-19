@@ -2134,7 +2134,7 @@ fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
     let revision = h.state().session.revision();
     let before = h.state().session.inspect();
     open_erc(&mut h);
-    h.get_by_label("U1 unit b (pins 5) · Unit with inputs not placed");
+    h.get_by_label("U1 unit b (pins 5) · Unit not placed");
     h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
     assert!(h.query_by_label("Remove marker").is_none());
     // Pan away first so the framing check proves that Show moved the view onto the part.
@@ -2165,7 +2165,50 @@ fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
     h.run();
     open_erc(&mut h);
     assert_eq!(h.state().session.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 0);
-    assert!(h.query_by_label("U1 unit b (pins 5) · Unit with inputs not placed").is_none());
+    assert!(h.query_by_label("U1 unit b (pins 5) · Unit not placed").is_none());
+}
+
+/// An output-only unplaced unit has no input pins to list, shows the general missing-unit label
+/// with the part ID, and still navigates to select and frame the placed unit when Show is clicked.
+#[test]
+fn erc_dialog_lists_and_navigates_output_only_unplaced_unit_findings() {
+    let mut symbol: serde_json::Value = serde_json::from_str(include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json")).unwrap();
+    for terminal in symbol["terminals"].as_array_mut().unwrap() {
+        if terminal["id"] == "5" {
+            terminal["electrical_type"] = json!("output");
+        }
+    }
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-units-output","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":symbol.to_string(),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    open_erc(&mut h);
+    h.get_by_label(&format!("U1 unit b ({part_id}) · Unit not placed"));
+    h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+    let away = pcbcraft_engine::schematic::Point { x_nm: sym_a.position.x_nm + 254_000_000, y_nm: sym_a.position.y_nm + 127_000_000 };
+    h.state_mut().views.active.camera.center_on(away);
+    click(&mut h, &format!("Show {}", sym_a.id()));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a.id().as_str()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        let at = sym_a.position;
+        assert!(center.x_nm.abs_diff(at.x_nm) < 100 && center.y_nm.abs_diff(at.y_nm) < 100, "Show frames the part: {center:?}");
+    }
 }
 
 /// A grouped duplicate-unit finding lists every claimant part and every placed appearance across

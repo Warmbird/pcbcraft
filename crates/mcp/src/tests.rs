@@ -7205,7 +7205,7 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }
 
-/// The shared report exposes the missing input unit to MCP, matches `erc::run` identically,
+/// The shared report exposes the unplaced unit to MCP, matches `erc::run` identically,
 /// leaves project state and revision unchanged, and clears the finding after placing the unit.
 #[test]
 fn erc_unit_placement_rule_is_shared_with_mcp() {
