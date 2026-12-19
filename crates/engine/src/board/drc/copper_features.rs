@@ -551,13 +551,14 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, mar
             yield_unit().await;
             let cd = sub(d, c);
             let cd_len = hypot(cd);
-            if cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(cd_len) {
+            let sin_theta = if cd_len > 1e-9 { cross(ab, cd).abs() / (len * cd_len) } else { f64::INFINITY };
+            if cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || sin_theta > 1e-6 {
                 continue;
             }
             let lo = dot(sub(d, a), u).max(0.0);
             let hi = dot(sub(c, a), u).min(len);
             let gap = cross(u, sub(c, a));
-            if hi <= lo || gap.abs() + 1e-6 < limit {
+            if hi <= lo || (hi - lo) * sin_theta > 0.05 || gap.abs() + 1e-6 < limit {
                 continue;
             }
             let at = |along: f64| [a[0] + u[0] * along - u[1] * (gap * 0.5), a[1] + u[1] * along + u[0] * (gap * 0.5)];
@@ -628,7 +629,8 @@ async fn straight_throat(
     let cd = sub(d, c);
     let len = hypot(ab);
     let cd_len = hypot(cd);
-    if len <= 1e-9 || cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || cross(ab, cd).abs() > 1e-6 * len.min(cd_len) {
+    let sin_theta = if len > 1e-9 && cd_len > 1e-9 { cross(ab, cd).abs() / (len * cd_len) } else { f64::INFINITY };
+    if len <= 1e-9 || cd_len <= 1e-9 || dot(ab, cd) >= 0.0 || sin_theta > 1e-6 {
         return None;
     }
     let u = [ab[0] / len, ab[1] / len];
@@ -636,7 +638,7 @@ async fn straight_throat(
     let hi = dot(sub(c, a), u).min(len);
     let gap = cross(u, sub(c, a));
     let width = gap.abs();
-    if hi <= lo || width <= ctx.min_width || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
+    if hi <= lo || (hi - lo) * sin_theta > 0.05 || width <= ctx.min_width || width <= WIDTH_TOL_NM || width + WIDTH_TOL_NM >= limit {
         return None;
     }
     let point = |along: f64, across: f64| [a[0] + u[0] * along - u[1] * across, a[1] + u[1] * along + u[0] * across];
@@ -1499,7 +1501,7 @@ async fn neck_width(
             yield_unit().await;
             for j in (i + 1)..part.free_walls.len() {
                 yield_unit().await;
-                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent).await
+                if let Some((d, mid)) = wall_pair_closest(&part.free_walls[i], &part.free_walls[j], parent, candidate).await
                     && best.is_none_or(|(best_d, _)| d < best_d)
                 {
                     best = Some((d, mid));
@@ -1525,7 +1527,7 @@ async fn neck_width(
         let mut best_w = entry_width;
         let mut best_pt = entry_mid;
         if let Some(wall) = part.free_walls.first()
-            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent).await
+            && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_a, entry_b, parent, candidate).await
             && pinch_w < best_w
         {
             best_w = pinch_w;
@@ -1563,7 +1565,13 @@ async fn contains_detached_pad_or_via(candidate: &Regions, opened: &Regions, mem
 
 /// For a single-contact peninsula containing a detached pad/via, find any throat narrower than
 /// the contact chord by splitting the free wall at its point farthest from the contact.
-async fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_b: [f64; 2], parent: &Regions) -> Option<(f64, [f64; 2])> {
+async fn narrowest_peninsula_throat(
+    wall: &[GeomEdge],
+    entry_a: [f64; 2],
+    entry_b: [f64; 2],
+    parent: &Regions,
+    candidate: &Regions,
+) -> Option<(f64, [f64; 2])> {
     if wall.len() < 3 {
         return None;
     }
@@ -1584,7 +1592,7 @@ async fn narrowest_peninsula_throat(wall: &[GeomEdge], entry_a: [f64; 2], entry_
     // Exclude the edge at `far_idx` itself so adjacent edges meeting at the far end don't read 0.
     let left = &wall[..far_idx];
     let right = &wall[far_idx + 1..];
-    wall_pair_closest(left, right, parent).await
+    wall_pair_closest(left, right, parent, candidate).await
 }
 
 /// Whether a single-contact component `C ⊂ R \ O` is a protruding copper sliver/wedge rather
@@ -1788,24 +1796,33 @@ fn horizontal_crossings(edge: GeomEdge, y: f64, out: &mut Vec<f64>) {
 
 /// Closest pair across two free copper walls, returning `(distance_nm, midpoint_nm)`.
 /// Candidate pairs whose midpoint falls strictly outside the parent copper `parent` are skipped.
-async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions) -> Option<(f64, [f64; 2])> {
+/// When pairs tie within sub-nanometre boolean roundoff (`0.05 nm`), prefer midpoints inside
+/// `candidate` and farthest from edge ends so uniform necks stay centered.
+async fn wall_pair_closest(a: &[GeomEdge], b: &[GeomEdge], parent: &Regions, candidate: &Regions) -> Option<(f64, [f64; 2])> {
     let mut best: Option<(f64, [f64; 2])> = None;
-    let mut best_inset = 0.0;
+    let mut best_in_candidate = false;
+    let mut best_inset = -1.0;
     for &e1 in a {
         yield_unit().await;
         for &e2 in b {
             yield_unit().await;
             let (d, p1, p2) = edge_pair_closest(e1, e2);
-            // A shoulder endpoint can tie the full parallel span. Prefer the pair
-            // farthest from edge ends, ignoring only floating-point roundoff.
-            let inset = dist(p1, e1.start()).min(dist(p1, e1.end())).min(dist(p2, e2.start())).min(dist(p2, e2.end()));
-            if best.is_some_and(|(best_d, _)| d > best_d + 1e-6 || ((d - best_d).abs() <= 1e-6 && inset <= best_inset)) {
+            if best.is_some_and(|(best_d, _)| d > best_d + 0.05) {
                 continue;
             }
+            let inset = dist(p1, e1.start()).min(dist(p1, e1.end())).min(dist(p2, e2.start())).min(dist(p2, e2.end()));
             let mid = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
             yield_unit().await;
-            let inside = parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+            let in_candidate = candidate.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
+            if best.is_some_and(|(best_d, _)| {
+                (d - best_d).abs() <= 0.05 && ((best_in_candidate && !in_candidate) || (best_in_candidate == in_candidate && inset <= best_inset))
+            }) {
+                continue;
+            }
+            yield_unit().await;
+            let inside = in_candidate || parent.signed_point_margin_nm(mid).ok().flatten().is_some_and(|m| m <= CONTACT_TOL_NM);
             if inside {
+                best_in_candidate = in_candidate;
                 best_inset = inset;
                 best = Some((d, mid));
             }
@@ -1843,17 +1860,23 @@ fn line_line_closest(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> (f64
     let len_ab = hypot(ab);
     let len_cd = hypot(cd);
     // Parallel overlapping segments: choose the midpoint of their projected overlap.
-    if len_ab > 1e-9 && len_cd > 1e-9 && cross(ab, cd).abs() <= 1e-6 * len_ab.min(len_cd) {
-        let u = [ab[0] / len_ab, ab[1] / len_ab];
-        let tc = dot(sub(c, a), u);
-        let td = dot(sub(d, a), u);
-        let lo = tc.min(td).max(0.0);
-        let hi = tc.max(td).min(len_ab);
-        if hi >= lo {
-            let t_mid = 0.5 * (lo + hi);
-            let p1 = [a[0] + u[0] * t_mid, a[1] + u[1] * t_mid];
-            let p2 = point_to_segment(p1, c, d);
-            return (dist(p1, p2), p1, p2);
+    // Require both a small angle (`sin(theta) <= 1e-6`) and negligible width drift across the
+    // overlap (`<= 0.05 nm`) so genuine tapers still select their narrow end while sub-nanometre
+    // boolean roundoff keeps parallel necks centered.
+    if len_ab > 1e-9 && len_cd > 1e-9 {
+        let sin_theta = cross(ab, cd).abs() / (len_ab * len_cd);
+        if sin_theta <= 1e-6 {
+            let u = [ab[0] / len_ab, ab[1] / len_ab];
+            let tc = dot(sub(c, a), u);
+            let td = dot(sub(d, a), u);
+            let lo = tc.min(td).max(0.0);
+            let hi = tc.max(td).min(len_ab);
+            if hi >= lo && (hi - lo) * sin_theta <= 0.05 {
+                let t_mid = 0.5 * (lo + hi);
+                let p1 = [a[0] + u[0] * t_mid, a[1] + u[1] * t_mid];
+                let p2 = point_to_segment(p1, c, d);
+                return (dist(p1, p2), p1, p2);
+            }
         }
     }
     let candidates = [(a, point_to_segment(a, c, d)), (b, point_to_segment(b, c, d)), (point_to_segment(c, a, b), c), (point_to_segment(d, a, b), d)];
