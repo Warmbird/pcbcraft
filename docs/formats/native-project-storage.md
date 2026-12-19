@@ -152,9 +152,10 @@ select for its authored records, Save preserves its exact bytes when that docume
 unchanged, even after an edit elsewhere in the project. An unchanged download uses the
 same preservation rule. Older formats that the writer no longer selects still migrate
 on Save. Clearing the last pair class returns the entry point to the highest format that
-the remaining records need (`/70` to `/76` or `/78` when those records remain, else `/69`
-when variants remain, else `/68`), and the catalog returns to
-`pcbcraft-net-classes/2` or `/1`. Other native document versions do not change.
+the remaining records need (`/70` to `/76`, `/78` or `/79` when those records remain,
+else `/69` when variants remain, else `/68`), and the catalog returns to
+`pcbcraft-net-classes/6`, `/2` or `/1` (or is omitted when empty). Other native document
+versions do not change.
 The unreleased /50, /58 and /76 pair-class drafts (released /76 is for alternate parts) are
 not readable. See the
 [pair class contract](net-registry-storage.md#differential-pair-classes).
