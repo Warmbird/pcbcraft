@@ -17,6 +17,9 @@ fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value
 /// Author a 30 mm maximum net length limit on the single connected net of `board_ratsnest::board(true)`.
 /// Returns `(far_pad_center, near_footprint_id, near_pad_offset)`.
 fn setup_30mm_limit(h: &mut Harness<'_, PcbApp>) -> (Point, String, Point) {
+    let first_symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let rev = h.state().session.revision();
+    command(h, pcbcraft_engine::nets::PROMOTE, json!({"anchor": {"symbol": first_symbol, "terminal": "1"}, "expected_revision": rev})).unwrap();
     let (address, far_pad, fp2_id, near_offset) = {
         let project = h.state().session.project().unwrap();
         let board = project.board_view(project.board_target().unwrap()).unwrap();
@@ -27,6 +30,7 @@ fn setup_30mm_limit(h: &mut Harness<'_, PcbApp>) -> (Point, String, Point) {
         let near_offset = Point { x_nm: near_pad.x_nm - fps[1].position.x_nm, y_nm: near_pad.y_nm - fps[1].position.y_nm };
         let registry = project.inspect_net_registry().unwrap();
         let net_id = registry["nets"].as_array().unwrap()[0]["id"].clone();
+        assert!(net_id.is_string(), "promoted net must have a persistent UUID: {registry}");
         let address = json!({"project": project.id(), "scope": registry["scope"], "net": net_id});
         (address, far_pad, fps[1].id.clone(), near_offset)
     };
@@ -97,13 +101,16 @@ fn drawn_30mm_region_edges_and_live_drag_pass_to_fail() {
     let limit_nm = 30_000_000_i64;
     let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
 
+    let expected_center = Point { x_nm: far_pad.x_nm - near_offset.x_nm, y_nm: far_pad.y_nm - near_offset.y_nm };
+    // Frame the full 30 mm feasible region and +40 mm drag destination inside the canvas.
+    h.state_mut().views.active.camera.set_zoom(0.8);
+    h.state_mut().views.active.camera.center_on(expected_center);
     // Select footprint 2 so the guide draws at its current pose (10 mm away -> passing).
     h.state_mut().views.active.board.selection.clear();
     h.state_mut().views.active.board.selection.insert(fp2_id.clone());
     h.run();
 
     let canvas = h.get_by_label("PCB canvas").rect();
-    let expected_center = Point { x_nm: far_pad.x_nm - near_offset.x_nm, y_nm: far_pad.y_nm - near_offset.y_nm };
 
     // Manhattan (default): 4-vertex diamond with vertices at exact 30 mm L1 from far_pad.
     let manhattan_polys = guide_polygons(&h, true);
@@ -137,18 +144,20 @@ fn drawn_30mm_region_edges_and_live_drag_pass_to_fail() {
     }
 
     // Move footprint 2 outside the 30 mm region (to +40 mm) while dragging: indicator flips to FAIL.
+    let canvas = h.get_by_label("PCB canvas").rect();
     let fp2_pos = {
         let project = h.state().session.project().unwrap();
         project.board_view(project.board_target().unwrap()).unwrap().footprint(&fp2_id).unwrap().position
     };
     let start_screen = h.state().views.active.camera.screen(fp2_pos, canvas);
-    click_canvas_at(&mut h, start_screen);
+    h.hover_at(start_screen);
+    h.run();
     h.key_press(Key::M);
     h.run();
-    {
-        let draft = h.state_mut().views.active.board.draft.as_mut().expect("footprint move draft is active");
-        draft.position = Point { x_nm: expected_center.x_nm + 40_000_000, y_nm: expected_center.y_nm };
-    }
+    assert!(h.state().views.active.board.draft.is_some(), "footprint move draft is active");
+    let outside_pos = Point { x_nm: expected_center.x_nm + 40_000_000, y_nm: expected_center.y_nm };
+    let outside_screen = h.state().views.active.camera.screen(outside_pos, canvas);
+    h.hover_at(outside_screen);
     h.run();
     assert!(guide_polygons(&h, true).is_empty(), "passing stroke disappears when outside 30 mm");
     assert_eq!(guide_polygons(&h, false).len(), 1, "failing stroke appears when outside 30 mm");
