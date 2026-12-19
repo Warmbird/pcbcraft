@@ -925,6 +925,26 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
         )
         .unwrap();
 
+        let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+        let std_def = crate::board::definition::basic_components("resistor-0603").unwrap();
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({
+                "component":components[0],
+                "library":std_def.library,
+                "definition":std_def.id,
+                "definition_revision":std_def.revision,
+                "mapping":{"1":"1","2":"2"},
+                "expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+        s.apply(
+            crate::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":components[0],"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+
         let mut rounded_def = (*crate::board::definition::basic_components("resistor-0402").unwrap()).clone();
         rounded_def.library = "drc-copper-features".into();
         rounded_def.id = "small-rounded-pad".into();
@@ -946,25 +966,6 @@ fn detached_rounded_pad_and_via_peninsulas_report_only_real_pinches() {
         std::sync::Arc::make_mut(&mut project.board).definitions.insert(rounded_def.key(), std::sync::Arc::new(rounded_def.clone()));
         s.open_snapshot(std::sync::Arc::new(project));
 
-        let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
-        let std_def = crate::board::definition::basic_components("resistor-0603").unwrap();
-        s.apply(
-            crate::ASSIGN_FOOTPRINT,
-            &json!({
-                "component":components[0],
-                "library":std_def.library,
-                "definition":std_def.id,
-                "definition_revision":std_def.revision,
-                "mapping":{"1":"1","2":"2"},
-                "expected_revision":s.revision()
-            }),
-        )
-        .unwrap();
-        s.apply(
-            crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":components[0],"x_nm":32 * MM,"y_nm":32 * MM,"expected_revision":s.revision()}),
-        )
-        .unwrap();
         s.apply(
             crate::ASSIGN_FOOTPRINT,
             &json!({
@@ -1089,7 +1090,7 @@ fn primary_diff_with_detached_via_still_recovers_near_limit_bridge() {
         // Wide 0.400 mm lobe [5..6] mm -> 0.100 mm neck [6..7] mm -> 0.150 mm lobe [7..8] mm
         // -> near-limit bridge [8..9] mm -> 0.150 mm lobe [9..10] mm, plus a detached 0.140 mm via
         // sitting on the [7..8] mm lobe so primary diff is one single-contact branch with a via.
-        let outline = [
+        let mut outline = vec![
             [5 * MM, 4_800_000],
             [6 * MM, 4_800_000],
             [6 * MM, 4_950_000],
@@ -1101,16 +1102,11 @@ fn primary_diff_with_detached_via_still_recovers_near_limit_bridge() {
             [9 * MM, 4_925_000],
             [10 * MM, 4_925_000],
             [10 * MM, 5_075_000],
-            [9 * MM, 5_075_000],
-            [9 * MM, y_top],
-            [8 * MM, y_top],
-            [8 * MM, 5_075_000],
-            [7 * MM, 5_075_000],
-            [7 * MM, 5_050_000],
-            [6 * MM, 5_050_000],
-            [6 * MM, 5_200_000],
-            [5 * MM, 5_200_000],
         ];
+        if y_top < 5_075_000 {
+            outline.extend([[9 * MM, 5_075_000], [9 * MM, y_top], [8 * MM, y_top], [8 * MM, 5_075_000]]);
+        }
+        outline.extend([[7 * MM, 5_075_000], [7 * MM, 5_050_000], [6 * MM, 5_050_000], [6 * MM, 5_200_000], [5 * MM, 5_200_000]]);
         add_zone(&mut s, top, &target, &outline, &[], solid);
         s.apply(
             ADD_VIA,
