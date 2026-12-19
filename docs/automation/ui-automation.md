@@ -246,7 +246,7 @@ Review footers have `board_update:primary`, `board_update:close`,
 Swap Units exposes `swap_units:VIEW_ID:choice:PART_INSTANCE:UNIT` for each
 visible destination slot, `swap_units:VIEW_ID:swap` (disabled until a preview
 succeeds), and `swap_units:VIEW_ID:cancel`.
-Update PCB report actions include the current report identity. Output Setup
+Update PCB report actions and selectable change checkboxes include the current report identity. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
