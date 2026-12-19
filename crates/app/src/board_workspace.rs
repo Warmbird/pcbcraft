@@ -561,6 +561,15 @@ impl PcbApp {
                 active: self.views.active.board.tracks.bundle.tool,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Track,
+                label: "Routing review",
+                description: "Sketch airwires and review proposed copper by net before applying",
+                shortcut: "",
+                enabled: enabled && !editing,
+                active: self.views.active.board.routing_review.is_some(),
+                menu_check: None,
+            },
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
@@ -577,6 +586,9 @@ impl PcbApp {
             Some(4) => self.start_radius_route(),
             Some(5) => self.start_route_pair(),
             Some(6) => self.start_route_group(),
+            Some(7) => {
+                self.views.active.board.routing_review.get_or_insert_with(Default::default);
+            }
             _ => {}
         }
     }

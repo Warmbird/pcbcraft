@@ -901,6 +901,7 @@ pub(super) struct BoardState {
     pub(super) tracks: crate::board_tracks::State,
     /// A focused Properties field whose changed text expires if the panel is hidden.
     pub(super) editing_property: bool,
+    pub(super) routing_review: Option<Box<crate::routing_review::Review>>,
     pub(super) router_settings_open: bool,
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
@@ -2015,6 +2016,9 @@ impl EditorView {
                 self.board.active_layer = board.and_then(default_active_layer);
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
+        }
+        if let Some(review) = &mut self.board.routing_review {
+            review.invalidate(session, self.board.target);
         }
         if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
             self.cancel_board_pending_frame();

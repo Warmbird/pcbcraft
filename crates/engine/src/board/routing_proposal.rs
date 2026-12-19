@@ -23,6 +23,7 @@ use super::{
 use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
 
 mod job;
+mod manual;
 mod report;
 pub use job::{MAX_CLOSED_ROUTING_RECEIPTS, MAX_LIVE_ROUTING_RECEIPTS, RoutingAsk, RoutingJob, RoutingJobs, RoutingReceipt};
 pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload, UnresolvedConnection, UnresolvedReason};

@@ -1968,6 +1968,7 @@ impl PcbApp {
                 | crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            covered.push(self.routing_review_window(ui));
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open
                 && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))

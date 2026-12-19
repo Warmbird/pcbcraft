@@ -204,6 +204,16 @@ impl RoutingJobReport {
 }
 
 impl RoutingJobReport {
+    /// Remaining airwires before and after the checked edit, when both counts are complete.
+    pub fn unrouted_before_after(&self) -> Option<[usize; 2]> {
+        self.unrouted_before_after
+    }
+
+    /// Constraints outside this comparison's scope, for display alongside its findings.
+    pub fn unsupported_checks(&self) -> &[&'static str] {
+        self.unsupported_checks
+    }
+
     /// Inspect the captured comparison, not a new check against a potentially different board.
     pub fn drc(&self) -> Option<&ProposalDrcReport> {
         self.drc.as_ref()

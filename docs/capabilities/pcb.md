@@ -109,6 +109,16 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- In PCB Layout, open **Route → Routing review** to sketch 1–16 consecutive accepted airwires
+  (numbered from 1 in board order, including hidden nets). Both ends need top copper. The sketch
+  uses 0.25 mm tracks and offsets the middle segment perpendicular to the dominant axis, alternating
+  sides for successive connections. Choose zero for straight tracks, or a nonzero offset to optionally
+  bridge on the bottom with two through vias. This is manual geometry, not obstacle search.
+  **Preview copper** shows a cyan overlay even on hidden layers. Choose a net to isolate its tracks
+  and vias, or **All nets** to restore the whole overlay. Check the DRC comparison, remaining
+  connections and unsupported checks. Discard to change the sketch. **Apply all nets** rechecks
+  the full proposal irrespective of the display filter and makes one undoable edit. A changed board
+  requires another preview. This workflow does not qualify a routing workload or measure peak memory.
 - Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo

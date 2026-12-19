@@ -814,6 +814,59 @@ fn x_routes_between_pads_in_one_undoable_command() {
     assert_eq!(airwires(&h).len(), 1);
 }
 
+#[test]
+fn routing_review_filters_the_overlay_but_applies_both_nets_as_one_edit() {
+    let mut h = routable_two_nets();
+    let outline = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":outline,"points":[p(-5_000_000,-5_000_000),p(15_000_000,-5_000_000),p(15_000_000,5_000_000),p(-5_000_000,5_000_000)],"closed":true,"expected_revision":revision}),
+    );
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    click_ribbon(&mut h, "Sketch airwires and review proposed copper by net before applying", "Route", "Routing review");
+    h.state_mut().views.active.board.routing_review.as_mut().unwrap().count = 2;
+    click(&mut h, "Bottom bridge with two through vias per airwire");
+    click(&mut h, "Preview copper");
+    h.run_steps(12);
+    let tint = egui::Color32::from_rgba_unmultiplied(50, 230, 255, 200);
+    let segments = |h: &Harness<'_, PcbApp>| {
+        h.output().shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::LineSegment{stroke,..} if stroke.color==tint)).count()
+    };
+    assert_eq!(segments(&h), 6);
+    h.get_by_label_contains("Net 1 ·").click();
+    h.run();
+    assert_eq!(segments(&h), 3);
+    h.get_by_label("Showing 3 tracks and 2 vias");
+    h.get_by_label_contains("Not checked: controlled impedance");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply all nets");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!((tracks(&h).len(), vias(&h).len()), (6, 4));
+    assert!(airwires(&h).is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.state_mut().run("edit.redo", &json!({}));
+    assert!(airwires(&h).is_empty());
+}
+
+#[test]
+fn routing_review_invalidates_on_edit_without_publishing() {
+    let mut h = routable();
+    click_ribbon(&mut h, "Sketch airwires and review proposed copper by net before applying", "Route", "Routing review");
+    click(&mut h, "Preview copper");
+    h.run_steps(12);
+    h.get_by_label("Discard preview");
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    h.get_by_label_contains("Board changed. Preview again");
+    assert!(h.query_by_label("Apply all nets").is_none());
+    assert!(tracks(&h).is_empty());
+}
+
 /// Author classes through the shared command path until #303 provides editor controls.
 fn classify_route(h: &mut Harness<'_, PcbApp>, name: &str, rules: Value) -> Uuid {
     let previous: BTreeSet<_> = h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();

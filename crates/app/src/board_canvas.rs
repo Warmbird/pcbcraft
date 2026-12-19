@@ -1331,6 +1331,9 @@ pub(super) fn show(
     if route.consumed {
         crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
     }
+    if let Some(review) = &state.routing_review {
+        review.paint(&p, camera, rect);
+    }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !pad_outlines.is_empty() {
         p.extend(pad_outlines);
