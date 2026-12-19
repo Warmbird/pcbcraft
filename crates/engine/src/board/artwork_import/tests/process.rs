@@ -129,10 +129,8 @@ fn mask_gerber_and_floating_pour_keep_the_logo_hole() {
     let result = import(&mut s, params).unwrap();
     let rows = result["artwork_import"]["entities"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
-    assert!(
-        rows[1..].iter().all(|r| r["status"] == "dropped" && r["reason"].is_string() && r.get("max_error_nm").is_none() && r.get("error_mm").is_none()),
-        "{rows:?}"
-    );
+    let dropped = |r: &Value| r["status"] == "dropped" && r["reason"].is_string() && r.get("max_error_nm").is_none() && r.get("error_mm").is_none();
+    assert!(rows[1..].iter().all(dropped), "{rows:?}");
     let drawings = drawings_on(&s, mask);
     assert!(drawings.iter().all(|d| d.filled && d.stroke_nm.is_none()));
     assert_eq!(drawings.iter().map(|d| twice_area(&d.points).abs()).sum::<i128>(), 32_000_000_000_000);
@@ -449,8 +447,8 @@ fn straightening_respects_floating_artwork_pour_holding_back_a_zone() {
     }
     let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
     let active_opts = Options { priority: 0, connection: Connection::Solid, remove_unconnected_islands: true, ..Options::default() };
-    run(&mut s, zones::ADD_ZONE, json!({"layer":front,"target":target,"points":[mm(-2, 40), mm(2, 40), mm(2, 64), mm(-2, 64)],"options":active_opts}))
-        .unwrap();
+    let active_points = [mm(-2, 40), mm(2, 40), mm(2, 64), mm(-2, 64)];
+    run(&mut s, zones::ADD_ZONE, json!({"layer":front,"target":target,"points":active_points,"options":active_opts})).unwrap();
     let joined = |s: &Session| {
         let fill = fill::compute(view(s)).unwrap();
         fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
