@@ -1137,8 +1137,8 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.appearances.len(), 1);
     assert_eq!(finding.appearances[0].at, d_minus);
     assert_eq!(finding.message, "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
-    assert_eq!(ran["erc_report"]["rules"][1]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][1]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][5]["total_findings"], 1);
 
     // Swap USB_P back to D+ through the shared label-edit command: polarity error disappears.
     s.apply(
@@ -1186,8 +1186,8 @@ fn pair_inversion_turns_the_polarity_error_into_a_note_that_can_be_waived() {
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*report).unwrap());
     let dp = report.differential_pair().unwrap();
     assert_eq!((dp.total_findings, dp.total_errors, dp.waived_findings), (1, 0, 0));
-    assert_eq!(report.rules[1].rule, "differential_pair");
-    assert_eq!(report.rules[1].result.total_errors(), 0);
+    assert_eq!(report.rules[5].rule, "differential_pair");
+    assert_eq!(report.rules[5].result.total_errors(), 0);
     let finding = &dp.polarity_findings[0];
     assert_eq!(finding.key, format!("polarity_swapped/{}/positive/component-1/2", pair.id));
     assert_eq!(finding.severity, "note");
@@ -1195,7 +1195,7 @@ fn pair_inversion_turns_the_polarity_error_into_a_note_that_can_be_waived() {
         finding.message,
         "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1. The pair allows inversion."
     );
-    assert_eq!(ran["erc_report"]["rules"][1]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "note");
+    assert_eq!(ran["erc_report"]["rules"][5]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "note");
 
     set_inversion(&mut s, json!("waived"));
     let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();

@@ -3379,10 +3379,11 @@ pub(crate) fn check_documents_size(project: Arc<Project>) -> Result<(), String> 
 }
 
 /// Native capacity available to pair rows in one already encodable folder representation.
-/// Changing whether there are pairs changes the native headers and requires a fresh probe.
+/// Changing whether there are pairs or inversion choices changes the native headers and requires a fresh probe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PairDocumentBudget {
     pub(crate) has_pairs: bool,
+    pub(crate) has_pair_inversion: bool,
     pub(crate) pair_rows: usize,
 }
 
@@ -3396,6 +3397,7 @@ pub(crate) fn document_row_framing_bytes(first: bool) -> usize {
 pub(crate) struct PairDocumentProbe {
     home: String,
     has_pairs: bool,
+    has_pair_inversion: bool,
     row_bytes: usize,
     encoder: DocumentsEncoder,
     finished: Option<(PairDocumentBudget, Documents)>,
@@ -3406,9 +3408,10 @@ impl PairDocumentProbe {
     pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
         let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let has_pairs = project.net_registry.has_pairs();
+        let has_pair_inversion = project.net_registry.has_pair_inversion();
         let mut encoder = DocumentsEncoder::new(project);
         encoder.registry_check = RegistryCheck::RequireProof;
-        Self { home, has_pairs, row_bytes, encoder, finished: None }
+        Self { home, has_pairs, has_pair_inversion, row_bytes, encoder, finished: None }
     }
 
     /// Completed native writer units, including work in a discarded legacy envelope.
@@ -3434,7 +3437,11 @@ impl PairDocumentProbe {
                 let bytes = documents.get(&self.home).ok_or_else(|| crate::CommandError::InvalidParams("Missing encoded pair document.".into()))?;
                 let file_headroom = MAX_DOCUMENT_BYTES - bytes.len();
                 let folder_headroom = MAX_DOCUMENTS_BYTES - self.encoder.folder_bytes;
-                let budget = PairDocumentBudget { has_pairs: self.has_pairs, pair_rows: self.row_bytes + file_headroom.min(folder_headroom) };
+                let budget = PairDocumentBudget {
+                    has_pairs: self.has_pairs,
+                    has_pair_inversion: self.has_pair_inversion,
+                    pair_rows: self.row_bytes + file_headroom.min(folder_headroom),
+                };
                 self.finished = Some((budget, documents));
                 Ok(None)
             }

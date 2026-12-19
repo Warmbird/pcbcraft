@@ -1644,11 +1644,11 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
     app.session.open_snapshot(decode_documents(&docs).unwrap());
 
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
     h.get_by_label(
         "Differential pair USB · Error · Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.",
     );

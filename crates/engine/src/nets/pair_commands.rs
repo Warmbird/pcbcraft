@@ -357,7 +357,10 @@ impl PairEditJob {
                 return Ok(None);
             };
             let has_pairs = candidate.net_registry.has_pairs();
-            let cached = self.cached.filter(|budget| budget.has_pairs == has_pairs && row_bytes <= budget.pair_rows);
+            let has_pair_inversion = candidate.net_registry.has_pair_inversion();
+            let cached = self
+                .cached
+                .filter(|budget| budget.has_pairs == has_pairs && budget.has_pair_inversion == has_pair_inversion && row_bytes <= budget.pair_rows);
             if cached.is_none() {
                 let probe = Box::new(PairDocumentProbe::new(candidate.clone(), row_bytes));
                 self.probe = Some((edit, probe));
