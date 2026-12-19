@@ -258,7 +258,7 @@ fn the_contact_check_yields_within_the_budget() {
         let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).unwrap().contacts;
         let mut steps = 1;
         loop {
-            match check.step(board, &lands, budget) {
+            match check.step(board, board, &lands, budget) {
                 Ok(true) => return (Ok(()), steps),
                 Ok(false) => steps += 1,
                 Err(error) => return (Err(error.to_string()), steps),
@@ -300,7 +300,7 @@ fn a_probe_over_many_segments_resumes_across_steps() {
     let mut widest = 0;
     loop {
         let before = check.probe.as_ref().map(|probe| probe.next);
-        let done = check.step(board, &lands, 1).unwrap();
+        let done = check.step(board, board, &lands, 1).unwrap();
         if let (Some(before), Some(probe)) = (before, check.probe.as_ref()) {
             assert!(probe.next <= before + 1, "one exact test per unit of budget");
         }
@@ -339,7 +339,7 @@ fn each_run_of_a_pair_replacement_keeps_only_its_own_contacts() {
         let mut tracks = project.board.tracks.clone();
         let params = json!({"runs":[{"tracks":[first],"points":first_path},{"tracks":[second],"points":dip}]});
         let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).map_err(|error| error.to_string())?.contacts;
-        while !check.step(board, &lands, usize::MAX).map_err(|error| error.to_string())? {}
+        while !check.step(board, board, &lands, usize::MAX).map_err(|error| error.to_string())? {}
         Ok(())
     };
     let around = [at(0, 0), at(MM, 0), at(MM, MM), at(5 * MM, MM), at(5 * MM, 0), at(6 * MM, 0)];

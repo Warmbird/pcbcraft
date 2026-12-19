@@ -1483,3 +1483,579 @@ fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
     assert!(view(&session).vias().iter().any(|v| v.id == via_a_id), "unrouting Net B must not remove Net A's via");
     assert_eq!(view(&session).vias().len(), 1, "only Net A's via should remain after unrouting Net B");
 }
+
+/// F1 regression: restored copper on a `remove` via or plated through-hole pad propagates
+/// layer-locally to touching same-net `remove` neighbors (and matches `Work::step(board, 1)`).
+#[test]
+fn restored_remove_via_and_pad_propagate_to_layer_local_neighbors() {
+    // Part A: Two `remove` vias joined on Front to the same net, 0.70 mm apart (0.30 mm drills,
+    // 0.60 mm nominal diameters; second via has 1.20 mm In1 land). A track entering the second
+    // via from the far side on In1 restores the second via's 1.20 mm In1 land, which physically
+    // reaches the first via's barrel (0.60 + 0.15 > 0.70) and must restore the first via on In1
+    // while leaving In2 bare.
+    let mut session = four_layer_fixture();
+    let [front, in1, in2, _back] = four_copper(&session);
+    let pad_a_center = view(&session).footprints().flat_map(|fp| fp.pads).find(|p| p.net.is_some()).unwrap().center;
+    let v1_at = pt(20_000_000, 20_000_000);
+    let v2_at = pt(20_700_000, 20_000_000);
+    add_via(&mut session, v1_at, Some(json!({"unconnected_lands": "remove"})));
+    let v1_id = view(&session).vias()[0].id;
+    add_via(
+        &mut session,
+        v2_at,
+        Some(json!({
+            "unconnected_lands": "remove",
+            "copper": [{"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}}]
+        })),
+    );
+    let v2_id = view(&session).vias().iter().find(|v| v.id != v1_id).unwrap().id;
+    // Join both vias on Front to the same net.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a_center, pt(pad_a_center.x_nm, v1_at.y_nm), v1_at, v2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Enter v2 from the far side on In1 (does not reach v1).
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in1,
+                "width_nm": 200_000,
+                "points": [pt(22_500_000, 20_000_000), v2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let board = view(&session);
+    let inspected = board.inspect_vias();
+    let find_via = |id: Uuid| inspected.iter().find(|v| v["id"] == id.to_string()).unwrap();
+    let v1_in1 = layer_entry(find_via(v1_id), in1);
+    let v2_in1 = layer_entry(find_via(v2_id), in1);
+    let v1_in2 = layer_entry(find_via(v1_id), in2);
+    let v2_in2 = layer_entry(find_via(v2_id), in2);
+    assert_eq!(v1_in1["connected"], json!(true), "restored neighbor must propagate to v1 on In1: {v1_in1}");
+    assert_eq!(v1_in1["reason"], "connected");
+    assert_eq!(v1_in1["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+    assert_eq!(v2_in1["connected"], json!(true));
+    assert_eq!(v2_in1["reason"], "connected");
+    assert_eq!(v2_in1["land"], json!({"shape": "circle", "diameter_nm": 1_200_000}));
+    assert_eq!(v1_in2["connected"], json!(false));
+    assert_eq!(v1_in2["reason"], "unconnected");
+    assert_eq!(v1_in2["land"], json!("none"));
+    assert_eq!(v2_in2["connected"], json!(false));
+    assert_eq!(v2_in2["reason"], "unconnected");
+    assert_eq!(v2_in2["land"], json!("none"));
+
+    let files = board.fabrication_outputs().unwrap();
+    let flashes = |layer: &str| files.iter().find(|f| f.contents.contains(layer)).unwrap().contents.matches("D03*").count();
+    assert_eq!(flashes("Copper,L2,Inr"), 2, "both restored vias must flash on In1");
+    assert_eq!(flashes("Copper,L3,Inr"), 0, "bare In2 must emit zero via flashes");
+
+    let order = board.copper_order();
+    let synchronous = super::inner_lands::InnerLandResolution::for_board(board);
+    let mut work = super::inner_lands::Work::new(board, board.filled_zones().and_then(Result::ok));
+    while !work.step(board, 1) {}
+    let resumed = work.publish(board);
+    for via in board.vias() {
+        assert_eq!(resumed.via_layers(via, &order), synchronous.via_layers(via, &order));
+    }
+
+    // Part B: Restored dynamic plated through-hole pad (1.20 mm land, 0.30 mm drill, `remove`)
+    // propagates on In1 to a neighboring `remove` via 0.70 mm away on the same net, while In2
+    // stays bare for both.
+    let mut pad_session = super::tests::route_edit_fixture();
+    let [_p_front, p_in1, p_in2, _p_back] = four_copper(&pad_session);
+    let fp_id = view(&pad_session).footprints().next().unwrap().id;
+    let pad_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
+    let mut th_pad = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad.opposite_copper = None;
+    th_pad.process = None;
+    th_pad.rotation = 0;
+    th_pad.width_nm = 1_200_000;
+    th_pad.height_nm = 1_200_000;
+    th_pad.shape = PadShape::Circle;
+    th_pad.corner_radius_nm = 0;
+    th_pad.drill_nm = Some(300_000);
+    th_pad.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    pad_session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": pad_session.revision()}))
+        .unwrap();
+    let neighbor_at = pt(pad_center.x_nm + 700_000, pad_center.y_nm);
+    // Neighboring via joins the pad on Front (0.60 + 0.30 = 0.90 > 0.70) and is `remove` on inner layers.
+    add_via(&mut pad_session, neighbor_at, Some(json!({"unconnected_lands": "remove"})));
+    // Track enters the pad from the far side on In1 (does not touch the neighboring via).
+    pad_session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": p_in1,
+                "width_nm": 200_000,
+                "points": [pt(pad_center.x_nm - 2_000_000, pad_center.y_nm), pad_center],
+                "expected_revision": pad_session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let p_board = view(&pad_session);
+    let p_vias = p_board.inspect_vias();
+    let p_via_in1 = layer_entry(&p_vias[0], p_in1);
+    let p_via_in2 = layer_entry(&p_vias[0], p_in2);
+    assert_eq!(p_via_in1["connected"], json!(true), "restored plated pad must propagate to neighboring via on In1: {p_via_in1}");
+    assert_eq!(p_via_in1["reason"], "connected");
+    assert_eq!(p_via_in1["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+    assert_eq!(p_via_in2["connected"], json!(false));
+    assert_eq!(p_via_in2["land"], json!("none"));
+    let pad_v = p_board.footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+    assert!(pad_v.copper_land_on(p_in1).is_some());
+    assert!(pad_v.copper_land_on(p_in2).is_none());
+
+    let p_order = p_board.copper_order();
+    let p_sync = super::inner_lands::InnerLandResolution::for_board(p_board);
+    let mut p_work = super::inner_lands::Work::new(p_board, p_board.filled_zones().and_then(Result::ok));
+    while !p_work.step(p_board, 1) {}
+    let p_resumed = p_work.publish(p_board);
+    for via in p_board.vias() {
+        assert_eq!(p_resumed.via_layers(via, &p_order), p_sync.via_layers(via, &p_order));
+    }
+    assert_eq!(p_resumed.pad_layers(&fp_id, "1"), p_sync.pad_layers(&fp_id, "1"));
+}
+
+/// F2 regression: `pcb.replace_track_path` derives old contacts from source-layer resolved
+/// conductors and checks retention against candidate-layer resolved via and pad shapes for
+/// same-layer detours, genuine lost-contact refusals, and layer changes.
+#[test]
+fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
+    use crate::REPLACE_TRACK_PATH;
+
+    // Part A: 0.10 mm Net B track passing 0.42 mm from a `remove` Net A via (0.80 mm diam,
+    // 0.30 mm drill) on In2. Rerouting its middle farther away with identical endpoints must
+    // succeed because In2 has only the 0.30 mm barrel (0.15 + 0.05 < 0.42 < 0.40 + 0.05).
+    let mut session = four_layer_fixture();
+    let [front, in1, in2, _back] = four_copper(&session);
+    let pads: Vec<(String, String, String, Point)> = view(&session)
+        .footprints()
+        .flat_map(|fp| {
+            let fp_id = fp.id.clone();
+            fp.pads.into_iter().filter_map(move |p| p.net.map(|net| (fp_id.clone(), p.number, net, p.center)))
+        })
+        .collect();
+    let pad_a = pads[0].clone();
+    let pad_b = pads.iter().find(|p| p.2 != pad_a.2).unwrap().clone();
+
+    let via_a_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_a_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_a_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a.3, pt(pad_a.3.x_nm, via_a_at.y_nm), via_a_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let y_pass = via_a_at.y_nm + 420_000;
+    let b_start = pt(17_000_000, y_pass);
+    let b_end = pt(23_000_000, y_pass);
+    session
+        .apply(ADD_VIA, &json!({"at": b_start, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_b.3, pt(pad_b.3.x_nm, y_pass), b_start],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in2,
+                "width_nm": 100_000,
+                "points": [b_start, b_end],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let in2_track_id = view(&session).tracks().iter().find(|t| t.layer == in2).unwrap().id;
+
+    let detour = [b_start, pt(b_start.x_nm, y_pass + 1_200_000), pt(b_end.x_nm, y_pass + 1_200_000), b_end];
+    session
+        .execute(
+            REPLACE_TRACK_PATH,
+            &json!({"tracks": [in2_track_id], "points": detour, "expected_revision": session.revision()}),
+        )
+        .expect("detouring away from a removed opposite-net annulus must succeed");
+
+    // Part B: Same-layer genuine lost contact on In1 (where via_a has a restored 0.80 mm land)
+    // must be refused naming via_a.
+    let a_start = pt(17_000_000, via_a_at.y_nm);
+    let a_end = pt(23_000_000, via_a_at.y_nm);
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in1,
+                "width_nm": 100_000,
+                "points": [a_start, a_end],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let in1_track_id = view(&session).tracks().iter().find(|t| t.layer == in1).unwrap().id;
+    let lost_err = session
+        .execute(
+            REPLACE_TRACK_PATH,
+            &json!({
+                "tracks": [in1_track_id],
+                "points": [a_start, pt(a_start.x_nm, via_a_at.y_nm - 1_500_000), pt(a_end.x_nm, via_a_at.y_nm - 1_500_000), a_end],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(lost_err.contains(&via_a_id.to_string()), "genuine lost via contact must be refused: {lost_err}");
+
+    // Part C: Layer change onto a via whose In2 land is omitted (0.80 mm Front, 0.30 mm drill,
+    // omitted In2). A Front track passing 0.25 mm from center touches Front (0.40 + 0.05 > 0.25)
+    // but misses the In2 barrel (0.15 + 0.05 < 0.25), so changing layer to In2 must be refused.
+    let via_omit_at = pt(30_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_omit_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"copper": [{"layer": {"side": "inner", "index": 2}, "feature": {"kind": "omitted"}}]},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_omit_id = view(&session).vias().iter().find(|v| v.at == via_omit_at).unwrap().id;
+    let o_start = pt(28_000_000, via_omit_at.y_nm + 250_000);
+    let o_end = pt(32_000_000, via_omit_at.y_nm + 250_000);
+    session
+        .apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 100_000, "points": [o_start, o_end], "expected_revision": session.revision()}))
+        .unwrap();
+    let omit_track_id = view(&session).tracks().iter().find(|t| t.start == o_start && t.end == o_end).unwrap().id;
+    let omit_err = session
+        .execute(
+            REPLACE_TRACK_PATH,
+            &json!({"tracks": [omit_track_id], "points": [o_start, o_end], "layer": in2, "expected_revision": session.revision()}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(omit_err.contains(&via_omit_id.to_string()), "layer change onto omitted via land must be refused: {omit_err}");
+
+    // Part D: Layer change onto a plated through-hole pad (1.20 mm land, 0.30 mm drill) passing
+    // 0.40 mm from center (inside 0.60 mm land, outside 0.15 mm barrel). With `remove`, moving a
+    // same-net track from Front to In2 restores the candidate In2 pad land and succeeds; with In2
+    // statically omitted, the same layer change is refused naming the pad.
+    let mut pad_session = super::tests::route_edit_fixture();
+    let [p_front, _p_in1, p_in2, _p_back] = four_copper(&pad_session);
+    let fp_id = view(&pad_session).footprints().next().unwrap().id;
+    let pad_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
+    let mut th_pad = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad.opposite_copper = None;
+    th_pad.process = None;
+    th_pad.rotation = 0;
+    th_pad.width_nm = 1_200_000;
+    th_pad.height_nm = 1_200_000;
+    th_pad.shape = PadShape::Circle;
+    th_pad.corner_radius_nm = 0;
+    th_pad.drill_nm = Some(300_000);
+    th_pad.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    pad_session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": pad_session.revision()}))
+        .unwrap();
+    // Anchor the track's net to pad 1 via a same-net via connected to pad 1 on Front.
+    let p_start = pt(pad_center.x_nm - 2_000_000, pad_center.y_nm + 400_000);
+    let p_end = pt(pad_center.x_nm + 2_000_000, pad_center.y_nm + 400_000);
+    add_via(&mut pad_session, p_start, None);
+    pad_session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": p_front,
+                "width_nm": 100_000,
+                "points": [pad_center, pt(pad_center.x_nm - 2_000_000, pad_center.y_nm), p_start],
+                "expected_revision": pad_session.revision(),
+            }),
+        )
+        .unwrap();
+    pad_session
+        .apply(ADD_TRACKS, &json!({"layer": p_front, "width_nm": 100_000, "points": [p_start, p_end], "expected_revision": pad_session.revision()}))
+        .unwrap();
+    let pad_track_id = view(&pad_session).tracks().iter().find(|t| t.start == p_start && t.end == p_end).unwrap().id;
+    pad_session
+        .execute(
+            REPLACE_TRACK_PATH,
+            &json!({"tracks": [pad_track_id], "points": [p_start, p_end], "layer": p_in2, "expected_revision": pad_session.revision()}),
+        )
+        .expect("moving same-net track onto dynamic remove PTH pad must restore candidate In2 land and keep contact");
+    assert!(view(&pad_session).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().copper_land_on(p_in2).is_some());
+
+    // Undo layer change, statically omit In2 on the pad, and verify moving to In2 is now refused.
+    pad_session.apply("edit.undo", &Value::Null).unwrap();
+    let mut omitted_pad = th_pad.clone();
+    omitted_pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Inner { index: 2 }, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    pad_session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": omitted_pad, "expected_revision": pad_session.revision()}))
+        .unwrap();
+    let pad_err = pad_session
+        .execute(
+            REPLACE_TRACK_PATH,
+            &json!({"tracks": [pad_track_id], "points": [p_start, p_end], "layer": p_in2, "expected_revision": pad_session.revision()}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(pad_err.contains(&format!("pad 1 of {fp_id}")), "layer change onto omitted pad land must be refused: {pad_err}");
+}
+
+/// F3 regression: `remove_loops` dry-run and commit use resolved per-layer conductive via shapes
+/// when building island contact graphs and checking external split tails.
+#[test]
+fn remove_loops_uses_resolved_inner_via_lands_and_external_tails() {
+    // Part A: Via v1 (0.60 mm nominal, 0.30 mm drill, `remove`, 1.20 mm restored In1 land).
+    // An old 0.10 mm In1 track passing 0.50 mm from v1's center touches the 1.20 mm restored land
+    // (0.60 + 0.05 > 0.50) but not the 0.60 mm nominal disc (0.30 + 0.05 < 0.50). Routing a new
+    // path from v1 to v2 with `remove_loops` must keep that contact edge and remove the old loop
+    // in both dry-run and commit.
+    let mut session = four_layer_fixture();
+    let [front, in1, _in2, _back] = four_copper(&session);
+    let board_id = view(&session).target.board;
+    let pad_a_center = view(&session).footprints().flat_map(|fp| fp.pads).find(|p| p.net.is_some()).unwrap().center;
+    let v1_at = pt(20_000_000, 20_000_000);
+    let v2_at = pt(25_000_000, 20_500_000);
+    add_via(
+        &mut session,
+        v1_at,
+        Some(json!({
+            "unconnected_lands": "remove",
+            "copper": [{"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}}]
+        })),
+    );
+    add_via(&mut session, v2_at, None);
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a_center, pt(pad_a_center.x_nm, v1_at.y_nm), v1_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Feed track on In1 ensures v1's 1.20 mm In1 land is restored.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in1,
+                "width_nm": 100_000,
+                "points": [pt(18_000_000, v1_at.y_nm), v1_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Old loop leg passing 0.50 mm from v1's center and ending at v2.
+    let side_start = pt(v1_at.x_nm, v1_at.y_nm + 500_000);
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": in1,
+                "width_nm": 100_000,
+                "points": [side_start, v2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let side_id = view(&session).tracks().iter().find(|t| t.start == side_start && t.end == v2_at).unwrap().id;
+    let route_pts = [v1_at, pt(v1_at.x_nm, v1_at.y_nm - 1_500_000), pt(v2_at.x_nm, v1_at.y_nm - 1_500_000), v2_at];
+
+    let rev_before = session.revision();
+    let dry = session
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": board_id,
+                "layer": in1,
+                "width_nm": 100_000,
+                "points": route_pts,
+                "remove_loops": true,
+                "dry_run": true,
+                "expected_revision": rev_before,
+            }),
+        )
+        .unwrap();
+    assert_eq!(session.revision(), rev_before, "dry-run must not advance revision");
+    assert_eq!(dry["loop_removal"]["changed"], json!(true), "dry-run must detect loop through restored 1.20 mm In1 land: {dry}");
+    assert!(
+        dry["loop_removal"]["removed_tracks"].as_array().unwrap().iter().any(|v| v == &side_id.to_string()),
+        "dry-run must plan removal of side track {side_id}: {dry}"
+    );
+
+    let committed = session
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": board_id,
+                "layer": in1,
+                "width_nm": 100_000,
+                "points": route_pts,
+                "remove_loops": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(committed["loop_removal"]["changed"], json!(true), "commit must remove loop through restored 1.20 mm In1 land: {committed}");
+    assert!(
+        committed["loop_removal"]["removed_tracks"].as_array().unwrap().iter().any(|v| v == &side_id.to_string()),
+        "commit must remove side track {side_id}: {committed}"
+    );
+    assert!(!view(&session).tracks().iter().any(|t| t.id == side_id), "side track must be removed after commit");
+
+    // Part B: External `remove` Net A via (0.80 mm nominal, 0.30 mm drill, bare on In2) sitting
+    // 0.42 mm from a Net B split tail on In2. Its removed nominal annulus (0.40 + 0.05 > 0.42)
+    // must not falsely block the split tail (bare barrel 0.15 + 0.05 < 0.42) in dry-run or commit.
+    let mut split_session = four_layer_fixture();
+    let [s_front, _s_in1, s_in2, _s_back] = four_copper(&split_session);
+    let s_board = view(&split_session).target.board;
+    let pads: Vec<(String, String, String, Point)> = view(&split_session)
+        .footprints()
+        .flat_map(|fp| {
+            let fp_id = fp.id.clone();
+            fp.pads.into_iter().filter_map(move |p| p.net.map(|net| (fp_id.clone(), p.number, net, p.center)))
+        })
+        .collect();
+    let pad_a = pads[0].clone();
+    let pad_b = pads.iter().find(|p| p.2 != pad_a.2).unwrap().clone();
+
+    let v_ext_at = pt(22_000_000, 20_000_000);
+    split_session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": v_ext_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": split_session.revision(),
+            }),
+        )
+        .unwrap();
+    split_session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": s_front,
+                "width_nm": 200_000,
+                "points": [pad_a.3, pt(pad_a.3.x_nm, v_ext_at.y_nm), v_ext_at],
+                "expected_revision": split_session.revision(),
+            }),
+        )
+        .unwrap();
+
+    let y_tail = v_ext_at.y_nm + 420_000;
+    let b1 = pt(18_000_000, y_tail);
+    let b2 = pt(23_500_000, y_tail);
+    let b3 = pt(26_500_000, y_tail);
+    for at in [b1, b2, b3] {
+        add_via(&mut split_session, at, None);
+    }
+    split_session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": s_front,
+                "width_nm": 200_000,
+                "points": [pad_b.3, pt(pad_b.3.x_nm, y_tail), b1],
+                "expected_revision": split_session.revision(),
+            }),
+        )
+        .unwrap();
+    // Single straight Net B track on In2 crossing b2 and passing 0.42 mm from v_ext.
+    split_session
+        .apply(ADD_TRACKS, &json!({"layer": s_in2, "width_nm": 100_000, "points": [b1, b3], "expected_revision": split_session.revision()}))
+        .unwrap();
+    let long_id = view(&split_session).tracks().iter().find(|t| t.layer == s_in2).unwrap().id;
+    let bypass = [b2, pt(b2.x_nm, y_tail + 1_600_000), pt(b3.x_nm, y_tail + 1_600_000), b3];
+
+    let s_rev = split_session.revision();
+    let split_dry = split_session
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": s_board,
+                "layer": s_in2,
+                "width_nm": 100_000,
+                "points": bypass,
+                "remove_loops": true,
+                "dry_run": true,
+                "expected_revision": s_rev,
+            }),
+        )
+        .unwrap();
+    assert_eq!(split_session.revision(), s_rev);
+    assert_eq!(split_dry["loop_removal"]["changed"], json!(true), "removed annulus must not block split tail in dry-run: {split_dry}");
+    assert!(
+        split_dry["loop_removal"]["removed_tracks"].as_array().unwrap().iter().any(|v| v == &long_id.to_string()),
+        "dry-run must plan splitting long track {long_id}: {split_dry}"
+    );
+
+    let split_commit = split_session
+        .execute(
+            ADD_TRACKS,
+            &json!({
+                "board": s_board,
+                "layer": s_in2,
+                "width_nm": 100_000,
+                "points": bypass,
+                "remove_loops": true,
+                "expected_revision": split_session.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(split_commit["loop_removal"]["changed"], json!(true), "removed annulus must not block split tail on commit: {split_commit}");
+    assert!(
+        split_commit["loop_removal"]["removed_tracks"].as_array().unwrap().iter().any(|v| v == &long_id.to_string()),
+        "commit must split long track {long_id}: {split_commit}"
+    );
+    assert!(!view(&split_session).tracks().iter().any(|t| t.id == long_id), "original long track must be replaced by its split tail");
+    let tail_tracks: Vec<_> = view(&split_session).tracks().iter().filter(|t| t.layer == s_in2 && t.start.y_nm == y_tail && t.end.y_nm == y_tail).collect();
+    assert_eq!(tail_tracks.len(), 1, "expected one surviving split tail on y_tail: {tail_tracks:?}");
+    assert!(tail_tracks[0].start.x_nm.max(tail_tracks[0].end.x_nm) <= b2.x_nm, "redundant b2..b3 span must be trimmed: {:?}", tail_tracks[0]);
+}

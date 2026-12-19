@@ -275,8 +275,8 @@ impl Segments {
 enum Subject {
     /// A track outside the run on the run's layer, with its outline.
     Track(Uuid, PadContour),
-    /// A via, with its outline.
-    Via(Uuid, PadContour),
+    /// A via on the source board, by index into `source_view.vias()`, with its source-layer outline.
+    Via(usize, PadContour),
     /// A projected land on the run's layer, by index into the lands, with its outline.
     Land(usize, PadContour),
     /// A recorded contact tested against the new path, by index into the contacts.
@@ -329,8 +329,16 @@ pub(super) struct ContactCheck {
     contacts: Vec<Contact>,
     /// Each touched pad and the run that touched it first.
     touched_pads: BTreeMap<(String, String), usize>,
+    /// Touched pads in first-hit scan order, used when candidate pad shapes are dynamically resolved.
+    touched_pad_order: Vec<((String, String), usize)>,
     /// The kept contacts by run and name, so a pad split into layer groups is kept by any group.
     kept: BTreeSet<(usize, String)>,
+    /// Cached copper layer order for per-layer via diameter lookups.
+    order: Option<Vec<Uuid>>,
+    /// Lazily cached inner-land resolution on the source board.
+    source_resolved: Option<std::sync::Arc<crate::board::padstack::inner_lands::InnerLandResolution>>,
+    /// Lazily cached inner-land resolution on the candidate board.
+    candidate_resolved: Option<std::sync::Arc<crate::board::padstack::inner_lands::InnerLandResolution>>,
 }
 
 impl ContactCheck {
@@ -359,8 +367,24 @@ impl ContactCheck {
             probe: None,
             contacts: Vec::new(),
             touched_pads: BTreeMap::new(),
+            touched_pad_order: Vec::new(),
             kept: BTreeSet::new(),
+            order: None,
+            source_resolved: None,
+            candidate_resolved: None,
         }
+    }
+
+    /// Resolved conductive diameter of `via` on `layer` in `view` (land diameter when present,
+    /// else plated barrel), caching dynamic inner-land resolutions per snapshot.
+    fn via_diameter_on(&mut self, view: BoardView<'_>, via: &Via, layer: Uuid, is_candidate: bool) -> i64 {
+        let order = self.order.get_or_insert_with(|| view.copper_order());
+        if !via.has_dynamic_unconnected_inner() {
+            return via.conductive_diameter_on(order, layer).unwrap_or(via.drill_nm);
+        }
+        let slot = if is_candidate { &mut self.candidate_resolved } else { &mut self.source_resolved };
+        let resolution = slot.get_or_insert_with(|| crate::board::padstack::inner_lands::InnerLandResolution::for_board(view));
+        resolution.via_conductive_diameter_on(via, order, layer)
     }
 
     /// Start testing an item on the run's side whose outline is in `subject`. An item whose box
@@ -385,7 +409,14 @@ impl ContactCheck {
     /// first touching segment the hit is recorded: a run-side item becomes a contact (a land also
     /// marks its pad as touched) and a [`Subject::Kept`] contact is marked kept. The probe ends on
     /// a hit or once every candidate missed. Returns the units spent.
-    fn resume(&mut self, lands: &[Land], budget: usize) -> usize {
+    fn resume(
+        &mut self,
+        source_view: BoardView<'_>,
+        candidate_view: BoardView<'_>,
+        lands: &[Land],
+        dynamic_candidate_pads: bool,
+        budget: usize,
+    ) -> usize {
         let Some(probe) = self.probe.as_mut() else { return 0 };
         let (segments, shape) = match &probe.subject {
             Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape) => (&self.old, shape),
@@ -405,11 +436,21 @@ impl ContactCheck {
         if let Some(run) = hit {
             match subject {
                 Subject::Track(id, shape) => self.record(format!("track {id}"), run, Some(vec![self.run_layer]), shape),
-                Subject::Via(id, shape) => self.record(format!("via {id}"), run, None, shape),
+                Subject::Via(via_index, _shape) => {
+                    let via = &source_view.vias()[via_index];
+                    let dest_diam = self.via_diameter_on(candidate_view, via, self.layer, true);
+                    let dest_shape = PadContour::capsule(via.at, via.at, dest_diam as f64 / 2.);
+                    self.record(format!("via {}", via.id), run, Some(vec![self.layer]), dest_shape);
+                }
                 Subject::Land(index, shape) => {
                     let land = &lands[index];
-                    self.touched_pads.entry(land.key.clone()).or_insert(run);
-                    self.record(format!("pad {} of {}", land.key.1, land.key.0), run, Some(land.layers.clone()), shape);
+                    if !self.touched_pads.contains_key(&land.key) {
+                        self.touched_pads.insert(land.key.clone(), run);
+                        self.touched_pad_order.push((land.key.clone(), run));
+                    }
+                    if !dynamic_candidate_pads {
+                        self.record(format!("pad {} of {}", land.key.1, land.key.0), run, Some(land.layers.clone()), shape);
+                    }
                 }
                 Subject::Kept(index) => {
                     let contact = &self.contacts[index];
@@ -426,42 +467,71 @@ impl ContactCheck {
         self.contacts.push(Contact { name, run, layers, shape, bounds });
     }
 
-    /// Advance the scan by about `budget` units over the source board `view` and its projected
-    /// `lands`, which must be the same board the run was resolved on. Returns `Ok(true)` once
-    /// every contact is known to be kept, `Ok(false)` while work remains, and refuses a path
-    /// that would leave copper the run touched, naming the first lost contact in scan order. A
-    /// pad split into layer groups counts as kept when any of its groups is touched.
-    pub(super) fn step(&mut self, view: BoardView<'_>, lands: &[Land], budget: usize) -> Result<bool, CommandError> {
+    /// Advance the scan by about `budget` units over the source board `source_view` (and its
+    /// projected `lands`) and the post-replacement board `candidate_view`. Old contacts are
+    /// derived from source-layer resolved conductors and retention is checked against
+    /// candidate-layer resolved via and pad shapes. Returns `Ok(true)` once every contact is known
+    /// to be kept, `Ok(false)` while work remains, and refuses a path that would leave copper the
+    /// run touched, naming the first lost contact in scan order. A pad split into layer groups
+    /// counts as kept when any of its groups is touched.
+    pub(super) fn step(&mut self, source_view: BoardView<'_>, candidate_view: BoardView<'_>, lands: &[Land], budget: usize) -> Result<bool, CommandError> {
         let pad_name = |key: &(String, String)| format!("pad {} of {}", key.1, key.0);
+        let dynamic_candidate_pads = candidate_view.has_dynamic_pad_unconnected_inner();
         let mut remaining = budget.max(1);
         while remaining > 0 && self.stage != Stage::Done {
             if self.probe.is_some() {
-                remaining = remaining.saturating_sub(self.resume(lands, remaining).max(1));
+                remaining = remaining.saturating_sub(self.resume(source_view, candidate_view, lands, dynamic_candidate_pads, remaining).max(1));
                 continue;
             }
             let index = self.next;
             self.next += 1;
             let spent = match self.stage {
-                Stage::Tracks => match view.tracks().get(index) {
+                Stage::Tracks => match source_view.tracks().get(index) {
                     Some(track) if track.layer == self.run_layer && !self.run.contains(&track.id) => {
                         self.consider(Subject::Track(track.id, PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)))
                     }
                     Some(_) => 1,
                     None => self.advance(Stage::Arcs),
                 },
-                Stage::Arcs => match view.arc_tracks().get(index) {
+                Stage::Arcs => match source_view.arc_tracks().get(index) {
                     Some(arc) if arc.layer == self.run_layer => self.consider(Subject::Track(arc.id, PadContour::circular(arc)?)),
                     Some(_) => 1,
                     None => self.advance(Stage::Vias),
                 },
-                Stage::Vias => match view.vias().get(index) {
-                    Some(via) => self.consider(Subject::Via(via.id, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.))),
+                Stage::Vias => match source_view.vias().get(index) {
+                    Some(via) => {
+                        let diam = self.via_diameter_on(source_view, via, self.run_layer, false);
+                        self.consider(Subject::Via(index, PadContour::capsule(via.at, via.at, diam as f64 / 2.)))
+                    }
                     None => self.advance(Stage::Lands),
                 },
                 Stage::Lands => match lands.get(index) {
                     Some(land) if land.layers.contains(&self.run_layer) => self.consider(Subject::Land(index, land.contour())),
                     Some(_) => 1,
                     None => self.advance(Stage::PadGroups),
+                },
+                Stage::PadGroups if dynamic_candidate_pads => match self.touched_pad_order.get(index).cloned() {
+                    Some((key, run)) => {
+                        let mut recorded = false;
+                        if let Some(footprint) = candidate_view.footprint(&key.0)
+                            && let Some(pad) = footprint.pads.into_iter().find(|pad| pad.number == key.1)
+                        {
+                            for cand_land in super::split_lands(&key.0, pad) {
+                                self.record(pad_name(&key), run, Some(cand_land.layers.clone()), cand_land.contour());
+                                recorded = true;
+                            }
+                        }
+                        if !recorded {
+                            self.record(
+                                pad_name(&key),
+                                run,
+                                Some(Vec::new()),
+                                PadContour::capsule(Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, 0.),
+                            );
+                        }
+                        1
+                    }
+                    None => self.advance(Stage::Keep),
                 },
                 Stage::PadGroups => match lands.get(index) {
                     Some(land) if !land.layers.contains(&self.run_layer) => match self.touched_pads.get(&land.key) {

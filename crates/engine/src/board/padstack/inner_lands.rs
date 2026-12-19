@@ -419,6 +419,26 @@ struct Probe {
     visits: usize,
 }
 
+/// One currently-unconnected inner-layer via or pad that a newly restored neighbor may wake.
+enum PropagateCandidate {
+    Via { via_idx: usize, node: usize, layer_idx: usize, contour: PadContour },
+    Pad { pad_idx: usize, node: usize, layer_idx: usize, contour: PadContour },
+}
+
+/// Four-axis bounds tree of currently-unconnected inner-layer candidates on one copper layer.
+struct CandidateIndex {
+    items: Vec<PropagateCandidate>,
+    index: PairIndex,
+}
+
+/// One newly restored dynamic via or pad land to propagate across layer-local neighbors.
+struct RestoredSeed {
+    node: usize,
+    own_pad: Option<(String, String)>,
+    layer: Uuid,
+    contour: PadContour,
+}
+
 /// Phases of one resumable resolution.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -428,6 +448,7 @@ enum Stage {
     Index,
     Vias,
     Pads,
+    Propagate,
     Done,
 }
 
@@ -463,7 +484,9 @@ impl Islands {
 /// - islands: the baseline island builder advanced by `budget` index visits;
 /// - index: island grouping, net membership and one bounds tree per copper layer, O(n log n);
 /// - vias, then pads: whole items until `budget` index visits are spent; one item's layer
-///   queries are never split, so a step exceeds `budget` by at most one item's queries.
+///   queries are never split, so a step exceeds `budget` by at most one item's queries;
+/// - propagate: layer-local fixed point over newly restored dynamic lands until `budget` index
+///   visits are spent; each `(item, inner_layer)` transitions at most once (`false -> true`).
 pub(crate) struct Work {
     key: Key,
     fill: Option<Arc<fill::Fill>>,
@@ -480,6 +503,8 @@ pub(crate) struct Work {
     builder: Option<IslandBuilder>,
     islands: Islands,
     layers: BTreeMap<Uuid, LayerIndex>,
+    propagate_queue: VecDeque<RestoredSeed>,
+    candidates: Option<BTreeMap<Uuid, CandidateIndex>>,
     probe: Probe,
     cursor: usize,
     resolved: InnerLandResolution,
@@ -511,6 +536,8 @@ impl Work {
             builder: None,
             islands: Islands::default(),
             layers: BTreeMap::new(),
+            propagate_queue: VecDeque::new(),
+            candidates: None,
             probe: Probe::default(),
             cursor: 0,
             resolved: InnerLandResolution::default(),
@@ -534,6 +561,7 @@ impl Work {
             Stage::Index => self.index(view),
             Stage::Vias => self.resolve_vias(view, budget),
             Stage::Pads => self.resolve_pads(budget),
+            Stage::Propagate => self.resolve_propagate(view, budget),
             Stage::Done => {}
         }
         self.stage == Stage::Done
@@ -816,6 +844,7 @@ impl Work {
             let explicit_persistent = via.net_assignment.filter(|a| project.via_net_state(*a) == "active").map(|a| a.net);
             let persistent = self.islands.island_persistent[island].or(explicit_persistent);
             let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
+            let mut new_seeds = Vec::new();
             let layers = self
                 .order
                 .iter()
@@ -834,9 +863,23 @@ impl Work {
                             Some(ViaUnconnectedInner::Circle { diameter_nm }) => Some(diameter_nm),
                         }
                     };
+                    if connected
+                        && self.inner.contains(&layer)
+                        && let Some(restored_diam) = static_diam
+                    {
+                        let baseline_diam = match policy {
+                            Some(ViaUnconnectedInner::None) => via.drill_nm,
+                            Some(ViaUnconnectedInner::Circle { diameter_nm }) => diameter_nm,
+                            None | Some(ViaUnconnectedInner::Same) => restored_diam,
+                        };
+                        if restored_diam != baseline_diam {
+                            new_seeds.push(RestoredSeed { node, own_pad: None, layer, contour: test_contour });
+                        }
+                    }
                     ResolvedViaLayer { layer, connected, land_diameter_nm }
                 })
                 .collect();
+            self.propagate_queue.extend(new_seeds);
             self.resolved.vias.insert(via.id, layers);
             self.cursor += 1;
         }
@@ -859,6 +902,8 @@ impl Work {
                 .and_then(|n| self.islands.island_persistent[self.islands.node_island[n]])
                 .or_else(|| pad.net_membership.and_then(|m| self.islands.persistent_map.get(&m).copied().flatten()));
             let policy = self.policies.get(&pad.key);
+            let dynamic_pad = matches!(policy, Some(UnconnectedInnerPolicy::None | UnconnectedInnerPolicy::Shape(_)));
+            let mut new_seeds = Vec::new();
             let resolved = pad
                 .layers
                 .iter()
@@ -878,16 +923,164 @@ impl Work {
                             Some(UnconnectedInnerPolicy::Shape(fallback)) => Some(fallback.clone()),
                         }
                     };
+                    if connected
+                        && dynamic_pad
+                        && self.inner.contains(&layer)
+                        && static_land.is_some()
+                        && let (Some(node), Some(contour)) = (pad_node, test_contour)
+                    {
+                        new_seeds.push(RestoredSeed { node, own_pad: Some(pad.key.clone()), layer, contour });
+                    }
                     ResolvedPadLayer { layer, connected, land }
                 })
                 .collect();
             self.resolved.pads.insert(pad.key.clone(), resolved);
+            self.propagate_queue.extend(new_seeds);
             self.cursor += 1;
         }
         #[cfg(test)]
         CONTACT_VISITS.set(CONTACT_VISITS.get() + probe.visits);
         self.probe = probe;
         if self.cursor >= self.pads.len() {
+            self.stage = if self.propagate_queue.is_empty() { Stage::Done } else { Stage::Propagate };
+        }
+    }
+
+    /// Build a per-layer bounds index over currently-unconnected inner-layer vias and pads so
+    /// newly restored dynamic lands propagate layer-locally to touching same-net neighbors.
+    fn build_candidates(&mut self, view: BoardView<'_>) {
+        let vias = view.vias();
+        let active_layers: BTreeSet<Uuid> = self.propagate_queue.iter().map(|seed| seed.layer).collect();
+        let mut by_layer: BTreeMap<Uuid, (Vec<PropagateCandidate>, Vec<Bounds>)> = BTreeMap::new();
+        for (via_idx, via) in vias.iter().enumerate() {
+            let Some(layers) = self.resolved.vias.get(&via.id) else { continue };
+            let node = self.islands.via_start + via_idx;
+            for (layer_idx, entry) in layers.iter().enumerate() {
+                if entry.connected || !active_layers.contains(&entry.layer) {
+                    continue;
+                }
+                let test_diam = via.copper_diameter_on(&self.order, entry.layer).unwrap_or(via.drill_nm);
+                let contour = PadContour::capsule(via.at, via.at, test_diam as f64 / 2.0);
+                let bounds = Bounds::from_contour(&contour);
+                let (items, all) = by_layer.entry(entry.layer).or_default();
+                items.push(PropagateCandidate::Via { via_idx, node, layer_idx, contour });
+                all.push(bounds);
+            }
+        }
+        for (pad_idx, pad) in self.pads.iter().enumerate() {
+            let Some(node) = self.islands.pad_node.get(&pad.key).copied() else { continue };
+            let Some(layers) = self.resolved.pads.get(&pad.key) else { continue };
+            for (layer_idx, entry) in layers.iter().enumerate() {
+                if entry.connected || !active_layers.contains(&entry.layer) {
+                    continue;
+                }
+                let Some(contour) = pad.lands[layer_idx].as_ref().map(PadLand::contour).or_else(|| pad.drill.clone()) else {
+                    continue;
+                };
+                let bounds = Bounds::from_contour(&contour);
+                let (items, all) = by_layer.entry(entry.layer).or_default();
+                items.push(PropagateCandidate::Pad { pad_idx, node, layer_idx, contour });
+                all.push(bounds);
+            }
+        }
+        self.candidates = Some(
+            by_layer
+                .into_iter()
+                .map(|(layer, (items, bounds))| (layer, CandidateIndex { items, index: PairIndex::from_bounds(bounds) }))
+                .collect(),
+        );
+    }
+
+    /// Propagate restored dynamic lands through layer-local same-net neighbors until consistent,
+    /// charging each bounds-tree visit to `budget`. Each `(item, inner_layer)` can transition from
+    /// unconnected to connected at most once, so propagation terminates within the item count.
+    fn resolve_propagate(&mut self, view: BoardView<'_>, budget: usize) {
+        if self.propagate_queue.is_empty() {
+            self.stage = Stage::Done;
+            return;
+        }
+        if self.candidates.is_none() {
+            self.build_candidates(view);
+        }
+        let vias = view.vias();
+        let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
+        let mut hits: Vec<usize> = Vec::new();
+        while probe.visits < budget
+            && let Some(seed) = self.propagate_queue.pop_front()
+        {
+            let Some(layer_candidates) = self.candidates.as_ref().and_then(|map| map.get(&seed.layer)) else {
+                continue;
+            };
+            hits.clear();
+            layer_candidates.index.for_each_overlapping_counted(&seed.contour, &mut probe.search, &mut probe.visits, |idx| {
+                hits.push(idx);
+            });
+            for &idx in &hits {
+                match &layer_candidates.items[idx] {
+                    PropagateCandidate::Via { via_idx, node, layer_idx, contour } => {
+                        if *node == seed.node || !self.islands.same_net(seed.node, *node) {
+                            continue;
+                        }
+                        let via = &vias[*via_idx];
+                        let Some(entry) = self.resolved.vias.get_mut(&via.id).and_then(|ls| ls.get_mut(*layer_idx)) else {
+                            continue;
+                        };
+                        if entry.connected || !seed.contour.touches(contour) {
+                            continue;
+                        }
+                        let static_diam = via.copper_diameter_on(&self.order, seed.layer);
+                        entry.connected = true;
+                        entry.land_diameter_nm = static_diam;
+                        if let Some(restored_diam) = static_diam {
+                            let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
+                            let baseline_diam = match policy {
+                                Some(ViaUnconnectedInner::None) => via.drill_nm,
+                                Some(ViaUnconnectedInner::Circle { diameter_nm }) => diameter_nm,
+                                None | Some(ViaUnconnectedInner::Same) => restored_diam,
+                            };
+                            if restored_diam != baseline_diam {
+                                self.propagate_queue.push_back(RestoredSeed {
+                                    node: *node,
+                                    own_pad: None,
+                                    layer: seed.layer,
+                                    contour: contour.clone(),
+                                });
+                            }
+                        }
+                    }
+                    PropagateCandidate::Pad { pad_idx, node, layer_idx, contour } => {
+                        let pad = &self.pads[*pad_idx];
+                        if seed.own_pad.as_ref().is_some_and(|own| own == &pad.key) || !self.islands.same_net(seed.node, *node) {
+                            continue;
+                        }
+                        let Some(entry) = self.resolved.pads.get_mut(&pad.key).and_then(|ls| ls.get_mut(*layer_idx)) else {
+                            continue;
+                        };
+                        if entry.connected || !seed.contour.touches(contour) {
+                            continue;
+                        }
+                        let static_land = pad.lands[*layer_idx].clone();
+                        entry.connected = true;
+                        entry.land = static_land.clone();
+                        if static_land.is_some()
+                            && matches!(self.policies.get(&pad.key), Some(UnconnectedInnerPolicy::None | UnconnectedInnerPolicy::Shape(_)))
+                        {
+                            self.propagate_queue.push_back(RestoredSeed {
+                                node: *node,
+                                own_pad: Some(pad.key.clone()),
+                                layer: seed.layer,
+                                contour: contour.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        CONTACT_VISITS.set(CONTACT_VISITS.get() + probe.visits);
+        self.probe = probe;
+        if self.propagate_queue.is_empty() {
+            self.candidates = None;
             self.stage = Stage::Done;
         }
     }

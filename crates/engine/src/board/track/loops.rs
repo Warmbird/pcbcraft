@@ -223,8 +223,10 @@ async fn remove_redundant_loops_async(
         return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
-    let direct_pad_ties =
-        candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
+    let candidate_view = candidate.board_target().and_then(|target| candidate.board_view(target));
+    let direct_pad_ties = candidate_view.map_or_else(DirectPadTies::default, DirectPadTies::capture);
+    let copper_order = candidate_view.map(BoardView::copper_order).unwrap_or_default();
+    let via_groups = candidate_view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
     yield_unit().await;
 
     let n_lands = lands.len();
@@ -312,11 +314,15 @@ async fn remove_redundant_loops_async(
                 strands_here.push(strand);
             }
         }
-        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
+        let pour_items = pours
+            .old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added, &copper_order, via_groups.as_deref())
+            .await;
         let ctx = IslandContext {
             lands: &lands,
             tracks: &strands,
             vias: &candidate.board.vias,
+            copper_order: &copper_order,
+            via_groups: via_groups.as_deref(),
             local_nets,
             safe_local_nets: &safe_local_nets,
             direct_pad_ties: &direct_pad_ties,
@@ -904,6 +910,7 @@ impl ContactGraph {
         hi: usize,
         track_port_base: usize,
         contours: &[PadContour],
+        shapes: &[ItemShape],
         start_caps: &[PadContour],
         end_caps: &[PadContour],
         lands: &[Land],
@@ -923,21 +930,21 @@ impl ContactGraph {
             (false, true) => {
                 // Point-like item `lo` (Pad or Via) touching Track `t`.
                 let t = hi - track_port_base;
-                let (Some(c_item), Some(sc), Some(ec)) = (contours.get(lo), start_caps.get(t), end_caps.get(t)) else {
+                let (Some(s_item), Some(sc), Some(ec), Some(track)) =
+                    (shapes.get(lo), start_caps.get(t), end_caps.get(t), island_tracks.get(t).and_then(|&ti| tracks.get(ti)))
+                else {
                     return Ok(());
                 };
-                let hit_s = c_item.touches(sc);
-                let hit_e = c_item.touches(ec);
+                let layer = track.layer();
+                let hit_s = s_item.touches_on_layer(layer, sc);
+                let hit_e = s_item.touches_on_layer(layer, ec);
                 if hit_s {
                     self.uf.union(lo, track_port_base + 2 * t);
                 }
                 if hit_e {
                     self.uf.union(lo, track_port_base + 2 * t + 1);
                 }
-                if !hit_s
-                    && !hit_e
-                    && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
-                {
+                if !hit_s && !hit_e {
                     let center = as_f64(item_center(lo, lands, vias, island_lands, island_vias));
                     self.push_interior(t, track.project(center), lo)?;
                 }
@@ -1042,9 +1049,11 @@ impl PourScan {
 
     /// Old (not `added`) island tracks and vias whose copper touches the outline of a zone that
     /// may carry this island's net. A track is checked against zones on its own layer; a via
-    /// against every zone. A zone is skipped only when the island's net is known and differs
-    /// from the zone's net; an outline or contact error counts as touching. Yields every
-    /// [`WORK_CHUNK`] item-zone checks; a board without zones returns at once.
+    /// against zones on each resolved conductive layer group's layers. A zone is skipped only when
+    /// the island's net is known and differs from the zone's net; an outline or contact error
+    /// counts as touching. Yields every [`WORK_CHUNK`] item-zone checks; a board without zones
+    /// returns at once.
+    #[allow(clippy::too_many_arguments)]
     async fn old_items_in_pours_async(
         &mut self,
         project: &Project,
@@ -1053,25 +1062,28 @@ impl PourScan {
         island_tracks: &[&Strand<'_>],
         island_vias: &[usize],
         added: &BTreeSet<Uuid>,
+        copper_order: &[Uuid],
+        via_groups: Option<&[crate::board::padstack::inner_lands::ViaConductiveGroups]>,
     ) -> BTreeSet<Uuid> {
         let mut touching = BTreeSet::new();
         let zones = &project.board.zones;
         if zones.is_empty() {
             return touching;
         }
-        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(strand.layer()), strand.contour()));
-        let vias = island_vias
-            .iter()
-            .filter_map(|&vi| project.board.vias.get(vi))
-            .map(|via| (via.id, None, PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.)));
+        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(vec![strand.layer()]), strand.contour()));
+        let vias = island_vias.iter().filter_map(|&vi| project.board.vias.get(vi).map(|via| (vi, via))).flat_map(|(vi, via)| {
+            via_conductive_groups_for(via, vi, copper_order, via_groups)
+                .into_iter()
+                .map(move |(diam, group_layers)| (via.id, group_layers, PadContour::capsule(via.at, via.at, diam as f64 / 2.)))
+        });
         let mut island_net: Option<Option<Uuid>> = None;
         let mut steps = 0usize;
-        for (id, layer, contour) in tracks.chain(vias) {
+        for (id, layer_set, contour) in tracks.chain(vias) {
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if added.contains(&id) {
+            if added.contains(&id) || touching.contains(&id) {
                 continue;
             }
             let bounds = contour.bounds();
@@ -1080,7 +1092,7 @@ impl PourScan {
                 if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if layer.is_some_and(|layer| !zone.on_layer(layer)) || !self.touches(index, zone, &contour, bounds) {
+                if layer_set.as_ref().is_some_and(|ls| !ls.iter().any(|&l| zone.on_layer(l))) || !self.touches(index, zone, &contour, bounds) {
                     continue;
                 }
                 let net = match island_net {
@@ -1143,6 +1155,8 @@ struct IslandContext<'a> {
     /// Straight and circular tracks; `island_tracks` holds indexes into it.
     tracks: &'a [Strand<'a>],
     vias: &'a [Via],
+    copper_order: &'a [Uuid],
+    via_groups: Option<&'a [crate::board::padstack::inner_lands::ViaConductiveGroups]>,
     local_nets: &'a LocalNets,
     /// Board-local net memberships held by island items that always survive.
     safe_local_nets: &'a BTreeSet<usize>,
@@ -1187,7 +1201,7 @@ impl IslandContext<'_> {
 
         let mut contours = Vec::with_capacity(n_items);
         let mut bounds = Vec::with_capacity(n_items);
-        let mut layers: Vec<Option<Vec<Uuid>>> = Vec::with_capacity(n_items);
+        let mut shapes: Vec<ItemShape> = Vec::with_capacity(n_items);
         let mut pad_ties = Vec::new();
         if !self.direct_pad_ties.is_empty() {
             pad_ties.reserve(n_pads);
@@ -1200,8 +1214,8 @@ impl IslandContext<'_> {
             if let Some(land) = lands.get(li) {
                 let contour = land.contour();
                 bounds.push(contour.bounds());
-                contours.push(contour);
-                layers.push(Some(land.layers.clone()));
+                contours.push(contour.clone());
+                shapes.push(ItemShape::Single { contour, layers: Some(land.layers.clone()) });
                 if !self.direct_pad_ties.is_empty() {
                     pad_ties.push(self.direct_pad_ties.member(&land.key));
                 }
@@ -1214,10 +1228,27 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             if let Some(via) = vias.get(vi) {
-                let contour = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
-                bounds.push(contour.bounds());
-                contours.push(contour);
-                layers.push(None);
+                let groups = via_conductive_groups_for(via, vi, self.copper_order, self.via_groups);
+                if groups.len() == 1 && groups[0].1.is_none() {
+                    let contour = PadContour::capsule(via.at, via.at, groups[0].0 as f64 / 2.);
+                    bounds.push(contour.bounds());
+                    contours.push(contour.clone());
+                    shapes.push(ItemShape::Single { contour, layers: None });
+                } else {
+                    let max_diam = groups.iter().map(|(diam, _)| *diam).max().unwrap_or(via.diameter_nm);
+                    let broad = PadContour::capsule(via.at, via.at, max_diam as f64 / 2.);
+                    bounds.push(broad.bounds());
+                    contours.push(broad);
+                    let layered = groups
+                        .into_iter()
+                        .map(|(diam, group_layers)| {
+                            let c = PadContour::capsule(via.at, via.at, diam as f64 / 2.);
+                            let b = c.bounds();
+                            (c, b, group_layers.unwrap_or_else(|| self.copper_order.to_vec()))
+                        })
+                        .collect();
+                    shapes.push(ItemShape::Layered(layered));
+                }
                 via_is_added.push(added_vias.contains(&via.id));
                 via_is_displaced.push(displaced_vias.contains(&via.id));
             }
@@ -1234,8 +1265,8 @@ impl IslandContext<'_> {
                 let radius = track.width_nm() as f64 / 2.;
                 let contour = track.contour();
                 bounds.push(contour.bounds());
-                contours.push(contour);
-                layers.push(Some(vec![track.layer()]));
+                contours.push(contour.clone());
+                shapes.push(ItemShape::Single { contour, layers: Some(vec![track.layer()]) });
                 let [start, end] = track.ends();
                 start_caps.push(PadContour::capsule(start, start, radius));
                 end_caps.push(PadContour::capsule(end, end, radius));
@@ -1287,8 +1318,7 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             let Some(&bi) = bounds.get(i) else { continue };
-            let Some(ci) = contours.get(i) else { continue };
-            let Some(li) = layers.get(i) else { continue };
+            let Some(si) = shapes.get(i) else { continue };
 
             if let Some(idx) = &index {
                 idx.begin(&mut search, 0.);
@@ -1302,7 +1332,7 @@ impl IslandContext<'_> {
                         }
                         Hit::Candidate(j) => {
                             tested = tested.saturating_add(1);
-                            if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
+                            if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, si, &shapes, &bounds) {
                                 process_contact_pair(
                                     j,
                                     i,
@@ -1311,6 +1341,7 @@ impl IslandContext<'_> {
                                     &via_is_added,
                                     &track_is_added,
                                     &contours,
+                                    &shapes,
                                     &start_caps,
                                     &end_caps,
                                     lands,
@@ -1336,7 +1367,7 @@ impl IslandContext<'_> {
             } else {
                 for j in 0..i {
                     tested = tested.saturating_add(1);
-                    if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, ci, li, &contours, &bounds, &layers) {
+                    if !is_direct_pad_tie_pair(j, i, n_pads, &pad_ties) && test_contact_pair(i, j, bi, si, &shapes, &bounds) {
                         process_contact_pair(
                             j,
                             i,
@@ -1345,6 +1376,7 @@ impl IslandContext<'_> {
                             &via_is_added,
                             &track_is_added,
                             &contours,
+                            &shapes,
                             &start_caps,
                             &end_caps,
                             lands,
@@ -1694,9 +1726,8 @@ impl IslandContext<'_> {
                 island_lands,
                 island_tracks,
                 island_vias,
-                &contours,
+                &shapes,
                 &bounds,
-                &layers,
                 &pad_ties,
                 index.as_ref(),
                 &mut post_add_item_uf,
@@ -1708,6 +1739,8 @@ impl IslandContext<'_> {
                     lands,
                     tracks,
                     vias,
+                    self.copper_order,
+                    self.via_groups,
                     island_lands,
                     island_tracks,
                     island_vias,
@@ -3867,6 +3900,94 @@ fn is_direct_pad_tie_pair(lo: usize, hi: usize, n_pads: usize, pad_ties: &[Optio
         && allows_direct_pad_tie(pad_ties.get(lo).copied().flatten(), pad_ties.get(hi).copied().flatten())
 }
 
+/// Resolved conductive `(diameter_nm, Option<layers>)` groups for `via` at index `vi`.
+/// Returns a single `(diameter_nm, None)` entry when one uniform diameter covers every copper
+/// layer, or per-diameter `(diameter_nm, Some(layers))` groups otherwise.
+fn via_conductive_groups_for(
+    via: &Via,
+    vi: usize,
+    copper_order: &[Uuid],
+    via_groups: Option<&[crate::board::padstack::inner_lands::ViaConductiveGroups]>,
+) -> Vec<(i64, Option<Vec<Uuid>>)> {
+    if let Some(groups) = via_groups.and_then(|all| all.get(vi))
+        && !groups.is_empty()
+    {
+        return if groups.len() == 1 && (copper_order.is_empty() || groups[0].1.len() == copper_order.len()) {
+            vec![(groups[0].0, None)]
+        } else {
+            groups.iter().map(|(diam, layers)| (*diam, Some(layers.clone()))).collect()
+        };
+    }
+    if via.pad_stack.is_some() && !copper_order.is_empty() {
+        let groups = via.conductive_layer_groups(copper_order);
+        if !groups.is_empty() {
+            return if groups.len() == 1 && groups[0].1.len() == copper_order.len() {
+                vec![(groups[0].0, None)]
+            } else {
+                groups.into_iter().map(|(diam, layers)| (diam, Some(layers))).collect()
+            };
+        }
+    }
+    vec![(via.diameter_nm, None)]
+}
+
+/// Conductive shape(s) of one island item (pad, via, or track), retaining one logical node per
+/// via even when a via's resolved conductive diameter differs across copper layers.
+enum ItemShape {
+    /// Uniform contour across `layers` (`None` = every copper layer).
+    Single { contour: PadContour, layers: Option<Vec<Uuid>> },
+    /// Per-layer-group contours of a layered via, each with its exact bounds and copper layers.
+    Layered(Vec<(PadContour, [f64; 4], Vec<Uuid>)>),
+}
+
+impl ItemShape {
+    /// Whether this item's copper and `other`'s copper share at least one copper layer.
+    fn shares_layer(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single { layers: a, .. }, Self::Single { layers: b, .. }) => layers_overlap(a, b),
+            (Self::Layered(groups), Self::Single { layers: b, .. }) | (Self::Single { layers: b, .. }, Self::Layered(groups)) => {
+                groups.iter().any(|(_, _, la)| b.as_ref().is_none_or(|lb| la.iter().any(|l| lb.contains(l))))
+            }
+            (Self::Layered(ga), Self::Layered(gb)) => ga.iter().any(|(_, _, la)| gb.iter().any(|(_, _, lb)| la.iter().any(|l| lb.contains(l)))),
+        }
+    }
+
+    /// The single layer of a track item, when this item is a single-layer `Single` shape.
+    fn single_layer(&self) -> Option<Uuid> {
+        match self {
+            Self::Single { layers: Some(ls), .. } if ls.len() == 1 => Some(ls[0]),
+            _ => None,
+        }
+    }
+
+    /// Whether this item's resolved copper on `layer` touches `contour` (whose bounds are `bounds`).
+    fn touches_on_layer(&self, layer: Uuid, contour: &PadContour) -> bool {
+        match self {
+            Self::Single { contour: c, layers } => layers.as_ref().is_none_or(|ls| ls.contains(&layer)) && c.touches(contour),
+            Self::Layered(groups) => {
+                let b = contour.bounds();
+                groups.iter().any(|(c, gb, ls)| ls.contains(&layer) && boxes_overlap(*gb, b) && c.touches(contour))
+            }
+        }
+    }
+
+    /// Whether this item and `other` touch on at least one shared copper layer.
+    fn touches_shape(&self, other: &Self, ba: [f64; 4], bb: [f64; 4]) -> bool {
+        match (self, other) {
+            (Self::Single { contour: ca, layers: la }, Self::Single { contour: cb, layers: lb }) => layers_overlap(la, lb) && ca.touches(cb),
+            (Self::Layered(groups), Self::Single { contour: cb, layers: lb }) => {
+                groups.iter().any(|(ca, ga, la)| lb.as_ref().is_none_or(|b| la.iter().any(|l| b.contains(l))) && boxes_overlap(*ga, bb) && ca.touches(cb))
+            }
+            (Self::Single { contour: ca, layers: la }, Self::Layered(groups)) => {
+                groups.iter().any(|(cb, gb, lb)| la.as_ref().is_none_or(|a| lb.iter().any(|l| a.contains(l))) && boxes_overlap(ba, *gb) && ca.touches(cb))
+            }
+            (Self::Layered(ga), Self::Layered(gb)) => {
+                ga.iter().any(|(ca, ba, la)| gb.iter().any(|(cb, bb, lb)| la.iter().any(|l| lb.contains(l)) && boxes_overlap(*ba, *bb) && ca.touches(cb)))
+            }
+        }
+    }
+}
+
 /// Process one touching item pair `(lo, hi)` with `lo < hi` incrementally into the post-route
 /// graph, pre-route old-copper graph, added-via bridge list, and item-level connectivity DSU.
 #[allow(clippy::too_many_arguments)]
@@ -3878,6 +3999,7 @@ fn process_contact_pair(
     via_is_added: &[bool],
     track_is_added: &[bool],
     contours: &[PadContour],
+    shapes: &[ItemShape],
     start_caps: &[PadContour],
     end_caps: &[PadContour],
     lands: &[Land],
@@ -3910,7 +4032,7 @@ fn process_contact_pair(
             hi,
             lo_added_via,
             track_port_base,
-            contours,
+            shapes,
             start_caps,
             end_caps,
             lands,
@@ -3930,6 +4052,7 @@ fn process_contact_pair(
         hi,
         track_port_base,
         contours,
+        shapes,
         start_caps,
         end_caps,
         lands,
@@ -3946,6 +4069,7 @@ fn process_contact_pair(
             hi,
             track_port_base,
             contours,
+            shapes,
             start_caps,
             end_caps,
             lands,
@@ -3968,7 +4092,7 @@ fn record_added_via_contact(
     hi: usize,
     lo_is_added_via: bool,
     track_port_base: usize,
-    contours: &[PadContour],
+    shapes: &[ItemShape],
     start_caps: &[PadContour],
     end_caps: &[PadContour],
     lands: &[Land],
@@ -3995,21 +4119,21 @@ fn record_added_via_contact(
         return Ok(());
     }
     let t = other - track_port_base;
-    let (Some(c_via), Some(sc), Some(ec)) = (contours.get(via_item), start_caps.get(t), end_caps.get(t)) else {
+    let (Some(s_via), Some(sc), Some(ec), Some(track)) =
+        (shapes.get(via_item), start_caps.get(t), end_caps.get(t), island_tracks.get(t).and_then(|&ti| tracks.get(ti)))
+    else {
         return Ok(());
     };
-    let hit_s = c_via.touches(sc);
-    let hit_e = c_via.touches(ec);
+    let layer = track.layer();
+    let hit_s = s_via.touches_on_layer(layer, sc);
+    let hit_e = s_via.touches_on_layer(layer, ec);
     if hit_s {
         push_link(via_item, track_port_base + 2 * t)?;
     }
     if hit_e {
         push_link(via_item, track_port_base + 2 * t + 1)?;
     }
-    if !hit_s
-        && !hit_e
-        && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
-    {
+    if !hit_s && !hit_e {
         let center = as_f64(item_center(via_item, lands, vias, island_lands, island_vias));
         let hit_port = post_graph.uf.alloc();
         post_graph.push_interior(t, track.project(center), hit_port)?;
@@ -4034,20 +4158,11 @@ fn layers_overlap(li: &Option<Vec<Uuid>>, lj: &Option<Vec<Uuid>>) -> bool {
 
 /// Test whether items `j < i` share a copper layer and touch geometrically.
 #[allow(clippy::too_many_arguments)]
-fn test_contact_pair(
-    _i: usize,
-    j: usize,
-    bi: [f64; 4],
-    ci: &PadContour,
-    li: &Option<Vec<Uuid>>,
-    contours: &[PadContour],
-    bounds: &[[f64; 4]],
-    layers: &[Option<Vec<Uuid>>],
-) -> bool {
-    let (Some(&bj), Some(cj), Some(lj)) = (bounds.get(j), contours.get(j), layers.get(j)) else {
+fn test_contact_pair(_i: usize, j: usize, bi: [f64; 4], si: &ItemShape, shapes: &[ItemShape], bounds: &[[f64; 4]]) -> bool {
+    let (Some(&bj), Some(sj)) = (bounds.get(j), shapes.get(j)) else {
         return false;
     };
-    layers_overlap(li, lj) && boxes_overlap(bi, bj) && ci.touches(cj)
+    boxes_overlap(bi, bj) && si.touches_shape(sj, bi, bj)
 }
 
 /// Connect surviving union-find nodes of items `i` and `j`. Non-split items occupy their own
@@ -4058,12 +4173,10 @@ async fn connect_surviving_pair_async(
     i: usize,
     j: usize,
     bi: [f64; 4],
-    ci: &PadContour,
-    li: &Option<Vec<Uuid>>,
+    si: &ItemShape,
     n_pads: usize,
-    contours: &[PadContour],
+    shapes: &[ItemShape],
     bounds: &[[f64; 4]],
-    layers: &[Option<Vec<Uuid>>],
     pad_ties: &[Option<(usize, usize)>],
     split_tails: &BTreeMap<usize, Vec<SurvivingTail>>,
     surviving_uf: &mut UnionFind,
@@ -4073,7 +4186,7 @@ async fn connect_surviving_pair_async(
     if tails_i.is_none() && tails_j.is_none() {
         if surviving_uf.find(j) != surviving_uf.find(i)
             && !is_direct_pad_tie_pair(j, i, n_pads, pad_ties)
-            && test_contact_pair(i, j, bi, ci, li, contours, bounds, layers)
+            && test_contact_pair(i, j, bi, si, shapes, bounds)
         {
             surviving_uf.union(j, i);
         }
@@ -4082,7 +4195,7 @@ async fn connect_surviving_pair_async(
     if is_direct_pad_tie_pair(j, i, n_pads, pad_ties) {
         return;
     }
-    let (Some(&bj), Some(cj), Some(lj)) = (bounds.get(j), contours.get(j), layers.get(j)) else {
+    let (Some(&bj), Some(sj)) = (bounds.get(j), shapes.get(j)) else {
         return;
     };
     let first_root = match tails_i {
@@ -4130,7 +4243,7 @@ async fn connect_surviving_pair_async(
     // between the original endpoints on each axis), even though rounding can step off the
     // original centerline; gate only on shared layer and original bounds, then test the actual
     // materialized tail contours.
-    if all_connected || !layers_overlap(li, lj) || !boxes_overlap(bi, bj) {
+    if all_connected || !si.shares_layer(sj) || !boxes_overlap(bi, bj) {
         return;
     }
     match (tails_i, tails_j) {
@@ -4148,23 +4261,25 @@ async fn connect_surviving_pair_async(
             }
         }
         (Some(ti), None) => {
+            let Some(layer_i) = si.single_layer() else { return };
             for a in ti {
                 *tested = tested.saturating_add(1);
                 if tested.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if surviving_uf.find(a.node) != surviving_uf.find(j) && boxes_overlap(a.bounds, bj) && a.contour.touches(cj) {
+                if surviving_uf.find(a.node) != surviving_uf.find(j) && boxes_overlap(a.bounds, bj) && sj.touches_on_layer(layer_i, &a.contour) {
                     surviving_uf.union(a.node, j);
                 }
             }
         }
         (None, Some(tj)) => {
+            let Some(layer_j) = sj.single_layer() else { return };
             for b in tj {
                 *tested = tested.saturating_add(1);
                 if tested.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if surviving_uf.find(i) != surviving_uf.find(b.node) && boxes_overlap(bi, b.bounds) && ci.touches(&b.contour) {
+                if surviving_uf.find(i) != surviving_uf.find(b.node) && boxes_overlap(bi, b.bounds) && si.touches_on_layer(layer_j, &b.contour) {
                     surviving_uf.union(i, b.node);
                 }
             }
@@ -4271,6 +4386,8 @@ async fn verify_split_tails_clear_external_copper_async(
     lands: &[Land],
     tracks: &[Strand<'_>],
     vias: &[Via],
+    copper_order: &[Uuid],
+    via_groups: Option<&[crate::board::padstack::inner_lands::ViaConductiveGroups]>,
     island_lands: &[usize],
     island_tracks: &[usize],
     island_vias: &[usize],
@@ -4440,26 +4557,31 @@ async fn verify_split_tails_clear_external_copper_async(
         if in_island_via.get(vi).copied().unwrap_or(false) {
             continue;
         }
-        let radius = via.diameter_nm as f64 / 2.;
-        let eb = [via.at.x_nm as f64 - radius, via.at.y_nm as f64 - radius, via.at.x_nm as f64 + radius, via.at.y_nm as f64 + radius];
-        if !boxes_overlap(eb, union_bounds) {
-            continue;
-        }
-        if external_touches_any_tail_async(
-            None,
-            eb,
-            ExternalContour::Via { at: via.at, radius },
-            &tail_contours,
-            &tail_bounds,
-            &tail_layer_ids,
-            tail_index.as_ref(),
-            &mut search,
-            &mut narrow_checks,
-            &mut steps,
-        )
-        .await
-        {
-            return false;
+        for (diam, group_layers) in via_conductive_groups_for(via, vi, copper_order, via_groups) {
+            if group_layers.as_ref().is_some_and(|ls| !ls.iter().any(|l| tail_layers.contains(l))) {
+                continue;
+            }
+            let radius = diam as f64 / 2.;
+            let eb = [via.at.x_nm as f64 - radius, via.at.y_nm as f64 - radius, via.at.x_nm as f64 + radius, via.at.y_nm as f64 + radius];
+            if !boxes_overlap(eb, union_bounds) {
+                continue;
+            }
+            if external_touches_any_tail_async(
+                group_layers.as_deref(),
+                eb,
+                ExternalContour::Via { at: via.at, radius },
+                &tail_contours,
+                &tail_bounds,
+                &tail_layer_ids,
+                tail_index.as_ref(),
+                &mut search,
+                &mut narrow_checks,
+                &mut steps,
+            )
+            .await
+            {
+                return false;
+            }
         }
     }
 
@@ -4506,9 +4628,8 @@ async fn verify_surviving_connectivity_async(
     island_lands: &[usize],
     island_tracks: &[usize],
     island_vias: &[usize],
-    contours: &[PadContour],
+    shapes: &[ItemShape],
     bounds: &[[f64; 4]],
-    layers: &[Option<Vec<Uuid>>],
     pad_ties: &[Option<(usize, usize)>],
     index: Option<&PairIndex>,
     post_add_item_uf: &mut UnionFind,
@@ -4626,8 +4747,7 @@ async fn verify_surviving_connectivity_async(
             continue;
         }
         let Some(&bi) = bounds.get(i) else { continue };
-        let Some(ci) = contours.get(i) else { continue };
-        let Some(li) = layers.get(i) else { continue };
+        let Some(si) = shapes.get(i) else { continue };
 
         if let Some(idx) = index {
             idx.begin(&mut search, 0.);
@@ -4649,12 +4769,10 @@ async fn verify_surviving_connectivity_async(
                                 i,
                                 j,
                                 bi,
-                                ci,
-                                li,
+                                si,
                                 n_pads,
-                                contours,
+                                shapes,
                                 bounds,
-                                layers,
                                 pad_ties,
                                 &split_tails,
                                 &mut surviving_uf,
@@ -4677,12 +4795,10 @@ async fn verify_surviving_connectivity_async(
                         i,
                         j,
                         bi,
-                        ci,
-                        li,
+                        si,
                         n_pads,
-                        contours,
+                        shapes,
                         bounds,
-                        layers,
                         pad_ties,
                         &split_tails,
                         &mut surviving_uf,

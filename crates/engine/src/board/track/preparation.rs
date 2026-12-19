@@ -1339,14 +1339,14 @@ impl CopperEditJob {
             if !self.capture_source_lands(budget)? {
                 return Ok(false);
             }
-            let view = self
-                .context
-                .source
-                .snapshot
-                .board_view(self.context.source.target)
-                .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            let target = self.context.source.target;
+            let source_view = self.context.source.snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            let candidate_view = match self.candidate.as_ref() {
+                Some(candidate) => candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?,
+                None => source_view,
+            };
             if let (Some(check), Some(lands)) = (self.contact_check.as_mut(), self.lands.as_deref())
-                && check.step(view, lands, budget)?
+                && check.step(source_view, candidate_view, lands, budget)?
             {
                 self.contact_check = None;
             }
@@ -1774,15 +1774,14 @@ impl CopperEditJob {
                     return Err(CommandError::Unavailable("missing pad contacts".into()));
                 };
                 let source = &self.context.source;
-                let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-                if check.step(view, lands, budget)? {
+                let source_view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                let candidate_view = match self.candidate.as_ref() {
+                    Some(candidate) => candidate.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?,
+                    None => source_view,
+                };
+                if check.step(source_view, candidate_view, lands, budget)? {
                     self.contact_check = None;
-                    if self
-                        .candidate
-                        .as_ref()
-                        .and_then(|candidate| candidate.board_view(source.target))
-                        .is_some_and(BoardView::has_dynamic_pad_unconnected_inner)
-                    {
+                    if candidate_view.has_dynamic_pad_unconnected_inner() {
                         self.lands = None;
                         self.pitch_next = 0;
                         self.pitch_lands.clear();

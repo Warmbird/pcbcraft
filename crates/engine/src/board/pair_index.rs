@@ -279,6 +279,21 @@ impl PairIndex {
         }
     }
 
+    /// Visit every source item whose four-axis bounds overlap `contour`, adding one to `visits`
+    /// for each branch or leaf record traversed.
+    pub(super) fn for_each_overlapping_counted(&self, contour: &Contour, search: &mut Search, visits: &mut usize, mut visit: impl FnMut(usize)) {
+        let target = Bounds::from_contour(contour);
+        self.begin(search, 0.);
+        loop {
+            *visits = visits.saturating_add(1);
+            match self.next_in(target, self.len(), search) {
+                Hit::Candidate(item) => visit(item),
+                Hit::Done => return,
+                Hit::Pending => {}
+            }
+        }
+    }
+
     /// Step a single source or external query with an exclusive index cutoff.
     fn next_in(&self, target: Bounds, cutoff: usize, search: &mut Search) -> Hit {
         if let Some(position) = search.leaf.next() {
