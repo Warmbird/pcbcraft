@@ -497,12 +497,7 @@ impl IntentV1 {
     /// other section are refused, the untouched section keeps its stored values and split-review
     /// baseline verbatim, and clearing the selected section on an inactive net is permitted
     /// without allowing new historical values.
-    fn prepare_set<'a>(
-        input: IntentInput,
-        only: Option<IntentSection>,
-        project: &'a Project,
-        target: Target,
-    ) -> Result<(&'a Self, Self), CommandError> {
+    fn prepare_set(input: IntentInput, only: Option<IntentSection>, project: &Project, target: Target) -> Result<(&Self, Self), CommandError> {
         match only {
             None => {
                 let (min_length_nm, max_length_nm, length_splits_seen) =
