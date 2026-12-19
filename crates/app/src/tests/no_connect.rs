@@ -2138,7 +2138,7 @@ fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
     h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
     assert!(h.query_by_label("Remove marker").is_none());
     // Pan away first so the framing check proves that Show moved the view onto the part.
-    let away = Point { x_nm: sym_a.position.x_nm + 254_000_000, y_nm: sym_a.position.y_nm + 127_000_000 };
+    let away = pcbcraft_engine::schematic::Point { x_nm: sym_a.position.x_nm + 254_000_000, y_nm: sym_a.position.y_nm + 127_000_000 };
     h.state_mut().views.active.camera.center_on(away);
     click(&mut h, &format!("Show {}", sym_a.id()));
     assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
