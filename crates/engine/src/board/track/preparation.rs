@@ -271,10 +271,8 @@ fn straight_island_builder(
     vias: &[Via],
 ) -> IslandBuilder {
     let view = candidate.board_view(target);
-    let order = view.map_or_else(
-        || candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default(),
-        BoardView::copper_order,
-    );
+    let order =
+        view.map_or_else(|| candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default(), BoardView::copper_order);
     let via_groups = view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
     if let Some(groups) = via_groups.as_deref() {
         IslandBuilder::with_arc_geometries(CopperItems { lands, tracks, vias, arcs: &[], copper_order: &order, via_groups: Some(groups) }, &[])
@@ -1181,8 +1179,8 @@ impl CopperEditJob {
             self.relation_only_contacts = !needs_revalidation;
             self.via_next = 0;
             self.assigned.clear();
-            let needs_candidate_lands = report.changed()
-                && candidate.board_view(self.context.source.target).is_some_and(BoardView::has_dynamic_pad_unconnected_inner);
+            let needs_candidate_lands =
+                report.changed() && candidate.board_view(self.context.source.target).is_some_and(BoardView::has_dynamic_pad_unconnected_inner);
             if needs_candidate_lands {
                 self.lands = None;
                 self.pitch_next = 0;
@@ -1195,13 +1193,8 @@ impl CopperEditJob {
                 self.work = 0;
                 return Ok(false);
             }
-            self.builder = Some(straight_island_builder(
-                &candidate,
-                self.context.source.target,
-                lands,
-                &candidate.board.tracks,
-                &candidate.board.vias,
-            ));
+            self.builder =
+                Some(straight_island_builder(&candidate, self.context.source.target, lands, &candidate.board.tracks, &candidate.board.vias));
             self.candidate = Some(candidate);
             self.loop_removal = Some(report);
             self.phase = 2;

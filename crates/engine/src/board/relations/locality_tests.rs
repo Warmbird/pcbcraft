@@ -1408,12 +1408,8 @@ fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
 
     let mut s = crate::board::ratsnest::tests::fixture();
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
-    run(
-        &mut s,
-        crate::CONNECT_PINS,
-        json!({"from": {"symbol": symbols[1], "terminal": "2"}, "to": {"symbol": symbols[2], "terminal": "2"}}),
-    )
-    .unwrap();
+    run(&mut s, crate::CONNECT_PINS, json!({"from": {"symbol": symbols[1], "terminal": "2"}, "to": {"symbol": symbols[2], "terminal": "2"}}))
+        .unwrap();
     run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 4, "resolve_existing_footprints": true})).unwrap();
     run(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({})).unwrap();
     crate::board::drc::tests::outline(&mut s);
@@ -1448,12 +1444,8 @@ fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
     let via_b_dogleg = [pad_b_center, at(pad_b_center.x_nm, via_b_at.y_nm + 5_000_000), at(via_b_at.x_nm, via_b_at.y_nm + 5_000_000), via_b_at];
     run(&mut s, crate::ADD_TRACKS, json!({"layer": front, "width_nm": 200_000, "points": via_b_dogleg})).unwrap();
     let before_in2 = s.snapshot().unwrap();
-    run(
-        &mut s,
-        crate::ADD_TRACKS,
-        json!({"layer": inner2, "width_nm": 100_000, "points": [via_b_at, at(via_a_at.x_nm + 3_000_000, y_pass)]}),
-    )
-    .unwrap();
+    run(&mut s, crate::ADD_TRACKS, json!({"layer": inner2, "width_nm": 100_000, "points": [via_b_at, at(via_a_at.x_nm + 3_000_000, y_pass)]}))
+        .unwrap();
     let after_in2 = s.snapshot().unwrap();
     let bodies = BTreeSet::from([fp0_id]);
 

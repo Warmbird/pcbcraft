@@ -1,6 +1,6 @@
 //! Dynamic per-inner-layer land resolution for unconnected inner layers on vias and through-hole
 //! pads: Done test, custom shapes, opposite-net clearance/DRC, arcs, filled zones, storage format
-//! gating (board/96, clipboard/17, footprint/26), and command/validation boundaries.
+//! gating (board/97, clipboard/17, footprint/26), and command/validation boundaries.
 
 use super::*;
 use crate::{
@@ -1177,10 +1177,7 @@ fn opposite_net_track_through_reclaimed_annulus_succeeds_and_preserves_gerber_ne
         )
         .unwrap();
     session
-        .apply(
-            SET_VIA_PAD_STACK,
-            &json!({"vias": [via_a_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}),
-        )
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_a_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}))
         .unwrap();
 
     // F1 (ADD_VIA): placing another Net A via beside the existing Net B In2 track succeeds with
@@ -1318,9 +1315,7 @@ fn captured_fabrication_run_keeps_restored_inner_via_land_after_unfill() {
         "drill": false,
         "origin": {"kind": "board_zero"},
     });
-    session
-        .apply(SET_OUTPUT_RECIPE, &json!({"recipe": recipe_id, "expected_revision": session.revision(), "content": recipe_content}))
-        .unwrap();
+    session.apply(SET_OUTPUT_RECIPE, &json!({"recipe": recipe_id, "expected_revision": session.revision(), "content": recipe_content})).unwrap();
 
     let captured = session.capture_fabrication_run(recipe_id, session.revision(), None).unwrap();
     let reference = captured.generate().unwrap();

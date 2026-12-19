@@ -467,8 +467,7 @@ impl BoardView<'_> {
         self.require_current_netlist()?;
         let fill = super::pours::ready_fill(self, zone_fill)?;
         let resolved_lands = super::super::padstack::inner_lands::InnerLandResolution::for_fill(self, fill.as_ref());
-        let _inner_land_pin =
-            super::super::padstack::inner_lands::Pin::new(self, self.has_dynamic_unconnected_inner().then_some(&resolved_lands));
+        let _inner_land_pin = super::super::padstack::inner_lands::Pin::new(self, self.has_dynamic_unconnected_inner().then_some(&resolved_lands));
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let faces = super::aperture_copper_faces(setup);
         let layers = setup.copper_stack().count();

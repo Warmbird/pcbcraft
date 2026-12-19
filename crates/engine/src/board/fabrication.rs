@@ -1203,8 +1203,7 @@ impl BoardView<'_> {
             }
         };
         let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_fill(self, ready_fill.as_ref());
-        let _inner_land_pin =
-            super::padstack::inner_lands::Pin::new(self, self.has_dynamic_unconnected_inner().then_some(&resolved_vias));
+        let _inner_land_pin = super::padstack::inner_lands::Pin::new(self, self.has_dynamic_unconnected_inner().then_some(&resolved_vias));
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
         let pours = if has_copper {
