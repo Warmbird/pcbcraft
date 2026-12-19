@@ -9,7 +9,7 @@ name or a file path.
 This document defines the portable profile schema (`pcbcraft-fabrication-profile/1`), validation
 rules, canonical JSON import/export (`pcbcraft_engine::board::fabrication_profile::FabricationProfile`),
 project-level immutable pinning (`pcbcraft-project/79`) and single-board profile pinning
-(`pcbcraft-board/95`). Rule-floor resolution, re-pin rule diff previews and DRC rule attribution belong to
+(`pcbcraft-board/96`). Rule-floor resolution, re-pin rule diff previews and DRC rule attribution belong to
 later slices. A board can be [checked against a profile](../manufacturing/fabrication-profile-check.md); see the
 [PCB representation design](../design/pcb-representation.md#project-settings-and-fabrication-profiles).
 
@@ -123,6 +123,6 @@ later slices. A board can be [checked against a profile](../manufacturing/fabric
   design rules, copper geometry, materials or output recipes, and never silently floats to a newer
   revision.
 - Saving a project with a nonempty `fabrication_profiles` catalog writes `pcbcraft-project/79`,
-  and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/95`. Projects and
+  and saving a board with a pinned `fabrication_profile` writes `pcbcraft-board/96`. Projects and
   boards that do not use fabrication profiles continue writing their existing formats byte-identically.
   On open, the loader verifies every active head, board pin reference and canonical SHA-256 digest.
