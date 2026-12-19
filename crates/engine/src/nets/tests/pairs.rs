@@ -194,10 +194,10 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
         open(&mut session, reopened);
+        // Rules ride along a locked pair project and leave it unchanged when removed.
+        crate::design_rules::tests::rules_ride_along(&mut session);
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
         assert_eq!(saved(&session), before);
-        // Rules ride along a pair project once it stores its UUIDs, and leave it unchanged when removed.
-        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -819,8 +819,9 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
             if board {
                 // Rules ride along the assembly-profile project and leave it unchanged when removed.
+                // Opening prepares the UUIDs that every edited project stores.
                 let mut profiled = Session::default();
-                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                profiled.open_snapshot(crate::persistence::adopt_object_ids(decode_documents(&lower).unwrap()).unwrap());
                 crate::design_rules::tests::rules_ride_along(&mut profiled);
             }
         }
