@@ -1886,7 +1886,9 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         structured.as_object_mut().unwrap().remove("commands");
         structured
     };
-    assert_eq!(without_commands(&compact), without_commands(&listed));
+    let mut compact_meta = without_commands(&compact);
+    compact_meta.as_object_mut().unwrap().remove("next_cursor");
+    assert_eq!(compact_meta, without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
     let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
