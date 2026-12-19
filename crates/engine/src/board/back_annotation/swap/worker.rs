@@ -546,7 +546,7 @@ impl Patch {
             }
         }
         let part = Arc::make_mut(&mut next.components).get_mut(&self.component).ok_or("Missing swap component")?;
-        part.no_connects = crate::no_connect::read_intents(self.no_connects.unwrap_or_default())?;
+        part.no_connects = self.no_connects.map(crate::no_connect::read_intents).transpose()?.unwrap_or_default();
         next.named_graph = Arc::default();
         if !self.registry_anchors.is_empty() {
             let mut registry = (*source.net_registry).clone();
