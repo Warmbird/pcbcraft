@@ -2,7 +2,7 @@
 
 use pcbcraft_engine::persistence::{
     Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
-    is_document_path, project_owns_simulation_setup, project_owns_variants,
+    is_document_path, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -458,8 +458,11 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf =
-            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
+        let removed_owned_leaf = after.is_none()
+            && (relative.ends_with("/board.json")
+                || relative.ends_with("/instances.json")
+                || relative.starts_with("variants/")
+                || relative.starts_with("comments/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -615,10 +618,12 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     // documents so decode can identify missing or unregistered documents. Older projects may
     // use the path for unrelated data or for their registered board layout.
     let variant_folder = documents.get(entry_point).filter(|entry| project_owns_variants(entry)).map(|_| "variants");
-    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder) {
+    // Likewise only a project with review comments owns `comments`.
+    let comment_folder = documents.get(entry_point).filter(|entry| project_owns_comments(entry)).map(|_| "comments");
+    for name in ["sheets", "library", "assets"].into_iter().chain(variant_folder).chain(comment_folder) {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, !matches!(name, "variants" | "comments"), multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
@@ -661,7 +666,7 @@ fn scan(
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
             continue;
         }
-        // A file directly in `variants` that is not a variant document belongs to the user.
+        // A file directly in `variants` or `comments` that is not such a document belongs to the user.
         if !descend && !is_document_path(&relative) {
             continue;
         }
@@ -913,7 +918,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// A pair-class project (project/79) owns `variants/` only while it lists variants. Without
+    /// A pair-class project (project/80) owns `variants/` only while it lists variants. Without
     /// them, a user file there is left alone; the first variant refuses a conflicting file, and
     /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
     #[test]
@@ -928,7 +933,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -942,7 +947,7 @@ mod tests {
 
         session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
         let listed = format!("variants/{id}.json");
         assert!(authored.contains_key(&listed));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
@@ -972,9 +977,9 @@ mod tests {
         assert_eq!(load(&recycled).unwrap(), authored);
     }
 
-    /// A pair-class project (project/79) without Simulation setups leaves an unmanaged
+    /// A pair-class project (project/80) without Simulation setups leaves an unmanaged
     /// `simulation.json` untouched; saving the first setup sets `simulation_setup: true` and
-    /// refuses to overwrite it, and once saved project/79 owns, reloads, previews and recycles
+    /// refuses to overwrite it, and once saved project/80 owns, reloads, previews and recycles
     /// `simulation.json`.
     #[test]
     fn pair_class_project_owns_simulation_setup_only_when_declared() {
@@ -991,7 +996,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let unmanaged = root.join(SIMULATION_SETUP_PATH);
@@ -1003,7 +1008,7 @@ mod tests {
         let sheet = session.project().unwrap().sheet_target().id();
         session.apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
         assert!(authored.contains_key(SIMULATION_SETUP_PATH));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
         assert!(refusal.contains(SIMULATION_SETUP_PATH), "{refusal}");
@@ -1017,6 +1022,58 @@ mod tests {
         let reopened = decode_documents(&load(&root).unwrap()).unwrap();
         assert_eq!(reopened.simulation_setup(), session.project().unwrap().simulation_setup());
         assert!(reopened.simulation_setup().is_some());
+
+        let recycled = dir.path().join("recycled");
+        trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();
+        assert_eq!(load(&recycled).unwrap(), authored);
+    }
+
+    /// A pair-class project (project/80) without review comments leaves an unmanaged `comments/`
+    /// file untouched; saving the first comment sets `comments: true` and refuses to overwrite a
+    /// conflicting comment file, and once saved project/80 owns, reloads, previews and recycles
+    /// `comments/`.
+    #[test]
+    fn pair_class_project_owns_comments_only_when_declared() {
+        use pcbcraft_engine::{persistence::document_format, review_comments::ADD};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pair-class-comments");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Pair classes"})).unwrap();
+        let class = "00000000-0000-0000-0000-000000000001";
+        session
+            .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
+            .unwrap();
+        let classes = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        save(&root, None, &classes, &mut |_| Ok(())).unwrap();
+
+        let id = "00000000-0000-0000-0000-000000000084";
+        let comments = root.join("comments");
+        let unmanaged = comments.join(format!("{id}.json"));
+        let notes = b"Unmanaged comment notes";
+        fs::create_dir(&comments).unwrap();
+        fs::write(&unmanaged, notes).unwrap();
+        assert_eq!(load(&root).unwrap(), classes);
+        assert_eq!(preview(&root).unwrap(), classes);
+
+        let reply = session
+            .execute(ADD, &json!({"at":{"x_nm":0,"y_nm":0},"text":"Check gap","author":"Ada","expected_revision":session.revision()}))
+            .unwrap();
+        let comment_id = reply["comment"].as_str().unwrap();
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert!(authored.contains_key(&format!("comments/{comment_id}.json")));
+        let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(refusal.contains("comments"), "{refusal}");
+        assert_eq!(fs::read(&unmanaged).unwrap(), notes);
+        assert_eq!(load(&root).unwrap(), classes);
+
+        fs::remove_file(&unmanaged).unwrap();
+        save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        assert_eq!(preview(&root).unwrap(), authored);
+        let reopened = decode_documents(&load(&root).unwrap()).unwrap();
+        assert_eq!(reopened.review_comments(), session.project().unwrap().review_comments());
 
         let recycled = dir.path().join("recycled");
         trash_archived_folder_with(&root, &authored, |source| fs::rename(source, &recycled).map_err(error)).unwrap();

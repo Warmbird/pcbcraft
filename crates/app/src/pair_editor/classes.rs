@@ -1,6 +1,6 @@
 //! Revision-bound class dialog; it submits the same catalog transactions as MCP.
 
-use super::{choice_label, choices, chooser};
+use super::{choice_label, choices, chooser_with_filter};
 use crate::board_drc::jobs;
 use pcbcraft_chrome::{automation, catalog, controls, properties, shell};
 use pcbcraft_engine::{Project, Session, net_classes, nets};
@@ -194,7 +194,7 @@ impl ClassEdit {
                         let class_label =
                             Self::saved_class(project, self.id).map_or_else(|| "New class".into(), |class| choice_label(&class.name, class.id));
                         ui.add_enabled_ui(!dirty, |ui| {
-                            chooser(
+                            chooser_with_filter(
                                 ui,
                                 "Existing pair class",
                                 &format!("{scope}:class"),
@@ -208,7 +208,7 @@ impl ClassEdit {
                             .net_class
                             .and_then(|id| project.net_classes().get(id))
                             .map_or_else(|| "No net-class reference".into(), |class| choice_label(&class.name, class.id));
-                        chooser(
+                        chooser_with_filter(
                             ui,
                             "Referenced net class",
                             &format!("{scope}:net_class"),

@@ -698,7 +698,7 @@ fn pair_classes_with_pin_functions_and_designator_lock_write_project_79() {
         let saved = session.snapshot().unwrap();
         let docs = encode_documents(saved.clone()).unwrap();
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-        assert_eq!(stored["format"], "pcbcraft-project/79");
+        assert_eq!(stored["format"], "pcbcraft-project/80");
         assert_eq!(stored["net_classes"]["pair_classes"][0]["name"], "Wide");
         assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
         assert_eq!(stored["components"][0]["designator_locked"], true);
@@ -715,7 +715,7 @@ fn pair_classes_with_pin_functions_and_designator_lock_write_project_79() {
             malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
             let error = decode_documents(&malformed).unwrap_err();
             if format == "pcbcraft-project/68" {
-                assert!(error.contains("pcbcraft-project/79 and a nonempty pair-class catalog require each other."), "{error}");
+                assert!(error.contains("pcbcraft-project/80 and a nonempty pair-class catalog require each other."), "{error}");
             }
         }
     }
