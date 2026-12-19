@@ -1,7 +1,7 @@
 //! Discovery only. A kind identifies one authoritative record family, not a second
 //! storage location or an assertion that a particular design meets a target.
 use super::{CREATE, Property};
-use crate::{board::matching_groups, nets::intent};
+use crate::{board::matching_groups, net_classes, nets::intent, schematic};
 use serde_json::{Value, json};
 
 /// Stable vocabulary in property order followed by specialist and reserved kinds.
@@ -18,6 +18,12 @@ pub fn catalogue() -> Value {
             "unit":"nm", "minimum":1, "maximum":maximum, "authoring_command":matching_groups::CREATE
         }));
     }
+    for kind in ["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"] {
+        kinds.push(json!({
+            "kind":kind, "owner":"pair_class", "targets":["differential_pair"],
+            "unit":"nm", "minimum":0, "maximum":schematic::MAX_CENTER_NM, "authoring_command":net_classes::SET_PAIR_CLASS
+        }));
+    }
     for (kind, owner, target, unit) in [
         ("allowed_layers", "routing_policy", "net", None),
         ("allowed_vias", "routing_policy", "net", None),
@@ -26,10 +32,6 @@ pub fn catalogue() -> Value {
         ("impedance_tolerance", "electrical_intent", "net", Some("ohm")),
         ("max_length_nm", "electrical_intent", "net", Some("nm")),
         ("max_delay_ps", "electrical_intent", "net", Some("ps")),
-        ("pair_gap_nm", "pair_class", "differential_pair", Some("nm")),
-        ("pair_width_nm", "pair_class", "differential_pair", Some("nm")),
-        ("max_uncoupled_length_nm", "pair_class", "differential_pair", Some("nm")),
-        ("max_skew_nm", "pair_class", "differential_pair", Some("nm")),
     ] {
         kinds.push(json!({"kind":kind, "owner":owner, "targets":[target], "unit":unit, "authoring_command":null}));
     }

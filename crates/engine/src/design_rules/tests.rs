@@ -393,11 +393,18 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         let expected = match owner {
             "design_rule" => json!(CREATE),
             "matching_group" => json!(crate::board::matching_groups::CREATE),
+            "pair_class" => json!(crate::net_classes::SET_PAIR_CLASS),
             "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
-            "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
+            "electrical_intent" | "routing_policy" => Value::Null,
             _ => panic!("unknown owner for {kind}"),
         };
         assert_eq!(row.get("authoring_command"), Some(&expected));
+        if owner == "pair_class" {
+            assert_eq!(row["targets"], json!(["differential_pair"]));
+            assert_eq!(row["unit"], json!("nm"));
+            assert_eq!(row["minimum"], json!(0));
+            assert_eq!(row["maximum"], json!(crate::schematic::MAX_CENTER_NM));
+        }
         if let Some(command) = expected.as_str() {
             assert!(crate::command(command).is_some());
         }
