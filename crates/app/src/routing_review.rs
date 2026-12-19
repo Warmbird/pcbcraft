@@ -123,6 +123,13 @@ impl Review {
             && let Some(drc) = report.drc()
         {
             ui.label(format!("DRC: {} → {} findings · {} new", drc.baseline.total, drc.candidate.total, drc.new_violations.len()));
+            let rules = &drc.candidate.rules;
+            ui.label(format!(
+                "Board rules: {:.3} mm clearance · {:.3} mm minimum width · {} parallel-run limits",
+                rules.clearance_nm as f64 / 1e6,
+                rules.min_track_width_nm as f64 / 1e6,
+                drc.candidate.parallel_runs.len()
+            ));
             if !drc.checks_complete() {
                 ui.label("Incomplete design check. Check board outline and rule support.");
             }
