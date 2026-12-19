@@ -145,6 +145,9 @@ impl Diff {
                 row.new.display()
             ));
         }
+    }
+
+    pub(super) fn write_ties(&self, text: &mut String) {
         for tie in &self.net_ties {
             let alternatives = tie.other_old.iter().chain(&tie.other_new).map(PinState::display).collect::<Vec<_>>();
             text.push_str(&format!(

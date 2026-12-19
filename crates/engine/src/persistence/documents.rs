@@ -1257,8 +1257,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     // Check the original envelope, before variant and model headers are normalized below.
     // Every feature envelope selected by project_write_format_for inherits the base rule record.
-    let supports_rules =
-        project.format == CURRENT_PROJECT_FORMAT || project.format == PRE_OBJECT_ID_PROJECT_FORMAT || variant_format || model_format;
+    let supports_rules = project.format == CURRENT_PROJECT_FORMAT || project.format == PRE_OBJECT_ID_PROJECT_FORMAT || variant_format || model_format;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.

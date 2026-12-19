@@ -91,8 +91,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli diff OLD NEW [--json]
-                        List the parts added, removed or changed between two saved versions of
-                        one project. Reads both and writes nothing.
+                        List the parts added, removed or changed and the pins that changed nets
+                        between two saved versions of one project. Reads both and writes nothing.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";

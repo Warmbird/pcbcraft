@@ -40,8 +40,8 @@ The Assistant uses `pcbcraft-cli` beside the desktop app to reach the open
 project. Build both binaries in the same profile; for a release build, add
 `--release` to both Cargo commands.
 
-To see which parts were added, removed or changed between two saved versions
-of the same project, run
+To see which parts were added, removed or changed, and which pins changed nets,
+between two saved versions of the same project, run
 `./target/debug/pcbcraft-cli diff /path/to/old /path/to/new`; add `--json`
 for a JSON report. The [schematic diff guide](schematic/diff.md) describes it.
 

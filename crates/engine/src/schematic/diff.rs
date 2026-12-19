@@ -112,8 +112,11 @@ impl Diff {
         if self.parts.is_empty() && self.ambiguous.is_empty() && self.connections.is_empty() && self.net_ties.is_empty() {
             text.push_str("No differences.\n");
         }
+        // Ordinary part rows, then their pin connection rows, then one Ambiguous matches section
+        // holding the ambiguous parts and the tied net pairings.
         for (index, row) in self.parts.iter().chain(&self.ambiguous).enumerate() {
             if index == self.parts.len() {
+                self.write_connections(&mut text);
                 text.push_str("Ambiguous matches:\n");
             }
             let (kind, reference, component, detail) = match row {
@@ -148,7 +151,13 @@ impl Diff {
             }
             text.push('\n');
         }
-        self.write_connections(&mut text);
+        if self.ambiguous.is_empty() {
+            self.write_connections(&mut text);
+            if !self.net_ties.is_empty() {
+                text.push_str("Ambiguous matches:\n");
+            }
+        }
+        self.write_ties(&mut text);
         text
     }
 }

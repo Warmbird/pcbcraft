@@ -200,3 +200,52 @@ fn equal_overlap_candidates_and_same_name_moves_are_distinct() {
     assert!(merged.to_text().contains("equal overlap"));
     assert_eq!(merged.connections.len(), 3);
 }
+
+/// In text, the ordinary part rows come first, then the pin connection rows, then one
+/// Ambiguous matches section with the ambiguous parts and after them the tied net pairings,
+/// so no ordinary pin row reads as an ambiguous pair's pin.
+#[test]
+fn text_prints_pin_rows_before_the_ambiguous_section() {
+    let project = two_net_fixture().0.snapshot().unwrap();
+    let mut diff = compare(&project, &project).unwrap();
+    let identity =
+        |reference: &str, symbol: &str| Identity { reference: reference.into(), symbol: symbol.into(), pins: vec!["1".into(), "2".into()] };
+    let net = |name: &str, side, index| PinState::Net { name: name.into(), side, index };
+    diff.parts.push(PartRow::Changed {
+        component: "component-1".into(),
+        reference: "R1".into(),
+        property: "value".into(),
+        label: "Value".into(),
+        old: Some("10k".into()),
+        new: Some("22k".into()),
+    });
+    diff.ambiguous.push(PartRow::Ambiguous {
+        component: "component-2".into(),
+        reason: "REASON".into(),
+        old: identity("R2", "lib/resistor@1"),
+        new: identity("C2", "lib/capacitor@1"),
+    });
+    diff.connections.push(ConnectionRow {
+        component: "component-1".into(),
+        reference: "R1".into(),
+        terminal: "1".into(),
+        old: net("CLK", "old", 0),
+        new: PinState::Unconnected,
+    });
+    diff.net_ties.push(NetTie { old: net("BUS", "old", 1), new: net("BUS", "new", 1), other_old: vec![], other_new: vec![net("BUS", "new", 2)] });
+    let changed = "Changed    R1       component-1    Value: 10k -> 22k\n";
+    let connection = "Connection R1       component-1    Pin 1: \"CLK\" [old #0] -> (unconnected)\n";
+    let ambiguous =
+        "Ambiguous           component-2    old: R2 (lib/resistor@1)  new: C2 (lib/capacitor@1); REASON\n  old pins: 1, 2\n  new pins: 1, 2\n";
+    let tie = "Ambiguous net pairing: \"BUS\" [old #1] -> \"BUS\" [new #1]; equal overlap: \"BUS\" [new #2]\n";
+    assert_eq!(diff.to_text(), format!("{changed}{connection}Ambiguous matches:\n{ambiguous}{tie}"));
+    // Without ambiguous parts, a tied pairing still gets the heading, after the pin rows.
+    diff.ambiguous.clear();
+    assert_eq!(diff.to_text(), format!("{changed}{connection}Ambiguous matches:\n{tie}"));
+    // Without either, there is no Ambiguous matches section.
+    diff.net_ties.clear();
+    assert_eq!(diff.to_text(), format!("{changed}{connection}"));
+    // Pin rows alone still print, with no heading.
+    diff.parts.clear();
+    assert_eq!(diff.to_text(), connection);
+}

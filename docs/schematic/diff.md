@@ -56,7 +56,10 @@ same ID to different parts. The report doesn't merge such cases:
 ## Rows
 
 Ordinary rows appear first, followed by a separate **Ambiguous matches**
-section when needed. Each section is in component ID order. Each row has a `kind`:
+section when needed. Each section is in component ID order. In text, the
+ordinary part rows are followed by the [pin connection](#pin-connections)
+rows, and the **Ambiguous matches** section, which comes last, holds the
+ambiguous parts and then the ambiguous net pairings. Each row has a `kind`:
 
 | Kind | Fields | Meaning |
 | --- | --- | --- |
@@ -108,6 +111,7 @@ nor connection rows. Added and removed parts have their own part rows.
 
 When overlap alone decides a pairing and another candidate shared as many
 terminals, `net_ties` lists the selected `old` and `new` nets and the alternative
-`other_old` and `other_new` nets. Text marks the pairing as ambiguous. The pin
+`other_old` and `other_new` nets. Text lists the pairing under **Ambiguous
+matches**, after any ambiguous parts. The pin
 rows use the deterministic choice, not proof of which pin originally moved.
 Boards and layout are not compared.
