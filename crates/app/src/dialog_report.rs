@@ -211,6 +211,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
         Dialog::BoardUpdate(_) => ("board_update", None, fixed("board_update:close")),
+        Dialog::BoardRenumber(edit) => ("board_renumber", Some("Renumber by Position"), owned(edit.dismiss_target())),
         Dialog::Annotate(_) => ("annotate", Some("Annotate Schematic"), fixed("annotation_review:close")),
         Dialog::BoardColor(edit) => ("board_color", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -224,6 +225,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Template(_) => ("project_template", Some("New from Template"), fixed(crate::project_template::DISMISS)),
         Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
         Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
@@ -418,6 +421,7 @@ mod tests {
             | Dialog::MatchingGroups(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
+            | Dialog::BoardRenumber(_)
             | Dialog::BoardSetup(_) => Checked::Harness,
             Dialog::DeleteLibrary(_)
             | Dialog::NativePart(_)
@@ -439,6 +443,7 @@ mod tests {
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
             | Dialog::ViewPreset(_)
+            | Dialog::Versions(_)
             | Dialog::OutlineCorners(_)
             | Dialog::StraightenTracks(_)
             | Dialog::SelectMatching(_)

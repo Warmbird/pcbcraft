@@ -770,3 +770,179 @@ fn working_voltage_page_preserves_authored_length_limits() {
     assert_eq!(report["intent"]["max_length_nm"], 25_000_000);
     assert_eq!(report["intent"]["working_voltage"]["magnitude"]["value"], "3.3");
 }
+
+/// Adding working voltage on a length-only split survivor through the Working voltage page
+/// preserves the length limits and their pending `net_split` review across save and reopen.
+#[test]
+fn working_voltage_page_preserves_length_split_review_across_save_and_reopen() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, PLACE_RESISTOR, nets};
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    let mut pins = Vec::new();
+    for index in 0..4 {
+        app.run(PLACE_RESISTOR, &json!({"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        pins.push(json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    let connect = |app: &mut PcbApp, from: usize, to: usize| -> String {
+        app.run(CONNECT_PINS, &json!({"from":pins[from],"to":pins[to],"expected_revision":app.session.revision()}));
+        app.session.project().unwrap().wires().last().unwrap().id()
+    };
+    connect(app, 0, 1);
+    let middle = connect(app, 1, 2);
+    connect(app, 2, 3);
+    app.run(nets::PROMOTE, &json!({"anchor":pins[0],"expected_revision":app.session.revision()}));
+    let project = app.session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|row| row["id"].is_string()).unwrap()["id"].clone();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":net}});
+    app.run(
+        nets::intent::SET,
+        &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"min_length_nm":10_000_000,"max_length_nm":25_000_000}}),
+    );
+    app.run(DELETE_WIRE, &json!({"wire":middle,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+    let before = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(before["requirement"]["review"], "needs_review");
+    assert_eq!(before["requirement"]["reasons"], json!(["net_split"]));
+
+    app.begin_rules();
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
+    h.run();
+    {
+        let Dialog::Rules(edit) = &mut h.state_mut().dialog else { panic!("rules") };
+        let index = edit.owners.iter().position(|owner| owner.target == target).unwrap();
+        edit.load_voltage(index).unwrap();
+    }
+    h.run();
+    assert!(status_shown(&h, "Requirement source: Not declared"));
+    click(&mut h, "Declare working voltage");
+    replace(&mut h, "Working voltage value", "3.3");
+    click(&mut h, "Save working voltage");
+    assert!(h.state().message.is_none());
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"]["min_length_nm"], 10_000_000);
+    assert_eq!(report["intent"]["max_length_nm"], 25_000_000);
+    assert_eq!(report["intent"]["working_voltage"]["magnitude"]["value"], "3.3");
+    assert_eq!(report["requirement"]["review"], "needs_review");
+    assert_eq!(report["requirement"]["reasons"], json!(["net_split"]));
+    assert!(
+        h.get_by_role_and_label(egui::Role::Button, "Save working voltage").accesskit_node().is_disabled(),
+        "working voltage itself is current; do not offer a no-op reaffirmation"
+    );
+    assert!(h.query_by_label("Authored length limits on this net still need review; saving working voltage leaves them unchanged.").is_some());
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(reopened, report);
+    click(&mut h, "Cancel");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap(), before);
+}
+
+/// Clearing working voltage on a retired or ambiguous net that also carries length limits
+/// succeeds through the Working voltage page, preserves the unchanged historical limits and
+/// their review state across save/reopen, and restores both in one Undo step.
+#[test]
+fn working_voltage_page_clears_voltage_on_retired_and_ambiguous_nets_with_length_limits() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_ITEMS, PLACE_RESISTOR, net_labels, nets};
+    let declared = json!({"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+
+    // 1. Retired (removed) net with both working voltage and length limits.
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(net_labels::ADD, &json!({"name":"CLK_RET","style":"local","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let project = app.session.project().unwrap();
+    let label = project.net_labels()[0].object_id();
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "CLK_RET").unwrap()["id"].clone();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":net}});
+    app.run(
+        nets::intent::SET,
+        &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared,"max_length_nm":25_000_000}}),
+    );
+    app.run(net_labels::DELETE, &json!({"id":label,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Working voltage");
+    let former = format!("Former net · {}", &net.as_str().unwrap()[..8]);
+    h.get_by_role_and_label(egui::Role::ComboBox, "Declared on").click();
+    h.run();
+    click(&mut h, &former);
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.get_by_role_and_label(egui::Role::TextInput, "Working voltage value").accesskit_node().is_disabled());
+    let revision = h.state().session.revision();
+    click(&mut h, "Declare working voltage");
+    click(&mut h, "Save working voltage");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"], json!({"working_voltage":null,"max_length_nm":25_000_000}));
+    assert_eq!(report["requirement"]["review"], "needs_review");
+    assert_eq!(report["requirement"]["reasons"], json!(["net_retired"]));
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_eq!(decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap(), report);
+    click(&mut h, "Cancel");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    let undone = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(undone["intent"], json!({"working_voltage":declared,"max_length_nm":25_000_000}));
+    assert_eq!(undone["requirement"]["reasons"], json!(["net_retired"]));
+
+    // 2. Ambiguous split net with both working voltage and length limits.
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    let mut pins = Vec::new();
+    for index in 0..6 {
+        app.run(PLACE_RESISTOR, &json!({"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}));
+        pins.push(json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    let connect = |app: &mut PcbApp, from: usize, to: usize| {
+        app.run(CONNECT_PINS, &json!({"from":pins[from],"to":pins[to],"expected_revision":app.session.revision()}));
+    };
+    connect(app, 0, 1);
+    app.run(nets::PROMOTE, &json!({"anchor":pins[0],"expected_revision":app.session.revision()}));
+    let project = app.session.project().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let net = registry["nets"].as_array().unwrap().iter().find(|row| row["id"].is_string()).unwrap()["id"].clone();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":net}});
+    for (from, to) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        connect(app, from, to);
+    }
+    app.run(
+        nets::intent::SET,
+        &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared,"min_length_nm":5_000_000,"max_length_nm":25_000_000}}),
+    );
+    let items = pcbcraft_engine::selection::Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    app.run(DELETE_ITEMS, &json!({"items":items,"keep_wires":false,"expected_revision":app.session.revision()}));
+    assert!(app.message.is_none());
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Working voltage");
+    let former = format!("Former net · {}", &net.as_str().unwrap()[..8]);
+    h.get_by_role_and_label(egui::Role::ComboBox, "Declared on").click();
+    h.run();
+    click(&mut h, &former);
+    assert!(h.query_by_label("Needs review").is_some());
+    assert!(h.query_by_label("This net was split and no branch kept its identity.").is_some());
+    assert!(h.get_by_role_and_label(egui::Role::TextInput, "Working voltage value").accesskit_node().is_disabled());
+    let revision = h.state().session.revision();
+    click(&mut h, "Declare working voltage");
+    click(&mut h, "Save working voltage");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"], json!({"working_voltage":null,"min_length_nm":5_000_000,"max_length_nm":25_000_000}));
+    assert_eq!(report["requirement"]["review"], "needs_review");
+    assert_eq!(report["requirement"]["reasons"], json!(["net_ambiguous"]));
+    let saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_eq!(decode_documents(&saved).unwrap().inspect_electrical_intent(&target).unwrap(), report);
+    click(&mut h, "Cancel");
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    let undone = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(undone["intent"], json!({"working_voltage":declared,"min_length_nm":5_000_000,"max_length_nm":25_000_000}));
+    assert_eq!(undone["requirement"]["reasons"], json!(["net_ambiguous"]));
+}
