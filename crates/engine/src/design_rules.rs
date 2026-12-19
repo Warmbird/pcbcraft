@@ -17,6 +17,18 @@ pub use sets::{Cell, RuleSet};
 
 /// Versioned vocabulary of the saved `design_rules` record.
 pub const FORMAT: &str = "pcbcraft-design-rules/1";
+/// The record vocabulary that adds the persistent-net `nets` scope term. It is written only when
+/// a rule uses that term, so projects without net-scoped rules stay readable by builds that read `/1`.
+pub const NET_FORMAT: &str = "pcbcraft-design-rules/2";
+/// The record vocabulary that adds named rule sets, set references and symmetric class-pair
+/// cells, and stores a `sets` array. It may also hold `nets` terms. It is written only when the
+/// catalog holds a set or a cell, so other projects stay readable by builds that read `/1` or `/2`.
+pub const SET_FORMAT: &str = "pcbcraft-design-rules/3";
+/// The record vocabulary that adds `layer` and `layer_group` scope selectors, and stores a
+/// `sets` array. It may also hold `nets` terms, named sets, set references or class-pair cells.
+/// It is written only when a rule uses a layer or layer-group selector, so other projects stay
+/// readable by builds that read `/1`, `/2` or `/3`.
+pub const LAYER_FORMAT: &str = "pcbcraft-design-rules/4";
 /// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
 /// Create a rule with a fresh stable identity.
@@ -379,11 +391,12 @@ impl Rule {
 /// The saved `design_rules` record of a project. A project without rules omits it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
-    /// Supported vocabulary, currently `pcbcraft-design-rules/1`.
+    /// The oldest supported vocabulary that expresses the catalog: [`FORMAT`], [`NET_FORMAT`],
+    /// [`SET_FORMAT`] or [`LAYER_FORMAT`].
     pub format: String,
     /// Rules in ascending identity order.
     pub rules: Vec<Arc<Rule>>,
-    /// Named sets in ascending identity order; omitted in the original format.
+    /// Named sets in ascending identity order; present in [`SET_FORMAT`] and [`LAYER_FORMAT`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sets: Option<Vec<Arc<RuleSet>>>,
 }
@@ -416,12 +429,34 @@ pub(crate) fn validate(project: &Project, catalog: &Catalog) -> Result<(), Strin
     rules.iter().try_for_each(|rule| rule.validate(project))
 }
 
+/// The oldest record vocabulary that expresses the rules alone: a `nets` term needs [`NET_FORMAT`].
+/// Named sets and class-pair cells raise a whole catalog to [`SET_FORMAT`], and layer or
+/// layer-group selectors raise it to [`LAYER_FORMAT`].
+pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
+    if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
+}
+
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.
+/// The stored vocabulary must match its content, as for the net-class catalog, and only
+/// [`SET_FORMAT`] and [`LAYER_FORMAT`] store the `sets` array.
 pub(crate) fn decode(record: Record) -> Result<Catalog, String> {
     let has_sets = record.sets.is_some();
     let catalog = Catalog { rules: record.rules, sets: record.sets.unwrap_or_default() };
-    if record.format != catalog.format() || catalog.is_empty() || has_sets != (record.format != FORMAT) {
+    let supported = matches!(record.format.as_str(), FORMAT | NET_FORMAT | SET_FORMAT | LAYER_FORMAT);
+    let expects_sets = matches!(record.format.as_str(), SET_FORMAT | LAYER_FORMAT);
+    if !supported || catalog.is_empty() || has_sets != expects_sets {
         return Err("Unsupported design-rule format, or an empty rule list.".into());
+    }
+    let required = catalog.format();
+    if record.format != required {
+        return Err(match (required, record.format.as_str()) {
+            (LAYER_FORMAT, _) => format!("Layer and layer-group scopes require {LAYER_FORMAT}."),
+            (_, LAYER_FORMAT) => format!("Unsupported design-rule format: {LAYER_FORMAT} requires a layer or layer-group scope."),
+            (SET_FORMAT, _) => format!("Named rule sets and class-pair cells require {SET_FORMAT}."),
+            (_, SET_FORMAT) => format!("Unsupported design-rule format: {SET_FORMAT} requires a named rule set or class-pair cell."),
+            (NET_FORMAT, FORMAT) => format!("A nets rule scope requires {NET_FORMAT}."),
+            _ => format!("Unsupported design-rule format: {NET_FORMAT} requires a nets rule scope."),
+        });
     }
     Ok(catalog)
 }
@@ -429,14 +464,15 @@ pub(crate) fn decode(record: Record) -> Result<Catalog, String> {
 /// Encode a nonempty list as one JSON value, one rule per line, for diffable saves.
 pub(crate) fn encode(catalog: &Catalog) -> Result<String, String> {
     let rules = &catalog.rules;
-    let mut text = format!("{{\"format\":\"{}\",\"rules\":[\n", catalog.format());
+    let format = catalog.format();
+    let mut text = format!("{{\"format\":\"{format}\",\"rules\":[\n");
     for (index, rule) in rules.iter().enumerate() {
         text.push_str("    ");
         text.push_str(&serde_json::to_string(rule).map_err(|error| error.to_string())?);
         text.push_str(if index + 1 == rules.len() { "\n" } else { ",\n" });
     }
     text.push_str("  ]");
-    if catalog.format() != FORMAT {
+    if matches!(format, SET_FORMAT | LAYER_FORMAT) {
         text.push_str(",\"sets\":");
         text.push_str(&serde_json::to_string(&catalog.sets).map_err(|error| error.to_string())?);
     }
@@ -586,7 +622,17 @@ impl Session {
         Ok(())
     }
 
-    /// Return the project's rules and the current revision, without changing history.
+    /// Read the project's rules without changing history.
+    ///
+    /// Without `resolve`, return `{revision, rules, sets}` with each list in ascending id order.
+    /// With `resolve` (`board`, optional `net` and `layer`, `kind` and `mode`), return
+    /// `{revision, winner, level}`: the winning rule from [`Project::resolve_design_rule_on_layer`]
+    /// and its scope level, both null when no enabled rule of that kind and mode matches. A winner
+    /// that borrows its dimension from a named set also carries the effective `value_nm`, and
+    /// the result adds that set as `rule_set`.
+    ///
+    /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
+    /// for a malformed `resolve` object; `NotFound` for an unknown board, net or layer.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {

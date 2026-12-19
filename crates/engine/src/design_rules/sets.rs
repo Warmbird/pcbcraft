@@ -66,13 +66,16 @@ impl Catalog {
         self.rules.is_empty() && self.sets.is_empty()
     }
 
+    /// The oldest record vocabulary that expresses the whole catalog: a layer or layer-group
+    /// selector needs [`LAYER_FORMAT`]; otherwise a set, a set reference or a class-pair cell
+    /// needs [`SET_FORMAT`]; otherwise the rules decide.
     pub(super) fn format(&self) -> &'static str {
         if self.rules.iter().any(|rule| rule.scope.layer.is_some() || rule.scope.layer_group.is_some()) {
-            "pcbcraft-design-rules/3"
-        } else if self.sets.is_empty() && self.rules.iter().all(|rule| rule.scope.class_pair.is_none()) {
-            FORMAT
+            LAYER_FORMAT
+        } else if !self.sets.is_empty() || self.rules.iter().any(|rule| rule.rule_set.is_some() || rule.scope.class_pair.is_some()) {
+            SET_FORMAT
         } else {
-            "pcbcraft-design-rules/2"
+            content_format(&self.rules)
         }
     }
 

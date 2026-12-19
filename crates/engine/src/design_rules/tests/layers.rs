@@ -83,3 +83,77 @@ fn reject_unknown_layers_groups_and_ambiguous_selectors() {
     assert!(s.execute(INSPECT, &query).is_err());
     assert_eq!(s.revision(), before);
 }
+
+#[test]
+fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
+    let inline = Rule::clone(&project_rule(1));
+    let mut net_rule = Rule::clone(&project_rule(2));
+    net_rule.scope.nets = Some(vec![Uuid::from_u128(9)]);
+    let mut exact = Rule::clone(&project_rule(3));
+    exact.scope.layer = Some(Uuid::from_u128(10));
+    let mut grouped = Rule::clone(&project_rule(4));
+    grouped.scope.layer_group = Some(LayerGroup::Outer);
+    let mut net_grouped = Rule::clone(&project_rule(5));
+    net_grouped.scope.nets = Some(vec![Uuid::from_u128(9)]);
+    net_grouped.scope.layer_group = Some(LayerGroup::Inner);
+    let mut borrowing = Rule::clone(&project_rule(6));
+    borrowing.scope.layer = Some(Uuid::from_u128(10));
+    borrowing.value_nm = None;
+    borrowing.rule_set = Some(Uuid::from_u128(7));
+    let set = Arc::new(RuleSet { id: Uuid::from_u128(7), revision: 1, name: "Isolation".into(), values: [(Property::ClearanceNm, 300_000)].into() });
+    let catalog = |rules: Vec<Rule>, sets: Vec<Arc<RuleSet>>| Catalog { rules: rules.into_iter().map(Arc::new).collect(), sets };
+    let round_trip = |catalog: &Catalog| -> String {
+        let text = encode(catalog).unwrap();
+        let record: Record = serde_json::from_str(&text).unwrap();
+        assert_eq!(record.format, catalog.format());
+        assert_eq!(record.sets.is_some(), matches!(catalog.format(), SET_FORMAT | LAYER_FORMAT), "{text}");
+        assert_eq!(&decode(record).unwrap(), catalog);
+        text
+    };
+    let refuse = |text: String| decode(serde_json::from_str(&text).unwrap()).unwrap_err();
+
+    for (rules, sets) in [
+        (vec![exact], Vec::new()),
+        (vec![inline.clone(), grouped], Vec::new()),
+        (vec![inline.clone(), net_grouped], Vec::new()),
+        (vec![inline.clone(), borrowing], vec![set.clone()]),
+    ] {
+        let layered = catalog(rules, sets);
+        assert_eq!(layered.format(), LAYER_FORMAT);
+        let text = round_trip(&layered);
+        assert!(text.contains(",\"sets\":["), "{text}");
+        assert!(refuse(text.replace(LAYER_FORMAT, SET_FORMAT)).contains(LAYER_FORMAT));
+        if text.contains(",\"sets\":[]") {
+            assert!(!refuse(text.replace(",\"sets\":[]", "")).is_empty());
+            for earlier in [NET_FORMAT, FORMAT] {
+                let understated = text.replace(LAYER_FORMAT, earlier).replace(",\"sets\":[]", "");
+                assert!(refuse(understated).contains(LAYER_FORMAT));
+            }
+        }
+    }
+
+    let unary_text = round_trip(&catalog(vec![inline.clone()], Vec::new()));
+    let netted_text = round_trip(&catalog(vec![inline.clone(), net_rule], Vec::new()));
+    let set_text = round_trip(&catalog(vec![inline], vec![set]));
+    for (text, earlier) in [(unary_text, FORMAT), (netted_text, NET_FORMAT)] {
+        let overstated = text.replace(earlier, LAYER_FORMAT).replacen("\n  ]}", "\n  ],\"sets\":[]}", 1);
+        assert!(refuse(overstated).contains(LAYER_FORMAT));
+    }
+    assert!(refuse(set_text.replace(SET_FORMAT, LAYER_FORMAT)).contains(LAYER_FORMAT));
+
+    let mut s = board_fixture();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    create(&mut s, definition("Base", "clearance_nm", json!({}), 200_000));
+    let earlier = encode_documents(s.snapshot().unwrap()).unwrap();
+    let earlier_text = String::from_utf8(earlier[ENTRY_POINT].clone()).unwrap();
+    assert!(earlier_text.contains(&format!("\"design_rules\": {{\"format\":\"{FORMAT}\"")), "{earlier_text}");
+    assert!(!earlier_text.contains("\"sets\""), "{earlier_text}");
+    create(&mut s, definition("Outer", "clearance_nm", json!({"layer_group":"outer"}), 250_000));
+    let layered = encode_documents(s.snapshot().unwrap()).unwrap();
+    let layered_text = String::from_utf8(layered[ENTRY_POINT].clone()).unwrap();
+    assert!(layered_text.contains(&format!("\"design_rules\": {{\"format\":\"{LAYER_FORMAT}\"")), "{layered_text}");
+    assert!(layered_text.contains(",\"sets\":[]},\n"), "{layered_text}");
+    assert_eq!(decode_documents(&layered).unwrap().design_rules(), s.project().unwrap().design_rules());
+    edit(&mut s, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), earlier);
+}
