@@ -215,12 +215,7 @@ impl Editor for LiveEditor<'_> {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    Some(
-                        pcbcraft_mcp::plugin::run_on_session(&mut self.app.session, params, cancelled, None)
-                            .map(|(value, _)| value)
-                            .map_err(|err| err.0),
-                    )
+                    Some(Err(Failure::new(ErrorCode::Unavailable, "plugin.run requires the live control worker, not the UI thread")))
                 }
             }
             _ => None,
@@ -258,6 +253,8 @@ mod plugin_tests {
         let mut app = PcbApp::default();
         let ctx = egui::Context::default();
         let mut editor = LiveEditor { app: &mut app, ctx: &ctx };
+        let direct = editor.plugin_command(RUN_COMMAND, &json!({})).unwrap().unwrap_err();
+        assert_eq!(direct.code(), ErrorCode::Unavailable.as_str());
         let inspected = editor
             .plugin_command(INSPECT_COMMAND, &json!({"folder": "web-check", "manifest": manifest, "component_base64": "AGFzbQ0AAQA="}))
             .expect("plugin.inspect handled")

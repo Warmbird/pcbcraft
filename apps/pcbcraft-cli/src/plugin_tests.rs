@@ -39,7 +39,7 @@ fn cli_plugin_inspect_and_run_read_two_edits_and_reopen_without_package() {
     assert!(read_out["run_usage"]["fuel_consumed"].as_u64().unwrap() > 0);
 
     // 2. Copy two-edits package to a disposable directory, inspect, run, save output, then delete package.
-    let disposable_pkg = temp.path().join("disposable-two-edits");
+    let disposable_pkg = temp.path().join("disposable").join("two-edits");
     std::fs::create_dir_all(&disposable_pkg).unwrap();
     std::fs::copy(fixture_dir("two-edits").join("manifest.json"), disposable_pkg.join("manifest.json")).unwrap();
     std::fs::copy(fixture_dir("two-edits").join("plugin.wasm"), disposable_pkg.join("plugin.wasm")).unwrap();

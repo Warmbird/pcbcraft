@@ -69,7 +69,7 @@ impl Drop for TempDir {
 fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     let temp = TempDir::new("timing");
     let log_path = temp.path().join("timing.jsonl");
-    let sink = TimingSink::open(&log_path).unwrap();
+    let sink = TimingSink::to_file(&log_path).unwrap();
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit))).with_timing(sink);
 
     // Discovery exposes both plugin.inspect and plugin.run.
@@ -154,7 +154,8 @@ fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     // Verify #1103 timing log recorded the plugin phases with clamped_ns == 0.
     let log = std::fs::read_to_string(&log_path).unwrap();
     let records: Vec<CallRecord> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let run_records: Vec<&CallRecord> = records.iter().filter(|r| r.command.as_deref() == Some("plugin.run")).collect();
+    let run_records: Vec<&CallRecord> =
+        records.iter().filter(|r| r.tool.as_deref() == Some("execute") && r.command.as_deref() == Some("plugin.run")).collect();
     assert_eq!(run_records.len(), 2);
     for record in run_records {
         assert_eq!(record.clamped_ns, 0);
@@ -259,6 +260,24 @@ impl Write for SharedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn failed_stdout_does_not_wait_for_stdin_eof() {
+    let (tx, rx) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        let input = BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 });
+        // An empty fixed-size destination fails the first write_all with WriteZero.
+        let output = std::io::Cursor::new([0_u8; 0]);
+        let _ = done.send(server.serve_cancellable(input, output));
+    });
+    tx.send(b"not-json\n".to_vec()).unwrap();
+    let response = result.recv_timeout(std::time::Duration::from_secs(5));
+    drop(tx);
+    server.join().unwrap();
+    assert_eq!(response.unwrap().unwrap_err().kind(), std::io::ErrorKind::WriteZero);
 }
 
 #[test]

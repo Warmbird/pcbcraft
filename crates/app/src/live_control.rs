@@ -74,7 +74,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_PEERS: usize = 4;
 
 /// Shared slot holding the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
-type PluginCancelSlot = Mutex<Option<Arc<AtomicBool>>>;
+type PluginCancelSlot = Mutex<Option<(String, Arc<AtomicBool>)>>;
 
 /// Shared slot holding the active plugin run's latest `(fraction, message)` progress update.
 #[cfg(feature = "plugins")]
@@ -632,7 +632,7 @@ impl LiveControl {
 
     /// Register or clear the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
     #[cfg(feature = "plugins")]
-    fn set_plugin_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+    fn set_plugin_cancel(&self, flag: Option<(String, Arc<AtomicBool>)>) {
         if let Ok(mut guard) = self.plugin_cancel.lock() {
             *guard = flag;
         }
@@ -1018,7 +1018,7 @@ impl RemotePackageCompletion {
 }
 
 #[cfg(feature = "plugins")]
-type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun, Failure>, u64, u64);
+type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun, Failure>, pcbcraft_engine::plugin_host::RunReport, u64, u64);
 
 #[cfg(feature = "plugins")]
 struct PendingPluginRun {
@@ -1897,6 +1897,7 @@ impl PcbApp {
                 }
                 None => (0, None),
             };
+            let mut report = pcbcraft_engine::plugin_host::RunReport::default();
             let outcome = pcbcraft_mcp::plugin::read_package_dir(std::path::Path::new(&parsed.path))
                 .map_err(pcbcraft_mcp::plugin::failure_from_host_error)
                 .and_then(|pkg| {
@@ -1918,15 +1919,21 @@ impl PcbApp {
                             }
                         },
                     )
-                    .map_err(|err| pcbcraft_mcp::plugin::failure_from_host_error(err.0))
+                    .inspect(|completed| report = completed.report())
+                    .map_err(|err| {
+                        report = err.1;
+                        pcbcraft_mcp::plugin::failure_from_host_error(err.0)
+                    })
                 });
             let run_ns = run_start.map_or(0, elapsed_ns);
-            let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
+            let _ = tx.try_send((outcome, report, queue_wait_ns, run_ns));
             worker_ctx.request_repaint();
         }) {
             Ok(_) => {
-                if let Some(live) = &self.live_control {
-                    live.set_plugin_cancel(Some(Arc::clone(&cancel)));
+                if let Some(live) = &self.live_control
+                    && let Some(id) = request.body()["params"]["plugin_run_id"].as_str()
+                {
+                    live.set_plugin_cancel(Some((id.to_owned(), Arc::clone(&cancel))));
                 }
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_plugin_run.pending = Some(PendingPluginRun {
@@ -1994,34 +2001,26 @@ impl PcbApp {
         let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::plugin_host::RUN_COMMAND);
         let result = match outcome {
             Err(error) => Err(error),
-            Ok((worker_result, queue_wait_ns, run_ns)) => {
+            Ok((worker_result, report, queue_wait_ns, run_ns)) => {
                 request.with_timing(|t| {
+                    let compile = duration_ns(report.compile);
+                    let instantiate = duration_ns(report.instantiate);
+                    let commands = duration_ns(report.commands);
+                    let overhead = run_ns.saturating_sub(compile.saturating_add(instantiate).saturating_add(commands));
                     t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(queue_wait_ns);
+                    t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead);
+                    t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile);
+                    t.editor.plugin_instantiate_ns = t.editor.plugin_instantiate_ns.saturating_add(instantiate);
+                    t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands);
                 });
                 if request.expired() {
-                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
                     Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
                 } else if let Some(failure) = refusal {
-                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
                     Err(failure)
                 } else {
                     match worker_result {
-                        Err(failure) => {
-                            request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
-                            Err(failure)
-                        }
+                        Err(failure) => Err(failure),
                         Ok(completed) => {
-                            let compile_ns = duration_ns(completed.report().compile);
-                            let instantiate_ns = duration_ns(completed.report().instantiate);
-                            let commands_ns = duration_ns(completed.report().commands);
-                            let plugin_worker_sum = compile_ns.saturating_add(instantiate_ns).saturating_add(commands_ns);
-                            let overhead_ns = run_ns.saturating_sub(plugin_worker_sum);
-                            request.with_timing(|t| {
-                                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead_ns);
-                                t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile_ns);
-                                t.editor.plugin_instantiate_ns = t.editor.plugin_instantiate_ns.saturating_add(instantiate_ns);
-                                t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands_ns);
-                            });
                             if completed.has_edits() && !request.authority.grant_commit(request.deadline) {
                                 Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
                             } else {
@@ -2392,9 +2391,15 @@ fn serve_peer(
         return;
     };
     if body["method"].as_str() == Some("plugin.cancel") {
-        let cancelled = plugin_cancel.lock().ok().and_then(|guard| guard.as_ref().cloned()).is_some_and(|flag| {
-            flag.store(true, Ordering::Release);
-            true
+        let id = body["params"]["plugin_run_id"].as_str();
+        let cancelled = plugin_cancel.lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|(active, flag)| {
+                if Some(active.as_str()) != id {
+                    return false;
+                }
+                flag.store(true, Ordering::Release);
+                true
+            })
         });
         let _ = peer.send(&json!({"result": {"cancelled": cancelled}}));
         return;

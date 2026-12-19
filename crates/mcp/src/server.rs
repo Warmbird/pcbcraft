@@ -339,10 +339,8 @@ impl Server {
     /// `notifications/progress` frames on `output`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn serve_cancellable<R: BufRead + Send + 'static, W: Write + Send + 'static>(&mut self, mut input: R, output: W) -> std::io::Result<()> {
-        let active: ActiveRequestSlot = Arc::new(Mutex::new(None));
-        let pre_cancelled: PreCancelledSet = Arc::new(Mutex::new(BTreeSet::new()));
-        let active_reader = Arc::clone(&active);
-        let pre_reader = Arc::clone(&pre_cancelled);
+        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
+        let reader_state = Arc::clone(&cancellations);
         let (tx, rx) = mpsc::channel::<FrameEnvelope>();
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
             loop {
@@ -355,19 +353,12 @@ impl Server {
                             && let Ok(text) = std::str::from_utf8(bytes)
                             && let Some(req_id) = parse_cancellation_id(text)
                         {
-                            let mut matched = false;
-                            if let Ok(guard) = active_reader.lock()
-                                && let Some((current_id, flag)) = guard.as_ref()
-                                && *current_id == req_id
-                            {
-                                flag.store(true, Ordering::Release);
-                                matched = true;
-                            }
-                            if !matched
-                                && let Ok(mut set) = pre_reader.lock()
-                                && set.len() < 256
-                            {
-                                set.insert(req_id);
+                            if let Ok(mut state) = reader_state.lock() {
+                                if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == req_id) {
+                                    flag.store(true, Ordering::Release);
+                                } else if state.pending.len() < 256 {
+                                    state.pending.insert(req_id);
+                                }
                             }
                             continue;
                         }
@@ -381,7 +372,7 @@ impl Server {
                     }
                 }
             }
-        });
+        })?;
 
         let shared_out: SharedOutput = Arc::new(Mutex::new(Box::new(output)));
         let mut loop_result: std::io::Result<()> = Ok(());
@@ -393,14 +384,15 @@ impl Server {
                     break;
                 }
             };
-            let result = self.handle_cancellable_frame(frame, started, read_ns, payload_bytes, &active, &pre_cancelled, &shared_out);
+            let result = self.handle_cancellable_frame(frame, started, read_ns, payload_bytes, &cancellations, &shared_out);
             if let Err(error) = result {
                 loop_result = Err(error);
                 break;
             }
         }
-        if let Ok(handle) = reader {
-            let _ = handle.join();
+        // A failed write does not imply EOF: stdin may still be blocked in read_frame_timed.
+        if loop_result.is_ok() {
+            let _ = reader.join();
         }
         loop_result
     }
@@ -408,15 +400,13 @@ impl Server {
     /// Dispatch one frame received on [`Self::serve_cancellable`], wiring per-request cancellation
     /// and JSON-RPC `notifications/progress` frames onto `shared_out`.
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
     fn handle_cancellable_frame(
         &mut self,
         frame: Frame,
         started: CallStart,
         stdio_read_ns: u64,
         payload_bytes: usize,
-        active: &ActiveRequestSlot,
-        pre_cancelled: &PreCancelledSet,
+        cancellations: &Mutex<Cancellations>,
         shared_out: &SharedOutput,
     ) -> std::io::Result<()> {
         let write_shared = |bytes: &[u8]| -> std::io::Result<()> {
@@ -464,13 +454,11 @@ impl Server {
             if self.cancelled_ids.remove(key) {
                 cancelled.store(true, Ordering::Release);
             }
-            if let Ok(mut set) = pre_cancelled.lock()
-                && set.remove(key)
-            {
-                cancelled.store(true, Ordering::Release);
-            }
-            if let Ok(mut guard) = active.lock() {
-                *guard = Some((key.clone(), Arc::clone(&cancelled)));
+            if let Ok(mut state) = cancellations.lock() {
+                if state.pending.remove(key) {
+                    cancelled.store(true, Ordering::Release);
+                }
+                state.active = Some((key.clone(), Arc::clone(&cancelled)));
             }
         }
         let progress_token = msg.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).cloned();
@@ -517,8 +505,8 @@ impl Server {
         } else if let Some(reply) = self.handle_message_with_context(msg, raw_error.as_deref(), &context) {
             outcome = write_shared(reply.to_string().as_bytes());
         }
-        if let Ok(mut guard) = active.lock() {
-            *guard = None;
+        if let Ok(mut state) = cancellations.lock() {
+            state.active = None;
         }
         outcome
     }
@@ -1237,13 +1225,13 @@ impl Write for WriteRef<'_> {
     }
 }
 
-/// Shared slot holding the currently executing JSON-RPC request id and its cancellation flag.
+/// Dispatch transfers a request from pending to active under the reader's same lock.
 #[cfg(not(target_arch = "wasm32"))]
-type ActiveRequestSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
-
-/// Shared set of request ids cancelled before dispatch reached them.
-#[cfg(not(target_arch = "wasm32"))]
-type PreCancelledSet = Arc<Mutex<BTreeSet<String>>>;
+#[derive(Default)]
+struct Cancellations {
+    active: Option<(String, Arc<AtomicBool>)>,
+    pending: BTreeSet<String>,
+}
 
 /// Shared stdout writer protected by a mutex for progress notifications and responses.
 #[cfg(not(target_arch = "wasm32"))]
