@@ -461,7 +461,7 @@ fn large_board(component_count: usize) -> Session {
         instance.ordinal = id;
         instance.reference_number = index + 1;
         instance.reference = format!("R{}", index + 1);
-        Arc::make_mut(&mut project.components).insert(id, instance);
+        project.insert_component(instance);
         Arc::make_mut(&mut project.units).insert((id, prototype.unit.clone()), id);
         let mut symbol = prototype.clone();
         symbol.ordinal = id;
@@ -473,6 +473,7 @@ fn large_board(component_count: usize) -> Session {
         Arc::make_mut(&mut project.board).assignments.insert(id, assignment);
     }
     project.sheet_mut().connectivity = Arc::default();
+    project.assign_object_ids(Some(session.project().unwrap())).unwrap();
     session.open_snapshot(Arc::new(project));
     edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
     session
