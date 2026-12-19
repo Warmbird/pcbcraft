@@ -2065,6 +2065,19 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
             }),
         ),
         (
+            "pair_classes",
+            tamper(&|s| {
+                apply(
+                    s,
+                    crate::net_classes::SET_PAIR_CLASS,
+                    json!({"class":Uuid::from_u128(0x9ab),"name":"Diff90","priority":0,"gap_nm":200_000,"pairs":[]}),
+                );
+                assert!(s.project().unwrap().net_classes.definitions.is_empty());
+                assert!(!s.project().unwrap().net_classes.pair_classes.is_empty());
+                assert!(s.project().unwrap().net_registry.records.is_empty());
+            }),
+        ),
+        (
             "parameters",
             tamper(&|s| {
                 apply(s, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));

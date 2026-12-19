@@ -50,7 +50,8 @@ impl OccurrencePreparation {
             .unwrap_or(0)
             .max(next.components.last_key_value().map_or(0, |(&id, _)| id))
             .max(next.board.footprints().last().map_or(0, |f| f.id))
-            .max(next.board.baseline.as_ref().and_then(|b| b.components.keys().next_back().copied()).unwrap_or(0));
+            .max(next.board.baseline.as_ref().and_then(|b| b.components.keys().next_back().copied()).unwrap_or(0))
+            .max(next.assembly_variants.iter().map(crate::board::assembly::variants::Variant::highest_component).max().unwrap_or(0));
         let count = next.sheets.len();
         Self::new(next, preview, highest, Some(Vec::with_capacity(count)))
     }
@@ -136,6 +137,9 @@ impl OccurrencePreparation {
                     self.highest = self
                         .highest
                         .max(sheet.texts.last().map_or(0, |t| t.id))
+                        .max(sheet.graphics.last().map_or(0, |g| g.id))
+                        .max(sheet.buses.last().map_or(0, |b| b.id))
+                        .max(sheet.bus_entries.last().map_or(0, |e| e.id))
                         .max(sheet.symbols.last().map_or(0, |s| s.ordinal))
                         .max(sheet.wires.last().map_or(0, |w| w.ordinal))
                         .max(sheet.junctions.last_key_value().map_or(0, |(&id, _)| id));
