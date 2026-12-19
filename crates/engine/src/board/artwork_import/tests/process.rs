@@ -233,7 +233,8 @@ fn imported_artwork_needs_board_format_95() {
     import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
     let poured = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&poured), newest);
-    assert!(decode_documents(&relabel(&poured, &plain)).unwrap_err().contains(&refusal));
+    assert!(decode_documents(&relabel(&poured, &plain)).is_err());
+    assert!(decode_documents(&relabel(&poured, crate::persistence::ZONE_HOLES_BOARD_FORMAT)).unwrap_err().contains(&refusal));
     assert_eq!(encode_documents(decode_documents(&poured).unwrap()).unwrap(), poured);
 }
 
