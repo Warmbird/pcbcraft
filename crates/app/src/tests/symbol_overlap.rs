@@ -15,6 +15,17 @@ fn editor(width: f32, dark: bool) -> Harness<'static, PcbApp> {
     h
 }
 
+/// Send a real secondary click to the canvas, releasing after one input frame so
+/// background live-check repaints cannot stretch the press into a long press.
+fn right_click_canvas_at(h: &mut Harness<'_, PcbApp>, point: egui::Pos2) {
+    h.hover_at(point);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE });
+    h.run();
+}
+
 /// Overlapping placement stays allowed, warns in the actual preview and remains marked after
 /// placement. Choosing a hidden symbol is read-only and subsequent dragging moves that symbol.
 #[test]
@@ -44,10 +55,7 @@ fn symbol_overlap_warns_and_the_chooser_can_recover_a_hidden_symbol() {
         let second = before.symbols()[1].id();
         let first_label = format!("Select {}", before.symbols()[0].display_reference(&before.reference(&before.symbols()[0])));
         let second_label = format!("Select {}", before.symbols()[1].display_reference(&before.reference(&before.symbols()[1])));
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-            h.run();
-        }
+        right_click_canvas_at(&mut h, point);
         let menu = h.get_by_label("Select symbol").rect();
         h.hover_at(menu.center());
         h.run_steps(20);
@@ -86,11 +94,7 @@ fn coincident_symbols_coalesce_markers_and_stale_choices_are_not_reused() {
     assert_eq!(h.query_all_by_label("Overlapping symbols").count(), 1);
     let canvas = h.get_by_label("Schematic canvas").rect();
     let point = h.state().views.active.camera.screen(pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }, canvas);
-    h.hover_at(point);
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
+    right_click_canvas_at(&mut h, point);
     let row = h.get_by_label("Select symbol").rect();
     h.hover_at(row.center());
     h.run_steps(20);
