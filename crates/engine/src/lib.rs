@@ -4143,19 +4143,19 @@ const CATALOG: &[Command] = &[
     Command {
         id: PREVIEW_SWAP,
         title: "Preview Pin or Gate Swap",
-        summary: "Review a board-originated terminal exchange using the footprint's pinned symbol groups, without editing the project.",
+        summary: "Preview a board-driven pin or gate swap. Reviews the terminal exchange against the footprint's pinned symbol groups without editing the project.",
         params: TERMINAL_SWAP_PREVIEW_PARAMS,
     },
     Command {
         id: APPLY_SWAP,
         title: "Apply Pin or Gate Swap",
-        summary: "Accept the reviewed terminal swap on both the schematic and the board in one undo step.",
+        summary: "Apply a reviewed pin or gate swap. Accepts the preview on both the schematic and the board in one undo step.",
         params: &[Param { required: true, ..BOARD }, SWAP_PLAN_TOKEN, EXPECTED_REVISION],
     },
     Command {
         id: CANCEL_SWAP,
         title: "Cancel Pin or Gate Swap",
-        summary: "Revoke only the addressed terminal-swap preview without editing the project.",
+        summary: "Cancel a pending pin or gate swap preview. Revokes only the addressed terminal-swap preview without editing the project.",
         params: &[SWAP_PLAN_TOKEN],
     },
     Command {
