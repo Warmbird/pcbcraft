@@ -2031,9 +2031,8 @@ impl IslandContext<'_> {
                     if steps.is_multiple_of(WORK_CHUNK) {
                         yield_unit().await;
                     }
-                    if let Some(loop_idx) = edges
-                        .get(edge_idx)
-                        .and_then(|edge| removed_sub_edges.get(&edge.track_local)?.get(&edge.sub_index).copied().flatten())
+                    if let Some(loop_idx) =
+                        edges.get(edge_idx).and_then(|edge| removed_sub_edges.get(&edge.track_local)?.get(&edge.sub_index).copied().flatten())
                     {
                         best = Some(best.map_or(loop_idx, |prev| prev.max(loop_idx)));
                     }

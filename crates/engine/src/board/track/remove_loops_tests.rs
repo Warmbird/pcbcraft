@@ -627,12 +627,8 @@ fn shared_track_corner_stubs_are_attributed_to_their_own_loops() {
             "reversed={reversed}: right reported {right_reported} nm, expected {right_expected} nm (stub={stub_len} nm)"
         );
 
-        let split_originals: BTreeSet<Uuid> = report["split_tracks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| entry["original"].as_str().unwrap().parse().unwrap())
-            .collect();
+        let split_originals: BTreeSet<Uuid> =
+            report["split_tracks"].as_array().unwrap().iter().map(|entry| entry["original"].as_str().unwrap().parse().unwrap()).collect();
         assert_eq!(split_originals, BTreeSet::from([shared_horiz, left_leg, right_leg]), "reversed={reversed}: {report}");
         assert_eq!(
             ids(&report["kept_locked"]),
