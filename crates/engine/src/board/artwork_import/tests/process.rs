@@ -418,18 +418,8 @@ fn straightening_respects_floating_artwork_pour_holding_back_a_zone() {
     let target = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
 
     // Import an 18 mm x 4 mm floating pour spanning x in [-4, 14] mm, y in [50, 54] mm (72 mm^2).
-    let rect: &[(i32, &str)] = &[
-        (0, "LWPOLYLINE"),
-        (70, "1"),
-        (10, "0"),
-        (20, "0"),
-        (10, "18"),
-        (20, "0"),
-        (10, "18"),
-        (20, "4"),
-        (10, "0"),
-        (20, "4"),
-    ];
+    let rect: &[(i32, &str)] =
+        &[(0, "LWPOLYLINE"), (70, "1"), (10, "0"), (20, "0"), (10, "18"), (20, "0"), (10, "18"), (20, "4"), (10, "0"), (20, "4")];
     let imported = import(&mut s, json!({"format":"dxf","layer":front,"text":dxf_text(&[rect], Some("4")),"origin":mm(-4, 54)})).unwrap();
     let floating_id: Uuid = serde_json::from_value(imported["artwork_import"]["zone_ids"][0].clone()).unwrap();
     assert!(view(&s).zones().iter().find(|zone| zone.id == floating_id).unwrap().is_floating());

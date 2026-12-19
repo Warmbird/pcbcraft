@@ -2130,9 +2130,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary {
-            return Err(
-                "board.json: pad_override_format is a board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96 record".into(),
-            );
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
