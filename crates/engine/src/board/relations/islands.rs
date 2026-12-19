@@ -257,11 +257,14 @@ fn same_track_geometry(a: &Track, b: &Track) -> bool {
 
 /// Return whether two revisions of the same via occupy identical copper geometry and layers.
 fn same_via_geometry(a: &ViaNode<'_>, b: &ViaNode<'_>) -> bool {
+    let a_stack = a.via.pad_stack.as_deref();
+    let b_stack = b.via.pad_stack.as_deref();
+    let needs_drill = a_stack.is_some_and(|stack| !stack.copper.is_empty() || stack.has_dynamic_unconnected_inner());
     a.layers == b.layers
         && a.via.at == b.via.at
         && a.via.diameter_nm == b.via.diameter_nm
-        && a.via.pad_stack.as_deref().map(|stack| &stack.copper) == b.via.pad_stack.as_deref().map(|stack| &stack.copper)
-        && (a.via.pad_stack.as_deref().is_none_or(|stack| stack.copper.is_empty()) || a.via.drill_nm == b.via.drill_nm)
+        && a_stack.map(|stack| (&stack.copper, stack.unconnected_inner)) == b_stack.map(|stack| (&stack.copper, stack.unconnected_inner))
+        && (!needs_drill || a.via.drill_nm == b.via.drill_nm)
 }
 
 /// Diff two track tables by `Track::id` in linear time without allocating contours or maps when
@@ -510,12 +513,11 @@ pub(super) fn check_with(
     let groups: &[Vec<usize>] = if let Some(contacts) = precomputed.filter(|contacts| contacts.covers(nodes)) {
         contacts.groups
     } else {
-        let ties = candidate
-            .board_target()
-            .and_then(|target| candidate.board_view(target))
-            .map_or_else(Default::default, board::pad_groups::DirectPadTies::capture);
+        let view = candidate.board_target().and_then(|target| candidate.board_view(target));
+        let ties = view.map_or_else(Default::default, board::pad_groups::DirectPadTies::capture);
         let order = candidate.board.setup.as_ref().map(board::padstack::copper_order).unwrap_or_default();
-        let contacts = if after.arcs.is_empty() {
+        let via_groups = view.and_then(board::view::BoardView::resolve_via_conductive_groups_if_dynamic);
+        let contacts = if after.arcs.is_empty() && via_groups.is_none() {
             track::IslandBuilder::complete_with_order(&after.lands, after.tracks, after.vias, &order, Some(&ties))
         } else {
             track::IslandBuilder::complete_with_arcs(
@@ -525,7 +527,7 @@ pub(super) fn check_with(
                     vias: after.vias,
                     arcs: after.arcs,
                     copper_order: &order,
-                    via_groups: None,
+                    via_groups: via_groups.as_deref(),
                 },
                 Some(&ties),
             )

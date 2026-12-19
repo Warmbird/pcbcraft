@@ -120,6 +120,27 @@ impl InnerLandResolution {
         Self::current(view)
     }
 
+    /// Resolve dynamic inner lands against an explicit `fill` (such as a frozen captured
+    /// fabrication fill), bypassing the live `filled_zones()` slot while sharing the snapshot
+    /// cache keyed by that exact fill.
+    pub(crate) fn for_fill(view: BoardView<'_>, fill: Option<&Arc<fill::Fill>>) -> Arc<Self> {
+        if !view.has_dynamic_unconnected_inner() {
+            return Arc::default();
+        }
+        let key = Key::with_fill(view, fill);
+        if let Some(hit) = Cache::lock(view.project()).find(&key) {
+            return hit;
+        }
+        #[cfg(test)]
+        {
+            crate::board::track::WHOLE_BOARD_ISLANDS.set(crate::board::track::WHOLE_BOARD_ISLANDS.get() + 1);
+            SYNCHRONOUS_RESOLUTIONS.set(SYNCHRONOUS_RESOLUTIONS.get() + 1);
+        }
+        let mut work = Work::with_key(view, key, fill.cloned());
+        while !work.step(view, usize::MAX) {}
+        work.publish(view)
+    }
+
     /// Full per-layer connectivity and resolved lands for board inspection (vias and pads),
     /// including boards whose pads/vias do not carry `unconnected_inner`. Memoised per snapshot,
     /// so every inspection entry point on one snapshot shares one pass.

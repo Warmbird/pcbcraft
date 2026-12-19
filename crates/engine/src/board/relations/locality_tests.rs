@@ -1393,3 +1393,88 @@ fn project_rename_refuses_a_new_short_in_a_relation_island() {
     assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// F4 regression (relations::islands): `check_with` uses resolved dynamic via groups (so an
+/// opposite-net track in a `remove` via's suppressed In2 annulus is not a false `affected_short`),
+/// and `same_via_geometry` detects both `unconnected_inner` policy toggles and `drill_nm` changes
+/// when `stack.copper` is empty.
+#[test]
+fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
+    use crate::board::padstack::{ViaPadStack, ViaUnconnectedInner};
+    use crate::board::relations::islands::check_with;
+    use std::sync::Arc;
+
+    let mut s = crate::board::ratsnest::tests::fixture();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    run(
+        &mut s,
+        crate::CONNECT_PINS,
+        json!({"from": {"symbol": symbols[1], "terminal": "2"}, "to": {"symbol": symbols[2], "terminal": "2"}}),
+    )
+    .unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 4, "resolve_existing_footprints": true})).unwrap();
+    run(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({})).unwrap();
+    crate::board::drc::tests::outline(&mut s);
+
+    let copper = view(&s).copper_order();
+    let [front, _inner1, inner2, _back] = [copper[0], copper[1], copper[2], copper[3]];
+    let fps: Vec<_> = view(&s).footprints().collect();
+    let fp0_id = fps[0].id.clone();
+    let pad_a = fps[0].pads.iter().find(|p| p.net.is_some()).unwrap();
+    let net_a = pad_a.net.clone().unwrap();
+    let pad_a_center = pad_a.center;
+    let pad_b = fps.iter().flat_map(|fp| &fp.pads).find(|p| p.net.as_ref().is_some_and(|n| n != &net_a)).unwrap();
+    let pad_b_center = pad_b.center;
+
+    let via_a_at = at(20_000_000, 20_000_000);
+    run(
+        &mut s,
+        crate::ADD_VIA,
+        json!({"at": via_a_at, "via_diameter_nm": 800_000, "via_drill_nm": 300_000, "pad_stack": {"unconnected_lands": "remove"}}),
+    )
+    .unwrap();
+    run(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"layer": front, "width_nm": 200_000, "points": [pad_a_center, at(pad_a_center.x_nm, via_a_at.y_nm), via_a_at]}),
+    )
+    .unwrap();
+
+    let y_pass = via_a_at.y_nm + 420_000;
+    let via_b_at = at(15_000_000, y_pass);
+    run(&mut s, crate::ADD_VIA, json!({"at": via_b_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    run(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"layer": front, "width_nm": 200_000, "points": [pad_b_center, at(pad_b_center.x_nm, via_b_at.y_nm + 5_000_000), at(via_b_at.x_nm, via_b_at.y_nm + 5_000_000), via_b_at]}),
+    )
+    .unwrap();
+    let before_in2 = s.snapshot().unwrap();
+    run(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"layer": inner2, "width_nm": 100_000, "points": [via_b_at, at(via_a_at.x_nm + 3_000_000, y_pass)]}),
+    )
+    .unwrap();
+    let after_in2 = s.snapshot().unwrap();
+    let bodies = BTreeSet::from([fp0_id]);
+
+    // 1. Routing Net B through via_a's reclaimed In2 annulus must not trigger a false short.
+    check_with(&before_in2, &after_in2, &bodies, None).expect("reclaimed In2 annulus must clear Net B track");
+
+    // 2. Toggling via_a from `remove` to `keep` creates a real short on In2; `same_via_geometry`
+    // must detect `unconnected_inner` changing and report `affected_short`.
+    let mut toggled_keep = (*after_in2).clone();
+    Arc::make_mut(&mut toggled_keep.board).vias.iter_mut().find(|v| v.at == via_a_at).unwrap().pad_stack =
+        Some(Arc::new(ViaPadStack { copper: Vec::new(), front_mask: None, back_mask: None, unconnected_inner: Some(ViaUnconnectedInner::Same) }));
+    let err = check_with(&after_in2, &toggled_keep, &bodies, None).unwrap_err();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+
+    // 3. Expanding `drill_nm` while `unconnected_inner` is `remove` and `stack.copper` is empty
+    // makes the bare barrel touch the Net B track on In2 (375_000 + 50_000 = 425_000 >= 420_000);
+    // `same_via_geometry` must detect the `drill_nm` change and report `affected_short`.
+    let mut widened_drill = (*after_in2).clone();
+    Arc::make_mut(&mut widened_drill.board).vias.iter_mut().find(|v| v.at == via_a_at).unwrap().drill_nm = 750_000;
+    let err = check_with(&after_in2, &widened_drill, &bodies, None).unwrap_err();
+    assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
+}

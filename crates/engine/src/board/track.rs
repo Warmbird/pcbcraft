@@ -996,8 +996,24 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
     }
     let old_order = before.copper_order();
     let new_order = after.copper_order();
-    let old = IslandBuilder::with_order(&old_lands, before.tracks(), before.vias(), &old_order);
-    let new = IslandBuilder::with_order(&new_lands, after.tracks(), after.vias(), &new_order);
+    let old_via_groups = before.resolve_via_conductive_groups_if_dynamic();
+    let new_via_groups = after.resolve_via_conductive_groups_if_dynamic();
+    let old = if let Some(groups) = old_via_groups.as_deref() {
+        IslandBuilder::with_arc_geometries(
+            CopperItems { lands: &old_lands, tracks: before.tracks(), vias: before.vias(), arcs: &[], copper_order: &old_order, via_groups: Some(groups) },
+            &[],
+        )
+    } else {
+        IslandBuilder::with_order(&old_lands, before.tracks(), before.vias(), &old_order)
+    };
+    let new = if let Some(groups) = new_via_groups.as_deref() {
+        IslandBuilder::with_arc_geometries(
+            CopperItems { lands: &new_lands, tracks: after.tracks(), vias: after.vias(), arcs: &[], copper_order: &new_order, via_groups: Some(groups) },
+            &[],
+        )
+    } else {
+        IslandBuilder::with_order(&new_lands, after.tracks(), after.vias(), &new_order)
+    };
     let moved: Vec<_> = old_lands
         .iter()
         .map(|land| footprints.contains(&land.key.0))

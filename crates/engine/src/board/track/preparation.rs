@@ -261,6 +261,28 @@ struct PendingFinalize {
     final_check: FinalCheck,
 }
 
+/// Build a straight-copper `IslandBuilder` for `candidate`, applying dynamically resolved
+/// per-layer via conductive groups whenever any via carries a dynamic `unconnected_inner` policy.
+fn straight_island_builder(
+    candidate: &Project,
+    target: crate::board::view::BoardTarget,
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+) -> IslandBuilder {
+    let view = candidate.board_view(target);
+    let order = view.map_or_else(
+        || candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default(),
+        BoardView::copper_order,
+    );
+    let via_groups = view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
+    if let Some(groups) = via_groups.as_deref() {
+        IslandBuilder::with_arc_geometries(CopperItems { lands, tracks, vias, arcs: &[], copper_order: &order, via_groups: Some(groups) }, &[])
+    } else {
+        IslandBuilder::with_order(lands, tracks, vias, &order)
+    }
+}
+
 /// Candidate construction, reusable pad projection and bounded contact validation for a copper
 /// command. Dropping unfinished work never changes the source project, revision or history.
 pub struct CopperEditJob {
@@ -1157,9 +1179,23 @@ impl CopperEditJob {
             // board before finalizing.
             self.relation_groups = None;
             self.relation_only_contacts = !needs_revalidation;
-            self.builder = Some(IslandBuilder::new(lands, &candidate.board.tracks, &candidate.board.vias));
             self.via_next = 0;
             self.assigned.clear();
+            let needs_candidate_lands = report.changed()
+                && candidate.board_view(self.context.source.target).is_some_and(BoardView::has_dynamic_pad_unconnected_inner);
+            if needs_candidate_lands {
+                self.lands = None;
+                self.pitch_next = 0;
+                self.pitch_lands.clear();
+                self.pitch_projection = Default::default();
+                self.builder = None;
+                self.candidate = Some(candidate);
+                self.loop_removal = Some(report);
+                self.phase = 1;
+                self.work = 0;
+                return Ok(false);
+            }
+            self.builder = Some(straight_island_builder(&candidate, self.context.source.target, lands, &candidate.board.tracks, &candidate.board.vias));
             self.candidate = Some(candidate);
             self.loop_removal = Some(report);
             self.phase = 2;
@@ -1664,8 +1700,15 @@ impl CopperEditJob {
                     return Ok(true);
                 }
             }
-            1 if !self.moved_footprints.is_empty() => {
-                // Project the moved candidate's footprints in bounded batches before building contacts.
+            1 if self.contact_check.is_none()
+                && (!self.moved_footprints.is_empty()
+                    || self
+                        .candidate
+                        .as_ref()
+                        .and_then(|candidate| candidate.board_view(self.context.source.target))
+                        .is_some_and(BoardView::has_dynamic_pad_unconnected_inner)) =>
+            {
+                // Project the candidate's footprints in bounded batches before building contacts.
                 let candidate = self.candidate.as_ref().ok_or_else(|| CommandError::Unavailable("missing pitch candidate".into()))?;
                 let view = candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                 let next = self.pitch_next;
@@ -1677,8 +1720,7 @@ impl CopperEditJob {
                 }
                 let projected = std::mem::take(&mut self.pitch_lands);
                 projected.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
-                let order = view.copper_order();
-                self.builder = Some(IslandBuilder::with_order(&projected, view.tracks(), view.vias(), &order));
+                self.builder = Some(straight_island_builder(candidate, self.context.source.target, &projected, view.tracks(), view.vias()));
                 self.lands = Some(Arc::new(projected));
             }
             1 => {
@@ -1686,8 +1728,8 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 if let (Some(lands), Some(candidate)) = (&self.lands, &self.candidate) {
-                    let order = candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default();
-                    self.builder = Some(IslandBuilder::with_order(lands, &candidate.board.tracks, &candidate.board.vias, &order));
+                    self.builder =
+                        Some(straight_island_builder(candidate, self.context.source.target, lands, &candidate.board.tracks, &candidate.board.vias));
                 }
             }
             2 if self.contact_check.is_some() => {
@@ -1699,6 +1741,21 @@ impl CopperEditJob {
                 let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
                 if check.step(view, lands, budget)? {
                     self.contact_check = None;
+                    if self
+                        .candidate
+                        .as_ref()
+                        .and_then(|candidate| candidate.board_view(source.target))
+                        .is_some_and(BoardView::has_dynamic_pad_unconnected_inner)
+                    {
+                        self.lands = None;
+                        self.pitch_next = 0;
+                        self.pitch_lands.clear();
+                        self.pitch_projection = Default::default();
+                        self.builder = None;
+                        self.phase = 1;
+                        self.work = 0;
+                        return Ok(false);
+                    }
                 }
                 self.work = self.work.saturating_add(budget);
                 return Ok(false);
@@ -1716,9 +1773,9 @@ impl CopperEditJob {
                     let builder = if has_placed_net_ties(candidate) {
                         let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                         let (copper, members) = builder.finish(lands, tracks, vias);
-                        let order = candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default();
-                        let builder =
-                            IslandBuilder::with_order(lands, tracks, vias, &order).resume_pad_contacts(&members).with_direct_pad_ties(lands, &ties);
+                        let builder = straight_island_builder(candidate, self.context.source.target, lands, tracks, vias)
+                            .resume_pad_contacts(&members)
+                            .with_direct_pad_ties(lands, &ties);
                         self.class_islands = Some((copper, members));
                         builder
                     } else {
@@ -1776,7 +1833,13 @@ impl CopperEditJob {
                 if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
-                    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None };
+                    let view = candidate.board_view(self.context.source.target);
+                    let order = view.map_or_else(
+                        || candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default(),
+                        BoardView::copper_order,
+                    );
+                    let via_groups = view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
+                    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &order, via_groups: via_groups.as_deref() };
                     if !allow_overlap
                         && let Some(join) = short_from_members(candidate, items, &members, &self.added, &BTreeSet::new(), None, None, &self.route)
                     {
@@ -1837,7 +1900,13 @@ impl CopperEditJob {
                         });
                     }
                     let mut members = builder.finish_members();
-                    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None };
+                    let view = candidate.board_view(self.context.source.target);
+                    let order = view.map_or_else(
+                        || candidate.board.setup.as_ref().map(crate::board::padstack::copper_order).unwrap_or_default(),
+                        BoardView::copper_order,
+                    );
+                    let via_groups = view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
+                    let items = CopperItems { lands, tracks, vias, arcs: &[], copper_order: &order, via_groups: via_groups.as_deref() };
                     if let Some(join) =
                         short_from_members(candidate, items, &members, &self.added, &self.moved_footprints, None, self.pad_ties.as_ref(), &self.route)
                     {

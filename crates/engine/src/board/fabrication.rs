@@ -1193,9 +1193,20 @@ impl BoardView<'_> {
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
+        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
+        let ready_fill = if has_copper {
+            pours::ready_fill(self, zone_fill.clone())?
+        } else {
+            match &zone_fill {
+                super::fill::CapturedZoneFill::Enabled(Some(Ok(fill))) if fill.board == self.target => Some(fill.clone()),
+                _ => None,
+            }
+        };
+        let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_fill(self, ready_fill.as_ref());
+        let _inner_land_pin =
+            super::padstack::inner_lands::Pin::new(self, self.has_dynamic_unconnected_inner().then_some(&resolved_vias));
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
-        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
             pours::Pours::new(self, zone_fill.clone(), frame, recording, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
@@ -1251,7 +1262,6 @@ impl BoardView<'_> {
         };
         let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
-        let resolved_vias = super::padstack::inner_lands::InnerLandResolution::for_board(self);
 
         for (index, layer_id) in order.iter().enumerate() {
             if !selection.layer(*layer_id) {

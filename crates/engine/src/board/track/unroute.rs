@@ -366,7 +366,8 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         return Err(CommandError::InvalidParams("Both pads must belong to the same intended net.".into()));
     };
     let order = view.copper_order();
-    let contacts = Contacts::new(&lands, tracks, vias, &order).await;
+    let via_groups = view.resolve_via_conductive_groups_if_dynamic();
+    let contacts = Contacts::new(&lands, tracks, vias, &order, via_groups.as_deref()).await;
     let no_removals = vec![false; contacts.bounds.len()];
     let mut before = vec![None; no_removals.len()];
     let original = contacts.walk(to, &no_removals, &mut before).await;
@@ -585,7 +586,13 @@ struct Contacts {
 impl Contacts {
     /// Project one geometry node at a time and build the hierarchy cooperatively.
     /// Store each plated pad's layer groups once, even when the board has many layers.
-    async fn new(lands: &[Land], tracks: &[Track], vias: &[Via], copper_order: &[Uuid]) -> Self {
+    async fn new(
+        lands: &[Land],
+        tracks: &[Track],
+        vias: &[Via],
+        copper_order: &[Uuid],
+        via_groups: Option<&[crate::board::padstack::inner_lands::ViaConductiveGroups]>,
+    ) -> Self {
         let mut pad_contours = Vec::with_capacity(lands.len());
         let mut shapes = Vec::new();
         let mut bounds = Vec::new();
@@ -602,9 +609,10 @@ impl Contacts {
             shapes.push(CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
             layers.push(vec![track.layer]);
         }
-        for via in vias {
+        for (index, via) in vias.iter().enumerate() {
             yield_unit().await;
-            shapes.push(CopperShape::via(via, copper_order));
+            let groups = via_groups.and_then(|all| all.get(index)).map(Vec::as_slice);
+            shapes.push(CopperShape::via_with_groups(via, copper_order, groups));
         }
         for shape in &shapes {
             yield_unit().await;

@@ -5,7 +5,7 @@ use crate::{
     Project,
     board::{
         Pad,
-        track::{IslandBuilder, Land, lands},
+        track::{CopperItems, IslandBuilder, Land, lands},
         via_nets::{Memberships, node_membership},
     },
 };
@@ -165,7 +165,16 @@ impl RoutedNets {
             // or shorted net membership.
             BTreeMap::new()
         } else {
-            let roots = IslandBuilder::with_order(&lands, tracks, vias, &order).fabrication_roots();
+            let via_groups = view.resolve_via_conductive_groups_if_dynamic();
+            let roots = if let Some(via_groups) = via_groups.as_deref() {
+                IslandBuilder::with_arc_geometries(
+                    CopperItems { lands: &lands, tracks, vias, arcs: &[], copper_order: &order, via_groups: Some(via_groups) },
+                    &[],
+                )
+                .fabrication_roots()
+            } else {
+                IslandBuilder::with_order(&lands, tracks, vias, &order).fabrication_roots()
+            };
             let mut intents = vec![Intent::Unnamed; roots.len()];
             for (node, (&root, &member)) in roots.iter().zip(&intrinsic).enumerate() {
                 let intent = match member {

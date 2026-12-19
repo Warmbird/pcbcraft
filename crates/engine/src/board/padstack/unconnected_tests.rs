@@ -1055,3 +1055,427 @@ fn resumable_resolution_matches_and_contact_queries_stay_local() {
     let in2 = resumed.via_layers(&board.vias()[0], &order).into_iter().find(|layer| layer.layer == inner2).unwrap();
     assert!(!in2.connected && in2.land_diameter_nm.is_none());
 }
+
+/// F1 & F2 regression: routing a genuine opposite-net (Net B) track anchored to a Net B via
+/// through the reclaimed In2 annulus of a Net A `remove` via succeeds through straight-track
+/// `CopperEditJob` (ADD_TRACKS, ADD_VIA, SET_VIA_PAD_STACK), rejects restoring `"keep"` as a
+/// real short, preserves distinct `%TO.N,...*%` Gerber net attributes for both nets, and does
+/// not stamp Net A onto an unnamed track inside the reclaimed annulus.
+#[test]
+fn opposite_net_track_through_reclaimed_annulus_succeeds_and_preserves_gerber_nets() {
+    let mut session = four_layer_fixture();
+    let [front, inner1, inner2, _back] = four_copper(&session);
+
+    let footprints: Vec<_> = view(&session).footprints().collect();
+    let pad_a = footprints.iter().flat_map(|fp| &fp.pads).find(|p| p.net.is_some()).unwrap();
+    let net_a = pad_a.net.clone().unwrap();
+    let pad_a_center = pad_a.center;
+    let pad_b = footprints.iter().flat_map(|fp| &fp.pads).find(|p| p.net.as_ref().is_some_and(|n| n != &net_a)).unwrap();
+    let net_b = pad_b.net.clone().unwrap();
+    let pad_b_center = pad_b.center;
+
+    let via_a_at = pt(20_000_000, 20_000_000);
+    // Net A via: 0.80 mm dia (r=0.40 mm), 0.30 mm drill (r=0.15 mm), remove unconnected inner lands.
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_a_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_a_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a_center, pt(pad_a_center.x_nm, via_a_at.y_nm), via_a_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Connect Net A on In1 so In1 retains its 0.80 mm land.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner1,
+                "width_nm": 200_000,
+                "points": [pt(18_000_000, 20_000_000), via_a_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Anchor a real Net B via on Front so In2 routes from it carry Net B.
+    let y_pass = via_a_at.y_nm + 420_000;
+    let via_b_at = pt(15_000_000, y_pass);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_b_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_b_center, pt(pad_b_center.x_nm, via_b_at.y_nm + 5_000_000), pt(via_b_at.x_nm, via_b_at.y_nm + 5_000_000), via_b_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // F1 (ADD_TRACKS): route a genuine Net B track on In2 through via_a's reclaimed annulus.
+    // Distance to 0.15 mm barrel = 0.42 - 0.15 - 0.05 = 0.22 mm (clean), whereas a static 0.40 mm
+    // land would overlap by 0.03 mm and falsely trigger a short.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2,
+                "width_nm": 100_000,
+                "points": [via_b_at, pt(via_a_at.x_nm + 3_000_000, y_pass)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // F1 (SET_VIA_PAD_STACK): restoring `"keep"` (0.80 mm land on In2) shorts Net A to Net B and
+    // must be refused; a 0.50 mm custom circle (r=0.25 mm, gap 0.12 mm) succeeds, and switching
+    // back to `"remove"` succeeds.
+    assert!(
+        session
+            .apply(
+                SET_VIA_PAD_STACK,
+                &json!({"vias": [via_a_id], "pad_stack": {"unconnected_lands": "keep"}, "expected_revision": session.revision()}),
+            )
+            .is_err(),
+        "restoring keep must be rejected as a real short against the Net B In2 track"
+    );
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_a_id],
+                "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 500_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via_a_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+
+    // F1 (ADD_VIA): placing another Net A via beside the existing Net B In2 track succeeds with
+    // `"remove"` (bare barrel clears track) and fails without it (static 0.80 mm land shorts).
+    let via_a2_at = pt(21_500_000, 20_000_000);
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [via_a_at, via_a2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "at": via_a2_at,
+                    "via_diameter_nm": 800_000,
+                    "via_drill_nm": 300_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .is_err(),
+        "placing a keep via whose In2 land hits the Net B track must fail as a short"
+    );
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_a2_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Add an unnamed track segment inside via_a's reclaimed In2 annulus (dy = -0.35 mm: clears the
+    // 0.15 mm barrel by 0.15 mm, inside the 0.40 mm static land radius).
+    let y_floating = via_a_at.y_nm - 350_000;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2,
+                "width_nm": 100_000,
+                "points": [pt(via_a_at.x_nm - 1_000_000, y_floating), pt(via_a_at.x_nm + 1_000_000, y_floating)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // F2 (Gerber .N attributes): Net A on In1 and Net B on In2 both retain their %TO.N,...*%
+    // attributes (neither collapses to Intent::Unresolved), and the unnamed track on In2 does not
+    // receive Net A's %TO.N attribute.
+    let files = view(&session).fabrication_outputs().unwrap();
+    let in1_gerber = &files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+    let in2_gerber = &files.iter().find(|f| f.contents.contains("Copper,L3,Inr")).unwrap().contents;
+    let net_a_attr = format!("%TO.N,{net_a}*%");
+    let net_b_attr = format!("%TO.N,{net_b}*%");
+    assert!(in1_gerber.contains(&net_a_attr), "In1 Gerber must keep Net A attribute:\n{in1_gerber}");
+    assert!(in2_gerber.contains(&net_b_attr), "In2 Gerber must keep Net B attribute on track in reclaimed annulus:\n{in2_gerber}");
+    assert!(!in2_gerber.contains(&net_a_attr), "In2 Gerber must not stamp Net A onto unnamed track in reclaimed annulus:\n{in2_gerber}");
+}
+
+/// F3 regression: a `CapturedRun` taken while a filled inner zone restores a `remove` via's inner
+/// land continues to emit BOTH the frozen pour and the restored `ViaPad` flash after `UNFILL_ZONES`
+/// clears the live session's fill cache.
+#[test]
+fn captured_fabrication_run_keeps_restored_inner_via_land_after_unfill() {
+    use crate::board::{output_recipe::SET_OUTPUT_RECIPE, zones::Connection};
+
+    let mut session = four_layer_fixture();
+    let [front, inner1, inner2, _back] = four_copper(&session);
+
+    let (fp_id, pad_number, pad_center) = {
+        let board = view(&session);
+        let fp = board.footprints().next().unwrap();
+        let pad = fp.pads.into_iter().find(|p| p.net.is_some()).unwrap();
+        (fp.id, pad.number, pad.center)
+    };
+    let net_target = view(&session).net_class_target_for_copper(&format!("{fp_id}:{pad_number}")).unwrap().unwrap();
+
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_center, pt(pad_center.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Add a same-net solid zone on In1 covering the via; pouring restores the In1 via land.
+    let zone_pts = [pt(16_000_000, 16_000_000), pt(24_000_000, 16_000_000), pt(24_000_000, 24_000_000), pt(16_000_000, 24_000_000)];
+    let options = ZoneOptions { connection: Connection::Solid, ..ZoneOptions::default() };
+    session
+        .apply(ADD_ZONE, &json!({"target": net_target, "layer": inner1, "points": zone_pts, "options": options, "expected_revision": session.revision()}))
+        .unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner1)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+
+    let recipe_id = Uuid::from_u128(0xf3_0001);
+    let board_id = view(&session).target.board;
+    let recipe_content = json!({
+        "board": board_id,
+        "name": "Frozen inner lands",
+        "units": "mm",
+        "file_stem": "frozen",
+        "gerber_layers": [inner1, inner2],
+        "drill": false,
+        "origin": {"kind": "board_zero"},
+    });
+    session
+        .apply(SET_OUTPUT_RECIPE, &json!({"recipe": recipe_id, "expected_revision": session.revision(), "content": recipe_content}))
+        .unwrap();
+
+    let captured = session.capture_fabrication_run(recipe_id, session.revision(), None).unwrap();
+    let reference = captured.generate().unwrap();
+    let in1_ref = &reference.files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+    assert!(in1_ref.contains("G36*"), "captured In1 Gerber must contain the frozen pour");
+    assert!(in1_ref.contains("%TA.AperFunction,ViaPad*%"), "captured In1 Gerber must contain ViaPad aperture");
+    assert!(in1_ref.contains("X20000000Y-20000000D03*"), "captured In1 Gerber must flash the restored via land");
+
+    // Unfill the live session: live inspection now drops the In1 via land, yet the earlier
+    // captured run must still emit both the frozen pour and the restored ViaPad flash.
+    assert_eq!(session.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner1)["land"], json!("none"));
+
+    let after_unfill = captured.generate().unwrap();
+    let in1_after = &after_unfill.files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+    assert!(in1_after.contains("G36*"), "captured In1 Gerber after unfill must keep frozen pour");
+    assert!(in1_after.contains("%TA.AperFunction,ViaPad*%"), "captured In1 Gerber after unfill must keep ViaPad aperture");
+    assert!(in1_after.contains("X20000000Y-20000000D03*"), "captured In1 Gerber after unfill must keep restored via land flash");
+    assert_eq!(after_unfill.files, reference.files);
+}
+
+/// F4 regression (unroute & loses_contact): moving a track out of a `remove` via's suppressed In2
+/// annulus with `preserve_contacts: true` succeeds (never falsely reporting detached copper), and
+/// `UNROUTE_CONNECTION` between two Net B pads connected across that reclaimed annulus removes
+/// only Net B's copper without touching Net A's via.
+#[test]
+fn unroute_and_move_preserve_contacts_beside_reclaimed_via_annulus() {
+    use crate::board::{movement::MOVE_ITEMS, track::UNROUTE_CONNECTION};
+
+    let mut session = four_layer_fixture();
+    let [front, _inner1, inner2, _back] = four_copper(&session);
+
+    let all_pads: Vec<(String, String, String, Point)> = view(&session)
+        .footprints()
+        .flat_map(|fp| {
+            let id = fp.id;
+            fp.pads.into_iter().filter_map(move |p| Some((id.clone(), p.number, p.net?, p.center)))
+        })
+        .collect();
+    let net_a = all_pads[0].2.clone();
+    let net_a_pad = all_pads.iter().find(|p| p.2 == net_a).unwrap().clone();
+    let net_b_pads: Vec<_> = all_pads.iter().filter(|p| p.2 != net_a).cloned().collect();
+    assert!(net_b_pads.len() >= 2, "fixture must have two Net B pads");
+    let (pad_b1, pad_b2) = (&net_b_pads[0], &net_b_pads[1]);
+
+    // Net A `remove` via at (20, 20) mm (0.80 mm dia / 0.30 mm drill).
+    let via_a_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_a_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_a_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [net_a_pad.3, pt(net_a_pad.3.x_nm, via_a_at.y_nm), via_a_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Place a standalone In2 segment inside via_a's suppressed annulus (dy = -0.35 mm) and move it
+    // outward by dy = -0.50 mm with `preserve_contacts: true`. Static diameters would claim contact
+    // with via_a before the move and refuse it as detached copper.
+    let y_seg = via_a_at.y_nm - 350_000;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2,
+                "width_nm": 100_000,
+                "points": [pt(via_a_at.x_nm - 1_000_000, y_seg), pt(via_a_at.x_nm + 1_000_000, y_seg)],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let floating_track_id = view(&session).tracks().iter().find(|t| t.layer == inner2).unwrap().id;
+    let board_id = view(&session).target.board;
+    session
+        .apply(
+            MOVE_ITEMS,
+            &json!({
+                "board": board_id,
+                "items": {"tracks": [floating_track_id]},
+                "dx_nm": 0,
+                "dy_nm": -500_000,
+                "preserve_contacts": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Route Net B between pad_b1 and pad_b2 through via_a's reclaimed In2 annulus at y = 20.42 mm.
+    let y_pass = via_a_at.y_nm + 420_000;
+    let via_b1_at = pt(15_000_000, y_pass);
+    let via_b2_at = pt(25_000_000, y_pass);
+    for at in [via_b1_at, via_b2_at] {
+        session
+            .apply(ADD_VIA, &json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
+            .unwrap();
+    }
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_b1.3, pt(pad_b1.3.x_nm, via_b1_at.y_nm + 5_000_000), pt(via_b1_at.x_nm, via_b1_at.y_nm + 5_000_000), via_b1_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": inner2,
+                "width_nm": 100_000,
+                "points": [via_b1_at, via_b2_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [via_b2_at, pt(via_b2_at.x_nm, pad_b2.3.y_nm), pad_b2.3],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Unroute Net B: must remove Net B's route cleanly without pulling in Net A's via_a.
+    session
+        .apply(
+            UNROUTE_CONNECTION,
+            &json!({
+                "board": board_id,
+                "from": {"footprint": pad_b1.0, "pad": pad_b1.1},
+                "to": {"footprint": pad_b2.0, "pad": pad_b2.1},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(view(&session).vias().iter().any(|v| v.id == via_a_id), "unrouting Net B must not remove Net A's via");
+    assert_eq!(view(&session).vias().len(), 1, "only Net A's via should remain after unrouting Net B");
+}
