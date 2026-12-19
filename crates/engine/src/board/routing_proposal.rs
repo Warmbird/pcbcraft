@@ -533,6 +533,7 @@ impl Session {
             || captured.hole_spacing != live.hole_spacing
             || captured.solder_mask != live.solder_mask
             || captured.parallel_runs != live.parallel_runs
+            || captured.planes != live.planes
         {
             return Err(CommandError::InvalidParams("Proposal rules differ from the current board rules.".into()));
         }
@@ -563,6 +564,7 @@ impl Session {
                         | Kind::SilkscreenUnavailable
                         | Kind::MaskSliverUnavailable
                         | Kind::ParallelRunUnavailable
+                        | Kind::PlanePerforationUnavailable
                 )
             }) {
                 return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));

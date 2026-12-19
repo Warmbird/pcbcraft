@@ -234,6 +234,7 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
         message: format!("{} plane web {} is below the {} rule", plane.name, mm(gap), mm(limit)),
         at,
         items: vec![plane.zone.to_string()],
+        clearance: None,
         nets: Vec::new(),
     })
 }
@@ -250,6 +251,7 @@ fn unavailable(layer: &str, reason: &str, at: Point, zone: Uuid) -> Violation {
         message: format!("{layer} plane web could not be checked: {reason}"),
         at,
         items: vec![zone.to_string()],
+        clearance: None,
         nets: Vec::new(),
     }
 }

@@ -1353,3 +1353,95 @@ fn preview_refuses_revoked_pour_authority_even_after_refill() {
         }
     }
 }
+
+#[test]
+fn apply_refuses_mismatched_plane_web_override_and_accepts_matching_saved_rule() {
+    use crate::board::rules::{SET_RULES, Values};
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let overridden = fixture.session.clearance_query_with_rules(target, &json!({"min_plane_web_nm":200_000})).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &overridden);
+    let report = proposal.check_drc().unwrap();
+    for page in [&report.baseline, &report.candidate] {
+        assert_eq!(page.planes.min_plane_web_nm, Some(200_000));
+        assert_eq!(page.sources, overridden.authority().rules().sources);
+    }
+    assert_refused(&mut fixture.session, &RoutingProposal::new(&overridden));
+    assert_refused(&mut fixture.session, &proposal);
+
+    fixture
+        .session
+        .apply(
+            SET_RULES,
+            &json!({"board":fixture.board,"rules":Values::default(),"planes":{"min_plane_web_nm":150_000},"expected_revision":fixture.session.revision()}),
+        )
+        .unwrap();
+    let stricter = fixture.session.clearance_query_with_rules(target, &json!({"min_plane_web_nm":250_000})).unwrap();
+    assert_refused(&mut fixture.session, &build_five_track_proposal(&fixture, &stricter));
+    let matching = fixture.session.clearance_query_with_rules(target, &json!({"min_plane_web_nm":150_000})).unwrap();
+    let accepted = build_five_track_proposal(&fixture, &matching);
+    fixture.session.apply_routing_proposal(&accepted).unwrap();
+}
+
+#[test]
+fn unavailable_plane_perforation_prevents_publication() {
+    use crate::board::{
+        fill,
+        rules::{SET_RULES, Values},
+        track::tests::view,
+        zones::{Connection, Hatch, Options, SET_ZONE},
+    };
+    let mut session = fill::tests::fixture(Connection::Solid, 0);
+    let zone = view(&session).zones()[0].clone();
+    let (board, setup, layer) = (view(&session).target.board, view(&session).setup().unwrap().clone(), zone.layers[0]);
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"board":board,"expected_revision":session.revision(),"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":zone.net}]}}),
+        )
+        .unwrap();
+    session
+        .apply(
+            SET_RULES,
+            &json!({"board":board,"rules":Values::default(),"planes":{"min_plane_web_nm":200_000},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 1_000_000, angle_mdeg: 0 }), ..zone.options.clone() };
+    session.apply(SET_ZONE, &json!({"zone":zone.id,"options":hatched,"expected_revision":session.revision()})).unwrap();
+    let target = view(&session).target;
+    view(&session).fill_for_check().unwrap();
+    let back = session.clearance_query_with_rules(target, &json!({})).unwrap().copper_layers()[1];
+    let track = segment(back, Point { x_nm: -3_000_000, y_nm: -3_000_000 }, Point { x_nm: -2_000_000, y_nm: -3_000_000 });
+    let propose = |session: &Session| {
+        let query = session.clearance_query_with_rules(target, &json!({})).unwrap();
+        let mut proposal = RoutingProposal::new(&query);
+        proposal.add_track(track.clone(), None, None).unwrap();
+        proposal
+    };
+    let proposal = propose(&session);
+    let report = proposal.check_drc().unwrap();
+    assert!(report.introduces_no_new_findings());
+    for result in [&report.baseline, &report.candidate] {
+        assert_eq!(result.counts.get(&Kind::PlanePerforationUnavailable), Some(&1));
+        assert!(!result.counts.contains_key(&Kind::ZoneFillUnavailable));
+    }
+    let snapshot = session.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    assert!(matches!(session.apply_routing_proposal(&proposal), Err(CommandError::Unavailable(_))));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+
+    // Restoring a solid plane allows complete checking and publication.
+    let solid = Options { hatch: None, ..hatched };
+    session.apply(SET_ZONE, &json!({"zone":zone.id,"options":solid,"expected_revision":session.revision()})).unwrap();
+    view(&session).fill_for_check().unwrap();
+    let resolved = propose(&session);
+    let resolved_report = resolved.check_drc().unwrap();
+    assert!(!resolved_report.baseline.counts.contains_key(&Kind::PlanePerforationUnavailable));
+    assert!(!resolved_report.candidate.counts.contains_key(&Kind::PlanePerforationUnavailable));
+    session.apply_routing_proposal(&resolved).unwrap();
+}
