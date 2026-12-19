@@ -719,9 +719,9 @@ impl Edit {
             }
             let mut records = records(chains, route)?;
             after.0.extend(records.kept.iter().chain(records.fresh.iter().map(|(track, _)| track)).cloned());
-            let carrier = members.iter().map(|member| chains.tracks[&member.0].id).find(|&id| local.copper(id).is_some());
+            let carrier = members.iter().map(|member| chains.tracks[&member.0].id).find(|&id| local.authored(id).is_some());
             if let Some(carrier) = carrier
-                && records.kept.iter().all(|track| local.copper(track.id).is_none())
+                && records.kept.iter().all(|track| local.authored(track.id).is_none())
             {
                 edit.carried.extend(records.kept.iter().map(|track| (track.id, carrier)));
                 for (_, original) in &mut records.fresh {
@@ -822,15 +822,15 @@ pub(super) async fn prepare(
     let mut zones = Vec::new();
     for (index, zone) in view.zones().iter().enumerate() {
         yield_unit().await;
-        // A zone whose net is gone is not filled, so it connects nothing.
-        if project.zone_net_state(zone.net) != "active" {
+        // A zone that is not filled cannot change copper connectivity.
+        if !zone.fillable(project) {
             continue;
         }
         let rings = std::iter::once(&zone.points).chain(&zone.holes);
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
         zones.push(Area {
             zone: index,
-            nets: accepted.of(project, view, zone.net),
+            nets: if zone.is_floating() { Vec::new() } else { accepted.of(project, view, zone.net) },
             edges: edges.collect(),
             clearance_nm: zone.options.clearance_nm.unwrap_or_default().max(rules.clearance_nm),
         });

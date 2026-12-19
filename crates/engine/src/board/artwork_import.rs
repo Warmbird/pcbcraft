@@ -1017,12 +1017,12 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     }
     for (row, kept) in parsed.entities.iter_mut().zip(present) {
-        if let Some(error) = row.as_object_mut().and_then(|row| row.remove("error_mm")).and_then(|v| v.as_f64()) {
-            row["max_error_nm"] = json!((error * options.scale * 1e6).ceil() as i64 + 2);
-        }
+        let error = row.as_object_mut().and_then(|row| row.remove("error_mm")).and_then(|v| v.as_f64());
         if !kept && row["status"] != "dropped" {
             row["status"] = json!("dropped");
             row["reason"] = json!(if mask { "open or collapsed contour cannot form a mask opening" } else { "collapsed at board resolution" });
+        } else if let Some(error) = error.filter(|_| row["status"] == "approximated") {
+            row["max_error_nm"] = json!((error * options.scale * 1e6).ceil() as i64 + 2);
         }
     }
     if copper {

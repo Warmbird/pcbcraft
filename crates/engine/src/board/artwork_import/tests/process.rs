@@ -124,12 +124,15 @@ fn mask_gerber_and_floating_pour_keep_the_logo_hole() {
     drc::tests::outline(&mut s);
     let mask =
         view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(crate::board::setup::Side::Front)).unwrap().id;
-    let text = dxf_text(&[LOGO, ANTENNA, &[(0, "TEXT"), (1, "caption")]], Some("4"));
+    let text = dxf_text(&[LOGO, ANTENNA, SPLINE, &[(0, "TEXT"), (1, "caption")]], Some("4"));
     let params = json!({"format":"dxf","layer":mask,"text":text,"origin":pt(0,20_000_000),"skip_unsupported":true});
     let result = import(&mut s, params).unwrap();
     let rows = result["artwork_import"]["entities"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    assert!(rows[1..].iter().all(|r| r["status"] == "dropped" && r["reason"].is_string()));
+    assert_eq!(rows.len(), 4);
+    assert!(
+        rows[1..].iter().all(|r| r["status"] == "dropped" && r["reason"].is_string() && r.get("max_error_nm").is_none() && r.get("error_mm").is_none()),
+        "{rows:?}"
+    );
     let drawings = drawings_on(&s, mask);
     assert!(drawings.iter().all(|d| d.filled && d.stroke_nm.is_none()));
     assert_eq!(drawings.iter().map(|d| twice_area(&d.points).abs()).sum::<i128>(), 32_000_000_000_000);
@@ -360,4 +363,109 @@ fn outline_ends_join_within_the_file_distance() {
     let params = json!({"format":"dxf","layer":top,"text":text,"scale":0.5,"origin":pt(2_000_000,2_000_000),"stroke_nm":150_000,"dry_run":true});
     let report = &import(&mut s, params).unwrap()["artwork_import"];
     assert_eq!((report["tracks"].as_array().unwrap().len(), report["zones"].as_array().unwrap().len()), (1, 0), "{report}");
+}
+
+/// Straightening a route that joins an imported persistent-net segment with unassigned tracks
+/// preserves the persistent net even when the imported segment itself is removed.
+#[test]
+fn straightening_antenna_joined_to_unassigned_tracks_keeps_net() {
+    let (mut s, top, net) = assigned_board();
+    let mm = |x: i64, y: i64| pt(x * 1_000_000, y * 1_000_000);
+    let before_ids: std::collections::BTreeSet<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    // DXF segment (5, 0) -> (12, 0) placed at origin (0, 22 mm) lands at board (5 mm, 22 mm) -> (12 mm, 22 mm).
+    let bridge = dxf_text(&[&[(0, "LINE"), (10, "5"), (20, "0"), (11, "12"), (21, "0")]], Some("4"));
+    let reply = import(
+        &mut s,
+        json!({"layer":top,"net":net,"format":"dxf","text":bridge,"stroke_nm":crate::board::track::DEFAULT_WIDTH_NM,"origin":mm(0, 22)}),
+    )
+    .unwrap();
+    let imported_id: Uuid = serde_json::from_value(reply["artwork_import"]["track_ids"][0].clone()).unwrap();
+    // Extend both ends with unassigned detour legs so straightening collapses the route into one
+    // straight segment that reuses an unassigned track's ID and removes `imported_id`.
+    route(&mut s, top, &[mm(0, 18), mm(5, 18), mm(5, 22)]).unwrap();
+    route(&mut s, top, &[mm(12, 22), mm(12, 18), mm(18, 18)]).unwrap();
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
+    assert_eq!(tracks.len(), 5);
+
+    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}))["straighten_tracks"].clone();
+    assert_eq!(report["changed"], true, "{report}");
+    let kept: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept.contains(&imported_id), "the imported segment was replaced by a kept unassigned leg");
+
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let routed = reopened.boards().next().unwrap().inspect_routed();
+    let kept_track = routed.tracks.iter().find(|t| t["id"] == json!(kept[0])).unwrap();
+    assert_eq!(kept_track["net_id"], json!(net), "{kept_track}");
+}
+
+/// Straightening a track that holds back a higher-priority floating artwork pour checks the
+/// floating pour's fill change and refuses the shortcut when it would split an active-net zone.
+#[test]
+fn straightening_respects_floating_artwork_pour_holding_back_a_zone() {
+    use crate::board::zones::{Connection, Options};
+    let mut s = crate::board::track::tests::routed_fixture();
+    drc::tests::outline_square(&mut s, -100, -100, 250);
+    let mm = |x: i64, y: i64| pt(x * 1_000_000, y * 1_000_000);
+    let front = copper_layers(&s)[0];
+    let pad = view(&s)
+        .footprints()
+        .find_map(|placed| {
+            let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some())?;
+            Some(format!("{}:{}", placed.id, pad.number))
+        })
+        .unwrap();
+    let target = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
+
+    // Import an 18 mm x 4 mm floating pour spanning x in [-4, 14] mm, y in [50, 54] mm (72 mm^2).
+    let rect: &[(i32, &str)] = &[
+        (0, "LWPOLYLINE"),
+        (70, "1"),
+        (10, "0"),
+        (20, "0"),
+        (10, "18"),
+        (20, "0"),
+        (10, "18"),
+        (20, "4"),
+        (10, "0"),
+        (20, "4"),
+    ];
+    let imported = import(&mut s, json!({"format":"dxf","layer":front,"text":dxf_text(&[rect], Some("4")),"origin":mm(-4, 54)})).unwrap();
+    let floating_id: Uuid = serde_json::from_value(imported["artwork_import"]["zone_ids"][0].clone()).unwrap();
+    assert!(view(&s).zones().iter().find(|zone| zone.id == floating_id).unwrap().is_floating());
+    let floating_opts = Options {
+        priority: 1,
+        connection: Connection::Solid,
+        remove_unconnected_islands: false,
+        min_unconnected_island_area_nm2: 40_000_000_000_000,
+        ..Options::default()
+    };
+    run(&mut s, zones::SET_ZONE, json!({"zone":floating_id,"options":floating_opts})).unwrap();
+
+    for at in [mm(0, 42), mm(0, 62)] {
+        run(&mut s, crate::ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000})).unwrap();
+    }
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    let active_opts = Options { priority: 0, connection: Connection::Solid, remove_unconnected_islands: true, ..Options::default() };
+    run(&mut s, zones::ADD_ZONE, json!({"layer":front,"target":target,"points":[mm(-2, 40), mm(2, 40), mm(2, 64), mm(-2, 64)],"options":active_opts}))
+        .unwrap();
+    let joined = |s: &Session| {
+        let fill = fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(!joined(&s), "the higher-priority floating artwork pour splits the active zone");
+
+    // Route an unassigned detour through x = 4 mm (outside the active zone), splitting the
+    // floating pour into two pieces below its 40 mm^2 limit so the active zone joins both vias.
+    let before_ids: std::collections::BTreeSet<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    route(&mut s, front, &[mm(20, 44), mm(4, 44), mm(4, 60), mm(20, 60)]).unwrap();
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).filter(|id| !before_ids.contains(id)).collect();
+    assert!(joined(&s), "cutting the floating pour below its island area limit lets the active zone join");
+
+    let report = run(&mut s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}))["straighten_tracks"].clone();
+    assert_eq!(report["changed"], false, "{report}");
+    assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
+    assert!(joined(&s), "the active zone remains joined");
 }

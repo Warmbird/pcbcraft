@@ -85,6 +85,12 @@ pub(super) fn visit(
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask && layer.side == Some(side))
             }) {
+                if drawing.filled {
+                    openings.push(Regions::polygon(&drawing.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?);
+                    if drawing.stroke_nm.is_none() {
+                        continue;
+                    }
+                }
                 openings.extend(drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))?);
             }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, chord_nm, &mut emit)?;
@@ -709,5 +715,92 @@ mod tests {
         let tailed = [(0, 0), (50_000, 0), (50_000, 49_900), (3_000_000, 49_900), (3_000_000, 50_000), (0, 50_000)];
         assert!(thin(&tailed.map(|(x, y)| [x, y])));
         assert!(matches!(fill_triangles(&tailed, FillOwner::Footprint), Ok(count) if count > 0), "the head is kept");
+    }
+
+    /// Filled board drawings on a solder-mask layer (such as imported DXF mask openings with a
+    /// hole) cut their entire filled polygon out of the 3D mask surface rather than stroking a
+    /// hollow wireframe perimeter.
+    #[test]
+    fn filled_mask_board_drawings_open_their_interior_in_3d() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()}))
+            .unwrap();
+        let layers = session.project().unwrap().boards().next().unwrap().layers();
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let front_mask = layers.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(Side::Front)).unwrap().id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "closed": true,
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+        // Closed 8 mm x 8 mm outer square with a 4 mm x 4 mm inner hole imported onto Front mask:
+        // placed at origin (4 mm, 14 mm), DXF Y-up maps it to board x in [4, 12] mm, y in [6, 14] mm
+        // with its hole at x in [6, 10] mm, y in [8, 12] mm.
+        let dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nHATCH\n70\n1\n91\n2\n",
+            "92\n3\n72\n0\n73\n1\n93\n4\n10\n0\n20\n0\n10\n8\n20\n0\n10\n8\n20\n8\n10\n0\n20\n8\n97\n0\n",
+            "92\n2\n72\n0\n73\n1\n93\n4\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n97\n0\n75\n0\n",
+            "0\nENDSEC\n0\nEOF\n"
+        );
+        session
+            .apply(
+                pcbcraft_engine::IMPORT_ARTWORK,
+                &serde_json::json!({
+                    "format": "dxf",
+                    "layer": front_mask,
+                    "text": dxf,
+                    "origin": {"x_nm": 4_000_000, "y_nm": 14_000_000},
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+
+        let view = session.project().unwrap().boards().next().unwrap();
+        let scene_layers = scene::layers(view);
+        let mask_index = scene_layers.iter().position(|layer| layer.id == front_mask).unwrap();
+        let selection = Selection {
+            layers: scene::layer_bit(mask_index),
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+            fill: None,
+            artwork_only: false,
+        };
+        let mut mask_triangles = Vec::new();
+        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, Detail::STANDARD, selection, |material, _, triangle| {
+            if material == Material::Mask {
+                mask_triangles.push(triangle);
+            }
+        })
+        .unwrap();
+
+        let point_in_triangle = |px: f64, py: f64, tri: &[Vec3; 3]| {
+            let sign = |a: Vec3, b: Vec3| (px - b.x) * (a.y - b.y) - (a.x - b.x) * (py - b.y);
+            let d1 = sign(tri[0], tri[1]);
+            let d2 = sign(tri[1], tri[2]);
+            let d3 = sign(tri[2], tri[0]);
+            let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+            let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+            !(has_neg && has_pos)
+        };
+        let covered = |x: f64, y: f64| mask_triangles.iter().any(|tri| point_in_triangle(x, y, tri));
+        // Board/1 negates Y: the opening interior at board (5 mm, 10 mm) -> (5.0, -10.0) mm must be open.
+        assert!(!covered(5.0, -10.0), "filled mask drawing interior should cut solder mask");
+        // The hole center at board (8 mm, 10 mm) -> (8.0, -10.0) mm must keep solder mask.
+        assert!(covered(8.0, -10.0), "hole inside filled mask opening should keep solder mask");
+        // Outside the opening at board (1.0 mm, 1.0 mm) -> (1.0, -1.0) mm must keep solder mask.
+        assert!(covered(1.0, -1.0), "mask outside opening should stay covered");
     }
 }
