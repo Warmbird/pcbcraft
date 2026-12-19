@@ -476,9 +476,8 @@ pub fn project_owns_comments(entry: &[u8]) -> bool {
         #[serde(default)]
         comments: Option<bool>,
     }
-    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == COMMENT_PROJECT_FORMAT || (header.format == PAIR_CLASS_PROJECT_FORMAT && header.comments == Some(true))
-    })
+    serde_json::from_slice::<Header>(entry)
+        .is_ok_and(|header| header.format == COMMENT_PROJECT_FORMAT || (header.format == PAIR_CLASS_PROJECT_FORMAT && header.comments == Some(true)))
 }
 
 /// Whether any placed part in the project pins a 3D model record.
