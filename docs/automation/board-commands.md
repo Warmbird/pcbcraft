@@ -737,7 +737,7 @@ filled openings; open contours are dropped, and the dialog shows neither Fill
 nor Width for DXF there. DXF ends join within 0.0001 mm in the file (before
 `scale`) on drawing and outline layers, and within 1 nm on the board on copper
 and mask, so `max_error_nm` also bounds the joins. Imported copper on a net,
-unassigned pours and mask openings save as board format 95.
+unassigned pours and mask openings save as board format 96.
 These two destinations choose fill by geometry rather than `fill`. A copper
 preview returns `tracks` (chains), `zones` (including holes) and `conflicts`
 with locations. Resolve any conflicts before applying. Success adds `track_ids`

@@ -195,10 +195,13 @@ fn relabel(saved: &crate::persistence::Documents, format: &str) -> crate::persis
 }
 
 /// Imported copper on a persistent net, mask openings and unassigned pours are written as board
-/// format 95, which older formats refuse; without them the board keeps its earlier format.
+/// format 96, which earlier formats (including hatched-zone format 95) refuse; format 96 also
+/// carries hatched zones and sticky `pad_override_format`, and removing the artwork returns the
+/// board to its earlier format.
 #[test]
-fn imported_artwork_needs_board_format_95() {
+fn imported_artwork_needs_board_format_96() {
     let newest = crate::persistence::ARTWORK_COPPER_BOARD_FORMAT;
+    let hatched = crate::persistence::HATCHED_ZONE_BOARD_FORMAT;
     let refusal = format!("requires board format {newest}");
     let (mut s, top, net) = assigned_board();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -208,8 +211,8 @@ fn imported_artwork_needs_board_format_95() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&saved), newest);
     assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
-    // Both the board's earlier format and format 66 (local nets) refuse the track assignment.
-    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT] {
+    // Earlier headers (including format 66 local nets and format 95 hatched zones) refuse the track assignment.
+    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched] {
         let error = decode_documents(&relabel(&saved, older)).unwrap_err();
         assert!(error.contains(&refusal), "{older}: {error}");
     }
@@ -218,7 +221,29 @@ fn imported_artwork_needs_board_format_95() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-    // A mask opening alone, then an unassigned pour alone, each need format 95 too.
+    // A hatched zone alone saves as format 95; adding imported artwork upgrades it to format 96,
+    // preserving pad_override_format, and undoing the artwork steps back down to format 95.
+    import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":dxf_text(&[LOGO],Some("4")),"origin":pt(0,20_000_000)})).unwrap();
+    let zone_id = view(&s).zones()[0].id;
+    let mut options = view(&s).zones()[0].options.clone();
+    options.hatch = Some(zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 });
+    run(&mut s, zones::SET_ZONE, json!({"zone":zone_id,"options":options})).unwrap();
+    let hatched_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&hatched_only), hatched);
+    import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":text,"stroke_nm":250_000,"origin":pt(0,20_000_000)})).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&both), newest);
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    let mut marked = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut marked.board).pad_override_format = true;
+    let marked_docs = encode_documents(std::sync::Arc::new(marked)).unwrap();
+    assert_eq!(board_format(&marked_docs), newest);
+    assert!(decode_documents(&marked_docs).unwrap().board.pad_override_format);
+    assert!(decode_documents(&relabel(&both, hatched)).unwrap_err().contains(&refusal));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
+
+    // A mask opening alone, then an unassigned pour alone, each need format 96 too.
     let mut s = session();
     drc::tests::outline(&mut s);
     let plain = board_format(&encode_documents(s.snapshot().unwrap()).unwrap());
@@ -228,6 +253,7 @@ fn imported_artwork_needs_board_format_95() {
     assert_eq!(board_format(&opened), newest);
     assert!(decode_documents(&relabel(&opened, &plain)).is_err());
     assert!(decode_documents(&relabel(&opened, crate::persistence::FILLED_DRAWING_BOARD_FORMAT)).unwrap_err().contains(&refusal));
+    assert!(decode_documents(&relabel(&opened, hatched)).is_err());
     s.apply("edit.undo", &json!({})).unwrap();
     let top = copper_layers(&s)[0];
     import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
@@ -235,6 +261,7 @@ fn imported_artwork_needs_board_format_95() {
     assert_eq!(board_format(&poured), newest);
     assert!(decode_documents(&relabel(&poured, &plain)).is_err());
     assert!(decode_documents(&relabel(&poured, crate::persistence::ZONE_HOLES_BOARD_FORMAT)).unwrap_err().contains(&refusal));
+    assert!(decode_documents(&relabel(&poured, hatched)).is_err());
     assert_eq!(encode_documents(decode_documents(&poured).unwrap()).unwrap(), poured);
 }
 
