@@ -250,7 +250,8 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
             p_ptr, p_len = strings.add(args_prefix)
             n_ptr, n_len = strings.add('"revision":')
             # local 4 = src_cur, local 5 = src_end, local 6 = dst_cur,
-            # local 7 = byte, local 8 = needle_i, local 9 = copy_i
+            # local 7 = byte, local 8 = needle_i, local 9 = copy_i,
+            # local 10 = brace_depth, local 11 = in_string
             body += emit_i32_const(RETPTR) + b"\x28\x02\x04\x21\x04"  # src_cur = load(RETPTR+4)
             body += b"\x20\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08\x6A\x21\x05"  # src_end = src_cur + load(RETPTR+8)
             # Copy args_prefix into scratch_buf[0..p_len]
@@ -261,17 +262,46 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
             body += b"\x3A\x00\x00"
             body += b"\x20\x09" + emit_i32_const(1) + b"\x6A\x22\x09" + emit_i32_const(p_len) + b"\x49\x0D\x00\x0B"
             body += emit_i32_const(scratch_buf + p_len) + b"\x21\x06"  # dst_cur = scratch_buf + p_len
-            # Locate `"revision":` in [src_cur, src_end)
-            body += b"\x02\x40\x03\x40"  # block { loop {
-            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x20\x05\x4B\x0D\x01"  # if src_cur + n_len > src_end: break outer
+            # Locate top-level (brace_depth == 1, outside strings) `"revision":` in [src_cur, src_end)
+            body += emit_i32_const(0) + b"\x21\x0A"  # depth = 0
+            body += emit_i32_const(0) + b"\x21\x0B"  # in_str = 0
+            body += b"\x02\x40\x03\x40"  # outer block { outer loop {
+            body += b"\x20\x04\x20\x05\x4F\x0D\x01"  # if src_cur >= src_end: break outer
+            # If in_str == 0 && depth == 1 && src_cur + n_len <= src_end, test needle
+            body += b"\x20\x0B\x45"  # in_str == 0
+            body += b"\x20\x0A" + emit_i32_const(1) + b"\x46\x71"  # && depth == 1
+            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x20\x05\x4D\x71"  # && src_cur + n_len <= src_end
+            body += b"\x04\x40"  # if candidate {
             body += emit_i32_const(0) + b"\x21\x08"  # needle_i = 0
             body += b"\x02\x40\x03\x40"  # inner block { inner loop {
             body += b"\x20\x04\x20\x08\x6A\x2D\x00\x00"  # mem[src_cur + needle_i]
             body += emit_i32_const(n_ptr) + b"\x20\x08\x6A\x2D\x00\x00"  # mem[n_ptr + needle_i]
             body += b"\x47\x0D\x01"  # if ne: break inner block
             body += b"\x20\x08" + emit_i32_const(1) + b"\x6A\x22\x08" + emit_i32_const(n_len) + b"\x49\x0D\x00"
-            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x21\x04\x0C\x03"  # src_cur += n_len; break outer block
+            # Matched! depth 0=inner loop, 1=inner block, 2=if, 3=outer loop, 4=outer block
+            body += b"\x20\x04" + emit_i32_const(n_len) + b"\x6A\x21\x04\x0C\x04"  # src_cur += n_len; break outer block
             body += b"\x0B\x0B"  # end inner loop, end inner block
+            body += b"\x0B"  # end if candidate
+            # Advance JSON lexer state by byte = mem[src_cur]
+            body += b"\x20\x04\x2D\x00\x00\x21\x07"  # byte = mem[src_cur]
+            body += b"\x20\x0B\x04\x40"  # if in_str != 0 {
+            body += b"\x20\x07" + emit_i32_const(92) + b"\x46\x04\x40"  # if byte == '\\' {
+            body += b"\x20\x04" + emit_i32_const(2) + b"\x6A\x21\x04\x0C\x02"  # src_cur += 2; continue outer loop (depth 2)
+            body += b"\x0B"  # end if '\\'
+            body += b"\x20\x07" + emit_i32_const(34) + b"\x46\x04\x40"  # if byte == '"' {
+            body += emit_i32_const(0) + b"\x21\x0B"  # in_str = 0
+            body += b"\x0B"  # end if '"'
+            body += b"\x05"  # } else { (in_str == 0)
+            body += b"\x20\x07" + emit_i32_const(34) + b"\x46\x04\x40"  # if byte == '"' {
+            body += emit_i32_const(1) + b"\x21\x0B"  # in_str = 1
+            body += b"\x05"  # } else {
+            body += b"\x20\x07" + emit_i32_const(123) + b"\x46\x04\x40"  # if byte == '{' {
+            body += b"\x20\x0A" + emit_i32_const(1) + b"\x6A\x21\x0A"  # depth += 1
+            body += b"\x05"  # } else {
+            body += b"\x20\x07" + emit_i32_const(125) + b"\x46\x04\x40"  # if byte == '}' {
+            body += b"\x20\x0A" + emit_i32_const(1) + b"\x6B\x21\x0A"  # depth -= 1
+            body += b"\x0B\x0B\x0B"  # end if '}', end if '{', end if '"'
+            body += b"\x0B"  # end if in_str
             body += b"\x20\x04" + emit_i32_const(1) + b"\x6A\x21\x04\x0C\x00"  # src_cur += 1; continue outer loop
             body += b"\x0B\x0B"  # end outer loop, end outer block
             # Copy ASCII digits '0'..'9' from src_cur into dst_cur
@@ -315,7 +345,7 @@ def build_logic_module(steps: list[tuple[str, ...]], ok_json: str | None) -> byt
 
     body += emit_i32_const(RETPTR)
 
-    func_locals = [(6, VAL_I32)] if needs_rev_locals else []
+    func_locals = [(8, VAL_I32)] if needs_rev_locals else []
     code_sec = section(10, vec([core_func_body(func_locals, bytes(body))]))
     # Data segment: active, memory 0, offset strings.base
     data_seg = b"\x00" + emit_i32_const(strings.base) + b"\x0B" + uleb(len(strings.buf)) + bytes(strings.buf)
