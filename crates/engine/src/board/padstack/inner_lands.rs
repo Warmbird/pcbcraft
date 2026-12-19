@@ -984,10 +984,7 @@ impl Work {
             }
         }
         self.candidates = Some(
-            by_layer
-                .into_iter()
-                .map(|(layer, (items, bounds))| (layer, CandidateIndex { items, index: PairIndex::from_bounds(bounds) }))
-                .collect(),
+            by_layer.into_iter().map(|(layer, (items, bounds))| (layer, CandidateIndex { items, index: PairIndex::from_bounds(bounds) })).collect(),
         );
     }
 

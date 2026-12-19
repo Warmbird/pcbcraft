@@ -1786,10 +1786,7 @@ fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
 
     let detour = [b_start, pt(b_start.x_nm, y_pass + 1_200_000), pt(b_end.x_nm, y_pass + 1_200_000), b_end];
     session
-        .execute(
-            REPLACE_TRACK_PATH,
-            &json!({"tracks": [in2_track_id], "points": detour, "expected_revision": session.revision()}),
-        )
+        .execute(REPLACE_TRACK_PATH, &json!({"tracks": [in2_track_id], "points": detour, "expected_revision": session.revision()}))
         .expect("detouring away from a removed opposite-net annulus must succeed");
 
     // Part B: Same-layer genuine lost contact on In1 (where via_a has a restored 0.80 mm land)

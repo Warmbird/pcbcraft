@@ -1340,7 +1340,8 @@ impl CopperEditJob {
                 return Ok(false);
             }
             let target = self.context.source.target;
-            let source_view = self.context.source.snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+            let source_view =
+                self.context.source.snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
             let candidate_view = match self.candidate.as_ref() {
                 Some(candidate) => candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?,
                 None => source_view,

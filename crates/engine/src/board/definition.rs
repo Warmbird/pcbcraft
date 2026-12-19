@@ -1550,12 +1550,7 @@ impl FootprintDefinition {
                 format!("footprint format {PAD_NET_AREA_FORMAT} requires a rule area that allows pad nets")
             });
         }
-        if !has_unconnected_inner
-            && !has_castellated
-            && has_fill != (self.format == FILLED_SILK_FORMAT)
-            && !has_pad_net_area
-            && !has_finished_hole
-        {
+        if !has_unconnected_inner && !has_castellated && has_fill != (self.format == FILLED_SILK_FORMAT) && !has_pad_net_area && !has_finished_hole {
             return Err(if has_fill {
                 format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}")
             } else {

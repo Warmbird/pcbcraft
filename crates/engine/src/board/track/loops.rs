@@ -4791,20 +4791,7 @@ async fn verify_surviving_connectivity_async(
                     yield_unit().await;
                 }
                 if surviving.get(j).copied().unwrap_or(false) {
-                    connect_surviving_pair_async(
-                        i,
-                        j,
-                        bi,
-                        si,
-                        n_pads,
-                        shapes,
-                        bounds,
-                        pad_ties,
-                        &split_tails,
-                        &mut surviving_uf,
-                        &mut tested,
-                    )
-                    .await;
+                    connect_surviving_pair_async(i, j, bi, si, n_pads, shapes, bounds, pad_ties, &split_tails, &mut surviving_uf, &mut tested).await;
                 }
             }
         }
