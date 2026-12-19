@@ -48,6 +48,8 @@ mod connection_file;
 mod logic_only_tests;
 #[cfg(test)]
 mod model_states_tests;
+#[cfg(all(test, feature = "plugins"))]
+mod plugin_tests;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
@@ -80,6 +82,9 @@ pub(super) struct LiveControl {
     /// The current request generation ([`Self::next_generation`]); each request is stamped with
     /// it when it authenticates.
     generation: Arc<AtomicU64>,
+    /// Active plugin run's cancellation flag so an MCP `plugin.cancel` message can stop a running
+    /// plugin immediately from the socket thread without blocking on the UI thread.
+    plugin_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     worker: Thread,
     /// Keeps the startup descriptor alive until the listener is revoked.
     _connection_file: Option<tempfile::TempPath>,
@@ -519,11 +524,29 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
     })
 }
 
+/// Whether `body` is a `plugin.run` invocation that executes on a background worker off the UI thread.
+fn is_plugin_run(body: &Value) -> bool {
+    #[cfg(feature = "plugins")]
+    {
+        body["method"].as_str() == Some("engine.execute")
+            && body["params"]["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = body;
+        false
+    }
+}
+
 /// Whether the editor runs this request on a background worker instead of answering it in the
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_plugin_run(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -579,15 +602,25 @@ impl LiveControl {
         let (send, requests) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         let generation = Arc::new(AtomicU64::new(0));
+        let plugin_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
         let worker_token = Arc::clone(&token);
         let worker_stop = Arc::clone(&stop);
         let worker_generation = Arc::clone(&generation);
+        let worker_plugin_cancel = Arc::clone(&plugin_cancel);
         let worker = thread::Builder::new().name("pcbcraft-live-mcp".to_owned()).spawn(move || {
-            listen(listener, &worker_token, &worker_stop, &worker_generation, &send, &ctx, wait, timing_sink.as_ref());
+            listen(listener, &worker_token, &worker_stop, &worker_generation, &worker_plugin_cancel, &send, &ctx, wait, timing_sink.as_ref());
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
+        Ok(Self { port, token, requests, stop, generation, plugin_cancel, worker: worker.thread().clone(), _connection_file: None })
+    }
+
+    /// Register or clear the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
+    #[cfg(feature = "plugins")]
+    fn set_plugin_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+        if let Ok(mut guard) = self.plugin_cancel.lock() {
+            *guard = flag;
+        }
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
@@ -966,6 +999,79 @@ impl RemotePackageCompletion {
             return limit;
         }
         pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+
+#[cfg(feature = "plugins")]
+type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun, Failure>, u64, u64);
+
+#[cfg(feature = "plugins")]
+struct PendingPluginRun {
+    cancel: Arc<AtomicBool>,
+    _cancel_on_drop: CancelOnDrop,
+    progress: Arc<Mutex<Option<(f32, String)>>>,
+    result: Receiver<PluginRunOutcome>,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+/// One deferred `plugin.run` executing on a worker thread off the UI thread, adopting its
+/// validated scratch transaction on the UI thread at most once (#100 PR D).
+#[derive(Default)]
+pub(super) struct RemotePluginRun {
+    #[cfg(feature = "plugins")]
+    pending: Option<PendingPluginRun>,
+}
+
+impl std::fmt::Debug for RemotePluginRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePluginRun").field("busy", &self.busy()).finish()
+    }
+}
+
+impl RemotePluginRun {
+    /// Whether a plugin is currently running off the UI thread.
+    pub(super) fn busy(&self) -> bool {
+        #[cfg(feature = "plugins")]
+        {
+            self.pending.is_some()
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            false
+        }
+    }
+
+    /// Status-bar progress message while a plugin is running, or `None` when idle.
+    pub(super) fn progress_text(&self) -> Option<String> {
+        #[cfg(feature = "plugins")]
+        {
+            let pending = self.pending.as_ref()?;
+            let guard = pending.progress.lock().ok()?;
+            match guard.as_ref() {
+                Some((fraction, message)) if !message.is_empty() => {
+                    let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    Some(format!("Plugin ({pct}%): {message}"))
+                }
+                _ => Some("Running plugin...".to_owned()),
+            }
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            None
+        }
+    }
+
+    /// Signal the active plugin run to cancel (Stop button or host shutdown).
+    #[cfg(feature = "plugins")]
+    fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel.store(true, Ordering::Release);
+            if let Ok(mut guard) = pending.progress.lock() {
+                *guard = Some((1.0, "Stopping plugin...".to_owned()));
+            }
+        }
     }
 }
 impl std::fmt::Debug for Request {
@@ -1689,6 +1795,254 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Recognize `plugin.run` so execution runs off the editor UI thread.
+    pub(super) fn defer_plugin_run(&self, body: &Value) -> bool {
+        is_plugin_run(body)
+    }
+
+    /// Signal an active off-thread plugin run to cancel (called by the status-bar Stop button).
+    pub(super) fn cancel_remote_plugin_run(&mut self) {
+        #[cfg(feature = "plugins")]
+        self.remote_plugin_run.cancel();
+    }
+
+    /// Validate policy, version, parameters and capture an immutable scratch transaction on the UI
+    /// thread, then execute the WebAssembly plugin on a background worker thread (#100 PR D).
+    #[cfg(feature = "plugins")]
+    pub(super) fn start_remote_plugin_run(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
+        if request.expired() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Plugin run request expired or disconnected")));
+            return;
+        }
+        if self.remote_plugin_run.busy() {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A plugin is already running; retry after it completes")));
+            return;
+        }
+        let command = pcbcraft_engine::plugin_host::RUN_COMMAND;
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
+            request.answer(Err(failure));
+            return;
+        }
+        let parsed = match pcbcraft_mcp::plugin::parse_run_params(&request.body()["params"]["params"]) {
+            Ok(parsed) => parsed,
+            Err(failure) => {
+                if let Some(started) = dispatch_start {
+                    request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+                }
+                request.answer(Err(failure));
+                return;
+            }
+        };
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let exec_start = timed.then(Instant::now);
+        let detached = pcbcraft_engine::plugin_host::DetachedTransaction::capture(&self.session);
+        if let Some(started) = exec_start {
+            request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+        }
+        let detached = match detached {
+            Ok(detached) => detached,
+            Err(error) => {
+                request.answer(Err(pcbcraft_mcp::plugin::failure_from_host_error(error)));
+                return;
+            }
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let progress: Arc<Mutex<Option<(f32, String)>>> = Arc::new(Mutex::new(Some((0.0, "Starting plugin...".to_owned()))));
+        let worker_progress = Arc::clone(&progress);
+        let worker_ctx = ctx.clone();
+        let (tx, result) = mpsc::sync_channel(1);
+        let queued_at = timed.then(Instant::now);
+        match thread::Builder::new().name("pcbcraft-plugin-run".to_owned()).spawn(move || {
+            let (queue_wait_ns, run_start) = match queued_at {
+                Some(queued) => {
+                    let started = Instant::now();
+                    (duration_ns(started.saturating_duration_since(queued)), Some(started))
+                }
+                None => (0, None),
+            };
+            let outcome = pcbcraft_mcp::plugin::read_package_dir(std::path::Path::new(&parsed.path)).and_then(|pkg| {
+                let progress_slot = Arc::clone(&worker_progress);
+                let repaint_ctx = worker_ctx.clone();
+                let on_progress = move |fraction: f32, message: &str| {
+                    if let Ok(mut guard) = progress_slot.lock() {
+                        *guard = Some((fraction, message.to_owned()));
+                    }
+                    repaint_ctx.request_repaint();
+                };
+                pcbcraft_engine::plugin_host::run_package_on_detached(
+                    detached,
+                    &pkg.manifest_bytes,
+                    &pkg.wasm_bytes,
+                    &parsed.approval,
+                    &parsed.entry,
+                    &parsed.params,
+                    &worker_cancel,
+                    Some(&on_progress),
+                )
+                .map_err(pcbcraft_mcp::plugin::failure_from_host_error)
+            });
+            let run_ns = run_start.map_or(0, elapsed_ns);
+            let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
+            worker_ctx.request_repaint();
+        }) {
+            Ok(_) => {
+                if let Some(live) = &self.live_control {
+                    live.set_plugin_cancel(Some(Arc::clone(&cancel)));
+                }
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_plugin_run.pending = Some(PendingPluginRun {
+                    cancel: Arc::clone(&cancel),
+                    _cancel_on_drop: CancelOnDrop(cancel),
+                    progress,
+                    result,
+                    request,
+                    chat,
+                    port,
+                });
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start plugin worker: {error}"))));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "plugins"))]
+    pub(super) fn start_remote_plugin_run(&mut self, _ctx: &egui::Context, request: Request, _chat: bool) {
+        request.answer(Err(Failure::new(ErrorCode::Unavailable, "Plugin execution is disabled in this build")));
+    }
+
+    /// Poll a background `plugin.run` worker and adopt its validated transaction ONCE on the UI
+    /// thread if the design revision is unchanged and neither Stop nor MCP cancellation triggered.
+    #[cfg(feature = "plugins")]
+    pub(super) fn poll_remote_plugin_run(&mut self, ctx: &egui::Context) {
+        let Some(valid) = self.remote_plugin_run.pending.as_ref().map(|pending| {
+            !pending.request.expired()
+                && if pending.chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
+                }
+        }) else {
+            return;
+        };
+        if !valid {
+            if let Some(live) = &self.live_control {
+                live.set_plugin_cancel(None);
+            }
+            if let Some(pending) = self.remote_plugin_run.pending.take() {
+                pending.cancel.store(true, Ordering::Release);
+                pending.request.answer(Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired, disconnected or stopped")));
+            }
+            return;
+        }
+        let outcome = match self.remote_plugin_run.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(Failure::new(ErrorCode::Unavailable, "Plugin worker exited without returning a result"))
+            }
+            None => return,
+        };
+        if let Some(live) = &self.live_control {
+            live.set_plugin_cancel(None);
+        }
+        let Some(PendingPluginRun { cancel, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
+            return;
+        };
+        let timed = request.timing.is_some();
+        let revision = self.session.revision();
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::plugin_host::RUN_COMMAND);
+        let result = match outcome {
+            Err(error) => Err(error),
+            Ok((worker_result, queue_wait_ns, run_ns)) => {
+                request.with_timing(|t| {
+                    t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(queue_wait_ns);
+                });
+                if request.expired() {
+                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
+                    Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
+                } else if let Some(failure) = refusal {
+                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
+                    Err(failure)
+                } else {
+                    match worker_result {
+                        Err(failure) => {
+                            request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
+                            Err(failure)
+                        }
+                        Ok(completed) => {
+                            let compile_ns = duration_ns(completed.report().compile);
+                            let instantiate_ns = duration_ns(completed.report().instantiate);
+                            let commands_ns = duration_ns(completed.report().commands);
+                            let plugin_worker_sum = compile_ns.saturating_add(instantiate_ns).saturating_add(commands_ns);
+                            let overhead_ns = run_ns.saturating_sub(plugin_worker_sum);
+                            request.with_timing(|t| {
+                                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead_ns);
+                                t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile_ns);
+                                t.editor.plugin_instantiate_ns = t.editor.plugin_instantiate_ns.saturating_add(instantiate_ns);
+                                t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands_ns);
+                            });
+                            if completed.has_edits() && !request.authority.grant_commit(request.deadline) {
+                                Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
+                            } else {
+                                let adopt_start = timed.then(Instant::now);
+                                let adopted = completed.adopt(&mut self.session, &cancel);
+                                if let Some(started) = adopt_start {
+                                    request.with_timing(|t| t.editor.plugin_adoption_ns = t.editor.plugin_adoption_ns.saturating_add(elapsed_ns(started)));
+                                }
+                                match adopted {
+                                    Ok((value, report)) => Ok(json!({
+                                        "result": value,
+                                        "changed": report.changed,
+                                        "revision": self.session.revision(),
+                                        "run_usage": report.usage,
+                                    })),
+                                    Err(error) => Err(pcbcraft_mcp::plugin::failure_from_host_error(error)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if self.session.revision() != revision {
+            self.views.sync(&self.session);
+            self.message = None;
+            self.file_notice = Some(format!("Run plugin {}", if chat { "by the Assistant" } else { "through MCP" }));
+            if chat {
+                self.assistant.note("Edited: Run plugin. Undo reverts it.");
+            }
+            self.repaint_editors(ctx);
+        }
+        request.answer(result);
+    }
+
+    #[cfg(not(feature = "plugins"))]
+    pub(super) fn poll_remote_plugin_run(&mut self, _ctx: &egui::Context) {}
+
     /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
     /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
     /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
@@ -1768,6 +2122,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, true);
             return;
         }
+        if self.defer_plugin_run(request.body()) {
+            self.start_remote_plugin_run(ctx, request, true);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(owner) = self.assistant.automation_owner(request.generation()) {
@@ -1803,6 +2161,7 @@ fn listen(
     token: &Token,
     stop: &AtomicBool,
     generation: &AtomicU64,
+    plugin_cancel: &Mutex<Option<Arc<AtomicBool>>>,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,
@@ -1827,7 +2186,9 @@ fn listen(
                     _ => break,
                 },
             };
-            match thread::Builder::new().spawn_scoped(scope, move || serve_peer(peer, token, stop, generation, send, ctx, wait, timing_sink)) {
+            match thread::Builder::new().spawn_scoped(scope, move || {
+                serve_peer(peer, token, stop, generation, plugin_cancel, send, ctx, wait, timing_sink)
+            }) {
                 Ok(worker) => workers.push(worker),
                 Err(_) => thread::park_timeout(ACCEPT_POLL),
             }
@@ -1950,6 +2311,10 @@ fn editor_details(editor_timing: EditorTiming, send_ns: u64, serialize_extra_ns:
         execute_ns: editor_timing.execute_ns,
         deferred_queue_wait_ns: editor_timing.deferred_queue_wait_ns,
         deferred_run_ns: editor_timing.deferred_run_ns,
+        plugin_compile_ns: editor_timing.plugin_compile_ns,
+        plugin_instantiate_ns: editor_timing.plugin_instantiate_ns,
+        plugin_commands_ns: editor_timing.plugin_commands_ns,
+        plugin_adoption_ns: editor_timing.plugin_adoption_ns,
         post_edit_inspect_ns: editor_timing.post_edit_inspect_ns,
         reply_size_check_ns: editor_timing.reply_size_check_ns,
         serialize_ns: editor_timing.serialize_ns.saturating_add(serialize_extra_ns),
@@ -1999,6 +2364,7 @@ fn serve_peer(
     token: &Token,
     stop: &AtomicBool,
     generation: &AtomicU64,
+    plugin_cancel: &Mutex<Option<Arc<AtomicBool>>>,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
     wait: Waits,
@@ -2011,6 +2377,14 @@ fn serve_peer(
     let Ok((mut body, auth_timing)) = peer.authenticate_timed(token) else {
         return;
     };
+    if body["method"].as_str() == Some("plugin.cancel") {
+        let cancelled = plugin_cancel.lock().ok().and_then(|guard| guard.as_ref().cloned()).is_some_and(|flag| {
+            flag.store(true, Ordering::Release);
+            true
+        });
+        let _ = peer.reply(&json!({"result": {"cancelled": cancelled}}));
+        return;
+    }
     let mut client_requested_timing = body.as_object_mut().and_then(|fields| fields.remove(WIRE_TIMING_KEY)) == Some(Value::Bool(true));
     let mut timed = client_requested_timing || timing_sink.is_some();
     let mut authenticate_ns = if timed { elapsed_ns(peer_started.instant) } else { 0 };

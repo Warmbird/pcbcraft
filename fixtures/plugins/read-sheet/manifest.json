@@ -1,0 +1,32 @@
+{
+  "id": "read-sheet",
+  "name": "Sheet Summary Reader",
+  "version": "0.1.0",
+  "description": "Reads the active schematic sheet through schematic.inspect_sheet without modifying the project.",
+  "capabilities": [
+    "commands@0.2"
+  ],
+  "runtime": {
+    "module": "plugin.wasm",
+    "entries": [
+      {
+        "name": "inspect-sheet",
+        "effect": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      }
+    ],
+    "commands": [
+      "schematic.inspect_sheet"
+    ],
+    "limits": {
+      "fuel": 1000000,
+      "memory_mib": 1,
+      "deadline_ms": 5000,
+      "host_calls": 16
+    }
+  }
+}

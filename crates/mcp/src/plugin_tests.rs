@@ -1,0 +1,359 @@
+//! MCP headless integration tests for `plugin.inspect` and `plugin.run` (#100 PR D).
+
+use std::{
+    io::{BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+};
+
+use pcbcraft_engine::{SessionScope, plugin_host::approval_hash};
+use serde_json::{Value, json};
+
+use crate::{Headless, Server, TimingSink, timing::CallRecord};
+
+fn fixture_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)
+}
+
+fn new_headless_with_project(scope: SessionScope) -> Headless {
+    let mut builder = Headless::default();
+    let _ = builder.call("engine.execute", json!({"command": "project.new", "params": {}})).unwrap();
+    let project = builder.project().unwrap();
+    Headless::with_scope(scope, Some(project)).with_plugins()
+}
+
+fn tool_call(server: &mut Server, id: u64, name: &str, args: Value) -> Value {
+    let reply = server
+        .handle(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        }))
+        .unwrap();
+    reply["result"].clone()
+}
+
+fn parse_text_result(result: &Value) -> Value {
+    assert_ne!(result.get("isError").and_then(Value::as_bool), Some(true), "unexpected tool error: {result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-{prefix}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
+    let temp = TempDir::new("timing");
+    let log_path = temp.path().join("timing.jsonl");
+    let sink = TimingSink::open(&log_path).unwrap();
+    let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit))).with_timing(sink);
+
+    // Discovery exposes both plugin.inspect and plugin.run.
+    let described = parse_text_result(&tool_call(&mut server, 1, "describe_command", json!({"command": "plugin.inspect"})));
+    assert_eq!(described["id"], "plugin.inspect");
+    let described_run = parse_text_result(&tool_call(&mut server, 2, "describe_command", json!({"command": "plugin.run"})));
+    assert_eq!(described_run["id"], "plugin.run");
+
+    // 1. Read fixture: returns result + run_usage, adds no history.
+    let read_path = fixture_dir("read-sheet");
+    let read_info = parse_text_result(&tool_call(
+        &mut server,
+        3,
+        "execute",
+        json!({"command": "plugin.inspect", "params": {"path": read_path.display().to_string()}}),
+    ));
+    assert_eq!(read_info["manifest"]["id"], "read-sheet");
+    let read_approval = read_info["approval"].as_str().unwrap().to_owned();
+    let before = parse_text_result(&tool_call(&mut server, 4, "inspect_project", json!({})));
+
+    let read_out = parse_text_result(&tool_call(
+        &mut server,
+        5,
+        "execute",
+        json!({
+            "command": "plugin.run",
+            "params": {
+                "path": read_path.display().to_string(),
+                "approval": read_approval,
+                "entry": "inspect-sheet",
+                "params": {}
+            }
+        }),
+    ));
+    assert_eq!(read_out["changed"], false);
+    assert!(read_out["run_usage"]["fuel_consumed"].as_u64().unwrap() > 0);
+    let after_read = parse_text_result(&tool_call(&mut server, 6, "inspect_project", json!({})));
+    assert_eq!(after_read["revision"], before["revision"]);
+
+    // 2. Two-edit fixture: adds ONE Undo step and ONE Redo step.
+    let edit_path = fixture_dir("two-edits");
+    let edit_info = parse_text_result(&tool_call(
+        &mut server,
+        7,
+        "execute",
+        json!({"command": "plugin.inspect", "params": {"path": edit_path.display().to_string()}}),
+    ));
+    let edit_approval = edit_info["approval"].as_str().unwrap().to_owned();
+    let edit_out = parse_text_result(&tool_call(
+        &mut server,
+        8,
+        "execute",
+        json!({
+            "command": "plugin.run",
+            "params": {
+                "path": edit_path.display().to_string(),
+                "approval": edit_approval,
+                "entry": "rename-and-place",
+                "params": {}
+            }
+        }),
+    ));
+    assert_eq!(edit_out["changed"], true);
+    assert_eq!(edit_out["result"], json!({"renamed": "Plugin Renamed", "placed": "resistor"}));
+
+    let after_edit = parse_text_result(&tool_call(&mut server, 9, "inspect_project", json!({})));
+    assert_eq!(after_edit["name"], "Plugin Renamed");
+    assert_eq!(after_edit["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 1);
+
+    // One edit.undo reverts both edits together.
+    let _ = parse_text_result(&tool_call(&mut server, 10, "execute", json!({"command": "edit.undo", "params": {}})));
+    let after_undo = parse_text_result(&tool_call(&mut server, 11, "inspect_project", json!({})));
+    assert_eq!(after_undo["name"], before["name"]);
+    assert_eq!(after_undo["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 0);
+
+    // One edit.redo restores both edits together.
+    let _ = parse_text_result(&tool_call(&mut server, 12, "execute", json!({"command": "edit.redo", "params": {}})));
+    let after_redo = parse_text_result(&tool_call(&mut server, 13, "inspect_project", json!({})));
+    assert_eq!(after_redo["name"], "Plugin Renamed");
+    assert_eq!(after_redo["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 1);
+
+    // Verify #1103 timing log recorded the plugin phases with clamped_ns == 0.
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let records: Vec<CallRecord> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let run_records: Vec<&CallRecord> = records.iter().filter(|r| r.command.as_deref() == Some("plugin.run")).collect();
+    assert_eq!(run_records.len(), 2);
+    for record in run_records {
+        assert_eq!(record.clamped_ns, 0);
+        assert!(record.details.plugin_compile_ns + record.details.plugin_instantiate_ns + record.details.plugin_commands_ns > 0);
+        assert!(record.phases.command_execution_ns >= record.details.plugin_compile_ns);
+    }
+}
+
+#[test]
+fn headless_mcp_rejects_stale_approval_and_read_only_edits() {
+    let temp = TempDir::new("stale");
+    let pkg_dir = temp.path().join("two-edits");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::copy(fixture_dir("two-edits").join("manifest.json"), pkg_dir.join("manifest.json")).unwrap();
+    std::fs::copy(fixture_dir("two-edits").join("plugin.wasm"), pkg_dir.join("plugin.wasm")).unwrap();
+
+    let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+    let info = parse_text_result(&tool_call(
+        &mut server,
+        1,
+        "execute",
+        json!({"command": "plugin.inspect", "params": {"path": pkg_dir.display().to_string()}}),
+    ));
+    let approval = info["approval"].as_str().unwrap().to_owned();
+    let before = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
+
+    // Mutate plugin.wasm after inspect -> stale approval hash refused.
+    let mut bytes = std::fs::read(pkg_dir.join("plugin.wasm")).unwrap();
+    bytes.push(0x00);
+    std::fs::write(pkg_dir.join("plugin.wasm"), &bytes).unwrap();
+    let failed = tool_call(
+        &mut server,
+        3,
+        "execute",
+        json!({
+            "command": "plugin.run",
+            "params": {"path": pkg_dir.display().to_string(), "approval": approval, "entry": "rename-and-place"}
+        }),
+    );
+    assert_eq!(failed["isError"], true);
+    assert_eq!(failed["structuredContent"]["error"]["details"]["kind"], "invalid_input");
+    assert_eq!(parse_text_result(&tool_call(&mut server, 4, "inspect_project", json!({})))["revision"], before["revision"]);
+
+    // Read-only scope allows read-sheet and refuses two-edits.
+    let mut ro = Server::new(Box::new(new_headless_with_project(SessionScope::ReadOnly)));
+    let edit_dir = fixture_dir("two-edits");
+    let edit_info = parse_text_result(&tool_call(
+        &mut ro,
+        1,
+        "execute",
+        json!({"command": "plugin.inspect", "params": {"path": edit_dir.display().to_string()}}),
+    ));
+    let ro_fail = tool_call(
+        &mut ro,
+        2,
+        "execute",
+        json!({
+            "command": "plugin.run",
+            "params": {
+                "path": edit_dir.display().to_string(),
+                "approval": edit_info["approval"],
+                "entry": "rename-and-place"
+            }
+        }),
+    );
+    assert_eq!(ro_fail["isError"], true);
+    assert_eq!(ro_fail["structuredContent"]["error"]["details"]["kind"], "command_failed");
+}
+
+struct ChannelReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = (self.buf.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+#[derive(Clone)]
+struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn serve_cancellable_emits_progress_notifications_and_honors_cancelled_notification() {
+    // 1. Progress notifications on two-edits fixture.
+    let edit_dir = fixture_dir("two-edits");
+    let manifest_bytes = std::fs::read(edit_dir.join("manifest.json")).unwrap();
+    let wasm_bytes = std::fs::read(edit_dir.join("plugin.wasm")).unwrap();
+    let approval = approval_hash(&manifest_bytes, &wasm_bytes);
+
+    let (tx, rx) = mpsc::channel();
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = SharedVecWriter(Arc::clone(&out_buf));
+
+    tx.send(
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "_meta": {"progressToken": "tok-1"},
+                    "name": "execute",
+                    "arguments": {
+                        "command": "plugin.run",
+                        "params": {
+                            "path": edit_dir.display().to_string(),
+                            "approval": approval,
+                            "entry": "rename-and-place",
+                            "params": {}
+                        }
+                    }
+                }
+            })
+        )
+        .into_bytes(),
+    )
+    .unwrap();
+    // 2. Pre-cancelled request 11 -> cancelled cleanly without modifying the project.
+    tx.send(
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 11}
+            })
+        )
+        .into_bytes(),
+    )
+    .unwrap();
+    tx.send(
+        format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute",
+                    "arguments": {
+                        "command": "plugin.run",
+                        "params": {
+                            "path": edit_dir.display().to_string(),
+                            "approval": approval,
+                            "entry": "rename-and-place",
+                            "params": {}
+                        }
+                    }
+                }
+            })
+        )
+        .into_bytes(),
+    )
+    .unwrap();
+    drop(tx);
+
+    let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+    server.serve_cancellable(BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 }), writer).unwrap();
+
+    let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+
+    let progress_msgs: Vec<String> = frames
+        .iter()
+        .filter(|f| f["method"] == "notifications/progress" && f["params"]["progressToken"] == "tok-1")
+        .map(|f| f["params"]["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(progress_msgs, vec!["Renaming project".to_owned(), "Placing symbol".to_owned()]);
+
+    let reply_10 = frames.iter().find(|f| f["id"] == 10).unwrap();
+    assert_ne!(reply_10["result"]["isError"], true);
+
+    let reply_11 = frames.iter().find(|f| f["id"] == 11).unwrap();
+    assert_eq!(reply_11["result"]["isError"], true);
+    assert_eq!(reply_11["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled");
+}

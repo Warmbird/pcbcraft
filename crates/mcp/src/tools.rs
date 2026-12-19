@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::timing::elapsed_ns;
 use crate::{
     Failure,
-    backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
+    backend::{Backend, CallContext, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
     compact::{COMPACT_LIST_BUDGET, compact_list_admitted, continuation},
     timing::PhaseDetails,
 };
@@ -342,7 +342,7 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
 /// as the structured result, so a client that reads only `structuredContent` still sees the
 /// result (#860); a success without warnings is text only. A failure is a coded tool error.
-fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>, context: &CallContext) -> Value {
     let (request, picture) = measure(recorder, check_args_slot, || {
         let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
         if let Some(version) = args.get("version") {
@@ -350,7 +350,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         }
         (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
     });
-    let executed = on_backend(backend, recorder, |backend| backend.execute(request));
+    let executed = on_backend(backend, recorder, |backend| backend.execute_with_context(request, context));
     measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
@@ -513,13 +513,24 @@ fn listed_commands(all: &[Value], args: &Value, backend: &dyn Backend) -> Vec<Va
 /// refuses, and `allowed_only` drops them from the list. With a `recorder`, the same dispatch
 /// also adds backend execution, argument checks, catalog revision hashing and tool-result
 /// formatting to it; `None` runs the call untimed.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: Option<&mut PhaseDetails>) -> Value {
+    call_tool_with_context(backend, name, args, recorder, &CallContext::default())
+}
+
+/// Like [`call_tool`], forwarding a [`CallContext`] for cancellation and progress reporting.
+pub(crate) fn call_tool_with_context(
+    backend: &mut dyn Backend,
+    name: &str,
+    args: &Value,
+    mut recorder: Option<&mut PhaseDetails>,
+    context: &CallContext,
+) -> Value {
     let recorder = &mut recorder;
     match name {
         "list_commands" => list_commands(backend, args, recorder),
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),
-        "execute" => execute(backend, args, recorder),
+        "execute" => execute(backend, args, recorder, context),
         "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),

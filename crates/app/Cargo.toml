@@ -12,6 +12,8 @@ workspace = true
 
 [features]
 performance-harness = ["dep:sha2", "dep:web-sys"]
+# Shared Craft plugin contracts and native WASM execution (docs/RFC/plugin-host.md); off by default.
+plugins = ["pcbcraft-engine/plugins", "pcbcraft-mcp/plugins"]
 
 [[example]]
 name = "board_perf"

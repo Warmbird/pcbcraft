@@ -38,6 +38,8 @@ const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 mod checks;
 mod inspection;
 mod new_output;
+#[cfg(all(test, feature = "plugins"))]
+mod plugin_tests;
 mod recovery;
 
 use new_output::NewOutput;
@@ -92,6 +94,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         ZIP. Copper zones are poured in memory first. The project is never changed.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
+       pcbcraft-cli plugin.inspect PACKAGE_DIR
+                        Inspect a plugin package directory without instantiating its WebAssembly module and print its manifest and approval hash as JSON.
+       pcbcraft-cli plugin.run PROJECT PACKAGE_DIR --approval HASH --entry NAME [--params JSON] [--output DEST] [--read-only]
+                        Run an approved WebAssembly plugin synchronously against PROJECT and print the result and run_usage as JSON.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -133,6 +139,13 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
+        [command, package] if command == "plugin.inspect" => cli_plugin_inspect(Path::new(package)),
+        [command, project, package, options @ ..] if command == "plugin.run" => {
+            let Some(opts) = plugin_run_options(options) else {
+                return usage_error();
+            };
+            cli_plugin_run(Path::new(project), Path::new(package), opts)
+        }
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
                 return usage_error();
@@ -560,6 +573,14 @@ impl Backend for CliHeadless {
         self.inner.execute(request)
     }
 
+    /// Forward cancellation and progress callbacks to the inner headless backend.
+    fn execute_with_context(&mut self, request: Value, context: &pcbcraft_mcp::backend::CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        if let Some(reply) = self.picture(&request["command"], &request) {
+            return reply.map(|reply| (reply, Vec::new()));
+        }
+        self.inner.execute_with_context(request, context)
+    }
+
     fn set_timing_enabled(&mut self, enabled: bool) {
         self.inner.set_timing_enabled(enabled);
     }
@@ -713,13 +734,16 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
         None => (None, None),
     };
     let source = source.and_then(|source| std::path::absolute(source).ok());
-    Headless::with_scope(scope, project)
+    let backend = Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
         .with_versions(project_versions(source))
-        .with_read_copy(ReadCopy::new(read_copy))
+        .with_read_copy(ReadCopy::new(read_copy));
+    #[cfg(feature = "plugins")]
+    let backend = backend.with_plugins();
+    backend
 }
 
 /// Read the Git versions of the project opened from `source` for `file.versions` and
@@ -983,11 +1007,126 @@ fn timing_summary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Parsed options for `pcbcraft-cli plugin.run`.
+struct PluginRunOptions {
+    approval: String,
+    entry: String,
+    params: Value,
+    output: Option<PathBuf>,
+    scope: SessionScope,
+}
+
+/// Parse options for `pcbcraft-cli plugin.run`.
+fn plugin_run_options(mut options: &[OsString]) -> Option<PluginRunOptions> {
+    let mut approval: Option<String> = None;
+    let mut entry: Option<String> = None;
+    let mut params: Option<Value> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut scope = SessionScope::Edit;
+    while let Some((flag, rest)) = options.split_first() {
+        match (flag, rest) {
+            (flag, [value, tail @ ..]) if flag == "--approval" && approval.is_none() => {
+                approval = Some(value.to_str()?.to_owned());
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--entry" && entry.is_none() => {
+                entry = Some(value.to_str()?.to_owned());
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--params" && params.is_none() => {
+                let text = value.to_str()?;
+                params = Some(serde_json::from_str(text).ok()?);
+                options = tail;
+            }
+            (flag, [value, tail @ ..]) if flag == "--output" && output.is_none() => {
+                output = Some(PathBuf::from(value));
+                options = tail;
+            }
+            (flag, tail) if flag == "--read-only" && scope == SessionScope::Edit => {
+                scope = SessionScope::ReadOnly;
+                options = tail;
+            }
+            _ => return None,
+        }
+    }
+    if scope == SessionScope::ReadOnly && output.is_some() {
+        return None;
+    }
+    Some(PluginRunOptions { approval: approval?, entry: entry?, params: params.unwrap_or_else(|| json!({})), output, scope })
+}
+
+/// Inspect a plugin package directory and return its manifest and approval JSON.
+fn inspect_plugin_package(package: &Path) -> Result<Value, String> {
+    #[cfg(feature = "plugins")]
+    {
+        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
+        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path})).map_err(|failure| failure.message)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = package;
+        Err("this build was compiled without the `plugins` feature".to_owned())
+    }
+}
+
+/// CLI handler for `pcbcraft-cli plugin.inspect`.
+fn cli_plugin_inspect(package: &Path) -> Result<(), String> {
+    let value = inspect_plugin_package(package)?;
+    let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    println!("{encoded}");
+    Ok(())
+}
+
+/// Run an approved plugin synchronously against `project` and return the result JSON.
+fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOptions) -> Result<Value, String> {
+    #[cfg(feature = "plugins")]
+    {
+        let opened = load_project(project_path, opts.scope)?;
+        let mut session = pcbcraft_engine::Session::with_scope(opts.scope, Some(opened.project));
+        let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
+        let params = json!({
+            "path": path,
+            "approval": opts.approval,
+            "entry": opts.entry,
+            "params": opts.params,
+        });
+        let context = pcbcraft_mcp::backend::CallContext::default();
+        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, &context).map_err(|failure| failure.message)?;
+        if let Some(destination) = opts.output {
+            let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
+            let encoding = pcbcraft_storage::conversion::encoding_for(&destination);
+            pcbcraft_storage::conversion::create(snapshot, &destination, encoding)?;
+        }
+        Ok(value)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = (project_path, package, opts);
+        Err("this build was compiled without the `plugins` feature".to_owned())
+    }
+}
+
+/// CLI handler for `pcbcraft-cli plugin.run`.
+fn cli_plugin_run(project: &Path, package: &Path, opts: PluginRunOptions) -> Result<(), String> {
+    let value = run_plugin_package(project, package, opts)?;
+    let encoded = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    println!("{encoded}");
+    Ok(())
+}
+
 /// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
 /// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     let timing = TimingSink::from_env()?;
-    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let mut server = Server::new(backend).with_optional_timing(timing);
+    #[cfg(feature = "plugins")]
+    {
+        server.serve_cancellable(io::BufReader::new(io::stdin()), io::stdout()).map_err(|error| error.to_string())
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        server.serve(io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
+    }
 }
 
 #[cfg(test)]

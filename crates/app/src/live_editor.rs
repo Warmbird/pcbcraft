@@ -18,11 +18,22 @@ pub(crate) fn described_window_commands() -> Vec<Value> {
     {
         let mut commands = crate::window_commands::window_catalog();
         commands.extend(crate::ui_automation::catalog());
+        #[cfg(feature = "plugins")]
+        commands.extend(pcbcraft_engine::plugin_host::plugin_descriptors());
         commands
     }
     // shortcut: window command handlers are native-only, so the browser lists engine commands; offer them once those handlers build for the web.
     #[cfg(target_arch = "wasm32")]
-    Vec::new()
+    {
+        #[cfg(feature = "plugins")]
+        {
+            pcbcraft_engine::plugin_host::plugin_descriptors()
+        }
+        #[cfg(not(feature = "plugins"))]
+        {
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -190,5 +201,64 @@ impl Editor for LiveEditor<'_> {
             let _ = params;
             Err(Failure::new(ErrorCode::Unavailable, format!("`{id}` is not available in the browser")))
         }
+    }
+
+    #[cfg(feature = "plugins")]
+    fn plugin_command(&mut self, id: &str, params: &Value) -> Option<Result<Value, Failure>> {
+        match id {
+            pcbcraft_engine::plugin_host::INSPECT_COMMAND => Some(pcbcraft_mcp::plugin::inspect_from_params(params)),
+            pcbcraft_engine::plugin_host::RUN_COMMAND => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = params;
+                    Some(Err(web_plugin_run_refusal()))
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let context = pcbcraft_mcp::backend::CallContext::default();
+                    Some(pcbcraft_mcp::plugin::run_on_session(&mut self.app.session, params, &context).map(|(value, _)| value))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Typed refusal returned by `plugin.run` on the `wasm32` web build (no Wasmtime execution host).
+#[cfg(all(feature = "plugins", any(target_arch = "wasm32", test)))]
+pub(crate) fn web_plugin_run_refusal() -> Failure {
+    pcbcraft_mcp::plugin::failure_from_host_error(pcbcraft_engine::plugin_host::HostError::Unsupported {
+        reason: pcbcraft_engine::plugin_host::NO_EXECUTION_HOST.to_owned(),
+    })
+}
+
+#[cfg(all(test, feature = "plugins"))]
+mod plugin_tests {
+    use super::*;
+    use pcbcraft_engine::plugin_host::{INSPECT_COMMAND, NO_EXECUTION_HOST, RUN_COMMAND, approval_hash};
+    use serde_json::json;
+
+    #[test]
+    fn described_commands_include_plugin_inspect_and_run_and_web_refusal_reports_no_execution_host() {
+        let commands = described_window_commands();
+        assert!(commands.iter().any(|c| c["id"] == INSPECT_COMMAND));
+        assert!(commands.iter().any(|c| c["id"] == RUN_COMMAND));
+
+        let refusal = web_plugin_run_refusal();
+        assert_eq!(refusal.code, ErrorCode::Unavailable);
+        assert!(refusal.message.contains(NO_EXECUTION_HOST), "unexpected message: {}", refusal.message);
+        assert_eq!(refusal.details.as_ref().and_then(|d| d.get("kind")), Some(&json!("unsupported")));
+
+        let manifest = r#"{"schema_version":1,"id":"web-check","name":"Web Check","version":"0.1.0","api_version":"0.2.0","entry_points":[{"id":"run","label":"Run","kind":"command","permissions":[],"budget":{"fuel":1000,"memory_bytes":1048576,"max_host_calls":1,"deadline_ms":100}}]}"#;
+        let wasm = [0x00_u8, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        let mut app = PcbApp::default();
+        let ctx = egui::Context::default();
+        let mut editor = LiveEditor { app: &mut app, ctx: &ctx };
+        let inspected = editor
+            .plugin_command(INSPECT_COMMAND, &json!({"manifest": manifest, "wasm_hex": "0061736d0d000100"}))
+            .expect("plugin.inspect handled")
+            .expect("inline inspect succeeds");
+        assert_eq!(inspected["manifest"]["id"], "web-check");
+        assert_eq!(inspected["approval"], approval_hash(manifest.as_bytes(), &wasm));
     }
 }

@@ -5,7 +5,10 @@ use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -24,7 +27,7 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
-    backend::{Backend, Catalog, call_session_timed, legacy_api_metadata},
+    backend::{Backend, CallContext, Catalog, call_session_timed, legacy_api_metadata},
     timing::{EditorTiming, PhaseDetails, TIMING_ENVELOPE_OVERHEAD, WIRE_TIMING_KEY, elapsed_ns},
 };
 
@@ -552,6 +555,40 @@ impl Backend for Remote {
         Ok((reply["result"].take(), warnings))
     }
 
+    fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(feature = "plugins")]
+        if request["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND) {
+            let port = self.port;
+            let token = self.token.clone();
+            let cancel = Arc::clone(&context.cancelled);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_watch = Arc::clone(&done);
+            let watcher = std::thread::Builder::new().name("mcp-plugin-cancel".into()).spawn(move || {
+                while !done_watch.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = Connection::connect(
+                            port,
+                            &token,
+                            json!({"method": "plugin.cancel", "params": {}}),
+                            Duration::from_secs(2),
+                        )
+                        .and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let result = self.execute(request);
+            done.store(true, Ordering::Release);
+            if let Ok(handle) = watcher {
+                let _ = handle.join();
+            }
+            return result;
+        }
+        let _ = context;
+        self.execute(request)
+    }
+
     /// Enable or disable per-phase timing on this live remote backend.
     fn set_timing_enabled(&mut self, enabled: bool) {
         self.timing_enabled = enabled;
@@ -595,6 +632,14 @@ pub trait Editor {
     /// Implementations without input automation retain an explicit refusal.
     fn ui_command(&mut self, _id: &str, _params: &Value) -> Result<Value, Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "This editor does not support UI input automation"))
+    }
+    /// Handle `plugin.inspect` or synchronous `plugin.run` fallback on the editor host.
+    /// Live native desktop control channels intercept `plugin.run` ahead of this to execute off
+    /// the UI thread; browser (`wasm32`) builds handle `plugin.inspect` and refuse `plugin.run`
+    /// with "no execution host" here.
+    #[cfg(feature = "plugins")]
+    fn plugin_command(&mut self, _id: &str, _params: &Value) -> Option<Result<Value, Failure>> {
+        None
     }
     /// Apply any host-owned preference returned by a successful session Undo or Redo.
     fn restore_local_history(&mut self) {}
@@ -756,6 +801,13 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             if let Some(failure) = editor.refusal_failure(id) {
                 return Err(failure);
+            }
+            #[cfg(feature = "plugins")]
+            if crate::plugin::is_plugin_command(id) {
+                check_deferred_version(id, params)?;
+                if let Some(result) = editor.plugin_command(id, &params["params"]) {
+                    return result;
+                }
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -929,6 +981,19 @@ pub(crate) fn call_editor_with_commit_limit_timed(
             if let Some(failure) = editor.refusal_failure(id) {
                 timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
                 return Err(failure);
+            }
+            #[cfg(feature = "plugins")]
+            if crate::plugin::is_plugin_command(id) {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                if let Some(result) = editor.plugin_command(id, &params["params"]) {
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                    return result;
+                }
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES)
                 && let Err(error) = check_deferred_version(id, params)

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use pcbcraft_engine::{
@@ -165,6 +165,16 @@ impl Catalog {
     }
 }
 
+/// Per-call cancellation flag and optional progress callback forwarded into long-running
+/// commands such as `plugin.run`.
+#[derive(Clone, Default)]
+pub struct CallContext {
+    /// Set by MCP `notifications/cancelled` or a live Stop button to abort an active run.
+    pub cancelled: Arc<AtomicBool>,
+    /// Optional progress sink receiving `(fraction, message)` updates during execution.
+    pub on_progress: Option<Arc<dyn Fn(f32, &str) + Send + Sync>>,
+}
+
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
 /// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
@@ -203,6 +213,11 @@ pub trait Backend {
             return Err(Failure::new(ErrorCode::InvalidRequest, "This backend does not support command API version pins"));
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
+    }
+    /// Execute a command with an explicit cancellation flag and progress callback.
+    /// The default delegates to [`Backend::execute`].
+    fn execute_with_context(&mut self, request: Value, _context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        self.execute(request)
     }
     /// Enable or disable per-phase backend timing. Off by default.
     fn set_timing_enabled(&mut self, _enabled: bool) {}
@@ -643,6 +658,8 @@ pub struct Headless {
     save: Option<Save>,
     versions: Option<ProjectVersions>,
     read_copy: Option<ReadCopy>,
+    #[cfg(feature = "plugins")]
+    plugins_enabled: bool,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
 }
@@ -657,6 +674,8 @@ impl Default for Headless {
             save: None,
             versions: None,
             read_copy: None,
+            #[cfg(feature = "plugins")]
+            plugins_enabled: false,
             timing_enabled: false,
             last_timing: None,
         }
@@ -714,6 +733,76 @@ impl Headless {
         self
     }
 
+    /// Expose `plugin.inspect` and `plugin.run` on this headless backend, executing plugins
+    /// synchronously under the session's existing scope.
+    #[cfg(feature = "plugins")]
+    pub fn with_plugins(mut self) -> Self {
+        self.plugins_enabled = true;
+        self
+    }
+
+    /// Run `plugin.inspect` or `plugin.run` when plugins are enabled on this headless backend.
+    fn try_plugin_command(
+        &mut self,
+        request: &Value,
+        context: &CallContext,
+        timing: Option<&mut PhaseDetails>,
+    ) -> Option<Result<Value, Failure>> {
+        #[cfg(not(feature = "plugins"))]
+        {
+            let _ = (request, context, timing);
+            None
+        }
+        #[cfg(feature = "plugins")]
+        {
+            if !self.plugins_enabled {
+                return None;
+            }
+            let id = request["command"].as_str()?;
+            if !crate::plugin::is_plugin_command(id) {
+                return None;
+            }
+            let api_version = self.api_version;
+            if let Err(error) = command_api::check_version(id, &request["version"], api_version) {
+                return Some(Err(Failure::from(error)));
+            }
+            let params = &request["params"];
+            if id == pcbcraft_engine::plugin_host::INSPECT_COMMAND {
+                #[cfg(not(target_arch = "wasm32"))]
+                let started = Instant::now();
+                let outcome = crate::plugin::inspect_from_params(params);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(details) = timing {
+                    details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = timing;
+                return Some(outcome);
+            }
+            let result = crate::plugin::run_on_session(
+                &mut self.session,
+                params,
+                Arc::clone(&context.cancelled),
+                context.on_progress.clone(),
+            );
+            let (outcome, report) = match result {
+                Ok((value, report)) => (Ok(value), report),
+                Err((error, report)) => (Err(error), report),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(details) = timing {
+                details.check_args_ns = details.check_args_ns.saturating_add(crate::timing::duration_ns(report.begin));
+                details.plugin_compile_ns = details.plugin_compile_ns.saturating_add(crate::timing::duration_ns(report.compile));
+                details.plugin_instantiate_ns = details.plugin_instantiate_ns.saturating_add(crate::timing::duration_ns(report.instantiate));
+                details.plugin_commands_ns = details.plugin_commands_ns.saturating_add(crate::timing::duration_ns(report.commands));
+                details.plugin_adoption_ns = details.plugin_adoption_ns.saturating_add(crate::timing::duration_ns(report.commit));
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (timing, report);
+            Some(outcome)
+        }
+    }
+
     /// Run one of the `file.` commands the host offered, else `None` so ordinary dispatch
     /// refuses it like any other window command. A stated command API `version` is checked
     /// first, as for every other command, so a call pinned to another version reads and writes
@@ -754,6 +843,10 @@ impl Headless {
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
+        #[cfg(feature = "plugins")]
+        if self.plugins_enabled {
+            commands.extend(pcbcraft_engine::plugin_host::plugin_descriptors());
+        }
         commands
     }
 
@@ -813,12 +906,24 @@ impl Backend for Headless {
     /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
     /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        self.execute_with_context(request, &CallContext::default())
+    }
+
+    fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
         let revision = self.session.revision();
-        let (result, mut warnings) = self.execute_unwarned(request)?;
+        let (result, mut warnings) = self.execute_unwarned(request, context)?;
         if self.session.revision() != revision {
             warnings.extend_from_slice(self.session.model_notices());
         }
         Ok((result, warnings))
+    }
+
+    fn admits_command(&self, id: &str) -> bool {
+        #[cfg(feature = "plugins")]
+        if self.plugins_enabled && crate::plugin::is_plugin_command(id) {
+            return true;
+        }
+        self.scope().is_none_or(|scope| scope.admits(id))
     }
 
     /// Enable or disable per-phase timing on this headless backend.
@@ -878,10 +983,13 @@ impl Headless {
         if method == "engine.commands" {
             return Ok(Value::Array(self.described_commands()));
         }
-        if method == "engine.execute"
-            && let Some(result) = self.try_file_command(&params)
-        {
-            return result;
+        if method == "engine.execute" {
+            if let Some(result) = self.try_plugin_command(&params, &CallContext::default(), None) {
+                return result;
+            }
+            if let Some(result) = self.try_file_command(&params) {
+                return result;
+            }
         }
         serve_session(&mut self.session, method, &params, self.api_version)
     }
@@ -889,6 +997,18 @@ impl Headless {
     /// Execute a backend call while populating per-phase durations in `details`.
     #[cfg(not(target_arch = "wasm32"))]
     fn call_timed(&mut self, method: &str, params: &Value, details: &mut PhaseDetails) -> Result<Value, Failure> {
+        self.call_timed_with_context(method, params, &CallContext::default(), details)
+    }
+
+    /// Execute a backend call with explicit cancellation/progress context while populating `details`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn call_timed_with_context(
+        &mut self,
+        method: &str,
+        params: &Value,
+        context: &CallContext,
+        details: &mut PhaseDetails,
+    ) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let started = Instant::now();
             let commands = self.described_commands();
@@ -896,6 +1016,9 @@ impl Headless {
             return Ok(Value::Array(commands));
         }
         if method == "engine.execute" {
+            if let Some(result) = self.try_plugin_command(params, context, Some(details)) {
+                return result;
+            }
             let started = Instant::now();
             if let Some(result) = self.try_file_command(params) {
                 details.execute_ns = details.execute_ns.saturating_add(elapsed_ns(started));
@@ -1274,11 +1397,14 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
 
 impl Headless {
     /// Execute a command with only its deprecation warnings.
-    fn execute_unwarned(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+    fn execute_unwarned(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
         if !self.timing_enabled {
-            let result = match self.try_file_command(&request) {
-                Some(result) => result?,
-                None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
+            let result = if let Some(result) = self.try_plugin_command(&request, context, None) {
+                result?
+            } else if let Some(result) = self.try_file_command(&request) {
+                result?
+            } else {
+                serve_session(&mut self.session, "engine.execute", &request, self.api_version)?
             };
             return Ok((result, execute_warnings(&request, self.deprecations)));
         }
@@ -1286,7 +1412,7 @@ impl Headless {
         {
             self.last_timing = None;
             let mut details = PhaseDetails::default();
-            let result = self.call_timed("engine.execute", &request, &mut details);
+            let result = self.call_timed_with_context("engine.execute", &request, context, &mut details);
             let output = match result {
                 Ok(value) => {
                     let warnings_start = Instant::now();

@@ -586,6 +586,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
+    remote_plugin_run: live_control::RemotePluginRun,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
@@ -2476,6 +2478,8 @@ impl PcbApp {
         } else {
             view.schematic.filter_hint.clone()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut cancel_plugin = false;
         shell::status_bar(
             ui,
             |ui| {
@@ -2483,6 +2487,11 @@ impl PcbApp {
                     ui.label(dim(name)).on_hover_text(format!("Location: {location}"));
                 } else {
                     ui.label(dim(name));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(plugin_status) = self.remote_plugin_run.progress_text() {
+                    ui.label(dim(plugin_status));
+                    cancel_plugin = pcbcraft_chrome::controls::small_button(ui, "Stop").clicked();
                 }
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
@@ -2722,6 +2731,11 @@ impl PcbApp {
         }
         if place_next_section {
             self.views.active.board.tracks.next_section_requested = true;
+            self.repaint_editors(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if cancel_plugin {
+            self.cancel_remote_plugin_run();
             self.repaint_editors(ui.ctx());
         }
         if reset_filters {
@@ -4316,6 +4330,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if self.defer_plugin_run(request.body()) {
+            self.start_remote_plugin_run(ctx, request, false);
+            return;
+        }
         let revision = self.session.revision();
         let result = request.dispatch(self, ctx);
         if let Some(live) = &self.live_control {
@@ -4436,6 +4454,7 @@ impl PcbApp {
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);
+        self.poll_remote_plugin_run(ctx);
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
@@ -4510,6 +4529,7 @@ impl PcbApp {
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_plugin_run(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }

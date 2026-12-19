@@ -1,7 +1,9 @@
-//! Engine side of a Craft command run (see `docs/RFC/plugin-host.md`, sections 3–5).
+//! Engine side of a Craft command run (see `docs/RFC/plugin-host.md`, sections 2–5 and 8).
 //!
 //! Only capture, design-token reads and adoption need the live session. Guest commands and the
-//! caller's event sink all run without holding the live lock. No runtime is needed here.
+//! caller's event sink all run without holding the live lock. Native execution targets x86-64
+//! and AArch64; browser (`wasm32`) builds keep manifest inspection and refuse execution with
+//! [`NO_EXECUTION_HOST`].
 
 use std::{
     sync::{
@@ -11,16 +13,37 @@ use std::{
     time::Duration,
 };
 
-pub use craft_plugin::PluginHost;
-use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, LogLevel, Result, RunUsage};
+use base64::Engine as _;
+pub use craft_plugin::{
+    DesignToken, Effect, HostError, HostLimits, Limits, LogLevel, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES, Manifest, PluginHost, Result, RunUsage,
+};
+use craft_plugin::{CommandSchema, FileGrant};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use web_time::Instant;
 
 use crate::{PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
 
+/// Command id for inspecting a WebAssembly plugin package without instantiating it.
+pub const INSPECT_COMMAND: &str = "plugin.inspect";
+
+/// Command id for running an inspected WebAssembly plugin entry inside one transaction.
+pub const RUN_COMMAND: &str = "plugin.run";
+
+/// Refusal returned when `plugin.run` is invoked on a target without a native WASM host.
+pub const NO_EXECUTION_HOST: &str = "no execution host: WebAssembly plugin execution requires a native x86-64 or AArch64 build";
+
 /// Review additions for effects outside the open project, not just session scope.
 /// In particular, an editable session could replace the entire project or load a library.
+/// `plugin.inspect` and `plugin.run` deliberately stay out of this allowlist so a guest
+/// can never invoke them recursively.
 const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+
+/// Domain separator for [`approval_hash`].
+const APPROVAL_HASH_DOMAIN: &[u8] = b"pcbcraft-plugin-approval-v1\0";
+
+/// Upper bound on base64 input accepted for inline package inspection.
+const MAX_INLINE_COMPONENT_BASE64_BYTES: usize = MAX_COMPONENT_BYTES.div_ceil(3) * 4 + 4;
 
 /// Notifications delivered synchronously to the caller, not stored in the project.
 #[derive(Debug, PartialEq)]
@@ -29,14 +52,234 @@ pub enum Event<'a> {
     Progress(f32, &'a str),
 }
 
-/// Disjoint host phases for the caller's MCP phase record, including failed attempts.
-/// The engine cannot depend on MCP. Guest time is reported separately in `usage`.
+/// Disjoint host and runtime phases for the caller's MCP phase record, including failed attempts.
+/// The engine cannot depend on MCP. Guest CPU time is reported separately in `usage`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RunReport {
     pub begin: Duration,
+    pub compile: Duration,
+    pub instantiate: Duration,
     pub commands: Duration,
     pub commit: Duration,
     pub usage: Option<RunUsage>,
+}
+
+/// Exact bounded bytes of a plugin package read once and reused for hashing and compilation.
+#[derive(Clone, Debug)]
+pub struct PackageBytes {
+    /// Package folder name; must match `manifest.id` per `craft-plugin`.
+    pub folder: String,
+    /// Raw UTF-8 bytes of `manifest.json`.
+    pub manifest_bytes: Vec<u8>,
+    /// Raw WebAssembly Component Model bytes of `runtime.module`, empty if the manifest has no runtime.
+    pub component_bytes: Vec<u8>,
+}
+
+/// Result of inspecting a plugin package without compiling or instantiating its component.
+#[derive(Clone, Debug)]
+pub struct InspectedPackage {
+    pub manifest: Manifest,
+    pub approval: String,
+    pub component_bytes: usize,
+    pub host_limits: HostLimits,
+    pub within_host_limits: bool,
+    pub execution_supported: bool,
+}
+
+impl InspectedPackage {
+    /// Serialize the inspection summary for MCP, CLI and live-editor replies.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "manifest": self.manifest,
+            "approval": self.approval,
+            "component_bytes": self.component_bytes,
+            "host_limits": self.host_limits,
+            "within_host_limits": self.within_host_limits,
+            "execution_supported": self.execution_supported,
+        })
+    }
+}
+
+/// Result of a completed and adopted `plugin.run` call.
+#[derive(Clone, Debug)]
+pub struct PluginRunOutcome {
+    pub result: Value,
+    pub report: RunReport,
+    pub revision: u64,
+    pub changed: bool,
+    pub logs: Vec<(LogLevel, String)>,
+}
+
+impl PluginRunOutcome {
+    /// Serialize the guest result and budget usage for MCP, CLI and live-editor replies.
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({
+            "result": self.result,
+            "run_usage": self.report.usage,
+            "revision": self.revision,
+            "changed": self.changed,
+        });
+        if !self.logs.is_empty()
+            && let Some(object) = value.as_object_mut()
+        {
+            let entries: Vec<Value> = self.logs.iter().map(|(level, message)| json!({"level": level.as_str(), "message": message})).collect();
+            object.insert("logs".into(), Value::Array(entries));
+        }
+        value
+    }
+}
+
+/// Whether this build target includes the native WebAssembly execution runtime.
+pub const fn execution_supported() -> bool {
+    cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+}
+
+/// Command descriptors for `plugin.inspect` and `plugin.run`. Kept outside [`COMMANDS`] and
+/// the core engine catalog so guests cannot call them and the committed engine command contract
+/// snapshot remains unchanged.
+pub fn plugin_descriptors() -> Vec<Value> {
+    vec![
+        json!({
+            "id": INSPECT_COMMAND,
+            "group": "plugin",
+            "description": "Read a plugin package manifest and compute its content approval hash without executing guest code.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to a plugin package folder containing manifest.json and its WebAssembly component (native builds)."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Inline package folder name matching manifest.id when inspecting without filesystem access (such as wasm32)."
+                    },
+                    "manifest": {
+                        "description": "Inline manifest.json text or object for filesystem-free inspection."
+                    },
+                    "component_base64": {
+                        "type": "string",
+                        "description": "Base64-encoded WebAssembly component bytes for filesystem-free inspection."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "id": RUN_COMMAND,
+            "group": "plugin",
+            "description": "Execute an inspected WebAssembly plugin entry against the open project in one validated transaction.",
+            "params": {
+                "type": "object",
+                "required": ["path", "approval", "entry"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the inspected plugin package folder."
+                    },
+                    "approval": {
+                        "type": "string",
+                        "description": "Exact SHA-256 content approval hash returned by plugin.inspect."
+                    },
+                    "entry": {
+                        "type": "string",
+                        "description": "Name of the declared runtime entry to execute."
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Optional JSON input object validated against the entry's input_schema."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+/// Compute the deterministic SHA-256 content approval hash binding the exact manifest and
+/// WebAssembly component bytes together.
+pub fn approval_hash(manifest_bytes: &[u8], component_bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(APPROVAL_HASH_DOMAIN);
+    hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(manifest_bytes);
+    hasher.update((component_bytes.len() as u64).to_le_bytes());
+    hasher.update(component_bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Parse and validate `manifest.json` against `folder` and this PCBCraft host version without
+/// instantiating any WebAssembly code.
+pub fn parse_manifest(manifest_bytes: &[u8], folder: &str) -> Result<Manifest> {
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(HostError::LimitExceeded { limit: format!("manifest size exceeds {MAX_MANIFEST_BYTES} bytes") });
+    }
+    craft_plugin::parse_manifest_for_version(manifest_bytes, folder, "PCBCraft", env!("CARGO_PKG_VERSION"))
+}
+
+/// Validate a plugin package's manifest and byte bounds and compute its content approval hash
+/// without compiling or instantiating any WebAssembly code.
+pub fn inspect_package_bytes(folder: &str, manifest_bytes: &[u8], component_bytes: &[u8]) -> Result<InspectedPackage> {
+    let manifest = parse_manifest(manifest_bytes, folder)?;
+    let host_limits = HostLimits::default();
+    let within_host_limits = if let Some(runtime) = &manifest.runtime {
+        let max_bytes = runtime.max_component_bytes();
+        if component_bytes.is_empty() {
+            return Err(HostError::InvalidInput { field: "component".into(), reason: "plugin component module is empty".into() });
+        }
+        if component_bytes.len() > max_bytes {
+            return Err(HostError::LimitExceeded { limit: format!("component size exceeds {max_bytes} bytes") });
+        }
+        host_limits.check(&runtime.limits).is_ok()
+    } else {
+        true
+    };
+    let approval = approval_hash(manifest_bytes, component_bytes);
+    Ok(InspectedPackage {
+        manifest,
+        approval,
+        component_bytes: component_bytes.len(),
+        host_limits,
+        within_host_limits,
+        execution_supported: execution_supported(),
+    })
+}
+
+/// Inspect a plugin package supplied inline in command parameters (used by browser `wasm32`
+/// builds and filesystem-free callers).
+pub fn inspect_from_inline_params(params: &Value) -> Result<InspectedPackage> {
+    let folder = params
+        .get("folder")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| HostError::InvalidInput { field: "folder".into(), reason: "requires a non-empty folder name".into() })?;
+    let manifest_value =
+        params.get("manifest").ok_or_else(|| HostError::InvalidInput { field: "manifest".into(), reason: "requires manifest text or object".into() })?;
+    let manifest_bytes = match manifest_value {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Object(_) => serde_json::to_vec(manifest_value)
+            .map_err(|error| HostError::InvalidInput { field: "manifest".into(), reason: error.to_string() })?,
+        _ => return Err(HostError::InvalidInput { field: "manifest".into(), reason: "must be a JSON string or object".into() }),
+    };
+    let component_bytes = match params.get("component_base64") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(encoded)) => {
+            if encoded.len() > MAX_INLINE_COMPONENT_BASE64_BYTES {
+                return Err(HostError::LimitExceeded { limit: format!("component_base64 exceeds {MAX_INLINE_COMPONENT_BASE64_BYTES} bytes") });
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|error| HostError::InvalidInput { field: "component_base64".into(), reason: error.to_string() })?
+        }
+        Some(_) => return Err(HostError::InvalidInput { field: "component_base64".into(), reason: "must be a base64 string".into() }),
+    };
+    inspect_package_bytes(folder, &manifest_bytes, &component_bytes)
 }
 
 /// One invocation's connection to an open electronics session. The caller supplies
@@ -59,11 +302,68 @@ struct Transaction {
     poisoned: bool,
 }
 
+/// A scratch transaction captured on the live session thread so guest execution can run
+/// completely off the UI thread and later adopt once on the live session.
+pub struct DetachedTransaction {
+    transaction: Transaction,
+    begin: Duration,
+}
+
+impl DetachedTransaction {
+    /// Capture an immutable snapshot and library catalog identity from `live` without running
+    /// any guest code.
+    pub fn capture(live: &Session) -> Result<Self> {
+        let start = Instant::now();
+        let transaction = Transaction::capture(live)?;
+        Ok(Self { transaction, begin: start.elapsed() })
+    }
+}
+
+/// A finished off-thread plugin run waiting for its single UI-thread adoption into the live
+/// session.
+pub struct CompletedPluginRun {
+    transaction: Transaction,
+    package_hash: String,
+    result: Value,
+    report: RunReport,
+    logs: Vec<(LogLevel, String)>,
+}
+
+impl CompletedPluginRun {
+    /// Whether the guest modified the scratch project relative to its captured base revision.
+    pub fn has_edits(&self) -> bool {
+        self.transaction.scratch.revision() != self.transaction.revision
+    }
+
+    /// Disjoint phases recorded before adoption.
+    pub fn report(&self) -> RunReport {
+        self.report
+    }
+
+    /// Adopt the completed run into `live` as at most one Undo entry. Fails with
+    /// [`HostError::Cancelled`] if `cancelled` was set or [`HostError::StaleRevision`] if the
+    /// live session changed while the worker ran.
+    pub fn adopt(mut self, live: &mut Session, cancelled: &AtomicBool) -> std::result::Result<PluginRunOutcome, (HostError, RunReport)> {
+        let start = Instant::now();
+        if cancelled.load(Ordering::Acquire) {
+            self.report.commit += start.elapsed();
+            return Err((HostError::Cancelled, self.report));
+        }
+        let changed = self.has_edits();
+        if let Err(error) = self.transaction.adopt(live, &self.package_hash) {
+            self.report.commit += start.elapsed();
+            return Err((error, self.report));
+        }
+        self.report.commit += start.elapsed();
+        Ok(PluginRunOutcome { result: self.result, report: self.report, revision: live.revision(), changed, logs: self.logs })
+    }
+}
+
 /// The `actual` document id of a stale adoption whose live project was closed.
 const CLOSED: &str = "closed";
 
 fn refused(reason: &str) -> HostError {
-    HostError::CommandFailed { command: "plugin.run".into(), reason: reason.into() }
+    HostError::CommandFailed { command: RUN_COMMAND.into(), reason: reason.into() }
 }
 
 fn token(session: &Session) -> Option<DesignToken> {
@@ -71,6 +371,21 @@ fn token(session: &Session) -> Option<DesignToken> {
         document_id: format!("{}:{}", session.project()?.id(), session.history_root_revision()),
         revision: session.revision().to_string(),
     })
+}
+
+fn build_command_catalog() -> Vec<CommandSchema> {
+    COMMANDS
+        .iter()
+        .filter_map(|id| command(id))
+        .map(|entry| CommandSchema {
+            name: entry.id.into(),
+            input_schema: entry.to_json()["params"].take(),
+            // Engine contracts describe inputs only. Don't invent restrictions on replies.
+            output_schema: json!({}),
+            effect: if is_read_command(entry.id) { Effect::Read } else { Effect::Edit },
+            group: None,
+        })
+        .collect()
 }
 
 impl Transaction {
@@ -142,8 +457,207 @@ impl Transaction {
         // in the scratch session so a later live edit never reuses an observed number.
         let floor = candidate.highest_id().max(self.scratch.revision());
         live.publish_change_checked(candidate, floor, |_| Ok::<_, HostError>(()))?;
-        live.report_committed("plugin.run", &json!({"package_hash":package_hash}));
+        live.report_committed(RUN_COMMAND, &json!({"package_hash": package_hash}));
         Ok(())
+    }
+}
+
+/// Off-thread [`PluginHost`] backed solely by a captured [`DetachedTransaction`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct DetachedHost {
+    transaction: Option<Transaction>,
+    cancelled: Arc<AtomicBool>,
+    sink: Box<dyn FnMut(Event<'_>) + Send>,
+    report: RunReport,
+    run_started: Instant,
+    after_begin: Option<Instant>,
+    ready_to_adopt: bool,
+    logs: Vec<(LogLevel, String)>,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl DetachedHost {
+    fn new(tx: DetachedTransaction, cancelled: Arc<AtomicBool>, sink: impl FnMut(Event<'_>) + Send + 'static) -> Self {
+        Self {
+            transaction: Some(tx.transaction),
+            cancelled,
+            sink: Box::new(sink),
+            report: RunReport { begin: tx.begin, ..RunReport::default() },
+            run_started: Instant::now(),
+            after_begin: None,
+            ready_to_adopt: false,
+            logs: Vec::new(),
+        }
+    }
+
+    fn finish_runtime_phase(&mut self) {
+        if let Some(after_begin) = self.after_begin.take() {
+            self.report.instantiate = after_begin.elapsed().saturating_sub(self.report.commands);
+        } else if self.report.compile.is_zero() {
+            self.report.compile = self.run_started.elapsed();
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl PluginHost for DetachedHost {
+    fn command_catalog(&self) -> Vec<CommandSchema> {
+        build_command_catalog()
+    }
+
+    fn begin_transaction(&mut self) -> Result<()> {
+        if self.after_begin.is_some() {
+            return Err(refused("transaction already active"));
+        }
+        if self.transaction.is_none() {
+            return Err(refused("no captured transaction available"));
+        }
+        self.report.compile = self.run_started.elapsed();
+        self.after_begin = Some(Instant::now());
+        Ok(())
+    }
+
+    fn run_command(&mut self, name: &str, args: &Value) -> Result<Value> {
+        let start = Instant::now();
+        let transaction = self.transaction.as_mut().ok_or_else(|| refused("no active transaction"))?;
+        let result = transaction.execute(name, args);
+        transaction.poisoned |= result.is_err();
+        self.report.commands += start.elapsed();
+        result
+    }
+
+    fn commit_transaction(&mut self) -> Result<()> {
+        self.finish_runtime_phase();
+        if self.is_cancelled() {
+            self.transaction = None;
+            return Err(HostError::Cancelled);
+        }
+        let transaction = self.transaction.as_ref().ok_or_else(|| refused("no active transaction"))?;
+        if transaction.poisoned {
+            self.transaction = None;
+            return Err(refused("a command failed"));
+        }
+        self.ready_to_adopt = true;
+        Ok(())
+    }
+
+    fn rollback_transaction(&mut self) -> Result<()> {
+        self.finish_runtime_phase();
+        self.transaction = None;
+        self.ready_to_adopt = false;
+        Ok(())
+    }
+
+    fn design_token(&self) -> Result<Option<DesignToken>> {
+        Ok(self.transaction.as_ref().and_then(|tx| token(&tx.scratch)))
+    }
+
+    fn granted_folders(&self) -> Vec<FileGrant> {
+        Vec::new()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn log(&mut self, message: &str) {
+        self.log_level(LogLevel::Info, message);
+    }
+
+    fn log_level(&mut self, level: LogLevel, message: &str) {
+        self.logs.push((level, message.to_owned()));
+        (self.sink)(Event::Log(level, message));
+    }
+
+    fn progress(&mut self, fraction: f32, message: &str) {
+        (self.sink)(Event::Progress(fraction, message));
+    }
+
+    fn run_usage(&mut self, usage: RunUsage) {
+        self.report.usage = Some(usage);
+    }
+}
+
+/// Validate `approval` against the exact package bytes, enforce host limits, and execute `entry`
+/// against `tx` off the UI thread. On non-native targets (including `wasm32`), refuses cleanly
+/// with [`NO_EXECUTION_HOST`].
+pub fn run_package_on_detached(
+    tx: DetachedTransaction,
+    package: &PackageBytes,
+    approval: &str,
+    entry: &str,
+    params: &Value,
+    cancelled: Arc<AtomicBool>,
+    sink: impl FnMut(Event<'_>) + Send + 'static,
+) -> std::result::Result<CompletedPluginRun, (HostError, RunReport)> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (package, approval, entry, params, cancelled, sink);
+        Err((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport { begin: tx.begin, ..RunReport::default() }))
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let base_report = RunReport { begin: tx.begin, ..RunReport::default() };
+        let inspected = inspect_package_bytes(&package.folder, &package.manifest_bytes, &package.component_bytes).map_err(|e| (e, base_report))?;
+        if inspected.approval != approval {
+            return Err((
+                HostError::InvalidInput {
+                    field: "approval".into(),
+                    reason: format!("stale approval hash: package changed after inspect (expected {}, got {approval})", inspected.approval),
+                },
+                base_report,
+            ));
+        }
+        let runtime = inspected
+            .manifest
+            .runtime
+            .as_ref()
+            .ok_or_else(|| (HostError::InvalidManifest { field: "runtime".into(), reason: "plugin has no executable runtime".into() }, base_report))?;
+        HostLimits::default().check(&runtime.limits).map_err(|e| (e, base_report))?;
+        let entry_decl = runtime
+            .entries
+            .iter()
+            .find(|item| item.name == entry)
+            .ok_or_else(|| (HostError::InvalidInput { field: "entry".into(), reason: format!("unknown plugin entry `{entry}`") }, base_report))?;
+        let prepared_params = craft_plugin::prepare_input(&entry_decl.input_schema, params).map_err(|e| (e, base_report))?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err((HostError::Cancelled, base_report));
+        }
+
+        let host = DetachedHost::new(tx, cancelled, sink);
+        let (mut host, outcome) = craft_plugin_wasm::run(host, &inspected.manifest, &package.component_bytes, entry, &prepared_params);
+        host.finish_runtime_phase();
+        let value = outcome.map_err(|error| (error, host.report))?;
+        if !host.ready_to_adopt {
+            return Err((refused("plugin transaction did not commit"), host.report));
+        }
+        let transaction = host.transaction.take().ok_or_else(|| (refused("plugin transaction was rolled back"), host.report))?;
+        Ok(CompletedPluginRun { transaction, package_hash: inspected.approval, result: value, report: host.report, logs: host.logs })
+    }
+}
+
+/// Synchronously capture, execute and adopt a plugin package against `live` (used by headless
+/// MCP and `pcbcraft-cli`). Refuses with [`NO_EXECUTION_HOST`] on `wasm32`.
+pub fn run_package_on_session(
+    live: &mut Session,
+    package: &PackageBytes,
+    approval: &str,
+    entry: &str,
+    params: &Value,
+    cancelled: Arc<AtomicBool>,
+    sink: impl FnMut(Event<'_>) + Send + 'static,
+) -> std::result::Result<PluginRunOutcome, (HostError, RunReport)> {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (live, package, approval, entry, params, cancelled, sink);
+        Err((HostError::Unsupported { reason: NO_EXECUTION_HOST.into() }, RunReport::default()))
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let tx = DetachedTransaction::capture(live).map_err(|error| (error, RunReport::default()))?;
+        let adopt_cancel = Arc::clone(&cancelled);
+        let completed = run_package_on_detached(tx, package, approval, entry, params, cancelled, sink)?;
+        completed.adopt(live, &adopt_cancel)
     }
 }
 
@@ -178,18 +692,7 @@ impl SessionHost {
 
 impl PluginHost for SessionHost {
     fn command_catalog(&self) -> Vec<CommandSchema> {
-        COMMANDS
-            .iter()
-            .filter_map(|id| command(id))
-            .map(|entry| CommandSchema {
-                name: entry.id.into(),
-                input_schema: entry.to_json()["params"].take(),
-                // Engine contracts describe inputs only. Don't invent restrictions on replies.
-                output_schema: json!({}),
-                effect: if is_read_command(entry.id) { Effect::Read } else { Effect::Edit },
-                group: None,
-            })
-            .collect()
+        build_command_catalog()
     }
 
     fn begin_transaction(&mut self) -> Result<()> {
@@ -255,3 +758,7 @@ impl PluginHost for SessionHost {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod runtime_tests;
