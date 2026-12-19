@@ -88,6 +88,9 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     for via in view.vias() {
         check()?;
         let label = format!("via {}", via.id);
+        if via.pad_stack.as_deref().is_some_and(|stack| !stack.copper.is_empty() || stack.has_dynamic_unconnected_inner()) {
+            return Err(format!("Board profile copper does not yet support layer-specific plated lands on {label}."));
+        }
         let bore = push_bore(&mut bores, via.at, via.drill_nm, &label)?;
         let outer = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
         through.push(Plated { label, bore, outer, via: Some(via.id) });

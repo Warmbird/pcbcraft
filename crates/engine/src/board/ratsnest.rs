@@ -296,11 +296,21 @@ impl BoardView<'_> {
                     }
                 }
             }
+            let order = self.copper_order();
             for via in self.vias() {
                 if let Some(&node) = copper.island_for(&via.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
-                    let contour = PadContour::capsule(via.at, via.at, via.diameter_nm.max(0) as f64 / 2.0);
-                    if touches_all_layers(&contour) {
-                        touched_nodes.push(node);
+                    if via.has_pad_stack() && !order.is_empty() {
+                        if self.via_conductive_layer_groups(via).into_iter().any(|(diameter_nm, layers)| {
+                            let contour = PadContour::capsule(via.at, via.at, diameter_nm.max(0) as f64 / 2.0);
+                            touches_any(&layers, &contour)
+                        }) {
+                            touched_nodes.push(node);
+                        }
+                    } else {
+                        let contour = PadContour::capsule(via.at, via.at, via.diameter_nm.max(0) as f64 / 2.0);
+                        if touches_all_layers(&contour) {
+                            touched_nodes.push(node);
+                        }
                     }
                 }
             }
@@ -437,7 +447,7 @@ impl BoardView<'_> {
                 }
             }
             for via in self.vias() {
-                if near_moved(via_bounds(via))
+                if near_moved(via_bounds(self, via))
                     && let Some(raw) = copper.island_for(&via.id)
                 {
                     touched_raw.insert(raw);
@@ -607,7 +617,7 @@ impl BoardView<'_> {
                 }
             }
             for v in self.vias() {
-                if near_moved(via_bounds(v))
+                if near_moved(via_bounds(self, v))
                     && let Some(raw) = copper.island_for(&v.id)
                 {
                     relevant_raw.insert(raw);
@@ -664,7 +674,7 @@ impl BoardView<'_> {
             let net_vias: Vec<super::track::Via> = self
                 .vias()
                 .iter()
-                .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(v)))
+                .filter(|v| copper.island_for(&v.id).is_some_and(|raw| relevant_raw.contains(&raw)) || near_moved(via_bounds(self, v)))
                 .cloned()
                 .collect();
             let net_arcs: Vec<super::arc::ArcTrack> = self
@@ -1127,9 +1137,9 @@ fn track_bounds(t: &super::track::Track) -> [f64; 4] {
     ]
 }
 
-/// Axis-aligned bounding box of a through-via annular ring.
-fn via_bounds(v: &super::track::Via) -> [f64; 4] {
-    let r = v.diameter_nm.max(0) as f64 / 2.0;
+/// Axis-aligned bounding box of a through-via's largest resolved copper land.
+fn via_bounds(view: BoardView<'_>, v: &super::track::Via) -> [f64; 4] {
+    let r = view.via_max_copper_diameter_nm(v).max(0) as f64 / 2.0;
     [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
 }
 

@@ -405,6 +405,7 @@ fn digest_vias(vias: &[Via]) -> Result<String, CommandError> {
         hash_i64(&mut hasher, via.drill_nm);
         hash_json(&mut hasher, &via.net_assignment)?;
         hash_json(&mut hasher, &via.test_points)?;
+        hash_json(&mut hasher, &via.pad_stack)?;
     }
     Ok(finalize_hex(hasher))
 }

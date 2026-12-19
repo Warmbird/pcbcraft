@@ -253,6 +253,7 @@ impl Survey {
             }
         }
         let members = view.copper_query_memberships(&view.project().board_intent_memberships())?;
+        let order = view.copper_order();
         for via in view.vias() {
             let mark = request.marked(via.test_points);
             if mark.is_some_and(|sides| covers(sides, request.side)) {
@@ -260,17 +261,22 @@ impl Survey {
             }
             // A via on copper that reaches no pad belongs to no net a fixture could test.
             let Some(net) = members.get(&via.id).and_then(|member| survey.nets.get_mut(member)) else { continue };
-            let open = |side: Side| view.via_protection(via).is_some_and(|protection| protection.opens_mask(side == Side::Back));
-            if mark.is_some_and(|sides| [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side))) {
+            let outer_copper = |side: Side| match faces[usize::from(side == Side::Back)] {
+                Some(layer) => via.copper_diameter_on(&order, layer),
+                None => Some(via.diameter_nm),
+            };
+            let open = |side: Side| view.via_solder_mask_diameter_nm(via, side).zip(outer_copper(side));
+            if mark.is_some_and(|sides| [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side).is_some())) {
                 net.kept += 1;
                 continue;
             }
-            if !open(request.side) {
+            let Some((opening_nm, copper_nm)) = open(request.side) else {
                 net.refuse(Reason::Covered);
                 continue;
-            }
-            let candidate = Candidate { target: Target::Via(via.id), at: via.at, rank: Rank::Via, land_nm: via.diameter_nm };
-            let copper = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+            };
+            let land_nm = opening_nm.min(copper_nm);
+            let candidate = Candidate { target: Target::Via(via.id), at: via.at, rank: Rank::Via, land_nm };
+            let copper = Contour::capsule(via.at, via.at, copper_nm as f64 / 2.);
             net.offer(candidate, false, &copper, None, &limits);
         }
         for net in survey.nets.values_mut() {

@@ -457,8 +457,17 @@ impl BoardView<'_> {
             leave_tools_open(Limit::PlatedTool, least, holes.iter().filter(|hole| hole.plated).map(|hole| hole.size), outcome);
         }
         if let Some(least) = get(Limit::ViaLand) {
-            for via in self.vias().iter().filter(|via| via.diameter_nm < least) {
-                outcome.push(Limit::ViaLand, below("Via diameter", via.diameter_nm, least), Some(via.at), vec![via.id.to_string()]);
+            let order = self.copper_order();
+            let resolved = super::super::padstack::inner_lands::InnerLandResolution::for_board(self);
+            for via in self.vias() {
+                let diameters: Vec<i64> = if via.has_pad_stack() && !order.is_empty() {
+                    resolved.via_grouped_copper_lands(via, &order).into_iter().map(|(diameter, _)| diameter).collect()
+                } else {
+                    vec![via.diameter_nm]
+                };
+                for diameter in diameters.into_iter().filter(|&diameter| diameter < least) {
+                    outcome.push(Limit::ViaLand, below("Via diameter", diameter, least), Some(via.at), vec![via.id.to_string()]);
+                }
             }
         }
     }
@@ -481,15 +490,26 @@ impl BoardView<'_> {
         if ratio.is_some() && thickness.is_none() && !self.vias().is_empty() {
             outcome.leave_open(Limit::ThroughAspect, "Board Setup has no finished board thickness.");
         }
+        let order = self.copper_order();
+        let resolved = super::super::padstack::inner_lands::InnerLandResolution::for_board(self);
         for via in self.vias() {
             let mut push = |limit, message| outcome.push(limit, message, Some(via.at), vec![via.id.to_string()]);
-            for (limit, what, size, least) in [
-                (Limit::ThroughHole, "Via hole", via.drill_nm, through.min_finished_hole_nm),
-                (Limit::ThroughLand, "Via diameter", via.diameter_nm, through.min_land_diameter_nm),
-                (Limit::ThroughRing, "Via annular ring", (via.diameter_nm - via.drill_nm) / 2, through.min_annular_ring_nm),
-            ] {
-                if let Some(least) = least.filter(|least| size < *least) {
-                    push(limit, below(what, size, least));
+            if let Some(least) = through.min_finished_hole_nm.filter(|least| via.drill_nm < *least) {
+                push(Limit::ThroughHole, below("Via hole", via.drill_nm, least));
+            }
+            let diameters: Vec<i64> = if via.has_pad_stack() && !order.is_empty() {
+                resolved.via_grouped_copper_lands(via, &order).into_iter().map(|(diameter, _)| diameter).collect()
+            } else {
+                vec![via.diameter_nm]
+            };
+            for diameter in diameters {
+                for (limit, what, size, least) in [
+                    (Limit::ThroughLand, "Via diameter", diameter, through.min_land_diameter_nm),
+                    (Limit::ThroughRing, "Via annular ring", (diameter - via.drill_nm) / 2, through.min_annular_ring_nm),
+                ] {
+                    if let Some(least) = least.filter(|least| size < *least) {
+                        push(limit, below(what, size, least));
+                    }
                 }
             }
             if let (Some(most), Some(thickness)) = (ratio, thickness) {

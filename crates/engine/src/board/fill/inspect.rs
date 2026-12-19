@@ -49,27 +49,33 @@ fn reference_area_nm2(board: &Regions, board_bounds: Option<[f64; 4]>, board_are
     Ok(super::clip(&outline, board, Operation::Intersection)?.area().map_err(|e| e.to_string())?.value_nm2.max(0.0))
 }
 
-/// Construct the exact plated copper annulus (outer pad minus drill bore) of `via`.
-/// Returns `Ok(None)` when the via has no positive copper ring (`diameter_nm <= drill_nm` or
-/// non-positive diameter).
-fn via_annulus(via: &Via) -> Result<Option<Regions>, String> {
-    if via.diameter_nm <= 0 || via.diameter_nm <= via.drill_nm {
+/// Construct the exact plated copper annulus (outer pad minus drill bore) of `via` at its
+/// resolved `diameter_nm` on the inspected layer. Returns `Ok(None)` when the via has no
+/// positive copper ring (`diameter_nm <= drill_nm` or non-positive diameter).
+fn via_annulus(via: &Via, diameter_nm: i64) -> Result<Option<Regions>, String> {
+    if diameter_nm <= 0 || diameter_nm <= via.drill_nm {
         return Ok(None);
     }
     let center = [via.at.x_nm, via.at.y_nm];
     if via.drill_nm > 0 {
-        let outer_r = via.diameter_nm as f64 / 2.0;
+        let outer_r = diameter_nm as f64 / 2.0;
         let inner_r = via.drill_nm as f64 / 2.0;
         Regions::circular_ring(center, (outer_r + inner_r) / 2.0, (outer_r - inner_r) / 2.0).map(Some).map_err(|e| e.to_string())
     } else {
-        Regions::circle(center, via.diameter_nm).map(Some).map_err(|e| e.to_string())
+        Regions::circle(center, diameter_nm).map(Some).map_err(|e| e.to_string())
     }
 }
 
-/// Count distinct vias on `view` whose plated copper annulus physically contacts any retained
-/// island of `zone`. Skip explicit inactive or foreign net assignments. An unassigned via can
-/// still join the zone's net through connectivity, so check its annulus contact too.
-fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, String> {
+/// Count distinct vias on `view` whose resolved plated copper annulus on `zone.layer` physically
+/// contacts any retained island of `zone`. Skip explicit inactive or foreign net assignments. An
+/// unassigned via can still join the zone's net through connectivity, so check its annulus contact
+/// too.
+fn count_stitching_vias(
+    view: BoardView<'_>,
+    zone: &ZoneFill,
+    order: &[Uuid],
+    resolved: &crate::board::padstack::inner_lands::InnerLandResolution,
+) -> Result<usize, String> {
     if zone.islands.is_empty() || view.vias().is_empty() {
         return Ok(0);
     }
@@ -81,10 +87,14 @@ fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, S
         {
             continue;
         }
-        if via.diameter_nm <= 0 || via.diameter_nm <= via.drill_nm {
+        let Some(diameter_nm) = (if order.is_empty() { Some(via.diameter_nm) } else { resolved.via_copper_diameter_on(via, order, zone.layer) })
+        else {
+            continue;
+        };
+        if diameter_nm <= 0 || diameter_nm <= via.drill_nm {
             continue;
         }
-        let radius = via.diameter_nm as f64 / 2.0;
+        let radius = diameter_nm as f64 / 2.0;
         let x = via.at.x_nm as f64;
         let y = via.at.y_nm as f64;
         let via_bounds = [x - radius, y - radius, x + radius, y + radius];
@@ -103,7 +113,7 @@ fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, S
                 let via_copper = match &annulus {
                     Some(region) => region,
                     None => {
-                        let Some(region) = via_annulus(via)? else { break };
+                        let Some(region) = via_annulus(via, diameter_nm)? else { break };
                         annulus.insert(region)
                     }
                 };
@@ -130,6 +140,16 @@ pub fn summarize_fill(view: BoardView<'_>, fill: &Fill) -> Result<Vec<ZoneMetric
     let board = super::board_region(view)?;
     let board_bounds = board.bounds_nm();
     let board_area = board.area().map_err(|e| e.to_string())?.value_nm2.max(0.0);
+    let order = view.copper_order();
+    let resolved_arc = view.completed_zone_fill().map(|(_, ready)| ready).filter(|ready| std::ptr::eq(ready.as_ref(), fill));
+    let resolved = if let Some(ready) = resolved_arc.as_ref() {
+        crate::board::padstack::inner_lands::InnerLandResolution::for_fill(view, Some(ready))
+    } else if view.has_dynamic_unconnected_inner() {
+        let owned = std::sync::Arc::new(fill.clone());
+        crate::board::padstack::inner_lands::InnerLandResolution::for_fill(view, Some(&owned))
+    } else {
+        std::sync::Arc::default()
+    };
     let authored_zones = view.zones();
     let mut metrics = Vec::with_capacity(fill.zones.len());
     for zone_fill in &fill.zones {
@@ -141,7 +161,7 @@ pub fn summarize_fill(view: BoardView<'_>, fill: &Fill) -> Result<Vec<ZoneMetric
         }
         let ref_area = reference_area_nm2(&board, board_bounds, board_area, authored)?;
         let coverage_percent = if ref_area > 0.0 && ref_area.is_finite() { ((filled_area_nm2 / ref_area) * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-        let stitching_vias = count_stitching_vias(view, zone_fill)?;
+        let stitching_vias = count_stitching_vias(view, zone_fill, &order, &resolved)?;
         metrics.push(ZoneMetrics {
             id: zone_fill.id,
             net: zone_fill.net,

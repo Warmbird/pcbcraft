@@ -506,8 +506,17 @@ impl BoardView<'_> {
             }
             probes.extend(opening_probes(footprint, reference).map(|probe| (None, probe)));
         }
+        let order = self.copper_order();
         for via in self.vias() {
-            let opens = |bottom| self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom));
+            let covered = [self.via_solder_mask_diameter_nm(via, Side::Front).is_none(), self.via_solder_mask_diameter_nm(via, Side::Back).is_none()];
+            let front_land = faces[0].and_then(|layer| via.copper_diameter_on(&order, layer));
+            let back_land = faces[1].and_then(|layer| via.copper_diameter_on(&order, layer));
+            let access = match (front_land, back_land) {
+                (Some(_), None) => Access::Front,
+                (None, Some(_)) => Access::Back,
+                _ => Access::Both,
+            };
+            let diameter_nm = front_land.or(back_land).unwrap_or(via.drill_nm);
             probes.push((
                 nets.via(via.id)?,
                 Probe {
@@ -515,11 +524,11 @@ impl BoardView<'_> {
                     reference: String::new(),
                     pin: String::new(),
                     at: (via.at.x_nm, via.at.y_nm),
-                    access: Access::Both,
+                    access,
                     hole: Some(Hole { diameter_nm: via.drill_nm, plated: true }),
-                    size_nm: (via.diameter_nm, 0),
+                    size_nm: (diameter_nm, 0),
                     rotation: 0,
-                    covered: Some([!opens(false), !opens(true)]),
+                    covered: Some(covered),
                 },
             ));
         }

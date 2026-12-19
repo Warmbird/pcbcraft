@@ -2137,3 +2137,427 @@ fn remove_loops_uses_resolved_inner_via_lands_and_external_tails() {
     assert_eq!(tail_tracks.len(), 1, "expected one surviving split tail on y_tail: {tail_tracks:?}");
     assert!(tail_tracks[0].start.x_nm.max(tail_tracks[0].end.x_nm) <= b2.x_nm, "redundant b2..b3 span must be trimmed: {:?}", tail_tracks[0]);
 }
+
+/// F1: Silkscreen clearance DRC uses resolved `via_solder_mask_diameter_nm` so pad_stack mask
+/// openings without `via_protection` are flagged, `via_protection: "open"` with omitted mask or
+/// omitted outer copper triggers no false violation, and custom outer copper diameters are measured.
+#[test]
+fn silkscreen_drc_uses_resolved_via_solder_mask() {
+    let mut session = four_layer_fixture();
+    let silk_front = view(&session)
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Silkscreen && l.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    // Place silkscreen stroke 0.35 mm from via center (inside 0.30 mm radius + 0.15 mm clearance = 0.45 mm).
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({
+                "layer": silk_front,
+                "points": [pt(via_at.x_nm + 350_000, via_at.y_nm - 500_000), pt(via_at.x_nm + 350_000, via_at.y_nm + 500_000)],
+                "closed": false,
+                "stroke_nm": 100_000,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let has_silk_finding = |s: &Session| {
+        view(s).check_design(Rules::default()).violations.iter().any(|v| v.kind == Kind::SilkscreenClearance && v.items.contains(&via_id.to_string()))
+    };
+    // Unspecified via_protection + no pad_stack mask -> tented -> no finding.
+    assert!(!has_silk_finding(&session));
+
+    // pad_stack front_mask open without via_protection -> flagged.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {"front_mask": {"kind": "circle", "diameter_nm": 600_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(has_silk_finding(&session), "pad_stack front_mask open must trigger silkscreen DRC");
+
+    // via_protection open + pad_stack front_mask omitted -> no false finding.
+    session
+        .apply(
+            crate::board::via_protection::SET_VIA_PROTECTION,
+            &json!({"vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {"front_mask": {"kind": "omitted"}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(!has_silk_finding(&session), "pad_stack omitted front_mask must suppress false silkscreen DRC");
+
+    // via_protection open + pad_stack omitted front copper -> no false finding.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pad_stack": {"copper": [{"layer": {"side": "front"}, "feature": {"kind": "omitted"}}]},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(!has_silk_finding(&session), "omitted front copper must suppress false silkscreen DRC");
+}
+
+/// F2: IPC-D-356A via records respect `pad_stack` mask overrides and outer copper land overrides.
+#[test]
+fn test_netlist_via_records_use_resolved_pad_stack_mask_and_outer_copper() {
+    let mut session = four_layer_fixture();
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {
+                    "copper": [
+                        {"layer": {"side": "front"}, "feature": {"kind": "omitted"}},
+                        {"layer": {"side": "back"}, "feature": {"kind": "circle", "diameter_nm": 1_000_000}}
+                    ],
+                    "front_mask": {"kind": "omitted"},
+                    "back_mask": {"kind": "circle", "diameter_nm": 1_000_000}
+                },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let outputs = view(&session).fabrication_outputs().unwrap();
+    let netlist = outputs.iter().find(|o| o.name.ends_with("-Netlist.d356")).expect("test netlist present");
+    let via_line = netlist.contents.lines().find(|line| line.starts_with("317") && line.contains("VIA")).expect("via record");
+    // Front omitted, back present on 4-layer board -> Access::Back -> A04.
+    assert!(via_line.contains("A04"), "expected back-only access A04 in {via_line}");
+    // Front covered (1), back open (0) -> S1.
+    assert!(via_line.contains(" S1"), "expected front-covered mask S1 in {via_line}");
+    // Back land 1.00 mm = 394 units (0.0001 in) -> X0394Y0000.
+    assert!(via_line.contains("X0394Y0000"), "expected 1.00 mm back land size X0394Y0000 in {via_line}");
+}
+
+/// F3: Capability DRC (`pcb.check_capability`) checks resolved per-layer via copper lands,
+/// flagging sub-limit custom inner/unconnected_lands circles and ignoring removed inner layers.
+#[test]
+fn capability_drc_checks_resolved_via_copper_lands() {
+    use crate::board::drc::capability::{Limit, Verdict};
+    use crate::board::fabrication_profile::FabricationProfile;
+
+    let mut session = four_layer_fixture();
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": {"kind": "circle", "diameter_nm": 450_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    let profile: FabricationProfile = serde_json::from_value(json!({
+        "format": "pcbcraft-fabrication-profile/1",
+        "name": "Test Fab",
+        "constraints": {
+            "holes": {"min_via_land_diameter_nm": 500_000},
+            "via_capabilities": {
+                "through": {
+                    "supported": true,
+                    "min_land_diameter_nm": 500_000,
+                    "min_annular_ring_nm": 100_000
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let report = view(&session).check_capability(&profile);
+    let verdict = |limit: Limit| report.rows.iter().find(|r| r.limit == limit).unwrap().verdict.clone();
+    assert!(matches!(verdict(Limit::ViaLand), Verdict::Failed { .. }), "sub-limit unconnected circle must fail ViaLand: {report:?}");
+    assert!(matches!(verdict(Limit::ThroughLand), Verdict::Failed { .. }), "sub-limit unconnected circle must fail ThroughLand: {report:?}");
+    assert!(matches!(verdict(Limit::ThroughRing), Verdict::Failed { .. }), "sub-limit unconnected circle ring (75um) must fail ThroughRing: {report:?}");
+
+    // Switching to remove drops the inner lands completely -> only 0.80 mm outer lands remain -> passes.
+    session
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}))
+        .unwrap();
+    let report_remove = view(&session).check_capability(&profile);
+    for limit in [Limit::ViaLand, Limit::ThroughLand, Limit::ThroughRing] {
+        assert_eq!(report_remove.rows.iter().find(|r| r.limit == limit).unwrap().verdict, Verdict::Passed, "{limit:?} must pass with removed inner lands");
+    }
+}
+
+/// F4: `summarize_fill` counts stitching vias using the resolved per-layer copper diameter on
+/// `zone.layer`, so an unassigned opposite-net `remove` via inside a foreign pour's reclaimed
+/// annulus is not falsely counted as a stitching via.
+#[test]
+fn fill_inspect_stitching_vias_use_resolved_via_land_on_zone_layer() {
+    let mut session = four_layer_fixture();
+    let [front, _in1, in2, _back] = four_copper(&session);
+    let pads: Vec<(String, String, usize, Point)> = view(&session)
+        .footprints()
+        .flat_map(|fp| {
+            let id = fp.id.clone();
+            fp.pads.into_iter().filter_map(move |p| p.net_membership.map(|m| (id.clone(), p.number.clone(), m, p.center)))
+        })
+        .collect();
+    let pad_a = pads[0].clone();
+    let pad_b = pads.iter().find(|p| p.2 != pad_a.2).unwrap().clone();
+    let net_b_target = view(&session).net_class_target_for_copper(&format!("{}:{}", pad_b.0, pad_b.1)).unwrap().unwrap();
+
+    // Place an unassigned via (no net_assignment) on Net A via a Front track, with `remove` on inner layers.
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [pad_a.3, pt(pad_a.3.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Add a Net B zone on In2 covering the via's location. With `remove`, the pour clears the
+    // 0.15 mm barrel by 0.20 mm (to 0.35 mm radius), which is inside the nonexistent 0.40 mm nominal land.
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layers": [in2],
+                "target": net_b_target,
+                "points": [pt(15_000_000, 15_000_000), pt(25_000_000, 15_000_000), pt(25_000_000, 25_000_000), pt(15_000_000, 25_000_000)],
+                "options": ZoneOptions { clearance_nm: Some(200_000), remove_unconnected_islands: false, min_island_area_nm2: 0, ..ZoneOptions::default() },
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session.execute(REFILL_ZONES, &json!({})).unwrap();
+    let fill = view(&session).fill_for_check().unwrap();
+    let metrics = crate::board::fill::summarize_fill(view(&session), &fill).unwrap();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].stitching_vias, 0, "unassigned opposite-net remove via must not be counted as stitching");
+}
+
+/// F5: `ratsnest_live_for_net` uses resolved per-layer via conductive groups so a live route
+/// preview on a layer with an omitted via land does not falsely merge the airwire before commit.
+#[test]
+fn ratsnest_live_uses_resolved_per_layer_via_lands() {
+    let mut session = four_layer_fixture();
+    let [front, _in1, in2, _back] = four_copper(&session);
+    let net_line = view(&session).ratsnest().unwrap().lines[0].clone();
+    let net = net_line.net;
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Connect via to net's `from` pad on Front.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [net_line.from.point, pt(net_line.from.point.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let board = view(&session);
+    let copper = board.copper().unwrap();
+    // Preview a track on In2 from `to` pad stopping at 0.35 mm from via center (inside 0.40 mm
+    // nominal radius, outside 0.15 mm barrel + 0.05 mm track half-width = 0.20 mm).
+    let preview = crate::board::ratsnest::RoutePreview {
+        segments: vec![(in2, net_line.to.point, pt(via_at.x_nm + 350_000, via_at.y_nm), 100_000)],
+        arcs: Vec::new(),
+        vias: Vec::new(),
+        tip: pt(via_at.x_nm + 350_000, via_at.y_nm),
+        tip_layer: Some(in2),
+    };
+    let live = board.ratsnest_live_for_net(&copper, net, &preview).unwrap();
+    assert!(!live.is_empty(), "live preview on removed In2 annulus must not falsely merge airwire");
+}
+
+/// F6: `pcb.inspect_via_contacts` explicitly refuses vias with layer-specific pad stacks rather
+/// than silently returning a wrong contact result using nominal `via.diameter_nm`.
+#[test]
+fn profile_via_contacts_refuses_layer_specific_via_pad_stack() {
+    let mut session = four_layer_fixture();
+    let target = session.project().unwrap().board_target().unwrap();
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"unconnected_lands": "remove"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    let reply = session.inspect_via_contacts(&json!({"board": target.board, "vias": [via_id]})).unwrap();
+    let row = &reply["vias"][0];
+    assert_eq!(row["connected_to_pad"], Value::Null);
+    assert!(
+        row["geometry_error"].as_str().unwrap_or("").contains("layer-specific plated lands"),
+        "expected explicit refusal for layer-specific via pad stack: {row}"
+    );
+}
+
+/// F7: `pcb.census` includes `via.pad_stack` in `digests.vias` so `pcb.set_via_pad_stack`
+/// changes the digest while keeping counts unchanged.
+#[test]
+fn census_via_digest_changes_on_set_via_pad_stack() {
+    let mut session = four_layer_fixture();
+    let target = session.project().unwrap().board_target().unwrap();
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": pt(20_000_000, 20_000_000),
+                "via_diameter_nm": 800_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    let before = session.snapshot_census(target).unwrap();
+    session
+        .apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": {"unconnected_lands": "remove"}, "expected_revision": session.revision()}))
+        .unwrap();
+    let after = session.snapshot_census(target).unwrap();
+    assert_eq!(after.census.by_kind, before.census.by_kind);
+    assert_ne!(after.census.digests.vias, before.census.digests.vias, "set_via_pad_stack must alter digests.vias");
+}
+
+/// F8: `pcb.choose_test_points` uses resolved `via_solder_mask_diameter_nm` and outer copper land
+/// diameter for via candidates.
+#[test]
+fn choose_test_points_uses_resolved_via_mask_and_outer_copper() {
+    let mut session = four_layer_fixture();
+    let [front, ..] = four_copper(&session);
+    let target = session.project().unwrap().board_target().unwrap();
+    let net_line = view(&session).ratsnest().unwrap().lines[0].clone();
+    let via_at = pt(20_000_000, 20_000_000);
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 1_000_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": {"front_mask": {"kind": "circle", "diameter_nm": 1_000_000}},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = view(&session).vias()[0].id;
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "width_nm": 200_000,
+                "points": [net_line.from.point, pt(net_line.from.point.x_nm, via_at.y_nm), via_at],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    // Opened via pad_stack.front_mask without via_protection -> chosen as test point.
+    let chosen = session
+        .execute(
+            crate::board::test_points::choose::CHOOSE_TEST_POINTS,
+            &json!({
+                "board": target.board,
+                "side": "front",
+                "purpose": "ict",
+                "dry_run": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let has_via = |reply: &Value| reply["chosen"].as_array().is_some_and(|arr| arr.iter().any(|c| c["via"] == json!(via_id)));
+    assert!(has_via(&chosen), "via opened by pad_stack.front_mask must be selectable: {chosen}");
+
+    // via_protection open + pad_stack.front_mask omitted -> covered -> not chosen.
+    session
+        .apply(
+            crate::board::via_protection::SET_VIA_PROTECTION,
+            &json!({"vias": [via_id], "protection": "open", "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via_id], "pad_stack": {"front_mask": {"kind": "omitted"}}, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let covered = session
+        .execute(
+            crate::board::test_points::choose::CHOOSE_TEST_POINTS,
+            &json!({
+                "board": target.board,
+                "side": "front",
+                "purpose": "ict",
+                "dry_run": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    assert!(!has_via(&covered), "via with omitted front_mask must not be chosen: {covered}");
+}
