@@ -4,7 +4,7 @@ use crate::{
     PLACE_UNIT, PREVIEW_UPDATE, SET_SYMBOL_FIELDS, assert_same_content,
     persistence::{decode_documents, encode_documents},
     schematic::{
-        GRID_NM,
+        GRID_NM, Terminal,
         swap_groups_tests::{package_with_pad_count, place, place_with_package, quad_symbol},
     },
 };
