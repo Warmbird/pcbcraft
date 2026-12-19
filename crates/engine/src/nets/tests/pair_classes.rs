@@ -1499,6 +1499,110 @@ fn pair_width_resolves_as_preference_without_larger_winning_ties() {
     assert_eq!(resolved["width_nm"]["conflict"], false);
 }
 
+/// Cross-source neck contradictions still apply when `neck_width_nm` is an equal-priority
+/// preference tie: if every tied neck candidate exceeds the ordinary width, `effective_width_nm`
+/// falls back to the ordinary width with `conflict: true` and all contributing sources; on a
+/// mixed tie with at least one legal candidate, `effective_width_nm` stays unresolved while still
+/// surfacing the contradicting ordinary bound in `opinions`.
+#[test]
+fn tied_neck_width_reconciles_cross_source_contradictions() {
+    let (mut session, pair) = fixture(false);
+    let class_a = Uuid::from_u128(1);
+    let class_b = Uuid::from_u128(2);
+    let class_c = Uuid::from_u128(3);
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class_a,
+            "name": "NeckA",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 300_000,
+            "neck_width_nm": 250_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class_b,
+            "name": "NeckB",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 350_000,
+            "neck_width_nm": 300_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+    apply(&mut session, SET_PAIR_CLASS, json!({"class":class_c,"name":"OrdinaryC","priority":2,"pairs":[pair],"width_nm":200_000}));
+
+    let all_above = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    assert_eq!(all_above["neck_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(all_above["neck_width_nm"]["conflict"], true);
+    let neck_opinions = all_above["neck_width_nm"]["opinions"].as_array().unwrap();
+    assert_eq!(neck_opinions.len(), 3);
+    assert!(neck_opinions.iter().any(|o| o["rule"] == json!(class_c) && o["value_nm"] == 200_000));
+    assert_eq!(all_above["effective_width_nm"]["value_nm"], 200_000);
+    assert_eq!(all_above["effective_width_nm"]["winner"], json!(class_c));
+    assert_eq!(all_above["effective_width_nm"]["conflict"], true);
+    let eff_opinions = all_above["effective_width_nm"]["opinions"].as_array().unwrap();
+    assert!(eff_opinions.iter().any(|o| o["rule"] == json!(class_c) && o["value_nm"] == 200_000));
+    assert!(eff_opinions.iter().any(|o| o["rule"] == json!(class_a) && o["value_nm"] == 250_000));
+    assert!(eff_opinions.iter().any(|o| o["rule"] == json!(class_b) && o["value_nm"] == 300_000));
+
+    let outside = resolve(&mut session, pair, json!({"from_endpoint_nm": 600_000}));
+    assert_eq!(outside["neck_width_nm"]["conflict"], true);
+    assert!(outside["neck_width_nm"]["opinions"].as_array().unwrap().iter().any(|o| o["rule"] == json!(class_c) && o["value_nm"] == 200_000));
+    assert_eq!(outside["effective_width_nm"]["value_nm"], 200_000);
+    assert_eq!(outside["effective_width_nm"]["conflict"], false);
+
+    // Lower class_a's neck width below ordinary 200_000 so one tied candidate is legal while
+    // class_b (250_000) still contradicts ordinary 200_000.
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class_a,
+            "name": "NeckA",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 300_000,
+            "neck_width_nm": 150_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+    apply(
+        &mut session,
+        SET_PAIR_CLASS,
+        json!({
+            "class": class_b,
+            "name": "NeckB",
+            "priority": 1,
+            "pairs": [pair],
+            "width_nm": 350_000,
+            "neck_width_nm": 250_000,
+            "neck_max_length_nm": 500_000
+        }),
+    );
+
+    let mixed = resolve(&mut session, pair, json!({"from_endpoint_nm": 100_000}));
+    assert_eq!(mixed["neck_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(mixed["neck_width_nm"]["conflict"], true);
+    let mixed_neck = mixed["neck_width_nm"]["opinions"].as_array().unwrap();
+    assert_eq!(mixed_neck.len(), 3);
+    assert!(mixed_neck.iter().any(|o| o["rule"] == json!(class_a) && o["value_nm"] == 150_000));
+    assert!(mixed_neck.iter().any(|o| o["rule"] == json!(class_b) && o["value_nm"] == 250_000));
+    assert!(mixed_neck.iter().any(|o| o["rule"] == json!(class_c) && o["value_nm"] == 200_000));
+    assert_eq!(mixed["effective_width_nm"]["value_nm"], Value::Null);
+    assert_eq!(mixed["effective_width_nm"]["winner"], Value::Null);
+    assert_eq!(mixed["effective_width_nm"]["conflict"], true);
+    let mixed_eff = mixed["effective_width_nm"]["opinions"].as_array().unwrap();
+    assert_eq!(mixed_eff.len(), 3);
+    assert!(mixed_eff.iter().any(|o| o["rule"] == json!(class_c) && o["value_nm"] == 200_000));
+}
+
 /// Resolution reports evaluation status (`unverified` / `unsupported`), per-record rule
 /// revisions (including referenced net-class revisions), sources on `max_uncoupled_nm` and
 /// `max_skew_nm`, and the pair's `NeedsReview` state after a topology change without blanket

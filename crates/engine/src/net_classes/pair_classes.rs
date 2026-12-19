@@ -633,24 +633,28 @@ fn push_unique_opinion(dimension: &mut Value, opinion: &Value) {
     }
 }
 
-/// Detect cross-source contradictions where resolved neck exceeds the resolved ordinary dimension
-/// and return the effective dimension for the requested distance from an endpoint.
+/// Detect cross-source contradictions where resolved neck candidates exceed resolved ordinary
+/// bounds and return the effective dimension for the requested distance from an endpoint.
 fn reconcile_neck(neck: &mut Value, neck_bounds: &[Contribution], ordinary: &Value, ordinary_bounds: &[Contribution], in_neck: bool) -> Value {
-    let mut contradicts = false;
-    if let Some(value) = neck["value_nm"].as_i64() {
-        for bound in ordinary_bounds.iter().filter(|row| row.value < value) {
-            contradicts = true;
+    let mut contradicting = Vec::new();
+    for neck_row in neck_bounds {
+        let mut row_contradicts = false;
+        for bound in ordinary_bounds.iter().filter(|row| row.value < neck_row.value) {
+            row_contradicts = true;
             neck["conflict"] = json!(true);
             push_unique_opinion(neck, &bound.report());
+        }
+        if row_contradicts {
+            contradicting.push(neck_row);
         }
     }
     if !in_neck || neck.is_null() {
         return ordinary.clone();
     }
-    if contradicts {
+    if !neck_bounds.is_empty() && contradicting.len() == neck_bounds.len() {
         let mut effective = ordinary.clone();
         effective["conflict"] = json!(true);
-        for bound in neck_bounds {
+        for bound in contradicting {
             push_unique_opinion(&mut effective, &bound.report());
         }
         return effective;
