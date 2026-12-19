@@ -154,10 +154,14 @@ fn directive_transfer_keeps_clipboard_and_board_deletion_available() {
     assert_eq!(texts(&s).len(), 2);
     edit(&mut s, crate::clipboard::CUT, json!({"items":items}));
     assert_eq!(texts(&s).len(), 1);
-    let footprint = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
-    edit(&mut s, crate::board::clipboard::DELETE, json!({"items":{"footprints":[footprint]}}));
+    let component = *s.project().unwrap().components.first_key_value().unwrap().0;
+    edit(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":0,"y_nm":0}));
+    let placed = s.project().unwrap().board.footprints().len();
+    assert_eq!(placed, transferred.board.footprints().len() + 1);
+    let footprint = s.project().unwrap().board.footprints().iter().find(|footprint| footprint.component == component).unwrap().id;
+    edit(&mut s, crate::board::clipboard::DELETE, json!({"items":{"footprints":[format!("footprint-{footprint}")]}}));
     let after = s.snapshot().unwrap();
-    assert_eq!(after.board.footprints().len() + 1, transferred.board.footprints().len());
+    assert_eq!(after.board.footprints().len(), transferred.board.footprints().len());
     assert_eq!(after.design_rules(), transferred.design_rules());
     assert_eq!(after.board.electrical_targets, transferred.board.electrical_targets);
     assert_eq!(after.differential_pairs(), transferred.differential_pairs());
