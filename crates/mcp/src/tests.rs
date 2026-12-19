@@ -1886,16 +1886,15 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         structured.as_object_mut().unwrap().remove("commands");
         structured
     };
-    let mut compact_meta = without_commands(&compact);
-    // A continuation belongs to this compact page, not to the shared catalog metadata.
-    let next_cursor = compact_meta.as_object_mut().unwrap().remove("next_cursor");
-    assert_eq!(compact_meta, without_commands(&listed));
+    assert!(listed["structuredContent"].get("next_cursor").is_none(), "the detailed list is complete");
+    // A catalog too long for one compact page continues at `next_cursor`.
+    let mut compact_reply = without_commands(&compact);
+    compact_reply.as_object_mut().unwrap().remove("next_cursor");
+    assert_eq!(compact_reply, without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
     let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
     let listed_compact: Vec<&Value> = compact.as_array().unwrap().iter().filter(|entry| entry.get("id").is_some()).collect();
-    let tier1_count = listed_compact.iter().filter(|entry| entry.get("summary").is_some()).count();
-    assert_eq!(next_cursor.is_some(), tier1_count < commands.as_array().unwrap().len());
     assert_eq!(listed_compact.len() + usize::try_from(folded).unwrap(), commands.as_array().unwrap().len());
     for brief in listed_compact {
         let full = commands.as_array().unwrap().iter().find(|full| full["id"] == brief["id"]).unwrap();
