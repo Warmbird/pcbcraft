@@ -1195,7 +1195,13 @@ impl CopperEditJob {
                 self.work = 0;
                 return Ok(false);
             }
-            self.builder = Some(straight_island_builder(&candidate, self.context.source.target, lands, &candidate.board.tracks, &candidate.board.vias));
+            self.builder = Some(straight_island_builder(
+                &candidate,
+                self.context.source.target,
+                lands,
+                &candidate.board.tracks,
+                &candidate.board.vias,
+            ));
             self.candidate = Some(candidate);
             self.loop_removal = Some(report);
             self.phase = 2;

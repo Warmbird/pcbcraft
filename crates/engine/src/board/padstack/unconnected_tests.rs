@@ -1299,7 +1299,10 @@ fn captured_fabrication_run_keeps_restored_inner_via_land_after_unfill() {
     let zone_pts = [pt(16_000_000, 16_000_000), pt(24_000_000, 16_000_000), pt(24_000_000, 24_000_000), pt(16_000_000, 24_000_000)];
     let options = ZoneOptions { connection: Connection::Solid, ..ZoneOptions::default() };
     session
-        .apply(ADD_ZONE, &json!({"target": net_target, "layer": inner1, "points": zone_pts, "options": options, "expected_revision": session.revision()}))
+        .apply(
+            ADD_ZONE,
+            &json!({"target": net_target, "layer": inner1, "points": zone_pts, "options": options, "expected_revision": session.revision()}),
+        )
         .unwrap();
     assert_eq!(session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner1)["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
@@ -1321,7 +1324,7 @@ fn captured_fabrication_run_keeps_restored_inner_via_land_after_unfill() {
 
     let captured = session.capture_fabrication_run(recipe_id, session.revision(), None).unwrap();
     let reference = captured.generate().unwrap();
-    let in1_ref = &reference.files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+    let in1_ref = &reference.files().iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
     assert!(in1_ref.contains("G36*"), "captured In1 Gerber must contain the frozen pour");
     assert!(in1_ref.contains("%TA.AperFunction,ViaPad*%"), "captured In1 Gerber must contain ViaPad aperture");
     assert!(in1_ref.contains("X20000000Y-20000000D03*"), "captured In1 Gerber must flash the restored via land");
@@ -1332,11 +1335,11 @@ fn captured_fabrication_run_keeps_restored_inner_via_land_after_unfill() {
     assert_eq!(layer_entry(&view(&session).inspect_vias()[0], inner1)["land"], json!("none"));
 
     let after_unfill = captured.generate().unwrap();
-    let in1_after = &after_unfill.files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+    let in1_after = &after_unfill.files().iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
     assert!(in1_after.contains("G36*"), "captured In1 Gerber after unfill must keep frozen pour");
     assert!(in1_after.contains("%TA.AperFunction,ViaPad*%"), "captured In1 Gerber after unfill must keep ViaPad aperture");
     assert!(in1_after.contains("X20000000Y-20000000D03*"), "captured In1 Gerber after unfill must keep restored via land flash");
-    assert_eq!(after_unfill.files, reference.files);
+    assert_eq!(after_unfill.files(), reference.files());
 }
 
 /// F4 regression (unroute & loses_contact): moving a track out of a `remove` via's suppressed In2

@@ -1402,7 +1402,9 @@ fn project_rename_refuses_a_new_short_in_a_relation_island() {
 fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
     use crate::board::padstack::{ViaPadStack, ViaUnconnectedInner};
     use crate::board::relations::islands::check_with;
+    use std::collections::BTreeSet;
     use std::sync::Arc;
+    let at = |x_nm, y_nm| crate::Point { x_nm, y_nm };
 
     let mut s = crate::board::ratsnest::tests::fixture();
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
@@ -1443,12 +1445,8 @@ fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
     let y_pass = via_a_at.y_nm + 420_000;
     let via_b_at = at(15_000_000, y_pass);
     run(&mut s, crate::ADD_VIA, json!({"at": via_b_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
-    run(
-        &mut s,
-        crate::ADD_TRACKS,
-        json!({"layer": front, "width_nm": 200_000, "points": [pad_b_center, at(pad_b_center.x_nm, via_b_at.y_nm + 5_000_000), at(via_b_at.x_nm, via_b_at.y_nm + 5_000_000), via_b_at]}),
-    )
-    .unwrap();
+    let via_b_dogleg = [pad_b_center, at(pad_b_center.x_nm, via_b_at.y_nm + 5_000_000), at(via_b_at.x_nm, via_b_at.y_nm + 5_000_000), via_b_at];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer": front, "width_nm": 200_000, "points": via_b_dogleg})).unwrap();
     let before_in2 = s.snapshot().unwrap();
     run(
         &mut s,
@@ -1466,7 +1464,7 @@ fn relation_islands_track_unconnected_lands_toggle_and_reclaimed_annulus() {
     // must detect `unconnected_inner` changing and report `affected_short`.
     let mut toggled_keep = (*after_in2).clone();
     Arc::make_mut(&mut toggled_keep.board).vias.iter_mut().find(|v| v.at == via_a_at).unwrap().pad_stack =
-        Some(Arc::new(ViaPadStack { copper: Vec::new(), front_mask: None, back_mask: None, unconnected_inner: Some(ViaUnconnectedInner::Same) }));
+        Some(Box::new(ViaPadStack { copper: Vec::new(), front_mask: None, back_mask: None, unconnected_inner: Some(ViaUnconnectedInner::Same) }));
     let err = check_with(&after_in2, &toggled_keep, &bodies, None).unwrap_err();
     assert_eq!(err.details()["reason"], "affected_short", "{err:?}");
 
