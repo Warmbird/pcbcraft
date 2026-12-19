@@ -276,7 +276,8 @@ fn rules_survive_reopening_an_assembly_variant_project() {
     let session = rules_with_variant();
     let project = session.snapshot().unwrap();
     let documents = encode_documents(project.clone()).unwrap();
-    assert_eq!(format_of(&documents), crate::persistence::VARIANT_PROJECT_FORMAT);
+    // Command-built variant projects store their object UUIDs, so they save under the current format.
+    assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
     let reopened = decode_documents(&documents).unwrap();
     assert_eq!(reopened.assembly_variants(), project.assembly_variants());
     assert_eq!(reopened.design_rules(), project.design_rules());
