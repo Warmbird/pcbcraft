@@ -65,6 +65,28 @@ fn portable_copy_paste_is_atomic_and_offline() {
     crate::assert_same_content(&after, &target.snapshot().unwrap());
 }
 
+#[test]
+fn fabrication_profiles_stay_in_the_source_project() {
+    let mut source = schematic_fixture(true);
+    let profile = crate::board::fabrication_profile::install_test_profile(&mut source);
+    let board = source.project().unwrap().board_target().unwrap().board;
+    source
+        .apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"pin":{"profile":profile,"revision":1},"expected_revision":source.revision()}))
+        .unwrap();
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    assert!(!text.contains("fabrication_profiles"));
+    assert!(!text.contains(persistence::FABRICATION_PROFILE_PROJECT_FORMAT));
+    let mut fragment = Fragment::from_text(text).unwrap();
+    Arc::make_mut(&mut fragment.project).fabrication_profiles = source.project().unwrap().fabrication_profiles.clone();
+    let forged = fragment.to_text().unwrap();
+    let mut target = fixture();
+    let before = target.snapshot().unwrap();
+    let error = target.apply(PASTE, &json!({"text":forged,"x_nm":0,"y_nm":20*GRID_NM,"expected_revision":target.revision()})).unwrap_err();
+    assert!(error.to_string().contains("clipboard cannot transfer project-owned fabrication profiles"), "{error}");
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+}
+
 /// Rules stay with the project, even when a clipboard sender injects a valid native rule.
 #[test]
 fn design_rules_do_not_travel_with_schematic_selections() {

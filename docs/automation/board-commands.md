@@ -113,7 +113,7 @@ cap. Re-submitting identical `(id, revision)` content is a strict no-op; conflic
 or a revision at or below the identity's issued watermark (including across Undo/Redo) is
 refused. Retiring an identity leaves an active board pin valid offline. Catalog limits are
 `64` profile identities (`MAX_PROFILES`), `64` retained revisions (`MAX_REVISIONS`) and
-`8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `16 MiB` native
+`8 MiB` of combined canonical JSON (`MAX_CATALOG_BYTES`), plus the `18 MiB` native
 `project.json` limit checked before publishing.
 
 In `constraints.via_capabilities`, an unsupported through via accepts only `supported: false`.
@@ -131,7 +131,8 @@ If `digest` is provided, it must match the lowercase 64-hex SHA-256 digest of th
 revision's canonical JSON export. Retired profiles cannot be newly pinned (re-pinning the
 board's already-active pin is a strict no-op). Pinning is one command and one undo step,
 never mutates design rules, copper geometry, materials or output recipes, and checks the
-`16 MiB` board document limit before publishing. Both commands require an edit session
+`18 MiB` board document limit before publishing. Both commands also check the native
+folder limits (4,096 documents and 48 MiB excluding model payloads) and require an edit session
 (`SessionScope::Edit`) and an open project with a board. Board pinning and unpinning,
 including a repeated pin, are unavailable on boards with active teardrops. Copper arcs
 alone do not prevent a pin change.

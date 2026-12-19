@@ -1919,6 +1919,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         )
         .unwrap();
 
+    crate::board::fabrication_profile::install_test_profile(&mut source);
     let source_snapshot = source.snapshot().unwrap();
     let source_id = source_snapshot.id();
     let source_circuit_use = source_snapshot.sheet_instances().circuit_uses[0].id;
@@ -1928,6 +1929,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     assert_eq!(source_entry["layout_root"], "rev3-boards");
     assert!(source_entry["output_recipes"].is_array());
     assert!(source_entry["assembly_profiles"].is_object());
+    assert!(source_entry["fabrication_profiles"].is_object());
     assert!(source_entry["net_classes"].is_object());
     assert!(source_entry["design_rules"].is_object());
     assert!(source_entry["parameters"].is_object());
@@ -1966,6 +1968,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         assert_eq!(entry["boards"], json!([]), "{label} leaked board metadata");
         assert!(entry.get("output_recipes").is_none(), "{label} leaked output_recipes");
         assert!(entry.get("assembly_profiles").is_none(), "{label} leaked assembly_profiles");
+        assert!(entry.get("fabrication_profiles").is_none(), "{label} leaked fabrication_profiles");
         assert!(entry.get("net_classes").is_none(), "{label} leaked net_classes");
         assert!(entry.get("design_rules").is_none(), "{label} leaked design_rules");
         assert!(entry.get("parameters").is_none(), "{label} leaked parameters");
@@ -2054,6 +2057,17 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
                 );
                 let mut project = Project::clone(&s.snapshot().unwrap());
                 project.assembly_profiles = donor.snapshot().unwrap().assembly_profiles.clone();
+                s.open_snapshot(Arc::new(project));
+            }),
+        ),
+        (
+            "fabrication_profiles",
+            tamper(&|s| {
+                let mut donor = Session::default();
+                donor.apply("project.new", &json!({"create_board":true})).unwrap();
+                crate::board::fabrication_profile::install_test_profile(&mut donor);
+                let mut project = Project::clone(&s.snapshot().unwrap());
+                project.fabrication_profiles = donor.snapshot().unwrap().fabrication_profiles.clone();
                 s.open_snapshot(Arc::new(project));
             }),
         ),

@@ -115,7 +115,7 @@ later slices. A board can be [checked against a profile](../manufacturing/fabric
   project catalog (`project.fabrication_profiles`) or retires a profile identity (`content: null`)
   without invalidating any board's active pin. The catalog enforces at most `64` distinct profile
   identities (`MAX_PROFILES`), `64` retained revisions (`MAX_REVISIONS`) and `8 MiB` of combined
-  canonical JSON (`MAX_CATALOG_BYTES`), in addition to the `16 MiB` native document limit.
+  canonical JSON (`MAX_CATALOG_BYTES`), in addition to the `18 MiB` native document limit.
 - `pcb.pin_fabrication_profile` pins one exact `(profile, revision)` from the project catalog on
   the addressed board (or clears the pin with `pin: null`) in a single command and undo step. An
   optional `digest` field verifies the 64-character lowercase SHA-256 of the pinned revision's

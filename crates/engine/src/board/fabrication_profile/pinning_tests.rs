@@ -680,7 +680,7 @@ fn undo_of_first_flat_file_catalog_edit_keeps_saveable_watermark() {
     assert_unchanged(&s, &before);
 }
 
-/// MAX_PROFILES (64) limit and exact 16 MiB project.json preflight are enforced before publishing.
+/// Profile count, project.json size and total folder size are enforced before publishing.
 #[test]
 fn profile_count_and_project_document_size_limits_are_enforced_before_publishing() {
     let (mut session, _board) = project_with_board();
@@ -700,8 +700,9 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("at most 64")), "{err:?}");
     assert_unchanged(&session, &before);
 
-    // Near-16-MiB project.json preflight: refuse a pin that would push project.json past MAX_DOCUMENT_BYTES.
-    let (mut tight, _board) = project_with_board();
+    // Leave only one byte in project.json for a new catalog.
+    let (mut tight, board) = project_with_board();
+    tight.apply(INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":2,"expected_revision":tight.revision()})).unwrap();
     for index in 0..140 {
         let position = json!({
             "definition": "resistor",
@@ -737,4 +738,37 @@ fn profile_count_and_project_document_size_limits_are_enforced_before_publishing
     assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("exceeds its size limit")), "{err:?}");
     assert!(Arc::ptr_eq(&tight.snapshot().unwrap(), &before_tight));
     assert_eq!(tight.revision(), rev_tight);
+
+    // Give project.json plenty of room but leave just one byte in the folder. Use real
+    // retained assets so the preflight must count the payloads behind its placeholders.
+    let mut project = tight.project().unwrap().clone();
+    Arc::make_mut(&mut project.components).values_mut().next().unwrap().metadata.fields.clear();
+    let layer = project.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    Arc::make_mut(&mut project.board).tracks.extend((1..=40_000).map(|i| {
+        let start = Point { x_nm: (i % 200) * 1_000_000, y_nm: (i / 200) * 1_000_000 };
+        crate::board::track::Track {
+            id: Uuid::from_u128(i as u128),
+            locked: false,
+            layer,
+            width_nm: 200_000,
+            start,
+            end: Point { x_nm: start.x_nm + 500_000, ..start },
+        }
+    }));
+    let total = encode_documents(Arc::new(project.clone())).unwrap().values().map(Vec::len).sum::<usize>();
+    let mut remaining = crate::persistence::MAX_DOCUMENTS_BYTES - 1 - total;
+    let assets = Arc::make_mut(&mut project.asset_payloads);
+    while remaining > 0 {
+        let count = remaining.min(crate::persistence::assets::MAX_ASSET_BYTES);
+        let payload = vec![assets.len() as u8; count];
+        crate::persistence::assets::store(assets, payload).unwrap();
+        remaining -= count;
+    }
+    tight.open_snapshot(Arc::new(project));
+    let before = state(&tight);
+    let saved = encode_documents(before.0.clone()).unwrap();
+    assert_eq!(saved.values().map(Vec::len).sum::<usize>(), crate::persistence::MAX_DOCUMENTS_BYTES - 1);
+    let err = set_profile(&mut tight, pid, sample_profile_json(pid, 1, "Folder Too Tight", 100_000)).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("document count or total size limit")), "{err:?}");
+    assert_unchanged(&tight, &before);
 }

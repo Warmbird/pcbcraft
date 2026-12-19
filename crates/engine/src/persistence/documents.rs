@@ -1139,7 +1139,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} and {PAGE_REFERENCE_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} and {FABRICATION_PROFILE_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -3686,7 +3686,7 @@ impl DocumentsEncoder {
         }
     }
 
-    fn size_preflight(project: Arc<Project>) -> Self {
+    pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
         Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
     }
 
@@ -3714,18 +3714,16 @@ impl DocumentsEncoder {
         }
     }
 
-    /// Advance native size preflight one batch, stopping once the affected documents are complete.
-    pub(crate) fn step_profile_preflight(&mut self, budget: usize, board: bool) -> Result<bool, String> {
+    /// Run through the final folder total, document count and per-entry checks, one batch at a time.
+    pub(crate) fn step_profile_preflight(&mut self, budget: usize) -> Result<bool, String> {
         let done = self.step(budget).map_err(|error| {
             if self.size_limit_exceeded && matches!(self.phase, 31 | BOARD_RELATIONS | 34 | BOARD_MATCHING_GROUPS | 30 | 7 | 8) {
-                "board document exceeds the 16 MiB limit".to_owned()
+                format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20)
             } else {
                 error
             }
         })?;
-        Ok(done.is_some()
-            || (self.documents.contains_key(ENTRY_POINT)
-                && (!board || self.project.board_document_path().is_some_and(|path| self.documents.contains_key(&path)))))
+        Ok(done.is_some())
     }
 
     /// Number of grouped rows checked before writing the first component.
