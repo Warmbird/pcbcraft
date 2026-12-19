@@ -165,7 +165,8 @@ Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
 opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
-`pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
+`pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`,
+`inversion` (rows `inversion:error`, `inversion:allowed` and `inversion:waived`), and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Routing sizes use `routing_size:VIEW_ID:width` and

@@ -23,6 +23,7 @@ pub(super) struct Edit {
     selected: Option<Uuid>,
     positive: Option<Uuid>,
     negative: Option<Uuid>,
+    inversion: Option<nets::PolarityInversion>,
     name: String,
     search: String,
     error: Option<String>,
@@ -51,6 +52,7 @@ impl Edit {
             selected: None,
             positive: None,
             negative: None,
+            inversion: None,
             name: String::new(),
             search: String::new(),
             error: None,
@@ -106,6 +108,7 @@ impl Edit {
         self.name = pair.map_or_else(String::new, |pair| pair.name.clone());
         self.positive = positive;
         self.negative = negative;
+        self.inversion = pair.and_then(|pair| pair.inversion);
         self.error = None;
     }
 
@@ -117,8 +120,13 @@ impl Edit {
     /// Do not switch records over an unsaved draft; Cancel discards it explicitly.
     fn changed(&self) -> bool {
         self.current().map_or_else(
-            || !self.name.is_empty() || self.positive.is_some() || self.negative.is_some(),
-            |pair| self.name != pair.name || self.positive != Some(pair.positive) || self.negative != Some(pair.negative),
+            || !self.name.is_empty() || self.positive.is_some() || self.negative.is_some() || self.inversion.is_some(),
+            |pair| {
+                self.name != pair.name
+                    || self.positive != Some(pair.positive)
+                    || self.negative != Some(pair.negative)
+                    || self.inversion != pair.inversion
+            },
         )
     }
 
@@ -130,6 +138,13 @@ impl Edit {
         Some(pairs[index].as_ref())
     }
 }
+
+/// How a member wired to a pin of the opposite polarity is reported, with its automation key.
+const INVERSION_CHOICES: [(Option<nets::PolarityInversion>, &str, &str); 3] = [
+    (None, "error", "Swapped polarity is an error"),
+    (Some(nets::PolarityInversion::Allowed), "allowed", "Inversion allowed: a swap is a note"),
+    (Some(nets::PolarityInversion::Waived), "waived", "Inversion waived: a swap is not listed"),
+];
 
 /// Include the full stable ID so distinct rows with equal display names remain addressable.
 fn choice_label(name: &str, id: Uuid) -> String {
@@ -256,6 +271,21 @@ impl PcbApp {
                         let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
                         chooser(ui, title, &format!("{scope}:{key}"), label, rows, field);
                     }
+                    ui.label("Swapped polarity");
+                    let shown = INVERSION_CHOICES.iter().find(|(value, ..)| *value == edit.inversion).map_or("", |(.., label)| *label);
+                    let trigger = controls::Choice::from_id_salt("Swapped polarity")
+                        .width(ui.available_width().min(500.))
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (value, key, label) in INVERSION_CHOICES {
+                                let option = ui.selectable_value(&mut edit.inversion, value, label);
+                                automation::publish(ui, &option, format!("{scope}:inversion:{key}"));
+                            }
+                        })
+                        .response
+                        .accessible_name("Swapped polarity")
+                        .on_hover_text("Allow inversion only for links whose receivers correct swapped polarity, such as USB 3.x or PCIe.");
+                    automation::publish(ui, &trigger, format!("{scope}:inversion"));
                     let discard_button = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner;
                     automation::publish(ui, &discard_button, format!("{scope}:discard"));
                     discard = discard_button.clicked();
@@ -323,6 +353,7 @@ impl PcbApp {
             params["name"] = json!(edit.name);
             params["positive"] = json!(edit.positive);
             params["negative"] = json!(edit.negative);
+            params["inversion"] = json!(edit.inversion.map(nets::PolarityInversion::as_str));
             if reviewed {
                 params["reviewed"] = json!(true);
             }
