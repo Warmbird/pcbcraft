@@ -110,6 +110,11 @@ impl Project {
     /// Check the explicit bindings, not the order of the serialized rows. A stale or edited
     /// expansion must never fall back to the first occurrence of a definition.
     fn validate_channels(&self, records: &Instances) -> Result<SheetTarget, String> {
+        self.validate_channel_bindings(records, true)
+    }
+
+    /// ERC must be able to diagnose bad display references without accepting broken identities.
+    pub(crate) fn validate_channel_bindings(&self, records: &Instances, strict_references: bool) -> Result<SheetTarget, String> {
         let base = self.sheet_instances();
         if records.net_registry != base.net_registry
             || records.part_group_memberships != base.part_group_memberships
@@ -175,17 +180,22 @@ impl Project {
             }
             let source = &self.components[&part.definition];
             let prefix = source.definition.reference_prefix();
-            if !components.insert(part.id) || !references.insert(&part.reference) || !numbers.insert((prefix, part.reference_number)) {
+            if !components.insert(part.id)
+                || (strict_references && !references.insert(&part.reference))
+                || !numbers.insert((prefix, part.reference_number))
+            {
                 return Err("Duplicate channel part identity or designator.".into());
             }
             if part.circuit_use == original || part.circuit_use == first {
                 if part.id != source.ordinal || part.reference != source.reference || part.reference_number != source.reference_number {
                     return Err("Changed original component binding.".into());
                 }
+            } else if !strict_references && part.reference.chars().count() > crate::schematic::MAX_REFERENCE {
+                return Err("Channel reference exceeds the display limit.".into());
             } else if part.id <= watermark
                 || part.id > crate::MAX_OBJECT_ID
                 || !(1..=crate::MAX_REFERENCE_NUMBER).contains(&part.reference_number)
-                || part.reference != format!("{prefix}{}", part.reference_number)
+                || (strict_references && part.reference != format!("{prefix}{}", part.reference_number))
             {
                 return Err("Invalid channel component identity or designator.".into());
             }

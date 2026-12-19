@@ -1673,6 +1673,32 @@ fn erc_dialog_lists_and_navigates_reference_designator_findings() {
     assert!(h.query_by_label_contains("Unannotated reference designator").is_none());
 }
 
+#[test]
+fn erc_dialog_shows_channel_identity_and_navigates_to_the_drawing() {
+    let mut h = marked_editor();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let symbol = &snapshot.symbols()[0];
+    let mut records = snapshot.repeat_sheet(snapshot.sheet_target(), 2).unwrap();
+    let channel = records.circuit_uses.last().unwrap().id;
+    let occurrence = records.sheet_occurrences.iter().find(|row| row.circuit_use == channel).unwrap().id;
+    let part = records
+        .component_instances
+        .iter_mut()
+        .find(|p| p.circuit_use == channel && format!("component-{}", p.definition) == symbol.component_id())
+        .unwrap();
+    part.reference = "J?".into();
+    let label = format!("J? (component-{}) · Unannotated reference designator", part.id);
+    h.state_mut().session.set_erc_instances(Some(records)).unwrap();
+    open_erc(&mut h);
+    h.get_by_label(&label);
+    h.get_by_label_contains(&format!("occurrence {occurrence}"));
+    click(&mut h, &format!("Show {}", symbol.id()));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.id().as_str()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// A grouped report must expose the non-first R1 claimant's own sheet and symbol, without
 /// adding a finding, editing the document, or turning either reference location into a marker.
 #[test]
@@ -1697,7 +1723,14 @@ fn erc_dialog_shows_the_second_duplicate_claimant_on_its_sheet() {
     let appearances = [main, second].map(|sheet| {
         let project = snapshot.for_sheet(sheet).unwrap();
         let symbol = &project.symbols()[0];
-        references::Appearance { part: symbol.component_id(), sheet, symbol: symbol.id(), unit: symbol.unit_id().to_owned(), at: symbol.position }
+        references::Appearance {
+            part: symbol.component_id(),
+            sheet,
+            occurrence: None,
+            symbol: symbol.id(),
+            unit: symbol.unit_id().to_owned(),
+            at: symbol.position,
+        }
     });
     let parts = appearances.iter().map(|at| at.part.clone()).collect::<Vec<_>>();
     let [first, later] = appearances.clone();
@@ -2253,7 +2286,14 @@ fn erc_dialog_shows_and_navigates_duplicate_unit_appearances_across_sheets() {
     let appearances = [main, second].map(|sheet| {
         let project = snapshot.for_sheet(sheet).unwrap();
         let symbol = project.symbols().iter().find(|symbol| symbol.unit_id() == "a").unwrap();
-        unit_placement::Appearance { part: symbol.component_id(), sheet, symbol: symbol.id(), unit: symbol.unit_id().to_owned(), at: symbol.position }
+        unit_placement::Appearance {
+            part: symbol.component_id(),
+            sheet,
+            occurrence: None,
+            symbol: symbol.id(),
+            unit: symbol.unit_id().to_owned(),
+            at: symbol.position,
+        }
     });
     let parts = appearances.iter().map(|at| at.part.clone()).collect::<Vec<_>>();
     let [first, later] = appearances.clone();

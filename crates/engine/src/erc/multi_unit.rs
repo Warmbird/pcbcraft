@@ -1,10 +1,11 @@
 //! Multi-unit consistency checks: part identity, value, footprint and shared-pin net agreement across units.
 
-use super::{Batch, references};
-use crate::{
-    PartInstance, Project, SheetTarget,
-    schematic::{Connectivity, Point, SymbolPlacement},
+use super::{
+    Batch,
+    occurrences::{Claimant, Placed as PlacedSymbol, Scope},
+    references,
 };
+use crate::{PartInstance, Project, schematic::Connectivity};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -19,15 +20,7 @@ pub const SHARED_PIN_NET_CONFLICT: &str = "shared_pin_net_conflict";
 /// Maximum detailed multi-unit findings retained per report; `total_findings` stays exact.
 pub const MAX_FINDINGS: usize = 256;
 
-/// One placed symbol or pin location participating in a multi-unit finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Appearance {
-    pub part: String,
-    pub sheet: SheetTarget,
-    pub symbol: String,
-    pub unit: String,
-    pub at: Point,
-}
+pub use references::Appearance;
 
 /// One multi-unit consistency error with deterministic ordering and navigation targets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -78,11 +71,6 @@ impl Report {
     }
 }
 
-struct PlacedSymbol<'a> {
-    sheet: SheetTarget,
-    symbol: &'a SymbolPlacement,
-}
-
 /// Unaliased connectivity graph with lazy, batched net display-name assignment so clean
 /// schematics never run whole-project display naming or SHA-256 qualification.
 struct SharedPinGraph {
@@ -124,19 +112,20 @@ fn part_label(part: &PartInstance) -> String {
 /// Multi-unit parts sharing a case-sensitive annotated reference must agree on part, value and assigned
 /// footprint. Any multi-unit part or shared reference whose shared logical pin is externally
 /// connected on more than one unit must connect those appearances to the same net.
-pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
-    let mut annotated: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
-    let mut unannotated: Vec<&PartInstance> = Vec::new();
+    // A duplicate designator across circuits is an error, not a shared package or shared pin.
+    let mut annotated = BTreeMap::new();
+    let mut unannotated = Vec::new();
     // Discover multi-unit references first: a single-unit claimant may precede its
     // multi-unit peer, but single-unit-only duplicates belong to the reference rule.
-    for part in project.components.values() {
+    for part in scope.parts(project) {
         batch.item().await;
-        if part.definition.units.len() > 1 {
-            if references::is_unannotated(part.reference()) {
+        if part.source.definition.units.len() > 1 {
+            if references::is_unannotated(part.reference) {
                 unannotated.push(part);
             } else {
-                annotated.entry(part.reference()).or_default();
+                annotated.entry((part.reference, part.circuit)).or_insert_with(Vec::new);
             }
         }
     }
@@ -144,14 +133,14 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
         return report;
     }
     let mut ordinals: HashSet<_> = unannotated.iter().map(|part| part.ordinal).collect();
-    for part in project.components.values() {
+    for part in scope.parts(project) {
         batch.item().await;
-        if let Some(group) = annotated.get_mut(part.reference()) {
+        if let Some(group) = annotated.get_mut(&(part.reference, part.circuit)) {
             group.push(part);
             ordinals.insert(part.ordinal);
         }
     }
-    let by_part = placed_symbols_by_part(project, &ordinals, batch).await;
+    let by_part = scope.placements(project, |id| ordinals.contains(&id), batch).await;
 
     let mut needs_shared_pin_graph = false;
     for parts in annotated.values() {
@@ -184,7 +173,7 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
         None
     };
 
-    for (reference, parts) in annotated {
+    for ((reference, _), parts) in annotated {
         batch.item().await;
         if parts.len() >= 2 {
             let mut identities = BTreeSet::new();
@@ -192,9 +181,9 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
             let mut raw_footprints: BTreeSet<Option<String>> = BTreeSet::new();
             for part in &parts {
                 batch.item().await;
-                identities.insert(part_label(part));
-                values.insert(part.value());
-                raw_footprints.insert(footprint_label(project, part));
+                identities.insert(part_label(part.source));
+                values.insert(part.source.value());
+                raw_footprints.insert(footprint_label(project, part.source));
             }
             for (rule, distinct) in
                 [(UNIT_PART_MISMATCH, identities.len()), (UNIT_VALUE_MISMATCH, values.len()), (UNIT_FOOTPRINT_MISMATCH, raw_footprints.len())]
@@ -252,41 +241,15 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
                 continue;
             }
             let refs: Vec<&PlacedSymbol<'_>> = symbols.iter().collect();
-            check_shared_pins(project, &mut report, part.reference(), &[part.id()], &refs, shared, batch).await;
+            check_shared_pins(project, &mut report, part.reference, &[part.id()], &refs, shared, batch).await;
         }
     }
 
     report
 }
 
-/// Collect placed symbols for all claimants, ordered by sheet order and symbol ordinal.
-async fn placed_symbols_by_part<'a>(
-    project: &'a Project,
-    multi_unit_ordinals: &HashSet<u64>,
-    batch: &mut Batch,
-) -> BTreeMap<u64, Vec<PlacedSymbol<'a>>> {
-    let mut by_part: BTreeMap<u64, Vec<PlacedSymbol<'a>>> = BTreeMap::new();
-    for sheet in project.sheets.iter() {
-        batch.item().await;
-        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-        let mut symbols = Vec::new();
-        for symbol in sheet.symbols.iter() {
-            batch.item().await;
-            if multi_unit_ordinals.contains(&symbol.component) {
-                symbols.push(symbol);
-            }
-        }
-        symbols.sort_unstable_by_key(|symbol| symbol.ordinal);
-        for symbol in symbols {
-            batch.item().await;
-            by_part.entry(symbol.component).or_default().push(PlacedSymbol { sheet: target, symbol });
-        }
-    }
-    by_part
-}
-
 /// Return true if a group has at least two placed symbols and any terminal number appears twice.
-async fn parts_have_repeated_terminal(parts: &[&PartInstance], by_part: &BTreeMap<u64, Vec<PlacedSymbol<'_>>>, batch: &mut Batch) -> bool {
+async fn parts_have_repeated_terminal(parts: &[Claimant<'_>], by_part: &BTreeMap<u64, Vec<PlacedSymbol<'_>>>, batch: &mut Batch) -> bool {
     batch.item().await;
     let mut total_symbols = 0usize;
     for part in parts {
@@ -314,7 +277,7 @@ async fn parts_have_repeated_terminal(parts: &[&PartInstance], by_part: &BTreeMa
 }
 
 /// Collect placed symbols for a reference group in deterministic `(part_ordinal, sheet_order, symbol_ordinal)` order.
-fn collect_group_symbols<'a>(parts: &[&PartInstance], by_part: &'a BTreeMap<u64, Vec<PlacedSymbol<'a>>>) -> Vec<&'a PlacedSymbol<'a>> {
+fn collect_group_symbols<'a>(parts: &[Claimant<'_>], by_part: &'a BTreeMap<u64, Vec<PlacedSymbol<'a>>>) -> Vec<&'a PlacedSymbol<'a>> {
     let mut out = Vec::new();
     for part in parts {
         if let Some(symbols) = by_part.get(&part.ordinal) {
@@ -329,16 +292,7 @@ fn distinct_units(symbols: &[&PlacedSymbol<'_>]) -> Vec<String> {
 }
 
 fn symbol_appearances(symbols: &[&PlacedSymbol<'_>]) -> Vec<Appearance> {
-    symbols
-        .iter()
-        .map(|placed| Appearance {
-            part: placed.symbol.component_id(),
-            sheet: placed.sheet,
-            symbol: placed.symbol.id(),
-            unit: placed.symbol.unit_id().to_owned(),
-            at: placed.symbol.position,
-        })
-        .collect()
+    symbols.iter().map(|placed| placed.appearance()).collect()
 }
 
 /// Canonical footprint identifier from the schematic package assignment, indexed board placement,
@@ -383,16 +337,7 @@ async fn check_shared_pins(
             if !shared.wired_nets.contains(&net_index) && shared.graph.net_names(net_index).is_empty() {
                 continue;
             }
-            by_terminal.entry(terminal.number().to_owned()).or_default().push((
-                net_index,
-                Appearance {
-                    part: placed.symbol.component_id(),
-                    sheet: placed.sheet,
-                    symbol: placed.symbol.id(),
-                    unit: placed.symbol.unit_id().to_owned(),
-                    at,
-                },
-            ));
+            by_terminal.entry(terminal.number().to_owned()).or_default().push((net_index, Appearance { at, ..placed.appearance() }));
         }
     }
     for (terminal, entries) in by_terminal {

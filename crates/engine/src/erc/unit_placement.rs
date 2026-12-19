@@ -8,10 +8,14 @@
 //!   warning locating the part through its placed drawings. Any of the unit's own input or
 //!   bidirectional pins not already drawn on a placed unit are optionally listed in `pins`.
 
-use super::{Batch, references};
+use super::{
+    Batch,
+    occurrences::{Claimant, Placed, Scope},
+    references,
+};
 use crate::{
-    PartInstance, Project, SheetTarget,
-    schematic::{ElectricalType, Point, SymbolPlacement, SymbolUnit},
+    Project,
+    schematic::{ElectricalType, SymbolUnit},
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -23,15 +27,7 @@ pub const UNPLACED_UNIT: &str = "unplaced_unit";
 /// Maximum detailed findings retained in one report; `total_findings` is always exact.
 pub const MAX_FINDINGS: usize = 256;
 
-/// One placed schematic unit referenced by a unit placement finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Appearance {
-    pub part: String,
-    pub sheet: SheetTarget,
-    pub symbol: String,
-    pub unit: String,
-    pub at: Point,
-}
+pub use references::Appearance;
 
 /// One unit placement finding.
 ///
@@ -93,45 +89,6 @@ impl Report {
     }
 }
 
-struct Placed<'a> {
-    sheet: SheetTarget,
-    symbol: &'a SymbolPlacement,
-}
-
-impl Placed<'_> {
-    fn appearance(&self) -> Appearance {
-        Appearance {
-            part: self.symbol.component_id(),
-            sheet: self.sheet,
-            symbol: self.symbol.id(),
-            unit: self.symbol.unit_id().to_owned(),
-            at: self.symbol.position,
-        }
-    }
-}
-
-/// Collect placed symbols for multi-unit parts only, ordered by sheet order and symbol ordinal.
-async fn placed_by_part<'a>(project: &'a Project, multi_unit_ordinals: &HashSet<u64>, batch: &mut Batch) -> BTreeMap<u64, Vec<Placed<'a>>> {
-    let mut by_part: BTreeMap<u64, Vec<Placed<'a>>> = BTreeMap::new();
-    for sheet in project.sheets.iter() {
-        batch.item().await;
-        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-        let mut symbols = Vec::new();
-        for symbol in sheet.symbols.iter() {
-            batch.item().await;
-            if multi_unit_ordinals.contains(&symbol.component) {
-                symbols.push(symbol);
-            }
-        }
-        symbols.sort_unstable_by_key(|symbol| symbol.ordinal);
-        for symbol in symbols {
-            batch.item().await;
-            by_part.entry(symbol.component).or_default().push(Placed { sheet: target, symbol });
-        }
-    }
-    by_part
-}
-
 /// Whether an unplaced pin is an input or bidirectional terminal highlighted in optional pin detail.
 fn is_input_or_bidirectional(kind: ElectricalType) -> bool {
     matches!(kind, ElectricalType::Input | ElectricalType::Bidirectional)
@@ -142,12 +99,12 @@ async fn check_group(
     report: &mut Report,
     project: &Project,
     reference: &str,
-    parts: &[&PartInstance],
+    parts: &[Claimant<'_>],
     by_part: &BTreeMap<u64, Vec<Placed<'_>>>,
     batch: &mut Batch,
 ) {
     batch.item().await;
-    let mut placed: Vec<(&PartInstance, &Placed<'_>)> = Vec::new();
+    let mut placed: Vec<(Claimant<'_>, &Placed<'_>)> = Vec::new();
     for &part in parts {
         batch.item().await;
         if let Some(entries) = by_part.get(&part.ordinal) {
@@ -161,7 +118,7 @@ async fn check_group(
         return;
     }
 
-    let mut by_unit: BTreeMap<&str, Vec<(&PartInstance, &Placed<'_>)>> = BTreeMap::new();
+    let mut by_unit: BTreeMap<&str, Vec<(Claimant<'_>, &Placed<'_>)>> = BTreeMap::new();
     for &(part, at) in &placed {
         batch.item().await;
         by_unit.entry(at.symbol.unit_id()).or_default().push((part, at));
@@ -196,7 +153,7 @@ async fn check_group(
     if report.keeps_detail() {
         for &(part, at) in &placed {
             batch.item().await;
-            if let Some(unit) = part.definition.unit(at.symbol.unit_id()) {
+            if let Some(unit) = part.source.definition.unit(at.symbol.unit_id()) {
                 for pin in unit.pins() {
                     drawn.insert(pin.number.as_str());
                 }
@@ -205,11 +162,11 @@ async fn check_group(
     }
 
     // The first part (in component order) whose definition declares a unit speaks for it.
-    let mut declared: BTreeMap<&str, (&PartInstance, &SymbolUnit)> = BTreeMap::new();
-    for &part in parts {
+    let mut declared: BTreeMap<&str, (&crate::PartInstance, &SymbolUnit)> = BTreeMap::new();
+    for part in parts {
         batch.item().await;
-        for unit in part.definition.units() {
-            declared.entry(unit.unit_id()).or_insert((part, unit));
+        for unit in part.source.definition.units() {
+            declared.entry(unit.unit_id()).or_insert((part.source, unit));
         }
     }
 
@@ -254,33 +211,33 @@ async fn check_group(
 ///
 /// Read-only: changes no project data, revision or history. Single-unit parts are ignored.
 /// Two runs on one revision produce identical findings in identical order.
-pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
-    let mut annotated: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
-    let mut unannotated: Vec<&PartInstance> = Vec::new();
+    let mut annotated = BTreeMap::new();
+    let mut unannotated = Vec::new();
     let mut multi_unit_ordinals: HashSet<u64> = HashSet::new();
-    for part in project.components.values() {
+    for part in scope.parts(project) {
         batch.item().await;
-        if part.definition.units.len() <= 1 {
+        if part.source.definition.units.len() <= 1 {
             continue;
         }
         multi_unit_ordinals.insert(part.ordinal);
-        let reference = part.reference();
+        let reference = part.reference;
         if references::is_unannotated(reference) {
             unannotated.push(part);
         } else {
-            annotated.entry(reference).or_default().push(part);
+            annotated.entry((reference, part.circuit)).or_insert_with(Vec::new).push(part);
         }
     }
     if multi_unit_ordinals.is_empty() {
         return report;
     }
-    let by_part = placed_by_part(project, &multi_unit_ordinals, batch).await;
-    for (reference, parts) in &annotated {
+    let by_part = scope.placements(project, |id| multi_unit_ordinals.contains(&id), batch).await;
+    for ((reference, _), parts) in &annotated {
         check_group(&mut report, project, reference, parts, &by_part, batch).await;
     }
     for part in unannotated {
-        check_group(&mut report, project, part.reference(), &[part], &by_part, batch).await;
+        check_group(&mut report, project, part.reference, &[part], &by_part, batch).await;
     }
     report
 }

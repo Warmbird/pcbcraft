@@ -8432,6 +8432,8 @@ pub struct Session {
     /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
     /// stale; never part of a document or history snapshot.
     erc: Option<Arc<erc::Report>>,
+    /// Optional channel expansion for ERC only, valid for one revision.
+    erc_instances: Option<(u64, Arc<instances::Instances>)>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Old-to-new anchor relocations captured during an isolated sheet transaction for
@@ -8477,6 +8479,7 @@ impl Default for Session {
             setup_preview: None,
             annotation_preview: None,
             erc: None,
+            erc_instances: None,
             defer_net_reconciliation: false,
             relocated_net_anchors: BTreeMap::new(),
             observer: None,

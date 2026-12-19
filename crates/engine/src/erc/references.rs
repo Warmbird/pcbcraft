@@ -8,7 +8,8 @@
 //! - `unannotated_reference`: a part whose reference is empty/whitespace-only or ends with `?`
 //!   produces one error naming the part and every placed appearance.
 
-use crate::{PartInstance, Project, SheetTarget, erc::Batch, schematic::Point};
+use super::occurrences::{Claimant, Scope};
+use crate::{Project, SheetTarget, erc::Batch, schematic::Point};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -24,6 +25,9 @@ pub const MAX_FINDINGS: usize = 256;
 pub struct Appearance {
     pub part: String,
     pub sheet: SheetTarget,
+    /// Expanded channel address. `sheet` and `symbol` still locate the shared drawing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<uuid::Uuid>,
     pub symbol: String,
     pub unit: String,
     pub at: Point,
@@ -75,22 +79,22 @@ pub fn is_unannotated(reference: &str) -> bool {
 /// Classify parts before looking at placements: only retained findings need display addresses.
 /// Groups keep reference order, followed by unannotated parts in component order. Within a
 /// finding, appearances are ordered by part, sheet order and symbol ordinal as before.
-pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
-    let mut groups: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
+pub(super) async fn check(project: &Project, revision: u64, scope: &Scope<'_>, batch: &mut Batch) -> Report {
+    let mut groups: BTreeMap<&str, Vec<Claimant<'_>>> = BTreeMap::new();
     let mut unannotated = Vec::new();
-    for part in project.components.values() {
+    for part in scope.parts(project) {
         batch.item().await;
-        if is_unannotated(part.reference()) {
+        if is_unannotated(part.reference) {
             unannotated.push(part);
         } else {
-            groups.entry(part.reference()).or_default().push(part);
+            groups.entry(part.reference).or_default().push(part);
         }
     }
     let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
     let mut detail_owners = BTreeMap::new();
     // Keep singleton groups in the traversal so even a clean design yields between groups.
     let duplicates = groups.into_iter().map(|(reference, parts)| (DUPLICATE_REFERENCE, reference, parts));
-    let individual = unannotated.into_iter().map(|part| (UNANNOTATED_REFERENCE, part.reference(), vec![part]));
+    let individual = unannotated.into_iter().map(|part| (UNANNOTATED_REFERENCE, part.reference, vec![part]));
     for (rule, reference, parts) in duplicates.chain(individual) {
         batch.item().await;
         if rule == DUPLICATE_REFERENCE && parts.len() < 2 {
@@ -116,25 +120,13 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
         report.push(rule, key, reference.to_owned(), ids, Vec::new());
     }
     if !detail_owners.is_empty() {
-        let mut ordered = BTreeMap::new();
-        for (sheet_index, sheet) in project.sheets.iter().enumerate() {
-            let sheet_target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
-            for symbol in sheet.symbols.iter() {
+        let ordered = scope.placements(project, |id| detail_owners.contains_key(&id), batch).await;
+        for (id, placements) in ordered {
+            let finding = &mut report.findings[detail_owners[&id]];
+            for placed in placements {
                 batch.item().await;
-                if let Some(&finding) = detail_owners.get(&symbol.component) {
-                    ordered.insert((symbol.component, sheet_index, symbol.ordinal), (finding, sheet_target, symbol));
-                }
+                finding.appearances.push(placed.appearance());
             }
-        }
-        for (_, (finding, sheet, symbol)) in ordered {
-            batch.item().await;
-            report.findings[finding].appearances.push(Appearance {
-                part: symbol.component_id(),
-                sheet,
-                symbol: symbol.id(),
-                unit: symbol.unit_id().to_owned(),
-                at: symbol.position,
-            });
         }
     }
     report

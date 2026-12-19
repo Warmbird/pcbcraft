@@ -89,18 +89,6 @@ impl From<&erc::references::Appearance> for Navigation {
     }
 }
 
-impl From<&erc::multi_unit::Appearance> for Navigation {
-    fn from(at: &erc::multi_unit::Appearance) -> Self {
-        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
-    }
-}
-
-impl From<&erc::unit_placement::Appearance> for Navigation {
-    fn from(at: &erc::unit_placement::Appearance) -> Self {
-        Self { sheet: at.sheet, selection: Selection::one_symbol(at.symbol.clone()), at: at.at }
-    }
-}
-
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
@@ -330,6 +318,24 @@ fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
 }
 
+fn show_part_appearance(
+    ui: &mut Ui,
+    at: &erc::references::Appearance,
+    sheet_name: impl FnOnce(SheetTarget) -> Option<String>,
+    can_show: bool,
+    revision: u64,
+    index: usize,
+) -> Option<Navigation> {
+    let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
+    let mut location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
+    if let Some(id) = at.occurrence {
+        location.push_str(&format!(" · occurrence {id}"));
+    }
+    report_label(ui, location.clone());
+    let handle = format!("erc_report:report:{revision}:row:{index}:show");
+    controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked().then(|| Navigation::from(at))
+}
+
 /// Render one visible unit placement row. Unit placement findings never remove markers.
 fn show_unit_placement_row(
     ui: &mut Ui,
@@ -355,15 +361,7 @@ fn show_unit_placement_row(
                 ui.label(shell::dim("No placed appearances"));
             }
         }
-        UnitPlacementRow::Appearance(at) => {
-            let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
-            let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
-            report_label(ui, location.clone());
-            let handle = format!("erc_report:report:{revision}:row:{index}:show");
-            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
-                return Some(Navigation::from(at));
-            }
-        }
+        UnitPlacementRow::Appearance(at) => return show_part_appearance(ui, at, sheet_name, can_show, revision, index),
         UnitPlacementRow::Part(part) => report_label(ui, format!("Part: {part}")),
     }
     None
@@ -410,15 +408,7 @@ fn show_multi_unit_row(
                 ui.label(shell::dim("No placed appearances"));
             }
         }
-        MultiUnitRow::Appearance(at) => {
-            let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
-            let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
-            report_label(ui, location.clone());
-            let handle = format!("erc_report:report:{revision}:row:{index}:show");
-            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
-                return Some(Navigation::from(at));
-            }
-        }
+        MultiUnitRow::Appearance(at) => return show_part_appearance(ui, at, sheet_name, can_show, revision, index),
         MultiUnitRow::Part(part) => report_label(ui, format!("Part: {part}")),
     }
     None
@@ -445,15 +435,7 @@ fn show_reference_row(
                 ui.label(shell::dim("No placed appearances"));
             }
         }
-        ReferenceRow::Appearance(at) => {
-            let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
-            let location = format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol);
-            report_label(ui, location.clone());
-            let handle = format!("erc_report:report:{revision}:row:{index}:show");
-            if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
-                return Some(Navigation::from(at));
-            }
-        }
+        ReferenceRow::Appearance(at) => return show_part_appearance(ui, at, sheet_name, can_show, revision, index),
         ReferenceRow::Claimant(part) => report_label(ui, format!("Claimant: {part}")),
     }
     None

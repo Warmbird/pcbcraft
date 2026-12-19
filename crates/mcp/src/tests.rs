@@ -7126,6 +7126,28 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
     assert_eq!(rerun["erc_report"]["rules"][5]["total_findings"], 0);
 }
 
+#[test]
+fn erc_channel_appearance_is_shared_with_mcp() {
+    use pcbcraft_engine::erc;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let mut records = project.repeat_sheet(project.sheet_target(), 2).unwrap();
+    let second = &mut records.component_instances[1];
+    second.reference = "R?".into();
+    let part = format!("component-{}", second.id);
+    let occurrence = records.sheet_occurrences.iter().find(|row| row.circuit_use == second.circuit_use).unwrap().id;
+    s.set_erc_instances(Some(records)).unwrap();
+    let ran = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    let (report, _) = s.erc_report().unwrap();
+    assert_eq!(ran["erc_report"], json!(&*report));
+    let at = &ran["erc_report"]["rules"][5]["result"]["reference_designators"]["findings"][0]["appearances"][0];
+    assert_eq!(at["occurrence"], occurrence.to_string());
+    assert_eq!(at["part"], part);
+    assert_eq!(at["symbol"], project.symbols()[0].id());
+}
+
 /// MCP receives multi-unit consistency findings through the shared ERC run/report commands,
 /// matches `erc::run` identically, and leaves session revision and project state unchanged.
 #[test]

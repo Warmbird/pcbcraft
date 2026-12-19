@@ -62,6 +62,35 @@ fn findings(s: &Session) -> Report {
     erc::run(s.project().unwrap(), s.revision()).unit_placement().unwrap().clone()
 }
 
+#[test]
+fn repeated_channels_do_not_share_units_even_when_designators_collide() {
+    let mut s = amplifier(&[]);
+    let part = place_part(&mut s, "a", 0);
+    set_reference(&mut s, &part, "U1");
+    let project = s.project().unwrap();
+    let mut records = project.repeat_sheet(project.sheet_target(), 3).unwrap();
+    records.component_instances[1].reference = "U1".into();
+    let third = records.component_instances[2].reference.clone();
+    s.set_erc_instances(Some(records)).unwrap();
+    s.execute(erc::RUN, &json!({})).unwrap();
+    let (report, _) = s.erc_report().unwrap();
+    assert_eq!(report.reference_designators().unwrap().total_findings, 1);
+    assert_eq!(report.multi_unit_consistency().unwrap().total_findings, 0);
+    let placement = report.unit_placement().unwrap();
+    assert_eq!(placement.total_findings, 3);
+    assert_eq!(placement.total_errors, 0);
+    assert_eq!(placement.findings.iter().filter(|f| f.reference == "U1").count(), 2);
+    assert_eq!(placement.findings.iter().filter(|f| f.reference == third).count(), 1);
+    let mut occurrences = BTreeSet::new();
+    for finding in &placement.findings {
+        assert_eq!(finding.unit, "b");
+        assert_eq!(finding.rule, UNPLACED_UNIT);
+        assert_eq!(finding.appearances.len(), 1);
+        assert_eq!(finding.appearances[0].part, finding.parts[0]);
+        assert!(occurrences.insert(finding.appearances[0].occurrence.unwrap()));
+    }
+}
+
 /// Two parts sharing reference U1 that both place unit a give one duplicate-unit error naming
 /// both parts and both drawings, and the never-placed unit b, whose pin 5 is an input, gives one
 /// unplaced-unit warning naming that pin. The run is read-only and repeatable.
@@ -504,7 +533,8 @@ fn unit_placement_scales_linearly_at_ten_thousand_parts() {
     let mut cx = Context::from_waker(Waker::noop());
     let (report, polls) = {
         let mut batch = Batch::default();
-        let mut future = std::pin::pin!(check(&project, s.revision(), &mut batch));
+        let scope = Scope::default();
+        let mut future = std::pin::pin!(check(&project, s.revision(), &scope, &mut batch));
         let mut polls = 0usize;
         let report = loop {
             polls += 1;

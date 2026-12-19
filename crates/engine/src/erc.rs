@@ -10,7 +10,8 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 
-use crate::{CommandError, Project, Session, buses, no_connect, schematic::Connectivity};
+use crate::{CommandError, Project, Session, buses, instances::Instances, no_connect, schematic::Connectivity};
+use occurrences::Scope;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -20,6 +21,7 @@ use std::{
 };
 
 pub mod multi_unit;
+mod occurrences;
 pub mod references;
 pub mod unit_placement;
 
@@ -47,11 +49,18 @@ pub struct Rule {
 impl Rule {
     /// Evaluate only this rule on `project`, stamped with `revision`. Read-only.
     pub fn evaluate(&self, project: &Project, revision: u64) -> RuleResult {
-        finish(self.evaluate_batched(project, revision, None, &mut Batch::default()))
+        finish(self.evaluate_batched(project, revision, None, &Scope::default(), &mut Batch::default()))
     }
 
     /// Evaluate only this rule on `project` in resumable batches, stamped with `revision`.
-    async fn evaluate_batched(&self, project: &Project, revision: u64, graph: Option<&Connectivity>, batch: &mut Batch) -> RuleResult {
+    async fn evaluate_batched(
+        &self,
+        project: &Project,
+        revision: u64,
+        graph: Option<&Connectivity>,
+        scope: &Scope<'_>,
+        batch: &mut Batch,
+    ) -> RuleResult {
         match self.kind {
             Kind::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::check(project, revision)),
             Kind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision)),
@@ -61,9 +70,9 @@ impl Rule {
                 None => project.check_buses(),
             }),
             Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
-            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, batch).await),
-            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
-            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, batch).await),
+            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, scope, batch).await),
+            Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, scope, batch).await),
+            Kind::UnitPlacement => RuleResult::UnitPlacement(unit_placement::check(project, revision, scope, batch).await),
         }
     }
 }
@@ -371,15 +380,16 @@ impl Report {
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    finish(run_batched(project, revision, None, Batch::default()))
+    finish(run_batched(project, revision, None, None, Batch::default()))
 }
 
 /// Evaluate every registered rule in registry order with cooperative batch yields.
-async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, mut batch: Batch) -> Report {
+async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivity>, records: Option<&Instances>, mut batch: Batch) -> Report {
+    let scope = Scope::new(project, records, &mut batch).await;
     let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
         batch.pause().await;
-        let result = rule.evaluate_batched(project, revision, graph, &mut batch).await;
+        let result = rule.evaluate_batched(project, revision, graph, &scope, &mut batch).await;
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
@@ -389,6 +399,7 @@ async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivi
 /// Immutable command input; cloning the snapshot handle never copies authored project data.
 pub struct Input {
     project: Arc<Project>,
+    instances: Option<Arc<Instances>>,
     opening: u64,
     revision: u64,
 }
@@ -405,7 +416,7 @@ impl Input {
             crate::nets::display::assign_batched(&project, &mut graph, &mut batch).await;
             project.named_graph = Arc::new(std::sync::OnceLock::from(graph));
         }
-        let report = Arc::new(run_batched(&project, self.revision, project.named_graph.get(), batch).await);
+        let report = Arc::new(run_batched(&project, self.revision, project.named_graph.get(), self.instances.as_deref(), batch).await);
         Prepared { input: self, report }
     }
 }
@@ -426,6 +437,7 @@ impl Prepared {
     pub fn publish(self, session: &mut Session) -> bool {
         if session.history_root_revision() != self.input.opening
             || session.revision() != self.input.revision
+            || session.erc_channels().map(Arc::as_ptr) != self.input.instances.as_ref().map(Arc::as_ptr)
             || !session.project.as_ref().is_some_and(|project| Arc::ptr_eq(project, &self.input.project))
         {
             return false;
@@ -440,6 +452,26 @@ fn current_reply(report: &Report) -> Value {
 }
 
 impl Session {
+    /// Use a [`Project::repeat_sheet`] expansion for the reference and multi-unit rules on
+    /// this revision. Both interactive and synchronous runs use the same records. Other rules
+    /// still check the drawing. Passing `None` or editing the project returns to native scope.
+    /// This is analysis input only: no change to the project, history, or saved instances.
+    pub fn set_erc_instances(&mut self, records: Option<Instances>) -> Result<(), CommandError> {
+        self.authorize_command(RUN)?;
+        let project = self.open_project()?;
+        let records = records.filter(|records| records != &project.sheet_instances());
+        if let Some(records) = &records {
+            project.validate_channel_bindings(records, false).map_err(CommandError::Unavailable)?;
+        }
+        self.erc_instances = records.map(|records| (self.revision(), Arc::new(records)));
+        self.erc = None;
+        Ok(())
+    }
+
+    fn erc_channels(&self) -> Option<&Arc<Instances>> {
+        self.erc_instances.as_ref().filter(|(revision, _)| *revision == self.revision()).map(|(_, records)| records)
+    }
+
     /// Validate the same command and capture its input without evaluating or publishing anything.
     pub fn prepare_erc(&self, params: &Value) -> Result<Input, CommandError> {
         self.authorize_command(RUN)?;
@@ -447,7 +479,7 @@ impl Session {
         self.validate_project_command(RUN, params)?;
         self.open_project()?;
         let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?;
-        Ok(Input { project, opening: self.history_root_revision(), revision: self.revision() })
+        Ok(Input { project, instances: self.erc_channels().cloned(), opening: self.history_root_revision(), revision: self.revision() })
     }
 
     /// The latest report of this project and its status against the current revision, if any.
@@ -466,7 +498,7 @@ impl Session {
     /// Run the registry on the current revision and keep the result. Changes no project state,
     /// history or revision; the caller has already checked scope and parameters.
     pub(crate) fn run_erc(&mut self) -> Result<(), CommandError> {
-        let report = run(self.open_project()?, self.revision());
+        let report = finish(run_batched(self.open_project()?, self.revision(), None, self.erc_channels().map(Arc::as_ref), Batch::default()));
         self.erc = Some(Arc::new(report));
         Ok(())
     }

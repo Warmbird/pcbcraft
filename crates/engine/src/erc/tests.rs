@@ -402,6 +402,64 @@ fn component_by_id_resolves_canonical_ids_and_rejects_malformed_spellings() {
     }
 }
 
+#[test]
+fn channel_references_use_effective_ids_and_occurrences_in_both_run_paths() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let project = s.snapshot().unwrap();
+    let revision = s.revision();
+    let sheet = project.sheet_target();
+    let symbol = &project.symbols()[0];
+    let mut records = project.repeat_sheet(sheet, 3).unwrap();
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().0.reference_designators().unwrap().total_findings, 0);
+    let previous = finish(s.prepare_erc(&json!({})).unwrap().compute());
+    records.component_instances[1].reference = "R1".into();
+    records.component_instances[2].reference = "R?".into();
+    assert!(project.instance_netlist(&records).is_err(), "ERC must not weaken netlist checks");
+    let ids: Vec<_> = records.component_instances.iter().map(|part| format!("component-{}", part.id)).collect();
+    let occurrences: Vec<_> = records
+        .component_instances
+        .iter()
+        .map(|part| records.sheet_occurrences.iter().find(|row| row.circuit_use == part.circuit_use).unwrap().id)
+        .collect();
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    assert!(!previous.publish(&mut s));
+    assert!(s.erc_report().is_none());
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    let (report, _) = s.erc_report().unwrap();
+    let refs = report.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 2);
+    assert_eq!(refs.findings[0].parts, ids[..2]);
+    assert_eq!(refs.findings[0].reference, "R1");
+    assert_eq!(refs.findings[1].parts, ids[2..]);
+    assert_eq!(refs.findings[1].reference, "R?");
+    let appearances: Vec<_> = refs.findings.iter().flat_map(|finding| &finding.appearances).collect();
+    assert_eq!(appearances.len(), 3);
+    for (i, appearance) in appearances.iter().enumerate() {
+        assert_eq!(appearance.occurrence, Some(occurrences[i]));
+        assert_eq!(appearance.part, ids[i]);
+        assert_eq!(appearance.sheet, sheet);
+        assert_eq!(appearance.symbol, symbol.id());
+        assert_eq!(appearance.at, symbol.position);
+    }
+    records.component_instances.reverse();
+    records.sheet_occurrences.reverse();
+    s.set_erc_instances(Some(records.clone())).unwrap();
+    let prepared = finish(s.prepare_erc(&json!({})).unwrap().compute());
+    assert_eq!(prepared.reply(), ran);
+    assert!(prepared.publish(&mut s));
+    records.component_instances[0].id = records.component_instances[1].id;
+    assert!(s.set_erc_instances(Some(records)).is_err());
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&project, &s.snapshot().unwrap()));
+    s.set_erc_instances(None).unwrap();
+    assert_eq!(s.execute(RUN, &json!({})).unwrap()["erc_report"], json!(run(&project, revision)));
+}
+
 /// Two R1 parts on one board produce one duplicate-reference error naming both parts and every
 /// placed appearance; an R? part produces one unannotated-reference error; renaming fixes both.
 #[test]
@@ -450,6 +508,7 @@ fn duplicate_and_unannotated_references_are_reported_and_renaming_fixes_both() {
         [
             references::Appearance {
                 part: first_sym.component_id(),
+                occurrence: None,
                 sheet,
                 symbol: first_sym.id(),
                 unit: first_sym.unit_id().to_owned(),
@@ -457,6 +516,7 @@ fn duplicate_and_unannotated_references_are_reported_and_renaming_fixes_both() {
             },
             references::Appearance {
                 part: second_sym.component_id(),
+                occurrence: None,
                 sheet,
                 symbol: second_sym.id(),
                 unit: second_sym.unit_id().to_owned(),
@@ -475,6 +535,7 @@ fn duplicate_and_unannotated_references_are_reported_and_renaming_fixes_both() {
         unannotated.appearances,
         [references::Appearance {
             part: third_sym.component_id(),
+            occurrence: None,
             sheet,
             symbol: third_sym.id(),
             unit: third_sym.unit_id().to_owned(),
