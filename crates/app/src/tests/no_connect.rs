@@ -121,7 +121,7 @@ fn no_connect_tool_shows_a_cursor_before_finding_a_pin() {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == Tokens::get().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
+                    if stroke.color == Tokens::drawing().accent && points.iter().all(|point| point.distance(pointer) < 90.) =>
                 {
                     Some(*points)
                 }
@@ -156,9 +156,10 @@ fn no_connect_report_and_stale_actions_keep_revision_authority() {
     h.key_press(Key::Q);
     h.run();
     let before = h.state().session.snapshot().unwrap();
-    h.state_mut().inspect_no_connects();
-    h.run();
-    h.get_by_label("No-connect check");
+    let ctx = h.ctx.clone();
+    h.state_mut().run_erc(&ctx);
+    finish_erc(&mut h);
+    h.get_by_label("Electrical rules check");
     click(&mut h, "Show J1 pin 1");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     let source = h.state().views.active.input(&h.state().session).unwrap();
@@ -387,12 +388,13 @@ fn no_connect_wire_end_placement_report_and_removal_work() {
         assert_eq!(h.state().session.project().unwrap().inspect_schematic()["netlist"], graph);
         h.key_press(Key::Escape);
         h.run();
-        h.state_mut().inspect_no_connects();
-        h.run();
+        let ctx = h.ctx.clone();
+        h.state_mut().run_erc(&ctx);
+        finish_erc(&mut h);
         click(&mut h, "Show wire end");
         assert!(h.state().views.active.schematic.selection.single_wire().is_some());
-        h.state_mut().inspect_no_connects();
-        h.run();
+        h.state_mut().run_erc(&ctx);
+        finish_erc(&mut h);
         click(&mut h, "Remove marker");
         assert!(h.query_by_label("No connect wire end").is_none());
         let current = h.get_by_label("Schematic canvas").rect();
@@ -923,8 +925,7 @@ fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
-    h.state_mut().inspect_no_connects();
-    h.run();
+    open_erc(&mut h);
     click(&mut h, "Show R1 pin 2");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
@@ -933,4 +934,1345 @@ fn no_connect_show_on_another_sheet_moves_the_editor_like_the_browser() {
     click(&mut h, "Main");
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
     assert!(painted(&h, "Untitled › Main") && painted(&h, "1 / 2"));
+}
+
+/// Mark J1 pin 1 with Q, leaving pins 2-4 as unconnected-pin findings.
+fn marked_editor() -> Harness<'static, PcbApp> {
+    let mut h = editor(1400., true);
+    let at = pin(&h, 0);
+    h.hover_at(at);
+    h.key_press(Key::Q);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    h
+}
+
+/// Drive a report through its bounded test/browser batches until completion.
+fn finish_erc(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..512 {
+        h.run();
+        if !h.state().erc_jobs.busy() {
+            return;
+        }
+    }
+    assert!(!h.state().erc_jobs.busy(), "ERC fixture did not finish");
+}
+
+/// Run ERC the way a person does: Analyze, then the ERC button.
+fn open_erc(h: &mut Harness<'_, PcbApp>) {
+    click(h, "Analyze");
+    click(h, "Run electrical rules check");
+    finish_erc(h);
+}
+
+/// Copy the current sheet's placed symbols through the ordinary editor command.
+fn copy_erc_symbols(session: &mut pcbcraft_engine::Session) -> String {
+    let symbols = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    session
+        .execute(pcbcraft_engine::clipboard::COPY, &json!({"items":{"symbols":symbols,"wires":[]},"expected_revision":session.revision()}))
+        .unwrap()["clipboard"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Make a 16 by 16 tile with eight replays rather than hundreds of individual placement edits.
+fn erc_symbol_tile(marked: bool) -> String {
+    use pcbcraft_engine::{Session, clipboard, schematic::GRID_NM};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    if marked {
+        let part = session.project().unwrap().symbols()[0].component_id();
+        session.apply(no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":session.revision()})).unwrap();
+    }
+    for axis in 0..2 {
+        for size in [1, 2, 4, 8] {
+            let text = copy_erc_symbols(&mut session);
+            let step = size * 12 * GRID_NM;
+            let (x, y) = if axis == 0 { (step, 0) } else { (0, step) };
+            session.apply(clipboard::PASTE, &json!({"text":text,"x_nm":x,"y_nm":y,"expected_revision":session.revision()})).unwrap();
+        }
+    }
+    copy_erc_symbols(&mut session)
+}
+
+/// A real command-created project with 256 marks on the last quarter of 1,024 placed parts.
+fn large_erc_editor() -> Harness<'static, PcbApp> {
+    use pcbcraft_engine::{clipboard, schematic::GRID_NM};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let empty = erc_symbol_tile(false);
+    let marked = erc_symbol_tile(true);
+    let extent = 16 * 12 * GRID_NM;
+    for (x, y, text) in [(0, 0, &empty), (extent, 0, &empty), (0, extent, &empty), (extent, extent, &marked)] {
+        app.session.apply(clipboard::PASTE, &json!({"text":text,"x_nm":x,"y_nm":y,"expected_revision":app.session.revision()})).unwrap();
+    }
+    assert_eq!(app.session.project().unwrap().components().count(), 1024);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// A repaint with hundreds of offscreen late markers resolves only the visible pin rows once
+/// and reuses those cached labels on unchanged frames with zero component lookups.
+#[test]
+fn erc_dialog_large_repaint_only_resolves_visible_pin_rows() {
+    use crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS;
+    let mut h = large_erc_editor();
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().session.apply(pcbcraft_engine::erc::RUN, &json!({})).unwrap();
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let pins = report.no_connect().unwrap();
+    assert_eq!(pins.total_markers, 256);
+    assert_eq!(pins.markers.len(), 256);
+    assert!(pins.markers.iter().zip(before.components().skip(768)).all(|(marker, part)| marker.target.part == part.id()));
+    let source = h.state().views.active.sheet_input(&h.state().session).unwrap();
+    ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    let first_lookups = ERC_ROW_COMPONENT_LOOKUPS.get();
+    assert!((1..=32).contains(&first_lookups), "rendered a bounded visible slice, but resolved {first_lookups} pin rows");
+    ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.step();
+    let second_lookups = ERC_ROW_COMPONENT_LOOKUPS.get();
+    assert_eq!(second_lookups, 0, "unchanged repaint reuses cached visible row labels");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Dismissing a running ERC modal via Escape or the header Close button closes the modal,
+/// cancels the active run, keeps any previously completed report, and allows an immediate rerun.
+#[test]
+fn erc_dialog_dismissing_running_modal_closes_cancels_and_keeps_last_report() {
+    let mut h = large_erc_editor();
+    open_erc(&mut h);
+    let (first_report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+
+    // 1. Escape while Run again is active closes the dialog, cancels the job, keeps prior report.
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.get_by_label("Running electrical rules check…");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "Escape must close the running ERC modal");
+    assert!(!h.state().erc_jobs.busy(), "Escape must cancel the active ERC job");
+    for _ in 0..8 {
+        h.step();
+    }
+    let (after_escape, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(Arc::ptr_eq(&first_report, &after_escape), "Escape while running must keep the prior completed report");
+
+    // 2. Header Close button while running closes the dialog, cancels the job, keeps prior report.
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    assert!(h.state().erc_jobs.busy());
+    h.get_by_label("Running electrical rules check…");
+    click(&mut h, "Close Electrical rules check");
+    assert!(matches!(h.state().dialog, Dialog::None), "header Close must close the running ERC modal");
+    assert!(!h.state().erc_jobs.busy(), "header Close must cancel the active ERC job");
+    for _ in 0..8 {
+        h.step();
+    }
+    let (after_close, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(Arc::ptr_eq(&first_report, &after_close), "header Close while running must keep the prior completed report");
+
+    // 3. A follow-up Analyze run works immediately and publishes a fresh report.
+    open_erc(&mut h);
+    let (fresh, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(!Arc::ptr_eq(&first_report, &fresh));
+}
+
+/// Clicking Cancel during Run again keeps the last complete report in the open dialog and leaves
+/// Run again immediately enabled; editing or reopening mid-rerun preserves Stale or clears it.
+#[test]
+fn erc_dialog_cancel_edit_and_reopen_during_rerun_preserve_prior_report_policy() {
+    let mut h = large_erc_editor();
+    open_erc(&mut h);
+    let (first_report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+
+    // 1. Cancel during Run again stays open on the prior completed report with Run again ready.
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.get_by_label("Running electrical rules check…");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Cancel keeps the dialog open");
+    assert!(!h.state().erc_jobs.busy(), "Cancel immediately clears busy state");
+    let (kept, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert!(Arc::ptr_eq(&first_report, &kept));
+    h.get_by_label("No-connect markers: 256 · Findings: 1792");
+    assert!(!h.get_by_label("Run again").accesskit_node().is_disabled());
+
+    // 2. Editing mid-rerun cancels the in-flight job and keeps the prior completed report as Stale.
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.state_mut().run("project.rename", &json!({"name":"Edited during rerun"}));
+    let renamed = h.state().session.snapshot().unwrap();
+    finish_erc(&mut h);
+    let (stale, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Stale);
+    assert!(Arc::ptr_eq(&first_report, &stale));
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+
+    // 3. Reopening mid-rerun cancels the in-flight job and clears the session's report.
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.state_mut().session.open_snapshot(renamed);
+    finish_erc(&mut h);
+    assert!(h.state().session.erc_report().is_none());
+    h.get_by_label("Not run");
+}
+
+/// Analyze yields control to an actual Cancel click and also revokes a result for a revised
+/// or reopened copy of the same project. None of these attempts publishes partial findings.
+#[test]
+fn erc_dialog_large_run_can_cancel_and_discards_obsolete_sources() {
+    let mut h = large_erc_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let original_revision = h.state().session.revision();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run electrical rules check");
+    assert!(h.state().erc_jobs.busy());
+    h.get_by_label("Running electrical rules check…");
+    assert!(h.state().session.erc_report().is_none());
+    click(&mut h, "Cancel");
+    finish_erc(&mut h);
+    h.get_by_label("Not run");
+    assert!(h.state().session.erc_report().is_none());
+    assert_eq!(h.state().session.revision(), original_revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.state_mut().run("project.rename", &json!({"name":"Changed during ERC"}));
+    let renamed = h.state().session.snapshot().unwrap();
+    assert!(!Arc::ptr_eq(&before, &renamed));
+    finish_erc(&mut h);
+    assert!(h.state().session.erc_report().is_none());
+    assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy());
+    h.state_mut().session.open_snapshot(renamed.clone());
+    finish_erc(&mut h);
+    assert!(h.state().session.erc_report().is_none());
+    assert!(Arc::ptr_eq(&renamed, &h.state().session.snapshot().unwrap()));
+}
+
+/// The ERC button runs the shared read-only check and lists the session's report: findings
+/// first, then intentional markers, under the rule title and the revision it ran on. Running it
+/// changes no project data or revision. Close keeps the report; the button always reruns.
+#[test]
+fn erc_dialog_current_state_lists_the_session_report() {
+    let mut h = marked_editor();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    assert!(h.state().session.erc_report().is_none());
+    open_erc(&mut h);
+    h.get_by_label("Electrical rules check");
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.revision, revision);
+    let check = report.no_connect().unwrap();
+    assert_eq!((check.total_markers, check.total_findings), (1, 3));
+    let titles = report.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {revision} · {titles}"));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label("No problems found.").is_none());
+    for pin in ["2", "3", "4", "1"] {
+        h.get_by_label(&format!("Show J1 pin {pin}"));
+    }
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional marker can be removed");
+    h.get_by_label("Run again");
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let row_text = "J1 pin 2 · Unconnected pin";
+    let row_rect = h.get_by_label(row_text).rect();
+    h.hover_at(row_rect.center());
+    h.run_steps(3);
+    assert_eq!(
+        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == row_text)).count(),
+        2,
+        "hovering a finding row label shows its full tooltip"
+    );
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "closing keeps the report in the session");
+    open_erc(&mut h);
+    assert!(!Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "the button always runs a fresh check");
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// An edit while the dialog is open makes the report stale: no finding rows, navigation or
+/// removal remain, the dialog says in dim ink that the schematic changed, and Run again stays
+/// the one action, as on the board DRC card.
+#[test]
+fn erc_dialog_stale_state_hides_findings_and_offers_rerun() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let ran = h.state().session.revision();
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Stale);
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    h.get_by_label(&format!("Checked revision {ran} · current revision {}", h.state().session.revision()));
+    for gone in ["Show J1 pin 1", "Show J1 pin 2", "Remove marker", "No-connect markers: 1 · Findings: 3"] {
+        assert!(h.query_by_label(gone).is_none(), "{gone}");
+    }
+    assert!(!h.get_by_label("Run again").accesskit_node().is_disabled());
+}
+
+/// Run again from the stale state runs the check on the current revision through the same shared
+/// command, restores the rows and navigation, and still changes no project data.
+#[test]
+fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let changed = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.revision, status), (revision, pcbcraft_engine::erc::Status::Current));
+    assert!(Arc::ptr_eq(&changed, &h.state().session.snapshot().unwrap()));
+    assert!(h.query_by_label_contains("The schematic changed").is_none());
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("Run again");
+    click(&mut h, "Show J1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None), "navigation works again on the fresh report");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(changed.symbols()[0].id().as_str()));
+    open_erc(&mut h);
+    h.get_by_label("Run again");
+}
+
+/// Two wired inputs produce a navigable warning even when no-connect is clear.
+#[test]
+fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
+    check_driver_row("input", "No driver for 2 input pin(s) (warning)");
+}
+
+#[test]
+fn erc_dialog_navigates_to_conflicting_outputs() {
+    check_driver_row("output", "2 conflicting drivers (error)");
+}
+
+fn check_driver_row(kind: &str, summary: &str) {
+    use pcbcraft_engine::{CONNECT_PINS, library::sources};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let library = json!({"format":"pcbcraft-library/1","id":"erc-fixture","name":"ERC fixture","license":"MIT OR Apache-2.0"});
+    let symbol = json!({
+        "format":"pcbcraft-symbol/1","id":"input-pin","revision":1,"name":"Input pin",
+        "reference_prefix":"U","default_value":"Input",
+        "terminals":[{"id":"1","electrical_type":kind}],
+        "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
+                 "pins":[{"terminal":"1","at_nm":[0,0]}]}]
+    });
+    app.run(sources::LOAD, &json!({"source":"custom","documents":{"library.json":library.to_string(),"symbols/input.json":symbol.to_string()}}));
+    let definition = app.session.libraries().latest_symbol("erc-fixture", "input-pin").unwrap();
+    for x_nm in [0, 12_700_000] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision}));
+    }
+    let symbols = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>();
+    app.run(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    assert_eq!(report.no_connect().unwrap().total_findings, 0);
+    assert_eq!(report.total_findings, 1);
+    let name = if kind == "input" {
+        &report.undriven_input().unwrap().findings[0].net_name
+    } else {
+        &report.multiply_driven().unwrap().findings[0].net_name
+    };
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label(&format!("{name} · {summary}"));
+    assert!(h.query_by_label("No problems found.").is_none());
+    click(&mut h, &format!("Show {name}"));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbols[0].as_str()));
+}
+
+/// A schematic with nothing to report says so plainly instead of showing an empty list.
+#[test]
+fn erc_dialog_empty_state_says_no_problems_found() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!((report.total_findings, report.no_connect().unwrap().total_markers), (0, 0));
+    assert!(h.query_by_label("Remove marker").is_none());
+    h.get_by_label("Run again");
+}
+
+/// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
+/// the check or relaxing other modal refusals. An MCP rerun is what the dialog shows next;
+/// after an MCP edit both say the report is stale. `check_no_connects` is unchanged.
+#[test]
+fn erc_dialog_and_live_mcp_read_the_same_report() {
+    use pcbcraft_engine::erc;
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    h.get_by_label("Electrical rules check");
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = h.ctx.clone();
+    let call = |h: &mut Harness<'static, PcbApp>, command: &str, params: Value| {
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+        pcbcraft_mcp::live::call_editor(&mut editor, &request)
+    };
+    let read = call(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
+    let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
+    h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
+    let findings = check["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    for (finding, pin) in findings.iter().zip(["2", "3", "4"]) {
+        assert_eq!(finding["target"]["terminal"], pin);
+        assert_eq!(finding["rule"], "unconnected_pin");
+        h.get_by_label(&format!("J1 pin {pin} · Unconnected pin"));
+    }
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    for (command, params) in [
+        ("project.rename", json!({"name":"Changed"})),
+        ("file.save", json!({})),
+        (erc::RUN, json!({})),
+        (pcbcraft_engine::no_connect::CHECK, json!({})),
+    ] {
+        let error = call(&mut h, command, params).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert_eq!(
+            error.message(),
+            format!("The Electrical rules check dialog is open in window 0; close it (`erc_report:close`) or finish it before running `{command}`"),
+            "{command}: {error}"
+        );
+    }
+    assert_eq!(h.state().session.revision(), shown.revision);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
+    click(&mut h, "Close");
+
+    let check = shown.no_connect().unwrap();
+    let focused = call(&mut h, pcbcraft_engine::no_connect::CHECK, json!({})).unwrap();
+    assert_eq!(focused["no_connect_check"], serde_json::to_value(check).unwrap());
+
+    let rerun = call(&mut h, erc::RUN, json!({})).unwrap();
+    let (latest, _) = h.state().session.erc_report().unwrap();
+    assert!(!Arc::ptr_eq(&shown, &latest));
+    assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
+    assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
+    click(&mut h, "Close");
+
+    let revision = h.state().session.revision();
+    call(&mut h, "project.rename", json!({"name":"Changed"})).unwrap();
+    let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    h.get_by_label("Run again");
+    assert!(h.query_by_label("Show J1 pin 2").is_none());
+
+    h.state_mut().dialog = Dialog::About;
+    let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+    assert_eq!(
+        error.message(),
+        format!("The About PCBCraft dialog is open in window 0; close it (`dialog:about:close`) or finish it before running `{}`", erc::REPORT),
+        "{error}"
+    );
+}
+
+/// Releasing the source view's input (focus, layout or host changes do this) at an unchanged
+/// revision leaves the report current: the dialog keeps its rows and wording, as MCP does, and
+/// Show still navigates with the view's new input.
+#[test]
+fn erc_dialog_keeps_a_current_report_when_the_view_releases_input() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let view = inspection.source.view();
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.state_mut().views.view_mut(view).unwrap().release_input();
+    h.run();
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.query_by_label_contains("The schematic changed").is_none());
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(!h.get_by_label("Show J1 pin 2").accesskit_node().is_disabled());
+    click(&mut h, "Show J1 pin 2");
+    assert!(matches!(h.state().dialog, Dialog::None), "navigation uses the view's new input");
+}
+
+/// With no view able to take input, the dialog stays open with its report, says why actions
+/// are unavailable, and disables Show, Remove marker and Run again instead of vanishing.
+#[test]
+fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.state_mut().views.active.library = Some(Default::default());
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    h.get_by_label("Open a schematic view to navigate.");
+    for disabled in ["Show J1 pin 2", "Remove marker", "Run again"] {
+        assert!(h.get_by_label(disabled).accesskit_node().is_disabled(), "{disabled}");
+    }
+    h.get_by_label("Run again").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "a disabled Run again leaves the dialog open");
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+}
+
+/// Tab moves through the finding rows in order, then Run again and Close; Escape closes the
+/// dialog and keeps the session's report.
+#[test]
+fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
+    let mut h = marked_editor();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    h.get_by_label("Show J1 pin 2").focus();
+    h.run();
+    assert!(h.get_by_label("Show J1 pin 2").is_focused());
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+        h.key_press(Key::Tab);
+        h.run();
+        assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
+    }
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "Escape keeps the report");
+}
+
+/// Showing the dialog before any run says "Not run" and offers Run again.
+#[test]
+fn erc_dialog_not_run_state_offers_run_again() {
+    let mut h = marked_editor();
+    assert!(h.state().session.erc_report().is_none());
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.run();
+    h.get_by_label("Not run");
+    assert!(h.query_by_label_contains("No-connect markers").is_none());
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+}
+
+/// Build a 1,000-component schematic whose first 744 parts are clean (NoConnect pins) and
+/// whose last 256 parts each carry one unconnected pin finding.
+fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc<pcbcraft_engine::Project> {
+    use pcbcraft_engine::{
+        Session,
+        authoring::{Action, Item, Kind, Primitive, publishing},
+        persistence::{ENTRY_POINT, decode_documents},
+        schematic::{ElectricalType, GRID_NM, MAX_CENTER_NM},
+    };
+    const SIDE: usize = 32;
+    let publish_one = |lib_name: &str, electrical: ElectricalType| {
+        let item = Item::new(Kind::Symbol).unwrap();
+        let mut pin_one = item.objects[&1].clone();
+        let Primitive::Pin { electrical_type, .. } = &mut pin_one else { panic!("expected starter pin 1") };
+        *electrical_type = electrical;
+        let mut pin_two = item.objects[&3].clone();
+        let Primitive::Pin { electrical_type, .. } = &mut pin_two else { panic!("expected starter pin 2") };
+        *electrical_type = ElectricalType::NoConnect;
+        let mut editor = pcbcraft_engine::authoring::Session::new(item, false).unwrap();
+        editor.execute(0, Action::ReplaceMany { primitives: std::collections::BTreeMap::from([(1, pin_one), (3, pin_two)]) }).unwrap();
+        let manifest = publishing::new_library(lib_name, "Synthetic ERC fixture", "MIT OR Apache-2.0").unwrap();
+        let published = publishing::prepare_copy(editor.snapshot(), &manifest).unwrap();
+        let item = published.item().clone();
+        let mut library = published.documents().clone();
+        library.insert("library.json".into(), manifest);
+        (item, library)
+    };
+    let (clean_item, clean_lib) = publish_one("erc-fixture-clean", ElectricalType::NoConnect);
+    let (open_item, open_lib) = publish_one("erc-fixture-open", ElectricalType::Passive);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    for (source, library, item, x_nm) in [("erc-fixture-clean", clean_lib, &clean_item, 0), ("erc-fixture-open", open_lib, &open_item, 10 * GRID_NM)]
+    {
+        session.execute("library.load_source", &json!({"source":source,"documents":library})).unwrap();
+        let symbol = session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+        let digest = pcbcraft_engine::library::sources::symbol_digest(&symbol).unwrap();
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":item.library,"definition":item.id,"definition_revision":item.revision,"definition_digest":digest,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let path = entry["sheets"][0]["file"].as_str().unwrap().to_owned();
+    let mut sheet: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let clean_comp = entry["components"][0].clone();
+    let open_comp = entry["components"][1].clone();
+    let clean_sym = sheet["symbols"][0].clone();
+    let open_sym = sheet["symbols"][1].clone();
+    let prefix = clean_comp["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let clean_count = total_components - late_findings;
+    let mut components = Vec::with_capacity(total_components);
+    let mut symbols = Vec::with_capacity(total_components);
+    for index in 0..total_components {
+        let component_id = 2 * index + 1;
+        let (base_comp, base_sym) = if index < clean_count { (&clean_comp, &clean_sym) } else { (&open_comp, &open_sym) };
+        let mut part = base_comp.clone();
+        part["id"] = json!(component_id);
+        part["reference_number"] = json!(index + 1);
+        part["reference"] = json!(format!("{prefix}{}", index + 1));
+        components.push(part);
+        let mut placement = base_sym.clone();
+        placement["id"] = json!(component_id + 1);
+        placement["component"] = json!(component_id);
+        let x = (index % SIDE) as i64 * 10 * GRID_NM;
+        let y = (index / SIDE) as i64 * 10 * GRID_NM;
+        assert!(x.max(y) <= MAX_CENTER_NM);
+        placement["x_nm"] = json!(x);
+        placement["y_nm"] = json!(y);
+        symbols.push(placement);
+    }
+    entry["components"] = Value::Array(components);
+    sheet["symbols"] = Value::Array(symbols);
+    entry["numeric_id_high_water"] = json!(2 * total_components);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    docs.insert(path, serde_json::to_vec(&sheet).unwrap());
+    decode_documents(&docs).unwrap()
+}
+
+/// With 1,000 components and 256 findings on the last 256 components, the ERC dialog resolves
+/// only the visible rows once via keyed lookup and performs zero component lookups on a second
+/// unchanged frame, rebuilding visible rows once on Run again and clearing its cache when stale.
+#[test]
+fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
+    let project = late_target_erc_project(1000, 256);
+    assert_eq!(project.components().count(), 1000);
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.browser.open = false;
+    app.home = false;
+    app.session.open_snapshot(project);
+    let sheet = app.session.project().unwrap().sheet_target();
+    app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(sheet), &app.session);
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    open_erc(&mut h);
+    let (report, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, pcbcraft_engine::erc::Status::Current);
+    let check = report.no_connect().unwrap();
+    assert_eq!((check.total_markers, check.total_findings, check.findings.len()), (0, 256, 256));
+    assert!(!check.truncated, "all 256 late-target findings fit without truncation");
+    assert_eq!(check.findings.first().unwrap().target, no_connect::Target { part: "component-1489".into(), terminal: "1".into() });
+    assert_eq!(check.findings.last().unwrap().target, no_connect::Target { part: "component-1999".into(), terminal: "1".into() });
+    let snapshot = h.state().session.project().unwrap();
+    assert_eq!(snapshot.component_by_id("component-1489").unwrap().reference(), "U745");
+    assert_eq!(snapshot.component_by_id("component-1999").unwrap().reference(), "U1000");
+    let first_lookups = crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get();
+    assert!((1..=32).contains(&first_lookups), "first report resolves only visible findings via keyed lookup, got {first_lookups}");
+    h.get_by_label("No-connect markers: 0 · Findings: 256");
+    h.get_by_label("Show U745 pin 1");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.step();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "an unchanged frame reuses cached rows with zero component lookups");
+    h.get_by_label("Show U745 pin 1");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    let rerun_lookups = crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get();
+    assert!((1..=32).contains(&rerun_lookups), "Run again resolves visible rows once for the fresh report, got {rerun_lookups}");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.step();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "unchanged frame after Run again reuses cached rows");
+
+    crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "stale report drops cached rows without querying components");
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+    assert!(h.query_by_label("Show U745 pin 1").is_none());
+}
+
+/// The ERC dialog lists reference designator findings alongside no-connect findings, lets Show
+/// navigate to the part without offering Remove marker, and clears them after renaming.
+#[test]
+fn erc_dialog_lists_and_navigates_reference_designator_findings() {
+    let mut h = marked_editor();
+    let (symbol_id, part_id, value) = {
+        let project = h.state().session.project().unwrap();
+        let symbol = &project.symbols()[0];
+        (symbol.id(), symbol.component_id(), project.value(symbol).to_owned())
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"J?","value":value,"expected_revision":revision}));
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 1 · Findings: 4");
+    h.get_by_label(&format!("J? ({part_id}) · Unannotated reference designator"));
+    assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional no-connect marker can be removed");
+    click(&mut h, &format!("Show {symbol_id}"));
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol_id.as_str()));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"J1","value":value,"expected_revision":revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label_contains("Unannotated reference designator").is_none());
+}
+
+/// A grouped report must expose the non-first R1 claimant's own sheet and symbol, without
+/// adding a finding, editing the document, or turning either reference location into a marker.
+#[test]
+fn erc_dialog_shows_the_second_duplicate_claimant_on_its_sheet() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::erc::{self, references};
+
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    for sheet in [main, second] {
+        let revision = app.session.revision();
+        app.run(PLACE_SYMBOL, &json!({"sheet":sheet.id(),"definition":"resistor","x_nm":25_400_000,"y_nm":12_700_000,"expected_revision":revision}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let snapshot = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    let before = app.session.inspect();
+    let appearances = [main, second].map(|sheet| {
+        let project = snapshot.for_sheet(sheet).unwrap();
+        let symbol = &project.symbols()[0];
+        references::Appearance { part: symbol.component_id(), sheet, symbol: symbol.id(), unit: symbol.unit_id().to_owned(), at: symbol.position }
+    });
+    let parts = appearances.iter().map(|at| at.part.clone()).collect::<Vec<_>>();
+    let [first, later] = appearances.clone();
+    assert_ne!(first.part, later.part);
+    // Native edits and loads refuse duplicate designators. Supply the typed finding that the
+    // engine's duplicate fixture exercises, using real command-created navigation addresses.
+    let mut report = erc::run(&snapshot, revision);
+    let rule = report.rules.iter_mut().find(|rule| rule.rule == erc::REFERENCE_DESIGNATORS.id).unwrap();
+    let erc::RuleResult::ReferenceDesignators(references) = &mut rule.result else { panic!("reference report expected") };
+    assert_eq!(references.total_findings, 0);
+    references.findings.push(references::Finding {
+        key: format!("duplicate_reference/R1/{}", parts.join(",")),
+        rule: references::DUPLICATE_REFERENCE,
+        severity: "error",
+        reference: "R1".into(),
+        parts,
+        appearances: appearances.into(),
+    });
+    references.total_findings = 1;
+    rule.total_findings = 1;
+    report.total_findings += 1;
+    let expected_total = report.total_findings;
+    let report = Arc::new(report);
+    let source = app.views.active.input(&app.session).unwrap();
+    app.dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(
+        move |ui, app: &mut PcbApp| {
+            if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
+                app.show_erc_report(ui.ctx(), inspection, Some((&report, erc::Status::Current)));
+            }
+        },
+        app,
+    );
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected_total}"));
+    h.get_by_label("R1 (2 parts) · Duplicate reference designator");
+    for (sheet, at) in [("Main", &first), ("Second", &later)] {
+        h.get_by_label(&format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol));
+        h.get_by_label(&format!("Show {}", at.symbol));
+        h.get_by_label(&format!("Claimant: {}", at.part));
+    }
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, &format!("Show {}", later.symbol));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(later.symbol.as_str()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        assert!(center.x_nm.abs_diff(later.at.x_nm) < 100 && center.y_nm.abs_diff(later.at.y_nm) < 100, "{center:?}");
+    }
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// The real Analyze action also exposes later units of one unannotated part on other sheets.
+#[test]
+fn erc_dialog_shows_the_second_unit_of_an_unannotated_part() {
+    use crate::editor_view::DocumentTarget;
+
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let first = h.state().session.project().unwrap().symbols()[0].clone();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_UNIT,
+        &json!({"sheet":second.id(),"component":first.component_id(),"unit":"b","x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({"symbol":first.id(),"reference":"U?","value":"dual-amplifier","expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let second_symbol = snapshot.for_sheet(second).unwrap().symbols()[0].id();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let references = report.reference_designators().unwrap();
+    assert_eq!(references.total_findings, 1);
+    assert_eq!(references.findings[0].appearances.len(), 2);
+    h.get_by_label(&format!("Second · unit b · {} / {second_symbol}", first.component_id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, &format!("Show {second_symbol}"));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(second_symbol.as_str()));
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// Starting ERC from the ribbon (`run_erc`) or from `Run again` after dialog geometry is cached
+/// must immediately schedule a repaint on the launch frame and keep scheduling repaints while the
+/// running modal is displayed (covering reactive desktop and wasm32 loops even when `poll_erc`
+/// already ran idle earlier in the frame).
+#[test]
+fn erc_dialog_run_and_rerun_schedule_repaints_while_running() {
+    use std::time::Duration;
+
+    let click_single_step = |h: &mut Harness<'_, PcbApp>, label: &str| {
+        let at = h.get_by_label(label).rect().center();
+        h.hover_at(at);
+        h.run();
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend([button(true), button(false)]);
+        h.step();
+    };
+
+    let mut h = large_erc_editor();
+    // Run once and close so the `erc_report` window geometry is already cached in `egui::Memory`.
+    open_erc(&mut h);
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // 1. Analyze -> Run electrical rules check runs after `poll_erc` already ran idle this frame.
+    click(&mut h, "Analyze");
+    click_single_step(&mut h, "Run electrical rules check");
+    assert!(h.state().erc_jobs.busy(), "ribbon Analyze -> ERC must start an active ERC job");
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::ZERO,
+        "run_erc must schedule an immediate repaint on the launch frame"
+    );
+    h.step();
+    h.get_by_label("Running electrical rules check…");
+    assert!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(8),
+        "running ERC modal must keep scheduling repaints while active"
+    );
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+
+    // 2. Clicking Run again also runs after `poll_erc` was idle and must schedule an immediate repaint.
+    click_single_step(&mut h, "Run again");
+    assert!(h.state().erc_jobs.busy(), "Run again must start an active ERC job");
+    assert_eq!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::ZERO,
+        "Run again must schedule an immediate repaint on the click frame"
+    );
+    h.step();
+    h.get_by_label("Running electrical rules check…");
+    assert!(
+        h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(8),
+        "running ERC modal after Run again must keep scheduling repaints"
+    );
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Current);
+
+    // 3. Even when `show_erc_report` runs without `poll_erc` (e.g. wasm32 before the next frame),
+    // the running branch itself schedules a repaint on every pass so progress cannot stall.
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    app.run_erc(&ctx);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400., 900.));
+    for pass in 0..2 {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
+                app.show_erc_report(ui.ctx(), inspection, None);
+            }
+        });
+        output.textures_delta.clear();
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_millis(8),
+            "show_erc_report pass {pass} must schedule a repaint while running even without poll_erc"
+        );
+        assert!(matches!(app.dialog, Dialog::NoConnects(_)));
+    }
+}
+
+/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+#[test]
+fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+    let mut h = editor(300., true);
+    h.ctx.global_style_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let revision = h.state().session.revision();
+    let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
+    h.state_mut()
+        .run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":long_ref,"value":"Header","expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+
+    let ctx = h.ctx.clone();
+    h.state_mut().run_erc(&ctx);
+    finish_erc(&mut h);
+
+    let summary = format!("{long_ref} pin 1 · Unconnected pin");
+    let painted_full = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
+            .count()
+    };
+    let painted_truncated = |h: &Harness<'_, PcbApp>| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
+    };
+    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
+    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
+
+    let row_label = h.get_by_label(summary.as_str()).rect();
+    h.hover_at(row_label.center());
+    h.run_steps(3);
+    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+}
+
+/// The ERC dialog resolves component references by keyed lookup and caches visible labels
+/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// and Run again rebuilds it once for the new report.
+#[test]
+fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for index in 0..200 {
+        let revision = app.session.revision();
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"definition":"header-4","x_nm":(index % 20) * 40_000_000,"y_nm":(index / 20) * 40_000_000,"expected_revision":revision}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    for view in app.views.all_mut() {
+        view.filters_open = false;
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    assert_eq!(inspection.row_builds, 1);
+    assert!(inspection.has_cached_rows());
+    h.get_by_label("No-connect markers: 0 · Findings: 800");
+    h.get_by_label("J1 pin 1 · Unconnected pin");
+
+    for _ in 0..5 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
+    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    assert_eq!(inspection.row_builds, 1);
+
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert!(inspection.has_cached_rows());
+    assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
+
+    for _ in 0..3 {
+        h.run();
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    assert_eq!(inspection.row_builds, 2);
+}
+
+/// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
+/// Remove marker action, opening the sheet that owns the label, and clear once placed on a parent.
+#[test]
+fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
+    use pcbcraft_engine::{
+        hierarchy::{ADD_LABEL, PLACE_SHEET},
+        sheets::CREATE_SHEET,
+    };
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, "Show CLK (Sub)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("No problems found.");
+}
+
+/// The ERC dialog lists multi-unit consistency findings with every appearance navigable across
+/// sheets, offers no marker removal for them, and leaves the project strictly unchanged.
+#[test]
+fn erc_dialog_lists_and_navigates_multi_unit_consistency_findings() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{PLACE_UNIT, erc, net_labels};
+
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"mu-dialog","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+    let sym_b = h.state().session.project().unwrap().for_sheet(second).unwrap().symbols()[0].clone();
+
+    let pin_a = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(main)
+        .unwrap()
+        .terminal_position(sym_a.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let pin_b = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(second)
+        .unwrap()
+        .terminal_position(sym_b.terminals().into_iter().find(|t| t.number() == "3").unwrap())
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":main.id(),"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":second.id(),"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let before = h.state().session.inspect();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    let mu = report.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 1);
+    assert_eq!(mu.findings[0].rule, erc::multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(mu.findings[0].appearances.len(), 2);
+
+    h.get_by_label("U1 pin 3 (GND, VCC) · Shared pin wired to conflicting nets");
+    h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
+    h.get_by_label(&format!("Second · unit b · {part_id} / {}", sym_b.id()));
+    h.get_by_label(&format!("Show {}", sym_a.id()));
+    h.get_by_label(&format!("Show {}", sym_b.id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+
+    click(&mut h, &format!("Show {}", sym_b.id()));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_b.id().as_str()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        assert!(center.x_nm.abs_diff(pin_b.x_nm) < 100 && center.y_nm.abs_diff(pin_b.y_nm) < 100, "{center:?}");
+    }
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// The ERC dialog lists an unplaced unit with its input pins and every placed appearance, lets
+/// Show select and frame the part's placed unit without offering Remove marker, and clears the row
+/// after placing the missing unit through the shared command while leaving the project unchanged.
+#[test]
+fn erc_dialog_lists_and_navigates_unplaced_unit_findings() {
+    use pcbcraft_engine::PLACE_UNIT;
+
+    let mut h = editor(1400., true);
+    h.state_mut().run("project.new", &json!({}));
+    h.state_mut().run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = h.state().session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = h.state().session.project().unwrap().sheet_target();
+    let revision = h.state().session.revision();
+    h.state_mut().place_catalog_symbol(&definition, json!({"sheet":main.id(),"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let sym_a = h.state().session.project().unwrap().symbols()[0].clone();
+    let part_id = sym_a.component_id();
+
+    let snapshot = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let before = h.state().session.inspect();
+    open_erc(&mut h);
+    h.get_by_label("U1 unit b (pins 5) · Unit with inputs not placed");
+    h.get_by_label(&format!("Main · unit a · {part_id} / {}", sym_a.id()));
+    assert!(h.query_by_label("Remove marker").is_none());
+    // Pan away first so the framing check proves that Show moved the view onto the part.
+    let away = pcbcraft_engine::schematic::Point { x_nm: sym_a.position.x_nm + 254_000_000, y_nm: sym_a.position.y_nm + 127_000_000 };
+    h.state_mut().views.active.camera.center_on(away);
+    click(&mut h, &format!("Show {}", sym_a.id()));
+    assert!(matches!(h.state().dialog, Dialog::None), "Show navigates and closes the dialog");
+    assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(main)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(sym_a.id().as_str()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        let at = sym_a.position;
+        assert!(center.x_nm.abs_diff(at.x_nm) < 100 && center.y_nm.abs_diff(at.y_nm) < 100, "Show frames the part: {center:?}");
+    }
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
+
+    // Place the missing unit on a second sheet: the unplaced-unit warning clears on rerun.
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(PLACE_UNIT, &json!({"sheet":second.id(),"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    open_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.unit_placement().unwrap().total_findings, 0);
+    assert!(h.query_by_label("U1 unit b (pins 5) · Unit with inputs not placed").is_none());
+}
+
+/// A grouped duplicate-unit finding lists every claimant part and every placed appearance across
+/// sheets, lets Show open the second sheet, select the part's drawing and frame it there without
+/// offering Remove marker, and leaves the snapshot, revision and inspection state strictly unchanged.
+#[test]
+fn erc_dialog_shows_and_navigates_duplicate_unit_appearances_across_sheets() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{
+        PLACE_UNIT,
+        erc::{self, unit_placement},
+    };
+
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.run(
+        pcbcraft_engine::library::sources::LOAD,
+        &json!({"source":"app-erc-dup-units","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    );
+    let definition = app.session.libraries().latest_symbol("parts-demo", "dual-amplifier").unwrap();
+    let main = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+    let second = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    // The second sheet's drawings sit away from the origin, so framing them is observable.
+    for (sheet, x_nm, y_nm) in [(main, 0_i64, 0_i64), (second, 101_600_000, 25_400_000)] {
+        let revision = app.session.revision();
+        app.place_catalog_symbol(&definition, json!({"sheet":sheet.id(),"unit":"a","x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+        let part_id = app.session.project().unwrap().for_sheet(sheet).unwrap().symbols()[0].component_id();
+        let revision = app.session.revision();
+        let unit_b = json!({"sheet":sheet.id(),"component":part_id,"unit":"b","x_nm":x_nm + 50_800_000,"y_nm":y_nm,"expected_revision":revision});
+        app.run(PLACE_UNIT, &unit_b);
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let snapshot = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    let before = app.session.inspect();
+    let appearances = [main, second].map(|sheet| {
+        let project = snapshot.for_sheet(sheet).unwrap();
+        let symbol = project.symbols().iter().find(|symbol| symbol.unit_id() == "a").unwrap();
+        unit_placement::Appearance { part: symbol.component_id(), sheet, symbol: symbol.id(), unit: symbol.unit_id().to_owned(), at: symbol.position }
+    });
+    let parts = appearances.iter().map(|at| at.part.clone()).collect::<Vec<_>>();
+    let [first, later] = appearances.clone();
+    assert_ne!(first.part, later.part);
+    assert_ne!(first.symbol, later.symbol);
+    // Native edits and loads refuse duplicate references. Supply the typed duplicate-unit finding
+    // that the engine's duplicate fixture exercises, using real command-created addresses.
+    let mut report = erc::run(&snapshot, revision);
+    let rule = report.rules.iter_mut().find(|rule| rule.rule == erc::UNIT_PLACEMENT.id).unwrap();
+    let erc::RuleResult::UnitPlacement(placement) = &mut rule.result else { panic!("unit placement report expected") };
+    assert_eq!(placement.total_findings, 0);
+    placement.findings.push(unit_placement::Finding {
+        key: format!("duplicate_unit/{}/a", parts.join(",")),
+        rule: unit_placement::DUPLICATE_UNIT,
+        severity: "error",
+        reference: "U1".into(),
+        parts,
+        unit: "a".into(),
+        pins: Vec::new(),
+        appearances: appearances.into(),
+    });
+    placement.total_findings = 1;
+    placement.total_errors = 1;
+    rule.total_findings = 1;
+    report.total_findings += 1;
+    let expected_total = report.total_findings;
+    let report = Arc::new(report);
+    let source = app.views.active.input(&app.session).unwrap();
+    app.dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(
+        move |ui, app: &mut PcbApp| {
+            if let Dialog::NoConnects(inspection) = std::mem::replace(&mut app.dialog, Dialog::None) {
+                app.show_erc_report(ui.ctx(), inspection, Some((&report, erc::Status::Current)));
+            } else {
+                app.frame(ui);
+            }
+        },
+        app,
+    );
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected_total}"));
+    h.get_by_label("U1 unit a (2 parts) · Unit placed more than once");
+    for (sheet, at) in [("Main", &first), ("Second", &later)] {
+        h.get_by_label(&format!("{sheet} · unit {} · {} / {}", at.unit, at.part, at.symbol));
+        h.get_by_label(&format!("Show {}", at.symbol));
+        h.get_by_label(&format!("Part: {}", at.part));
+    }
+    assert!(h.query_by_label("Remove marker").is_none());
+    click(&mut h, &format!("Show {}", later.symbol));
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(second)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(later.symbol.as_str()));
+    assert_ne!(later.at, first.at, "the second drawing is away from the first sheet's view");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let center = h.state().views.active.camera.center();
+        let at = later.at;
+        assert!(center.x_nm.abs_diff(at.x_nm) < 100 && center.y_nm.abs_diff(at.y_nm) < 100, "Show frames the part on its sheet: {center:?}");
+    }
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), before);
 }

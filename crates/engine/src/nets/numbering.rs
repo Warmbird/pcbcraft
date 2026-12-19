@@ -28,29 +28,56 @@ pub(super) struct Plan {
 /// Number existing identities first, preserving all stored values, then legacy derived networks
 /// in canonical anchor order. No registry mutation, ID allocation or document adoption occurs.
 pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, String> {
+    crate::erc::finish(plan_batched(registry, networks, &mut crate::erc::Batch::default()))
+}
+
+/// Resumable batched equivalent of [`plan`] for cancellable cold ERC preparation.
+pub(super) async fn plan_batched(registry: &Registry, networks: &[Network], batch: &mut crate::erc::Batch) -> Result<Plan, String> {
     let mut used = BTreeSet::new();
     for number in registry.records.iter().filter_map(|record| record.generated_number) {
+        batch.item().await;
         if number == 0 || !used.insert(number) {
             return Err("Generated net numbers must be positive and unique, including retired identities.".into());
         }
     }
     let mut last = used.last().copied().unwrap_or(0);
     let mut records = BTreeMap::new();
-    for record in &registry.records {
+    for record in registry.records.iter() {
+        batch.item().await;
         let number = match record.generated_number {
             Some(number) => number,
             None => allocate(&mut last)?,
         };
         records.insert(record.id, number);
     }
-    let active: BTreeMap<&Anchor, &Record> =
-        registry.records.iter().filter(|record| matches!(record.state, State::Active {})).map(|r| (&r.primary, r)).collect();
-    let mut order: Vec<_> = networks.iter().enumerate().filter(|(_, network)| network.meaningful()).collect();
+    let mut active: BTreeMap<&Anchor, &Record> = BTreeMap::new();
+    for record in registry.records.iter() {
+        batch.item().await;
+        if matches!(record.state, State::Active {}) {
+            active.insert(&record.primary, record);
+        }
+    }
+    let mut order = Vec::new();
+    for (index, network) in networks.iter().enumerate() {
+        batch.item().await;
+        if network.meaningful() {
+            order.push((index, network));
+        }
+    }
     order.sort_by_key(|(_, network)| network.anchors.first());
     let mut numbered = vec![None; networks.len()];
     for (index, network) in order {
-        numbered[index] = Some(match network.anchors.iter().find_map(|anchor| active.get(anchor)) {
-            Some(record) => records[&record.id],
+        batch.item().await;
+        let mut matched = None;
+        for anchor in &network.anchors {
+            batch.item().await;
+            if let Some(record) = active.get(anchor) {
+                matched = Some(records[&record.id]);
+                break;
+            }
+        }
+        numbered[index] = Some(match matched {
+            Some(number) => number,
             None => allocate(&mut last)?,
         });
     }

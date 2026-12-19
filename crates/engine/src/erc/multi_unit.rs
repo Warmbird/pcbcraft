@@ -1,0 +1,449 @@
+//! Multi-unit consistency checks: part identity, value, footprint and shared-pin net agreement across units.
+
+use super::{Batch, references};
+use crate::{
+    PartInstance, Project, SheetTarget,
+    schematic::{Connectivity, Point, SymbolPlacement},
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Claimants disagree on the pinned symbol or selected part identity.
+pub const UNIT_PART_MISMATCH: &str = "unit_part_mismatch";
+/// Units claiming the same multi-unit reference carry different part values.
+pub const UNIT_VALUE_MISMATCH: &str = "unit_value_mismatch";
+/// Units claiming the same multi-unit reference carry different footprints.
+pub const UNIT_FOOTPRINT_MISMATCH: &str = "unit_footprint_mismatch";
+/// A shared pin drawn on multiple units of one multi-unit reference connects to different nets.
+pub const SHARED_PIN_NET_CONFLICT: &str = "shared_pin_net_conflict";
+/// Maximum detailed multi-unit findings retained per report; `total_findings` stays exact.
+pub const MAX_FINDINGS: usize = 256;
+
+/// One placed symbol or pin location participating in a multi-unit finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Appearance {
+    pub part: String,
+    pub sheet: SheetTarget,
+    pub symbol: String,
+    pub unit: String,
+    pub at: Point,
+}
+
+/// One multi-unit consistency error with deterministic ordering and navigation targets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub key: String,
+    pub rule: &'static str,
+    pub severity: &'static str,
+    pub reference: String,
+    pub parts: Vec<String>,
+    pub units: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_labels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub footprints: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nets: Vec<String>,
+    pub appearances: Vec<Appearance>,
+}
+
+/// Read-only multi-unit consistency check output for one project revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub project: uuid::Uuid,
+    pub revision: u64,
+    pub findings: Vec<Finding>,
+    pub total_findings: usize,
+    pub truncated: bool,
+}
+
+impl Report {
+    /// Record one finding, keeping at most `MAX_FINDINGS` detailed rows while counting every hit.
+    fn push(&mut self, finding: Finding) {
+        self.total_findings += 1;
+        if self.findings.len() < MAX_FINDINGS {
+            self.findings.push(finding);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn record_overflow(&mut self) {
+        self.total_findings += 1;
+        self.truncated = true;
+    }
+}
+
+struct PlacedSymbol<'a> {
+    sheet: SheetTarget,
+    symbol: &'a SymbolPlacement,
+}
+
+/// Unaliased connectivity graph with lazy, batched net display-name assignment so clean
+/// schematics never run whole-project display naming or SHA-256 qualification.
+struct SharedPinGraph {
+    graph: Connectivity,
+    wired_nets: HashSet<usize>,
+    display_names_assigned: bool,
+}
+
+impl SharedPinGraph {
+    /// Compute qualified net display names once, in resumable batches, on the first reported conflict.
+    async fn ensure_display_names(&mut self, project: &Project, batch: &mut Batch) {
+        if !self.display_names_assigned {
+            batch.pause().await;
+            crate::nets::display::assign_batched(project, &mut self.graph, batch).await;
+            self.display_names_assigned = true;
+        }
+    }
+}
+
+/// Identify one claimant by its pinned symbol and, when present, selected part and manufacturer/MPN.
+///
+/// Keep selection identity independent of package and value. Quote free-form manufacturer
+/// fields so different field boundaries cannot produce the same label.
+fn part_label(part: &PartInstance) -> String {
+    let symbol = &part.definition;
+    let mut label = format!("{}/{}@{}", symbol.library, symbol.id, symbol.revision);
+    if let Some(selection) = &part.part {
+        let definition = &selection.resolved.definition;
+        label.push_str(&format!(" · {}/{}@{}", definition.library, definition.id, definition.revision));
+        if let Some(maker) = &selection.manufacturer {
+            label.push_str(&format!(" · {:?} {:?}", maker.manufacturer, maker.mpn));
+        }
+    }
+    label
+}
+
+/// Evaluate multi-unit consistency across all sheets of `project`. Read-only and deterministic.
+///
+/// Multi-unit parts sharing a case-sensitive annotated reference must agree on part, value and assigned
+/// footprint. Any multi-unit part or shared reference whose shared logical pin is externally
+/// connected on more than one unit must connect those appearances to the same net.
+pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
+    let mut report = Report { project: project.id(), revision, findings: Vec::new(), total_findings: 0, truncated: false };
+    let mut annotated: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
+    let mut unannotated: Vec<&PartInstance> = Vec::new();
+    // Discover multi-unit references first: a single-unit claimant may precede its
+    // multi-unit peer, but single-unit-only duplicates belong to the reference rule.
+    for part in project.components.values() {
+        batch.item().await;
+        if part.definition.units.len() > 1 {
+            if references::is_unannotated(part.reference()) {
+                unannotated.push(part);
+            } else {
+                annotated.entry(part.reference()).or_default();
+            }
+        }
+    }
+    if annotated.is_empty() && unannotated.is_empty() {
+        return report;
+    }
+    let mut ordinals: HashSet<_> = unannotated.iter().map(|part| part.ordinal).collect();
+    for part in project.components.values() {
+        batch.item().await;
+        if let Some(group) = annotated.get_mut(part.reference()) {
+            group.push(part);
+            ordinals.insert(part.ordinal);
+        }
+    }
+    let by_part = placed_symbols_by_part(project, &ordinals, batch).await;
+
+    let mut needs_shared_pin_graph = false;
+    for parts in annotated.values() {
+        if parts_have_repeated_terminal(parts, &by_part, batch).await {
+            needs_shared_pin_graph = true;
+            break;
+        }
+    }
+    if !needs_shared_pin_graph {
+        for part in &unannotated {
+            if parts_have_repeated_terminal(std::slice::from_ref(part), &by_part, batch).await {
+                needs_shared_pin_graph = true;
+                break;
+            }
+        }
+    }
+
+    let mut shared_graph = if needs_shared_pin_graph {
+        batch.pause().await;
+        let graph = project.build_unaliased_named_graph_batched(batch).await;
+        // Match no_connect's external-connectivity definition so a bare format-7 internal
+        // stacked contact on one unit is not treated as an external net conflict.
+        let mut wired_nets = HashSet::new();
+        for wire in project.sheets.iter().flat_map(|sheet| sheet.wires.iter()) {
+            batch.item().await;
+            wired_nets.extend(wire.terminals().into_iter().filter_map(|terminal| graph.net_index_for(terminal)));
+        }
+        Some(SharedPinGraph { graph, wired_nets, display_names_assigned: false })
+    } else {
+        None
+    };
+
+    for (reference, parts) in annotated {
+        batch.item().await;
+        if parts.len() >= 2 {
+            let mut identities = BTreeSet::new();
+            let mut values: BTreeSet<&str> = BTreeSet::new();
+            let mut raw_footprints: BTreeSet<Option<String>> = BTreeSet::new();
+            for part in &parts {
+                batch.item().await;
+                identities.insert(part_label(part));
+                values.insert(part.value());
+                raw_footprints.insert(footprint_label(project, part));
+            }
+            for (rule, distinct) in
+                [(UNIT_PART_MISMATCH, identities.len()), (UNIT_VALUE_MISMATCH, values.len()), (UNIT_FOOTPRINT_MISMATCH, raw_footprints.len())]
+            {
+                if distinct < 2 {
+                    continue;
+                }
+                if report.findings.len() >= MAX_FINDINGS {
+                    report.record_overflow();
+                    continue;
+                }
+                let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
+                let symbols = collect_group_symbols(&parts, &by_part);
+                let mut finding = Finding {
+                    key: format!("{rule}/{reference}/{}", ids.join(",")),
+                    rule,
+                    severity: "error",
+                    reference: reference.to_owned(),
+                    parts: ids,
+                    units: distinct_units(&symbols),
+                    appearances: symbol_appearances(&symbols),
+                    part_labels: Vec::new(),
+                    values: Vec::new(),
+                    footprints: Vec::new(),
+                    terminal: None,
+                    nets: Vec::new(),
+                };
+                match rule {
+                    UNIT_PART_MISMATCH => finding.part_labels.extend(identities.iter().cloned()),
+                    UNIT_VALUE_MISMATCH => finding.values.extend(values.iter().map(|value| (*value).to_owned())),
+                    _ => {
+                        finding.footprints.extend(raw_footprints.iter().map(|label| label.as_deref().unwrap_or("(none)").to_owned()));
+                        finding.footprints.sort();
+                    }
+                }
+                report.push(finding);
+            }
+        }
+        if let Some(shared) = shared_graph.as_mut() {
+            let group_symbols = collect_group_symbols(&parts, &by_part);
+            if group_symbols.len() >= 2 {
+                let ids: Vec<String> = parts.iter().map(|part| part.id()).collect();
+                check_shared_pins(project, &mut report, reference, &ids, &group_symbols, shared, batch).await;
+            }
+        }
+    }
+
+    if let Some(shared) = shared_graph.as_mut() {
+        for part in unannotated {
+            batch.item().await;
+            let Some(symbols) = by_part.get(&part.ordinal) else {
+                continue;
+            };
+            if symbols.len() < 2 {
+                continue;
+            }
+            let refs: Vec<&PlacedSymbol<'_>> = symbols.iter().collect();
+            check_shared_pins(project, &mut report, part.reference(), &[part.id()], &refs, shared, batch).await;
+        }
+    }
+
+    report
+}
+
+/// Collect placed symbols for all claimants, ordered by sheet order and symbol ordinal.
+async fn placed_symbols_by_part<'a>(
+    project: &'a Project,
+    multi_unit_ordinals: &HashSet<u64>,
+    batch: &mut Batch,
+) -> BTreeMap<u64, Vec<PlacedSymbol<'a>>> {
+    let mut by_part: BTreeMap<u64, Vec<PlacedSymbol<'a>>> = BTreeMap::new();
+    for sheet in project.sheets.iter() {
+        batch.item().await;
+        let target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+        let mut symbols = Vec::new();
+        for symbol in sheet.symbols.iter() {
+            batch.item().await;
+            if multi_unit_ordinals.contains(&symbol.component) {
+                symbols.push(symbol);
+            }
+        }
+        symbols.sort_unstable_by_key(|symbol| symbol.ordinal);
+        for symbol in symbols {
+            batch.item().await;
+            by_part.entry(symbol.component).or_default().push(PlacedSymbol { sheet: target, symbol });
+        }
+    }
+    by_part
+}
+
+/// Return true if a group has at least two placed symbols and any terminal number appears twice.
+async fn parts_have_repeated_terminal(parts: &[&PartInstance], by_part: &BTreeMap<u64, Vec<PlacedSymbol<'_>>>, batch: &mut Batch) -> bool {
+    batch.item().await;
+    let mut total_symbols = 0usize;
+    for part in parts {
+        batch.item().await;
+        total_symbols += by_part.get(&part.ordinal).map_or(0, Vec::len);
+    }
+    if total_symbols < 2 {
+        return false;
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for part in parts {
+        let Some(symbols) = by_part.get(&part.ordinal) else {
+            continue;
+        };
+        for placed in symbols {
+            batch.item().await;
+            for pin in placed.symbol.unit_definition().pins() {
+                if !seen.insert(pin.number.as_str()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Collect placed symbols for a reference group in deterministic `(part_ordinal, sheet_order, symbol_ordinal)` order.
+fn collect_group_symbols<'a>(parts: &[&PartInstance], by_part: &'a BTreeMap<u64, Vec<PlacedSymbol<'a>>>) -> Vec<&'a PlacedSymbol<'a>> {
+    let mut out = Vec::new();
+    for part in parts {
+        if let Some(symbols) = by_part.get(&part.ordinal) {
+            out.extend(symbols.iter());
+        }
+    }
+    out
+}
+
+fn distinct_units(symbols: &[&PlacedSymbol<'_>]) -> Vec<String> {
+    symbols.iter().map(|placed| placed.symbol.unit_id().to_owned()).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+fn symbol_appearances(symbols: &[&PlacedSymbol<'_>]) -> Vec<Appearance> {
+    symbols
+        .iter()
+        .map(|placed| Appearance {
+            part: placed.symbol.component_id(),
+            sheet: placed.sheet,
+            symbol: placed.symbol.id(),
+            unit: placed.symbol.unit_id().to_owned(),
+            at: placed.symbol.position,
+        })
+        .collect()
+}
+
+/// Canonical footprint identifier from the schematic package assignment, indexed board placement,
+/// or selected part package, returning `None` when no footprint is assigned.
+fn footprint_label(project: &Project, part: &PartInstance) -> Option<String> {
+    if let Some(assignment) = project.package_assignments().get(&part.ordinal) {
+        return Some(format!("{}/{}@{}", assignment.library, assignment.definition, assignment.definition_revision));
+    }
+    if let Some(footprint) = project.board.footprint_for_part_instance(part.ordinal) {
+        return Some(match &footprint.library {
+            Some(library) => format!("{library}/{}@{}", footprint.definition, footprint.definition_revision),
+            None => format!("{}@{}", footprint.definition, footprint.definition_revision),
+        });
+    }
+    part.part.as_ref().and_then(|selection| {
+        selection
+            .package
+            .as_ref()
+            .and_then(|id| selection.resolved.definition.packages.get(id))
+            .map(|package| format!("{}/{}@{}", package.footprint.library, package.footprint.id, package.footprint.revision))
+    })
+}
+
+/// Flag any terminal number drawn on multiple units whose externally connected appearances land
+/// on two or more distinct nets in the unaliased connectivity graph.
+async fn check_shared_pins(
+    project: &Project,
+    report: &mut Report,
+    reference: &str,
+    part_ids: &[String],
+    symbols: &[&PlacedSymbol<'_>],
+    shared: &mut SharedPinGraph,
+    batch: &mut Batch,
+) {
+    let mut by_terminal: BTreeMap<String, Vec<(usize, Appearance)>> = BTreeMap::new();
+    for placed in symbols {
+        batch.item().await;
+        for (terminal, at) in placed.symbol.terminals().into_iter().zip(placed.symbol.pins()) {
+            let Some(net_index) = shared.graph.net_index_for(terminal) else {
+                continue;
+            };
+            if !shared.wired_nets.contains(&net_index) && shared.graph.net_names(net_index).is_empty() {
+                continue;
+            }
+            by_terminal.entry(terminal.number().to_owned()).or_default().push((
+                net_index,
+                Appearance {
+                    part: placed.symbol.component_id(),
+                    sheet: placed.sheet,
+                    symbol: placed.symbol.id(),
+                    unit: placed.symbol.unit_id().to_owned(),
+                    at,
+                },
+            ));
+        }
+    }
+    for (terminal, entries) in by_terminal {
+        batch.item().await;
+        let net_indices: BTreeSet<usize> = entries.iter().map(|(net_index, _)| *net_index).collect();
+        if net_indices.len() < 2 {
+            continue;
+        }
+        if report.findings.len() >= MAX_FINDINGS {
+            report.record_overflow();
+            continue;
+        }
+        shared.ensure_display_names(project, batch).await;
+        let nets = resolved_net_names(&net_indices, &shared.graph);
+        let units: Vec<String> = entries.iter().map(|(_, appearance)| appearance.unit.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let key = format!("{SHARED_PIN_NET_CONFLICT}/{}/{terminal}", part_ids.join(","));
+        let appearances = entries.into_iter().map(|(_, appearance)| appearance).collect();
+        report.push(Finding {
+            key,
+            rule: SHARED_PIN_NET_CONFLICT,
+            severity: "error",
+            reference: reference.to_owned(),
+            parts: part_ids.to_vec(),
+            units,
+            part_labels: Vec::new(),
+            values: Vec::new(),
+            footprints: Vec::new(),
+            terminal: Some(terminal),
+            nets,
+            appearances,
+        });
+    }
+}
+
+/// Produce sorted, distinct readable names for each conflicting net index.
+fn resolved_net_names(net_indices: &BTreeSet<usize>, graph: &Connectivity) -> Vec<String> {
+    let base_names: Vec<(usize, String)> = net_indices
+        .iter()
+        .map(|&index| {
+            let name = graph.borrowed_net_name(index).map(str::to_owned).unwrap_or_else(|| format!("net-{}", index + 1));
+            (index, name)
+        })
+        .collect();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, name) in &base_names {
+        *counts.entry(name.as_str()).or_default() += 1;
+    }
+    let mut resolved: Vec<String> = base_names
+        .iter()
+        .map(|(index, name)| if counts.get(name.as_str()).copied().unwrap_or(0) > 1 { format!("{name} (#{})", index + 1) } else { name.clone() })
+        .collect();
+    resolved.sort();
+    resolved
+}
