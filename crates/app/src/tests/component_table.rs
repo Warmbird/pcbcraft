@@ -688,7 +688,10 @@ fn multi_column_range_paste_and_bounds_validation() {
     assert!(parse_spreadsheet_range(&"a".repeat(MAX_PASTE_BYTES + 1)).is_err());
     assert!(parse_spreadsheet_range(&vec!["x"; MAX_PASTE_COLS + 1].join("\t")).is_err());
     assert!(parse_spreadsheet_range("\"unterminated").is_err());
-    assert_eq!(parse_spreadsheet_range("10k\t\"Acme \"\"Pro\"\"\"\r\n22k\tVishay\r\n").unwrap(), vec![vec!["10k", "Acme \"Pro\""], vec!["22k", "Vishay"]]);
+    assert_eq!(
+        parse_spreadsheet_range("10k\t\"Acme \"\"Pro\"\"\"\r\n22k\tVishay\r\n").unwrap(),
+        vec![vec!["10k", "Acme \"Pro\""], vec!["22k", "Vishay"]]
+    );
 
     let mut h = editor();
     let before = bytes(&h);
@@ -720,7 +723,7 @@ fn multi_column_range_paste_and_bounds_validation() {
     assert_eq!(bytes(&h), before);
 }
 
-/// Optional agents-reliability-02 query-predicate filtering filters rows strictly in Query mode
+/// Optional object-query predicate filtering filters rows strictly in Query mode
 /// (reporting syntax errors visibly), supports Auto mode, and never dirties the project; Locate
 /// jumps to the selected component without modifying history.
 #[test]

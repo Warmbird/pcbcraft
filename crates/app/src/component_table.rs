@@ -609,7 +609,8 @@ impl Table {
                         let value = v.trim();
                         match named(row, name) {
                             Some((id, field)) => {
-                                field_map.insert(id.clone(), if value.is_empty() { Value::Null } else { json!({"name": field.name, "value": value}) });
+                                let entry = if value.is_empty() { Value::Null } else { json!({"name": field.name, "value": value}) };
+                                field_map.insert(id.clone(), entry);
                             }
                             None if !value.is_empty() => {
                                 let id = fields::new_id()?;
@@ -931,7 +932,7 @@ impl PcbApp {
         let data_cols = data_columns(&rows);
         let cols = display_columns(&data_cols, table.grouped);
 
-        // Filter physical components using plain text or `agents-reliability-02` object queries.
+        // Filter physical components using plain text or `pcbcraft_engine::query` object queries.
         let mut query_error: Option<String> = None;
         let mut active_query_filter = false;
         let filtered: Vec<&ComponentRow> = if table.filter.trim().is_empty() {
@@ -1155,13 +1156,14 @@ impl PcbApp {
         }
 
         // Drop a stale preview whenever its underlying inputs change.
-        let expected_inputs = if !table.pending.is_empty() {
-            table.cell_inputs(&visible_components)
-        } else {
-            table.bulk_inputs(&targets)
-        };
-        if table.preview.as_ref().is_some_and(|review| review.inputs != expected_inputs) {
-            table.preview = None;
+        if let Some(review) = &table.preview {
+            let still_current = match &review.inputs {
+                PreviewInputs::Bulk { .. } => review.inputs == table.bulk_inputs(&targets),
+                PreviewInputs::Cells { .. } => review.inputs == table.cell_inputs(&visible_components),
+            };
+            if !still_current {
+                table.preview = None;
+            }
         }
 
         let headers: Vec<String> = cols.iter().map(Column::label).collect();
@@ -1206,8 +1208,8 @@ impl PcbApp {
             ui.horizontal_wrapped(|ui| {
                 let search_width = 380.0_f32.min(ui.available_width().max(180.0));
                 ui.allocate_ui(egui::vec2(search_width, pcbcraft_chrome::Tokens::get().control_height), |ui| {
-                    let resp =
-                        controls::search(ui, ui.scope_id().with("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
+                    let id = ui.scope_id().with("component_table_filter");
+                    let resp = controls::search(ui, id, &mut table.filter, "Filter components", "Filter components");
                     next_filter_widget_id = Some(resp.id);
                 });
                 let mut mode_key = table.filter_mode.key().to_owned();

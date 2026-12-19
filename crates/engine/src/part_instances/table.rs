@@ -334,7 +334,11 @@ impl<'a> ComponentQueryIndex<'a> {
         } else if property.eq_ignore_ascii_case("alternates") {
             owned = row.alternates.len().to_string();
             owned.as_str()
-        } else if let Some((_, field)) = row.fields.iter().find(|(id, field)| id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property)) {
+        } else if let Some((_, field)) = row
+            .fields
+            .iter()
+            .find(|(id, field)| id.eq_ignore_ascii_case(property) || field.name.eq_ignore_ascii_case(property))
+        {
             field.value.trim().strip_suffix('%').unwrap_or(field.value.as_str())
         } else if property.eq_ignore_ascii_case("tolerance")
             && let Some(tol) = row.tolerance.as_deref()
