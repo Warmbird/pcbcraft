@@ -1235,10 +1235,12 @@ impl ParamKind {
                 let hyphenated = format!("{hex}{{8}}-{hex}{{4}}-{hex}{{4}}-{hex}{{4}}-{hex}{{12}}");
                 let urn = "[Uu][Rr][Nn]:[Uu][Uu][Ii][Dd]:";
                 let nil = "00000000-0000-0000-0000-000000000000";
-                json!({"type":"string",
-                    "pattern":format!(r"^({hex}{{32}}|{hyphenated}|\{{{hyphenated}\}}|{urn}{hyphenated})$"),
-                    "not":{"pattern":format!(r"^(0{{32}}|{nil}|\{{{nil}\}}|{urn}{nil})$"),},
-                    "anyOf":[32,36,38,45].map(|n| json!({"minLength":n,"maxLength":n})),
+                let lengths = [32, 36, 38, 45].map(|n| json!({"minLength": n, "maxLength": n}));
+                json!({
+                    "type": "string",
+                    "pattern": format!(r"^({hex}{{32}}|{hyphenated}|\{{{hyphenated}\}}|{urn}{hyphenated})$"),
+                    "not": {"pattern": format!(r"^(0{{32}}|{nil}|\{{{nil}\}}|{urn}{nil})$")},
+                    "anyOf": lengths,
                 })
             }
             Self::Revision => json!({"type": "integer", "minimum": 0}),
