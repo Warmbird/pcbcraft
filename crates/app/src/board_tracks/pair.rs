@@ -34,6 +34,9 @@
 //! router does: the point becomes a fixed vertex with a `layer_changes` entry, and the view's
 //! active layer follows. The command places and checks the vias, so the canvas and MCP agree.
 //! Backspace removes the last vertex together with any via pair on it. The join comes first.
+//! `pcb.route_pair` routes one width and gap on every layer, so a via pair is refused onto a
+//! layer where the start pads' rules, such as a bound impedance profile's declared row, give
+//! the pair another width or gap. Explicit width and gap choices apply on every layer.
 //!
 //! **Corner radius.** The ribbon's radius is the command's `corner_radius_nm`: the inner track of
 //! each centerline bend gets that radius and the outer one an arc about the same centre. Zero
@@ -99,6 +102,9 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
+    /// The start pads' net-class policies with dimensions, to resolve the pair's width and gap on
+    /// a layer that a via pair leads to.
+    policies: Vec<Applied>,
     /// Where tracks of the pair already on the board end in the open, for this route to meet.
     open: Vec<OpenPair>,
     /// The pads it can end on, once found.
@@ -654,29 +660,62 @@ impl PairTool {
     /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
     /// class clearance at the two start pads, otherwise the board's preferred width and
     /// clearance. Without any clearance the gap starts at [`default_gap`]'s fallback, as the tracks
-    /// may not touch. Explicit choices keep priority. Returns the clearance for the halo.
-    fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
+    /// may not touch. Explicit choices keep priority. Returns the clearance for the halo and the
+    /// start pads' policies with dimensions, for later layer changes.
+    fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<(i64, Vec<Applied>), String> {
         let base = view.effective_rules().values;
-        let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
-        let mut gap = None;
+        let mut policies = Vec::new();
+        let mut clearance = base.clearance_nm;
         for pad in [&ends.positive, &ends.negative] {
             if let Some(policy) =
                 view.route_rules_at(pad.center, Some(layer)).map_err(|error| error.to_string())?.filter(|policy| policy.has_dimensions())
             {
-                let class_width = policy.track_width(self.width_override, Some(layer)).map_err(|error| error.to_string())?;
-                if self.gap_override.is_none()
-                    && let Some(value) = policy.impedance_dimensions(layer).map_err(|error| error.to_string())?.and_then(|row| row.gap_nm)
-                    && gap.replace(i64::from(value)).is_some_and(|previous| previous != i64::from(value))
-                {
-                    return Err("The pair has conflicting impedance gaps. Choose an explicit gap.".into());
-                }
-                width = Some(width.map_or(class_width, |width| width.max(class_width)));
                 clearance = clearance.max(policy.clearance_nm().map_err(|error| error.to_string())?);
+                policies.push(policy);
             }
         }
-        self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
-        self.gap_nm = self.gap_override.or(gap).unwrap_or_else(|| default_gap(clearance));
-        Ok(clearance)
+        (self.width_nm, self.gap_nm) = self.layer_sizes(base.preferred_track_width_nm, &policies, clearance, layer)?;
+        Ok((clearance, policies))
+    }
+
+    /// The width and gap the pair takes on one copper layer: explicit choices first, then the
+    /// wider of the start pads' track widths on that layer (a bound profile's declared width, else
+    /// the class preference) and the gap their bound differential profile declares there, else
+    /// the board's preferred width and [`default_gap`] of the larger clearance. Refused when the
+    /// two pads declare different gaps, or a width breaks a class minimum.
+    fn layer_sizes(&self, preferred_width_nm: i64, policies: &[Applied], clearance_nm: i64, layer: Uuid) -> Result<(i64, i64), String> {
+        let (mut width, mut gap) = (None::<i64>, None::<i64>);
+        for policy in policies {
+            let class_width = policy.track_width(self.width_override, Some(layer)).map_err(|error| error.to_string())?;
+            if self.gap_override.is_none()
+                && let Some(value) = policy.impedance_dimensions(layer).map_err(|error| error.to_string())?.and_then(|row| row.gap_nm)
+                && gap.replace(i64::from(value)).is_some_and(|previous| previous != i64::from(value))
+            {
+                return Err("The pair has conflicting impedance gaps. Choose an explicit gap.".into());
+            }
+            width = Some(width.map_or(class_width, |width| width.max(class_width)));
+        }
+        Ok((self.width_override.or(width).unwrap_or(preferred_width_nm), self.gap_override.or(gap).unwrap_or_else(|| default_gap(clearance_nm))))
+    }
+
+    /// Refuse a via pair to a layer where the pair's width or gap would differ from the ones the
+    /// route uses: `pcb.route_pair` takes one width and gap for every layer, and carrying the
+    /// start layer's sizes onto a layer whose profile declares others would silently drop that
+    /// requirement. Every proposed via pair is checked, also one back to an earlier layer.
+    fn check_layer_sizes(&self, view: BoardView<'_>, draft: &Draft) -> Result<(), String> {
+        let layer = Uuid::parse_str(draft.current_layer()).map_err(|_| "The via pair leads to an unknown copper layer.".to_owned())?;
+        let preferred = view.effective_rules().values.preferred_track_width_nm;
+        let (width, gap) = self.layer_sizes(preferred, &draft.policies, draft.clearance_nm, layer)?;
+        if (width, gap) == (self.width_nm, self.gap_nm) {
+            return Ok(());
+        }
+        let name = view.setup().and_then(|setup| setup.layers().iter().find(|row| row.id == layer).map(|row| row.name.clone()));
+        Err(format!(
+            "On {} this pair's rules give a {width} nm width and a {gap} nm gap, not the {} nm and {} nm it routes with. Finish the pair before this via pair, or choose its width and gap explicitly.",
+            name.unwrap_or_else(|| "the other layer".into()),
+            self.width_nm,
+            self.gap_nm,
+        ))
     }
 
     /// Both tracks of the preview validated for the latest request, positive then negative.
@@ -1256,7 +1295,7 @@ pub(super) fn interact(
         let mut proposed = draft.clone();
         (proposed.points, proposed.steps) = (points, steps);
         proposed.via_target = Some(at);
-        match proposed.switch_layer(next) {
+        match proposed.switch_layer(next).and_then(|()| state.pair.check_layer_sizes(view, &proposed)) {
             Ok(()) => state.pair.pending_via = Some(proposed),
             Err(error) => out.error = Some(error),
         }
@@ -1294,9 +1333,11 @@ pub(super) fn interact(
         let started = pad_at(pointer, camera, rect, view, layer_id)
             .ok_or_else(|| "Click a pad of a saved differential pair to start routing it.".to_owned())
             .and_then(|hit| start_ends(view, layer_id, hit))
-            .and_then(|(pair, start)| state.pair.adopt_defaults(view, &start, layer_id).map(|clearance_nm| (pair, start, clearance_nm)));
+            .and_then(|(pair, start)| {
+                state.pair.adopt_defaults(view, &start, layer_id).map(|(clearance_nm, policies)| (pair, start, clearance_nm, policies))
+            });
         match started {
-            Ok((pair, start, clearance_nm)) => {
+            Ok((pair, start, clearance_nm, policies)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
                 let open = open_pairs(view, &pair);
@@ -1310,6 +1351,7 @@ pub(super) fn interact(
                     points,
                     steps: Vec::new(),
                     clearance_nm,
+                    policies,
                     open,
                     end_pads: None,
                     middles: Vec::new(),

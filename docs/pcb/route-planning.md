@@ -728,7 +728,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    or behind it moves onto the line. For a destination pad that requires an immediate turn, click
    once straight ahead or back first, then route to the pad. The line arrives diagonally when its
    45° leg comes last: press **/** before **V** to bend first and reach the vias on the straight
-   leg.
+   leg. The whole pair keeps one width and gap, so **V** is refused onto a layer where the pair's
+   rules, such as a bound impedance profile, give another width or gap. Finish the pair first,
+   or type the width and gap to route through.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
@@ -743,7 +745,8 @@ the two corner radius steps and **Cancel**.
 
 **Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
 tool is armed. At each start they
-take the wider class track width and the larger class clearance of the two start pads, otherwise
+take the wider class track width and the larger class clearance of the two start pads (the
+width and gap a bound impedance profile declares for the start layer, where it has them), otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
 board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
 to the join before changing either size. There is no pair width or gap rule yet (#302). **Corner radius** next

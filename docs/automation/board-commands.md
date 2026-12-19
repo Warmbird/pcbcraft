@@ -146,9 +146,12 @@ for no binding. `pcb.route_rules` exposes the matched profile and dimensions
 by signal layer. An omitted track width follows those dimensions across vias;
 undeclared layers use the ordinary default. Explicit widths take precedence,
 and hard minima still apply. Different profiles on the same contact require
-an explicit width. The pair tool takes its initial gap from differential
-profiles; choose a gap explicitly if the two pads disagree. A single pair
-operation uses one width and gap throughout. These defaults neither resize
+an explicit width. The pair tool takes its initial width and gap from the
+pickup layer's declared dimensions; choose a gap explicitly if the two pads
+disagree. A single pair operation uses one width and gap throughout, so the
+tool refuses a via pair onto a layer where the pair's rules give a different
+width or gap. Finish the pair first, or choose the width and gap explicitly to
+route through. These defaults neither resize
 existing copper nor calculate impedance or qualify a design.
 
 ## Test-point marks

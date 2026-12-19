@@ -223,6 +223,68 @@ fn impedance_profile_supplies_pair_width_and_gap() {
     assert_eq!(pair.size(Size::Gap), 320_000);
 }
 
+/// A via pair onto a layer whose bound differential profile declares another width and gap is
+/// refused with those sizes, leaving the draft, layer and board alone: one `pcb.route_pair`
+/// uses one width and gap on every layer. Explicit width and gap choices route through it.
+#[test]
+fn a_via_pair_to_other_profile_dimensions_needs_explicit_sizes() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    let class = super::board_tracks::classify_route(&mut h, "Pair profile", json!({}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[{"id":"00000000-0000-0000-0000-000000000043","name":"USB","classes":[class],
+            "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+            "layers":[{"signal":top,"dimensions":{"width_nm":200000,"gap_nm":300000}},
+                      {"signal":bottom,"dimensions":{"width_nm":160000,"gap_nm":240000}}]}],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    click_board(&mut h, p(0, -2_540_000));
+    let fixed = h.state().views.active.board.tracks.pair.fixed_centerline().unwrap().to_vec();
+
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    let board = &h.state().views.active.board;
+    assert_eq!(
+        h.state().message.as_deref(),
+        Some(
+            "On Bottom this pair's rules give a 160000 nm width and a 240000 nm gap, not the 200000 nm and 300000 nm it routes with. Finish the pair before this via pair, or choose its width and gap explicitly."
+        )
+    );
+    assert_eq!(board.tracks.pair.fixed_centerline(), Some(fixed.as_slice()));
+    assert!(board.tracks.pair.layer_changes().is_some_and(<[_]>::is_empty), "no via pair is proposed");
+    assert_eq!(board.active_layer.as_deref(), Some(top.as_str()));
+    assert_eq!((board.tracks.pair.size(Size::Width), board.tracks.pair.size(Size::Gap)), (200_000, 300_000));
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Explicit choices of the same sizes apply on every layer.
+    let pair = &mut h.state_mut().views.active.board.tracks.pair;
+    pair.select(Size::Width, 200_000).unwrap();
+    pair.select(Size::Gap, 300_000).unwrap();
+    h.state_mut().message = None;
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    let board = &h.state().views.active.board;
+    assert_eq!(board.tracks.pair.layer_changes(), Some([(4, bottom.clone())].as_slice()), "{:?}", h.state().message);
+    assert_eq!(board.active_layer.as_deref(), Some(bottom.as_str()));
+    click_board(&mut h, p(5_080_000, -2_540_000));
+    h.key_press(Key::End);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let rows = geometry(&tracks(&h));
+    assert!(rows.iter().any(|(layer, ..)| *layer == bottom), "the pair continues on Bottom: {rows:?}");
+    assert!(rows.iter().all(|(_, width, ..)| *width == 200_000), "one explicit width on both layers: {rows:?}");
+}
+
 /// Where the pair joins above the left part, then on up, across and down into the right part.
 const VERTICES: [(i64, i64); 3] = [(0, -1_270_000), (0, -2_540_000), (PITCH, -2_540_000)];
 
