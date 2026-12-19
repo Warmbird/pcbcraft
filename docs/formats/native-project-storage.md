@@ -501,7 +501,10 @@ inner-layer land policy use `pcbcraft-board/97`. On a via `pad_stack`,
 the copper land on unconnected inner copper layers), or
 `{"kind": "circle", "diameter_nm": N}` (`diameter_nm > drill_nm`). On a
 through-hole pad `pad_stack`, `unconnected_lands` is `"keep"`,
-`"remove"`, or `{"kind": "shape", "land": <offset_land>}`. Connected
+`"remove"`, or `{"kind": "shape", "land": <offset_land>}`. A custom
+fallback must fit inside both the default copper land and each non-omitted
+inner copper override. Otherwise restoring the normal land could break a
+neighboring connection, so the stack is refused. Connected
 inner layers (where same-net copper such as a track, arc, or filled zone meets
 the pad or via) always resolve to the normal inner land, and outer layers are
 unaffected. Format 97 also accepts every format 96 record. A board without

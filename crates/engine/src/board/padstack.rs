@@ -724,7 +724,8 @@ impl PadStack {
             let (Some(fb), Some(norm)) = (fallback.place(pad.center, &|p| p), normal.place(pad.center, &|p| p)) else {
                 return false;
             };
-            let (Ok(fb_mat), Ok(norm_mat)) = (fb.contour().material(), norm.contour().material()) else {
+            let (fallback_contour, normal_contour) = (fb.contour(), norm.contour());
+            let (Ok(fb_mat), Ok(norm_mat)) = (fallback_contour.material(), normal_contour.material()) else {
                 return false;
             };
             fb_mat.boolean(&norm_mat, pcbcraft_geometry::planar::Operation::Difference).is_ok_and(|diff| diff.is_empty())

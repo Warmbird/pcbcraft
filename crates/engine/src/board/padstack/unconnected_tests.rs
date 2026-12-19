@@ -2836,9 +2836,7 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
         }),
     ] {
         assert!(
-            session
-                .apply(SET_VIA_PAD_STACK, &json!({"vias": [v2_id], "pad_stack": bad_stack, "expected_revision": rev_v2}))
-                .is_err(),
+            session.apply(SET_VIA_PAD_STACK, &json!({"vias": [v2_id], "pad_stack": bad_stack, "expected_revision": rev_v2})).is_err(),
             "expected refusal for {bad_stack}"
         );
         assert_eq!(session.revision(), rev_v2);
@@ -2855,10 +2853,7 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
     let rev_valid = session.revision();
     assert!(
         session
-            .apply(
-                SET_VIA_SIZE,
-                &json!({"vias": [v2_id], "via_diameter_nm": 400_000, "via_drill_nm": 300_000, "expected_revision": rev_valid}),
-            )
+            .apply(SET_VIA_SIZE, &json!({"vias": [v2_id], "via_diameter_nm": 400_000, "via_drill_nm": 300_000, "expected_revision": rev_valid}),)
             .is_err()
     );
     assert_eq!(session.revision(), rev_valid);
@@ -2938,9 +2933,24 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
     assert!(!oversize_default.valid(), "unconnected pad shape larger than default land must be rejected");
     assert!(
         pad_session
-            .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": oversize_default, "expected_revision": pad_session.revision()}))
+            .apply(
+                SET_PAD_PROPERTIES,
+                &json!({"footprint": fp_id, "pad": "1", "properties": oversize_default, "expected_revision": pad_session.revision()})
+            )
             .is_err()
     );
+
+    // Width alone is insufficient. A 1 mm square's corners extend beyond a 1.2 mm circle,
+    // as does a 1 mm circle offset 0.15 mm, despite both enclosing the 0.6 mm drill.
+    for (shape, offset, valid) in
+        [(PadShape::Rectangle, pt(0, 0), false), (PadShape::Circle, pt(150_000, 0), false), (PadShape::Circle, pt(50_000, 0), true)]
+    {
+        let geometry = LandGeometry { width_nm: 1_000_000, height_nm: 1_000_000, rotation: 0, shape, corner_radius_nm: 0 };
+        let land = OffsetLand { geometry, offset };
+        let stack = PadStack { unconnected_inner: Some(UnconnectedInner::Shape { land }), ..PadStack::default() };
+        let candidate = RectPad { pad_stack: Some(Box::new(stack)), ..base_pad.clone() };
+        assert_eq!(candidate.valid(), valid, "{candidate:?}");
+    }
 
     let oversize_inner = RectPad {
         pad_stack: Some(Box::new(PadStack {
@@ -2966,7 +2976,10 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
     assert!(!oversize_inner.valid(), "unconnected pad shape larger than inner override must be rejected");
     assert!(
         pad_session
-            .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": oversize_inner, "expected_revision": pad_session.revision()}))
+            .apply(
+                SET_PAD_PROPERTIES,
+                &json!({"footprint": fp_id, "pad": "1", "properties": oversize_inner, "expected_revision": pad_session.revision()})
+            )
             .is_err()
     );
 }
