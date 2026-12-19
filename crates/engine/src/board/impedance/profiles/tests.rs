@@ -1,25 +1,19 @@
 use super::*;
-use crate::persistence::{
-    CURRENT_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, STALE_IMPEDANCE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path,
-};
+use crate::persistence::{CURRENT_BOARD_FORMAT, IMPEDANCE_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
 
 fn fixture() -> (Session, Vec<Uuid>, Value) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":session.revision()})).unwrap();
     let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
-    let records = profile_records(&copper);
-    (session, copper, records)
-}
-
-fn profile_records(copper: &[Uuid]) -> Value {
-    json!([
+    let records = json!([
         {"id":Uuid::from_u128(2),"name":"Differential 100","target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":5000},
-         "layers":[{"signal":copper[1],"reference_above":copper[0],"reference_below":copper[2],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
+         "layers":[{"signal":copper[1],"dimensions":{"width_nm":120000,"gap_nm":140000}}]},
         {"id":Uuid::from_u128(1),"name":"Single-ended 50","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-         "layers":[{"signal":copper[3],"reference_above":copper[2],"dimensions":{"width_nm":180000}},
-                   {"signal":copper[0],"reference_below":copper[1],"dimensions":{"width_nm":150000}}]}
-    ])
+         "layers":[{"signal":copper[3],"dimensions":{"width_nm":180000}},
+                   {"signal":copper[0],"dimensions":{"width_nm":150000}}]}
+    ]);
+    (session, copper, records)
 }
 
 fn set(session: &mut Session, profiles: &Value) -> Result<u64, CommandError> {
@@ -112,7 +106,7 @@ fn malformed_or_foreign_records_never_partially_replace_the_catalog() {
     apply_invalid(&mut s, "/0/target/tolerance_milliohm", json!(100000), "positive");
     apply_invalid(&mut s, "/0/target/mode", json!({"differential":null}), "expected a string");
     apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::nil()), "non-nil hyphenated UUID");
-    apply_invalid(&mut s, "/0/layers/0/reference_above", json!(copper[2]), "above or below");
+    apply_invalid(&mut s, "/0/layers/0/signal", json!(Uuid::from_u128(87)), "must be copper");
     apply_invalid(&mut s, "/1/layers/1/signal", json!(copper[3]), "duplicate signal layer");
     apply_invalid(&mut s, "/0/layers/0/dimensions/gap_nm", json!(0), "positive width");
     apply_invalid(&mut s, "/1/layers/0/dimensions", json!({"width_nm":100000,"gap_nm":100000}), "differential pair");
@@ -142,78 +136,19 @@ fn catalog_names_use_unicode_case_folding_without_changing_stored_spelling() {
 }
 
 #[test]
-fn board_setup_cannot_move_a_declared_reference_to_the_wrong_side() {
+fn board_setup_cannot_remove_a_declared_signal_layer() {
     let (mut s, _, records) = fixture();
     set(&mut s, &records).unwrap();
     let before = s.inspect();
-    let mut setup = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
-    setup["stackup"]["strata"].as_array_mut().unwrap().swap(2, 4);
+    let setup = s.project().unwrap().board_setup().unwrap().with_copper_count(2).unwrap();
     let edit = json!({"setup":setup,"expected_revision":s.revision()});
     let error = s.apply(crate::SET_BOARD_SETUP, &edit).unwrap_err().to_string();
-    assert!(error.contains("above or below"), "{error}");
+    assert!(error.contains("signal layer must be copper"), "{error}");
     assert_eq!(s.inspect(), before);
     let mut renamed = serde_json::to_value(s.project().unwrap().board_setup().unwrap()).unwrap();
     renamed["layers"][0]["name"] = json!("Renamed layer");
     s.apply(crate::SET_BOARD_SETUP, &json!({"setup":renamed,"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.inspect()["project"]["boards"][0]["impedance_profiles"], before["project"]["boards"][0]["impedance_profiles"]);
-}
-
-/// Reordering internal copper changes a long inclusive span even when both endpoints survive.
-#[test]
-fn interposed_copper_marks_spanning_and_unreferenced_rows_but_not_target_only() {
-    let (mut s, copper, records) = fixture();
-    let mut long = records[1].clone();
-    long["layers"] = json!([{"signal":copper[0],"reference_below":copper[3]}]);
-    let mut unreferenced = records[0].clone();
-    unreferenced["layers"] = json!([{"signal":copper[3]}]);
-    let mut target_only = records[1].clone();
-    target_only["id"] = json!(Uuid::from_u128(3));
-    target_only["name"] = json!("No signal row");
-    target_only["layers"] = json!([]);
-    set(&mut s, &json!([long, unreferenced, target_only])).unwrap();
-    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
-    setup["stackup"]["strata"].as_array_mut().unwrap().swap(2, 4);
-    let before = s.inspect();
-    let params = json!({"setup":setup,"expected_revision":s.revision()});
-    let report = &s.execute(crate::PREVIEW_BOARD_SETUP, &params).unwrap()["board_setup_preview"];
-    assert_eq!(report["can_apply"], true, "{report}");
-    assert_eq!(
-        report["changes"]["stale_impedance_profiles"],
-        json!([
-            {"id":long["id"],"name":long["name"]}, {"id":unreferenced["id"],"name":unreferenced["name"]}
-        ])
-    );
-    assert_eq!(s.inspect()["project"], before["project"]);
-    s.apply(crate::SET_BOARD_SETUP, &params).unwrap();
-    let profiles = s.project().unwrap().impedance_profiles();
-    assert!(profiles[0].is_stale());
-    assert!(profiles[1].is_stale());
-    assert!(!profiles[2].is_stale());
-}
-
-/// Changing a disjoint dielectric does not mark the other profile; a layer rename
-/// and an unreferenced material edit do not mark either profile.
-#[test]
-fn stack_review_only_marks_profiles_with_affected_spans() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut session, _, records) = fixture();
-    set(&mut session, &records)?;
-    let mut setup = serde_json::to_value(session.project().and_then(|p| p.board_setup()).ok_or("expected board setup")?)?;
-    setup["layers"][0]["name"] = json!("Display label only");
-    setup["materials"] = json!([{"id":Uuid::from_u128(98),"revision":1,"name":"Unused","family":"Core"}]);
-    let reply = session.execute(crate::PREVIEW_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
-    assert_eq!(reply["board_setup_preview"]["can_apply"], true);
-    assert_eq!(reply["board_setup_preview"]["changes"]["stale_impedance_profiles"], json!([]));
-    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
-    setup["stackup"]["strata"][5]["construction"] = json!({"kind":"core","material":{"id":Uuid::from_u128(98),"revision":1}});
-    let reply = session.execute(crate::PREVIEW_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
-    assert_eq!(reply["board_setup_preview"]["can_apply"], true);
-    assert_eq!(reply["board_setup_preview"]["changes"]["stale_impedance_profiles"], json!([{"id":records[1]["id"],"name":records[1]["name"]}]));
-    session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()}))?;
-    let inspect = session.inspect();
-    let profiles = &inspect["project"]["boards"][0]["impedance_profiles"];
-    assert_eq!(profiles[0]["status"], "stale");
-    assert!(profiles[1].get("status").is_none());
-    Ok(())
 }
 
 #[test]
@@ -245,10 +180,45 @@ fn persisted_profiles_require_the_new_header_and_a_nonempty_valid_catalog() {
         },
         "require board setup",
     );
-    check(&|board| board["format"] = json!(STALE_IMPEDANCE_BOARD_FORMAT), "requires stale status");
-    check(&|board| board["impedance_profiles"][0]["status"] = json!("stale"), "stale impedance profiles require");
-    check(&|board| board["impedance_profiles"][0]["status"] = json!("verified"), "unknown variant");
-    check(&|board| board["impedance_profiles"][1]["layers"][0]["reference_below"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+    check(&|board| board["impedance_profiles"][1]["layers"][0]["signal"] = json!(Uuid::nil()), "non-nil hyphenated UUID");
+}
+
+#[test]
+fn positional_records_and_independent_reference_assignments_are_rejected_at_both_boundaries() {
+    let (mut session, copper, records) = fixture();
+    set(&mut session, &records).unwrap();
+    let before = session.inspect();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    let profile = &board["impedance_profiles"][1];
+    let layer = &profile["layers"][0];
+    for (pointer, replacement) in [
+        ("/1", json!([profile["id"], profile["name"], profile["target"], profile["layers"]])),
+        ("/1/target", json!(["differential", 100000, 5000])),
+        ("/1/layers/0", json!([layer["signal"], layer["dimensions"]])),
+        ("/1/layers/0/dimensions", json!([120000, 140000])),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_above":copper[0]})),
+        ("/1/layers/0", json!({"signal":copper[1],"reference_below":copper[2]})),
+    ] {
+        let mut malformed = board.clone();
+        let profiles = &mut malformed["impedance_profiles"];
+        *profiles.pointer_mut(pointer).unwrap() = replacement;
+        for dry_run in [true, false] {
+            let request = json!({"profiles":profiles,"expected_revision":session.revision(),"dry_run":dry_run});
+            assert!(session.execute(SET, &request).is_err(), "{request}");
+            assert_eq!(session.inspect(), before);
+        }
+        let mut documents = saved.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&malformed).unwrap());
+        assert!(decode_documents(&documents).is_err(), "{malformed}");
+    }
+}
+
+#[test]
+fn typed_record_decoding_preserves_duplicate_field_errors() {
+    let error = serde_json::from_str::<Dimensions>(r#"{"width_nm":1,"width_nm":2}"#).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
 }
 
 #[test]
@@ -264,9 +234,9 @@ fn command_and_contract_cover_profile_text_uuid_and_integer_tokens() {
         assert_eq!(profile["id"]["not"]["const"], json!(Uuid::nil()));
         assert_eq!(profile["classes"]["uniqueItems"], true);
         assert_eq!(profile["classes"]["items"]["not"], profile["id"]["not"]);
-        for name in ["signal", "reference_above", "reference_below"] {
-            assert_eq!(profile["layers"]["items"]["properties"][name], profile["id"]);
-        }
+        let row = &profile["layers"]["items"]["properties"];
+        assert_eq!(row["signal"], profile["id"]);
+        assert_eq!(row.as_object().unwrap().len(), 2);
         let target = &profile["target"]["properties"];
         assert_eq!(target["mode"]["const"], mode);
         let nominal = &target["nominal_milliohm"];
@@ -434,6 +404,8 @@ fn teardrop_board_profile_preparation_yields_and_skips_unchanged_teardrop_valida
 
 #[test]
 fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+
     let (mut s, _, records) = fixture();
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().symbols().last().unwrap().id();
@@ -446,13 +418,13 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
     let footprint = s.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
     let mut properties = s.project().unwrap().board_view(target).unwrap().pad_properties(&footprint, "1").unwrap().effective.clone();
     properties.width_nm += 30_000;
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":s.revision()})).unwrap();
     let overridden_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = test_board_path(&overridden_60);
     assert_eq!(serde_json::from_slice::<Value>(&overridden_60[&path]).unwrap()["format"], "pcbcraft-board/60");
 
     // Resetting the last pad override keeps pcbcraft-board/60 without any stored pad_overrides.
-    s.apply(crate::SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":null,"expected_revision":s.revision()})).unwrap();
     let baseline_60 = encode_documents(s.snapshot().unwrap()).unwrap();
     let base_board: Value = serde_json::from_slice(&baseline_60[&path]).unwrap();
     assert_eq!(base_board["format"], "pcbcraft-board/60");
@@ -502,7 +474,6 @@ fn retained_pad_override_format_survives_catalog_reopen_and_clear() {
 
 fn add_board_text(s: &mut Session) {
     use crate::board::setup::LayerPurpose;
-
     let target = s.project().unwrap().board_target().unwrap();
     let layer = s.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
     let text = json!({
@@ -642,51 +613,21 @@ fn ordinary_graphic_edit_on_profile_board_skips_synchronous_board_size_count() {
 }
 
 #[test]
-fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
+fn profile_edit_still_enforces_the_native_board_document_budget() {
     use crate::{
-        board::track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, MAX_TRACKS, MAX_VIAS, Track, Via},
+        board::track::{capacity_tests::fill_board_to_slack, tests::routed_fixture},
         persistence::MAX_DOCUMENT_BYTES,
-        schematic::Point,
     };
 
-    const MM: i64 = 1_000_000;
-    let (mut s, copper, records) = fixture();
+    let mut s = routed_fixture();
+    let records = json!([{"id":Uuid::from_u128(1),"name":"Single-ended 50","layers":[],
+        "target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500}}]);
     let mut project = s.project().unwrap().clone();
-    let board = Arc::make_mut(&mut project.board);
-    let sparse_point = |i: usize, y: i64| Point { x_nm: (-600 + (i % 256) as i64) * MM, y_nm: (y + (i / 256) as i64) * MM };
-    board.tracks.extend((0..MAX_TRACKS - 1).map(|i| {
-        let start = sparse_point(i, -800);
-        Track {
-            id: Uuid::from_u128(i as u128 + 1),
-            locked: false,
-            layer: copper[0],
-            width_nm: 200_000,
-            start,
-            end: Point { x_nm: start.x_nm + 200_000, y_nm: start.y_nm },
-        }
-    }));
-    board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
-        test_points: Default::default(),
-        id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
-        locked: false,
-        at: sparse_point(i, -500),
-        diameter_nm: DEFAULT_VIA_DIAMETER_NM,
-        drill_nm: DEFAULT_VIA_DRILL_NM,
-        net_assignment: None,
-    }));
-    board.vias.sort_by_key(|via| via.id);
     let path = project.board_document_path().unwrap();
-    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
-    let sample = &project.board.tracks[0];
-    let locked = Track { locked: true, ..sample.clone() };
-    let growth = serde_json::to_vec(&locked).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
-    let locks = (MAX_DOCUMENT_BYTES - bytes - 32) / growth;
-    assert!(locks < MAX_TRACKS - 1);
-    for track in &mut Arc::make_mut(&mut project.board).tracks[..locks] {
-        track.locked = true;
-    }
+    fill_board_to_slack(&mut project, 32);
     let saved = encode_documents(Arc::new(project)).unwrap();
-    assert!((32..32 + growth).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
+    assert_eq!(saved[&path].len(), MAX_DOCUMENT_BYTES - 32);
+    let limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
 
     s.open_snapshot(decode_documents(&saved).unwrap());
     let before = s.inspect();
@@ -694,7 +635,7 @@ fn profile_edit_still_enforces_the_16_mib_board_document_budget() {
     let revision = s.revision();
     for dry_run in [true, false] {
         let error = s.execute(SET, &json!({"profiles":records,"expected_revision":revision,"dry_run":dry_run})).unwrap_err();
-        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("board document exceeds the 16 MiB limit")), "{error:?}");
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains(&limit)), "{error:?}");
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert_eq!(s.inspect(), before);
@@ -770,8 +711,8 @@ mod bindings {
     /// One differential profile with declared widths on L1 and L3 only.
     fn profile(copper: &[Uuid], classes: Option<Vec<Uuid>>) -> Value {
         let mut record = json!({"id":Uuid::from_u128(5),"name":"Pair 90","target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
-            "layers":[{"signal":copper[0],"dimensions":{"width_nm":150000,"gap_nm":160000}},
-                      {"signal":copper[2],"dimensions":{"width_nm":110000,"gap_nm":180000}}]});
+            "layers":[{"signal":copper[0],"dimensions":{"width_nm":190000,"gap_nm":160000}},
+                      {"signal":copper[2],"dimensions":{"width_nm":160000,"gap_nm":180000}}]});
         if let Some(classes) = classes {
             record["classes"] = json!(classes);
         }
@@ -835,7 +776,7 @@ mod bindings {
         assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (0, 0));
         let policy = board.route_rules_at(start(&session), Some(copper[0])).unwrap().unwrap();
         assert_eq!((PROFILE_VISITS.get(), BINDINGS_BUILT.get()), (1, 1));
-        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150_000);
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 190_000);
         assert_eq!(policy.impedance_dimensions(copper[0]).unwrap().unwrap().gap_nm, Some(160_000));
     }
 
@@ -868,7 +809,7 @@ mod bindings {
         let (mut s, copper, class) = routed();
         set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
         let policy = view(&s).route_rules_at(start(&s), Some(copper[0])).unwrap().unwrap();
-        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 150000);
+        assert_eq!(policy.track_width(None, Some(copper[0])).unwrap(), 190000);
         assert_eq!(policy.track_width(None, Some(copper[1])).unwrap(), PREFERRED);
         assert_eq!(policy.track_width(None, None).unwrap(), PREFERRED);
         assert!(policy.track_width(Some(90000), Some(copper[0])).is_err(), "the class minimum still applies");
@@ -876,10 +817,10 @@ mod bindings {
             s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
         let bound = &query["route_rules"]["applied"]["impedance"][0];
         assert_eq!(bound["profile"], json!(Uuid::from_u128(5)));
-        assert_eq!(bound["layers"][copper[2].to_string()], json!({"width_nm":110000,"gap_nm":180000}));
+        assert_eq!(bound["layers"][copper[2].to_string()], json!({"width_nm":160000,"gap_nm":180000}));
         let tracks = view(&s).tracks().len();
         let widths = route(&mut s, &copper, None).unwrap();
-        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], PREFERRED)]);
+        assert_eq!(widths, vec![(copper[0], 190000), (copper[2], 160000), (copper[3], PREFERRED)]);
         s.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(view(&s).tracks().len(), tracks);
         let widths = route(&mut s, &copper, Some(250000)).unwrap();
@@ -887,71 +828,40 @@ mod bindings {
     }
 
     #[test]
-    fn dielectric_edit_marks_profiles_stale_without_resizing_copper() {
+    fn terminal_via_needs_a_destination_width_only_when_routing_onward() {
         let (mut s, copper, class) = routed();
-        let mut profiles = profile_records(&copper);
-        profiles[0]["classes"] = json!([class]);
-        set(&mut s, &profiles).unwrap();
-        route(&mut s, &copper, None).unwrap();
-        let tracks = view(&s).tracks().to_vec();
-        assert!(!tracks.is_empty());
-        let before = encode_documents(s.snapshot().unwrap()).unwrap();
-        let mut setup = json!(s.project().unwrap().board_setup().unwrap());
-        setup["stackup"]["strata"][1]["thickness_nm"] = json!(230_000);
-        let mut params = json!({"setup":setup,"expected_revision":s.revision()});
-        let preview = s.execute(crate::PREVIEW_BOARD_SETUP, &params).unwrap();
-        let report = &preview["board_setup_preview"];
-        assert_eq!(report["can_apply"], true, "{report}");
-        assert_eq!(
-            report["changes"]["stale_impedance_profiles"],
-            json!([
-                {"id":profiles[1]["id"],"name":profiles[1]["name"]}, {"id":profiles[0]["id"],"name":profiles[0]["name"]}
-            ])
-        );
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
-        params["plan_token"] = report["plan_token"].clone();
-        s.apply(crate::SET_BOARD_SETUP, &params).unwrap();
-        assert_eq!(view(&s).tracks(), tracks.as_slice());
-        let query =
-            s.execute(crate::board::class_rules::ROUTE_RULES, &json!({"board":view(&s).target.board,"at":start(&s),"layer":copper[0]})).unwrap();
-        let binding = &query["route_rules"]["applied"]["impedance"][0];
-        assert_eq!(binding["status"], "stale");
-        assert_eq!(binding["layers"][copper[1].to_string()], json!({"width_nm":120000,"gap_nm":140000}));
-        let applied = encode_documents(s.snapshot().unwrap()).unwrap();
-        let path = test_board_path(&applied);
-        let mut board: Value = serde_json::from_slice(&applied[&path]).unwrap();
-        assert_eq!(board["format"], STALE_IMPEDANCE_BOARD_FORMAT);
-        let original: Value = serde_json::from_slice(&before[&path]).unwrap();
-        let mut unchanged = original["impedance_profiles"].clone();
-        unchanged[0]["status"] = json!("stale");
-        unchanged[1]["status"] = json!("stale");
-        assert_eq!(board["impedance_profiles"], unchanged);
-        let mut wrong_header = applied.clone();
-        board["format"] = json!(IMPEDANCE_BINDING_BOARD_FORMAT);
-        wrong_header.insert(path, serde_json::to_vec(&board).unwrap());
-        assert!(decode_documents(&wrong_header).is_err());
-        assert_eq!(encode_documents(decode_documents(&applied).unwrap()).unwrap(), applied);
+        apply(
+            &mut s,
+            crate::net_classes::UPDATE,
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":170000,"preferred_track_width_nm":PREFERRED}}),
+        )
+        .unwrap();
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let at = start(&s);
+        let via = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
+        let end = Point { x_nm: via.x_nm + 3_000_000, y_nm: via.y_nm };
+        let mut params = json!({"layer":copper[0],"points":[at,via],"layer_changes":[{"at":1,"layer":copper[2]}],
+            "via_diameter_nm":600000,"via_drill_nm":300000});
+        apply(&mut s, crate::ADD_TRACKS, params.clone()).unwrap();
+        assert!(view(&s).tracks().iter().any(|t| t.layer == copper[0] && t.end == via && t.width_nm == 190_000));
+        assert!(view(&s).vias().iter().any(|v| v.at == via));
         s.apply("edit.undo", &json!({})).unwrap();
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
-        s.apply("edit.redo", &json!({})).unwrap();
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), applied);
-        let revision = s.revision();
-        assert_eq!(set(&mut s, &profiles).unwrap(), revision);
-        let snapshot = s.inspect();
-        for dry_run in [true, false] {
-            assert!(s.execute(SET, &json!({"profiles":unchanged,"expected_revision":revision,"dry_run":dry_run})).is_err());
-            assert_eq!(s.inspect(), snapshot);
-        }
+        params["points"] = json!([at, via, end]);
+        let error = apply(&mut s, crate::ADD_TRACKS, params.clone()).unwrap_err().to_string();
+        assert!(error.contains("minimum"), "{error}");
+        params["width_nm"] = json!(250_000);
+        apply(&mut s, crate::ADD_TRACKS, params).unwrap();
+        assert!(view(&s).tracks().iter().any(|t| t.layer == copper[2] && t.end == end && t.width_nm == 250_000));
     }
 
     #[test]
     fn bound_profile_respects_class_minimum_empty_class_rules_and_target_only_fallback() {
         let (mut s, copper, class) = routed();
-        // Profile L3 width (110k) below class minimum (120k) refuses cleanly without mutating state.
+        // Profile L3 width (160k) below class minimum (170k) refuses cleanly without mutating state.
         apply(
             &mut s,
             crate::net_classes::UPDATE,
-            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":120000,"preferred_track_width_nm":PREFERRED}}),
+            json!({"class":class,"name":"Pair","rules":{"min_track_width_nm":170000,"preferred_track_width_nm":PREFERRED}}),
         )
         .unwrap();
         set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
@@ -979,10 +889,10 @@ mod bindings {
         let l1_plan = s
             .execute(crate::board::route::PLAN_ROUTE, &json!({"from":at,"to":{"x_nm":at.x_nm,"y_nm":at.y_nm + 2_000_000},"layer":copper[0]}))
             .unwrap();
-        assert_eq!(l1_plan["route_plan"]["width_nm"], json!(150000));
-        let board_default = s.project().unwrap().board.effective_rules().values.preferred_track_width_nm;
+        assert_eq!(l1_plan["route_plan"]["width_nm"], json!(190000));
+        let board_default = view(&s).effective_rules().values.preferred_track_width_nm;
         let widths = route(&mut s, &copper, None).unwrap();
-        assert_eq!(widths, vec![(copper[0], 150000), (copper[2], 110000), (copper[3], board_default)]);
+        assert_eq!(widths, vec![(copper[0], 190000), (copper[2], 160000), (copper[3], board_default)]);
         // From the via on L3, route planning picks the bound L3 profile width directly.
         let via_at = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_000_000 };
         let l3_plan = s
@@ -991,7 +901,7 @@ mod bindings {
                 &json!({"from":via_at,"to":{"x_nm":via_at.x_nm - 2_000_000,"y_nm":via_at.y_nm},"layer":copper[2]}),
             )
             .unwrap();
-        assert_eq!(l3_plan["route_plan"]["width_nm"], json!(110000));
+        assert_eq!(l3_plan["route_plan"]["width_nm"], json!(160000));
     }
 
     #[test]
@@ -1104,7 +1014,7 @@ mod bindings {
         assert_eq!(encode_documents(loaded.clone()).unwrap(), saved);
         let mut reopened = Session::default();
         reopened.open_snapshot(loaded);
-        assert_eq!(route(&mut reopened, &copper, None).unwrap()[1], (copper[2], 110000));
+        assert_eq!(route(&mut reopened, &copper, None).unwrap()[1], (copper[2], 160000));
         set(&mut s, &json!([profile(&copper, None)])).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unbound);
         let check = |mutate: &dyn Fn(&mut Value), expected: &str| {
@@ -1129,5 +1039,54 @@ mod bindings {
         cleared.open_snapshot(decode_documents(&saved).unwrap());
         set(&mut cleared, &json!([])).unwrap();
         assert_eq!(encode_documents(cleared.snapshot().unwrap()).unwrap(), text_only);
+    }
+
+    #[test]
+    fn hatched_zones_survive_impedance_profiles_reopen_and_clear() {
+        let (mut s, copper, class) = routed();
+        let project = s.project().unwrap();
+        let component = *project.components.keys().next().unwrap();
+        let anchor = Anchor {
+            kind: AnchorKind::Terminal,
+            project: project.id,
+            scope: project.net_scope(),
+            occurrence: Uuid::nil(),
+            object: component,
+            terminal: "1".into(),
+        };
+        let points = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options = crate::board::zones::Options {
+            hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 750_000, angle_mdeg: 45_000 }),
+            ..Default::default()
+        };
+        apply(
+            &mut s,
+            crate::board::zones::ADD_ZONE,
+            json!({"layer":copper[0],"target":ClassTarget::Derived{anchor},"points":points,"options":options}),
+        )
+        .unwrap();
+        let hatched_only = encode_documents(s.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&hatched_only);
+        assert_eq!(serde_json::from_slice::<Value>(&hatched_only[&path]).unwrap()["format"], "pcbcraft-board/95");
+
+        set(&mut s, &json!([profile(&copper, None)])).unwrap();
+        let unbound = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&unbound[&path]).unwrap()["format"], IMPEDANCE_BOARD_FORMAT);
+        let decoded_unbound = decode_documents(&unbound).unwrap();
+        assert_eq!(encode_documents(decoded_unbound.clone()).unwrap(), unbound);
+        assert!(decoded_unbound.board.zones[0].options.hatch.is_some());
+
+        set(&mut s, &json!([profile(&copper, Some(vec![class]))])).unwrap();
+        let bound = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bound[&path]).unwrap()["format"], IMPEDANCE_BINDING_BOARD_FORMAT);
+        let decoded_bound = decode_documents(&bound).unwrap();
+        assert_eq!(encode_documents(decoded_bound.clone()).unwrap(), bound);
+        assert!(decoded_bound.board.zones[0].options.hatch.is_some());
+
+        let mut cleared = Session::default();
+        cleared.open_snapshot(decoded_bound);
+        set(&mut cleared, &json!([])).unwrap();
+        assert_eq!(encode_documents(cleared.snapshot().unwrap()).unwrap(), hatched_only);
     }
 }

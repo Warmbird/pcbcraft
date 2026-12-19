@@ -3,7 +3,10 @@
 use super::{SourceNet, local, source_net, terminal_anchor};
 use crate::{
     CommandError, Project,
-    board::zones::{self, Connection, Options, Zone},
+    board::{
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+        zones::{self, Connection, Options, Zone},
+    },
     kicad_import::Report,
     netlist::TerminalRef,
 };
@@ -18,8 +21,11 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Transfer eligible zones as native outlines. Promote their net identities in a single graph
-/// pass. An unsupported record leaves no partial layer expansion or persistent net.
+/// Transfer eligible zones as native outlines, allocating the zone and vertex capacity to solid
+/// zones before hatched ones. Promote their net identities in a single graph
+/// pass. An unsupported record leaves no partial layer expansion or persistent net. `record_ids` names
+/// zones without a KiCad UUID and every layer after a zone's first.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn import(
     project: &mut Project,
     source: &[SourceZone],
@@ -27,6 +33,7 @@ pub(super) fn import(
     copper: &[String],
     source_nets: &BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
     source_count: usize,
+    record_ids: &mut super::record_ids::RecordIds,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     if source.is_empty() {
@@ -39,7 +46,10 @@ pub(super) fn import(
     let mut pending = Vec::new();
     let mut count = 0;
     let mut vertices = 0;
-    for record in source {
+    // Solid zones claim the native capacity first, so hatched zones earlier in the file cannot
+    // displace copper that imported before hatches were supported. The stored order is by ID.
+    let solid_first = source.iter().filter(|record| record.hatch.is_none()).chain(source.iter().filter(|record| record.hatch.is_some()));
+    for record in solid_first {
         let Some(net) = source_net(record.net.as_ref(), names).ok().flatten() else {
             omit(report, record, "missing or inconsistent copper net");
             continue;
@@ -70,7 +80,10 @@ pub(super) fn import(
                 ZoneConnection::Solid => Connection::Solid,
                 ZoneConnection::Thermal => Connection::Thermal,
             },
+            hatch: record.hatch.map(|hatch| zones::Hatch { line_width_nm: hatch.line_width_nm, gap_nm: hatch.gap_nm, angle_mdeg: hatch.angle_mdeg }),
             remove_unconnected_islands: record.remove_unconnected_islands,
+            min_unconnected_island_area_nm2: record.min_unconnected_island_area_nm2,
+            min_width_nm: min_width(record).unwrap_or(0),
             ..defaults
         };
         let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
@@ -86,7 +99,7 @@ pub(super) fn import(
         let first_id = match record.uuid.as_deref() {
             Some(raw) if seen_source_ids.insert(raw) => match Uuid::parse_str(raw) {
                 Ok(id) if !id.is_nil() => id,
-                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
+                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => record_ids.timestamp("zone", raw)?,
                 _ => {
                     omit(report, record, "invalid zone identifier");
                     continue;
@@ -96,7 +109,7 @@ pub(super) fn import(
                 omit(report, record, "duplicate zone identifier");
                 continue;
             }
-            None => crate::fresh_id()?,
+            None => record_ids.id("zone", &(&record.layers, &points, &holes, net, &options))?,
         };
         if !ids.insert(first_id) {
             omit(report, record, "duplicate zone identifier");
@@ -121,12 +134,15 @@ pub(super) fn import(
         };
         imported_records += 1;
         for (index, layer) in layers.into_iter().enumerate() {
-            let id = if index == 0 { first } else { crate::fresh_id()? };
+            let id = if index == 0 { first } else { record_ids.id("zone-layer", &(first, layer_names[&layer]))? };
             references.insert(id, (record, layer_names[&layer]));
-            imported.push(Zone { id, layer, net, points: points.clone(), holes: holes.clone(), options: options.clone() });
+            imported.push(Zone { id, layers: vec![layer], net, points: points.clone(), holes: holes.clone(), options: options.clone() });
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));
+        }
+        if min_width(record).is_none() {
+            report.note(&format!("{}: minimum fill thickness outside 0.01–10 mm left out", record.label));
         }
         if !matches!(record.cached_fill, CachedFill::Missing) {
             report.note(&format!("{}: cached KiCad fill left out of the saved native project", record.label));
@@ -291,6 +307,13 @@ fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), Stri
         _ => Regions::union_all(&pieces).map_err(|err| err.to_string())?,
     };
     Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
+}
+
+/// The zone's minimum fill width: 0 when the source sets none, or `None` when the native zone
+/// cannot hold the source value.
+fn min_width(record: &SourceZone) -> Option<i64> {
+    let width = record.min_width_nm.unwrap_or(0);
+    (width == 0 || (MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&width)).then_some(width)
 }
 
 /// Note a skipped record with its original name or net.
