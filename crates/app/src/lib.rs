@@ -41,6 +41,7 @@ mod board_properties;
 mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
+mod board_renumber;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
@@ -94,6 +95,7 @@ mod library_workspace;
 mod live_control;
 mod live_editor;
 mod manufacturing;
+mod matching_group_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,6 +124,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod precision;
 mod preferences;
 mod project_browser;
 mod project_files;
@@ -425,6 +428,8 @@ enum Dialog {
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// A separate preview for board-ordered schematic reference renumbering.
+    BoardRenumber(Box<board_renumber::Edit>),
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
@@ -462,6 +467,8 @@ enum Dialog {
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     Pairs(Box<pair_editor::Edit>),
+    /// A board's length-matching groups with their routed-length report, bound to its source view.
+    MatchingGroups(Box<matching_group_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -1640,6 +1647,7 @@ impl PcbApp {
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -2051,19 +2059,48 @@ impl PcbApp {
                 active: self.views.active.filters_open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Zone,
+                label: "Pours",
+                description: "Toggle Pour Inspector",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: has_project && board_nets && self.views.active.board.pour_inspector.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
-        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => Some(Panel::Browser),
-            Some(1) => Some(Panel::Parts),
-            Some(2) => Some(Panel::Nets),
-            Some(3) => Some(Panel::Properties),
-            Some(4) => Some(Panel::Filters),
-            _ => None,
-        };
-        if let Some(panel) = toggled
-            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
-        {
-            self.message = Some(error);
+        match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(1) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(2) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(3) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(4) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(5) => {
+                let next = !self.views.active.board.pour_inspector.open;
+                self.views.active.board.pour_inspector.set_open(next);
+                self.repaint_editors(ui.ctx());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
@@ -2185,6 +2222,10 @@ impl PcbApp {
             self.message = self.begin_board_update(source).err();
             return;
         }
+        if action == Action::RenumberReferences {
+            self.message = self.begin_board_renumber(source).err();
+            return;
+        }
         if let Action::SetPage { sheet, paper, orientation } = action {
             let params =
                 json!({"sheet":sheet.id(),"paper":paper.as_str(),"orientation":orientation.as_str(),"expected_revision":self.session.revision()});
@@ -2200,7 +2241,12 @@ impl PcbApp {
             return;
         };
         let valid = match &action {
-            Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::CloseProject
+            | Action::ManageSheet { .. }
+            | Action::SetPage { .. }
+            | Action::SetTemplate { .. }
+            | Action::UpdatePcb
+            | Action::RenumberReferences => false,
             Action::HighlightNet { board, membership } => {
                 project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
             }
@@ -2240,7 +2286,8 @@ impl PcbApp {
             | Action::ManageSheet { .. }
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
-            | Action::UpdatePcb => {}
+            | Action::UpdatePcb
+            | Action::RenumberReferences => {}
             Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -3862,6 +3909,7 @@ impl PcbApp {
             Dialog::LibrarySimulationModel(draft) => self.library_simulation_model_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3885,6 +3933,7 @@ impl PcbApp {
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
+            Dialog::MatchingGroups(edit) => self.matching_groups_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
