@@ -335,6 +335,18 @@ impl LocalNets {
         Some(nets)
     }
 
+    /// Drop only persistent registry track assignments (for geometry-only candidate checks
+    /// that clear `net_registry` while keeping board-local net rows intact).
+    pub(crate) fn without_track_assignments(&self) -> Option<Self> {
+        if self.persistent.is_empty() {
+            return None;
+        }
+        let mut nets = self.clone();
+        nets.persistent.clear();
+        nets.rows.retain(|row| !matches!(row, Row::Track { .. }));
+        Some(nets)
+    }
+
     /// Borrow the canonical rows so the save writer can encode one at a time.
     pub(crate) fn rows(&self) -> &[Row] {
         &self.rows

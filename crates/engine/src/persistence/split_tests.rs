@@ -1916,7 +1916,7 @@ fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
         Ok(encoded)
     })
     .unwrap();
-    assert_eq!(seen_code, vec![0, 1, 2, 3, 4], "a drawing after a code can still be a mask opening");
+    assert_eq!(seen_code, vec![0, 1, 2, 3, 4, 5], "a drawing after a code can still be a mask opening");
 
     // A filled solder-mask drawing (a mask opening) settles the highest header a drawing needs,
     // so nothing after it is read, and the board is written as format 95.

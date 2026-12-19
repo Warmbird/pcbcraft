@@ -1002,6 +1002,9 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
     if let Some(nets) = board.local_nets.with_track_fragments(&origins) {
         board.local_nets = Arc::new(nets);
     }
+    if let Some(nets) = board.local_nets.without_deleted_objects(board) {
+        board.local_nets = Arc::new(nets);
+    }
     let report = report(&planned, &corners, &bends, &skipped, radius, &removed, tracks);
     let arcs =
         planned.iter().map(|plan| (plan.arc.id, plan.corner.at, [tracks[plan.corner.incoming.0].id, tracks[plan.corner.outgoing.0].id])).collect();

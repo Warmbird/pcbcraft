@@ -208,9 +208,11 @@ fn imported_artwork_needs_board_format_95() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&saved), newest);
     assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
-    // The board's earlier format reads every other record it has, so only the artwork is refused.
-    let error = decode_documents(&relabel(&saved, &board_format(&before))).unwrap_err();
-    assert!(error.contains(&refusal), "{error}");
+    // Both the board's earlier format and format 66 (local nets) refuse the track assignment.
+    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT] {
+        let error = decode_documents(&relabel(&saved, older)).unwrap_err();
+        assert!(error.contains(&refusal), "{older}: {error}");
+    }
     let error = decode_documents(&relabel(&before, newest)).unwrap_err();
     assert!(error.contains("and that format requires one"), "{error}");
     s.apply("edit.undo", &json!({})).unwrap();
@@ -225,12 +227,13 @@ fn imported_artwork_needs_board_format_95() {
     let opened = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&opened), newest);
     assert!(decode_documents(&relabel(&opened, &plain)).is_err());
+    assert!(decode_documents(&relabel(&opened, crate::persistence::FILLED_DRAWING_BOARD_FORMAT)).unwrap_err().contains(&refusal));
     s.apply("edit.undo", &json!({})).unwrap();
     let top = copper_layers(&s)[0];
     import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_text(&[LOGO],None),"origin":pt(0,20_000_000)})).unwrap();
     let poured = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&poured), newest);
-    assert!(decode_documents(&relabel(&poured, &plain)).is_err());
+    assert!(decode_documents(&relabel(&poured, &plain)).unwrap_err().contains(&refusal));
     assert_eq!(encode_documents(decode_documents(&poured).unwrap()).unwrap(), poured);
 }
 
@@ -250,11 +253,11 @@ fn unassigned_pour_splits_copies_and_inspects() {
     assert!(view(&s).zones()[0].is_floating());
     let line = [pt(12_500_000, 14_000_000), pt(12_500_000, 21_000_000)];
     let reply = run(&mut s, SPLIT_ZONE, json!({"zone":id,"line":line})).unwrap();
-    assert_eq!(reply["created"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(reply["zones"]["created"].as_array().unwrap().len(), 1, "{reply}");
     assert_eq!(view(&s).zones().len(), 2);
     assert!(view(&s).zones().iter().all(zones::Zone::is_floating));
     let reply = run(&mut s, COPY_ZONE, json!({"zone":id,"layers":[copper[1]]})).unwrap();
-    assert_eq!(reply["created"].as_array().unwrap().len(), 1, "{reply}");
+    assert_eq!(reply["zones"]["created"].as_array().unwrap().len(), 1, "{reply}");
     let pours = view(&s).zones();
     assert_eq!(pours.len(), 3);
     assert!(pours.iter().all(zones::Zone::is_floating));

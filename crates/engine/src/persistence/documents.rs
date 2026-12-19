@@ -1965,8 +1965,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let artwork_format = board.format == ARTWORK_COPPER_BOARD_FORMAT;
     // Format 95 accepts every format 94 record, each optional; its own records are checked once
-    // the zones, drawings and local nets are decoded below.
+    // the zones, drawings and local nets are decoded below. Check persistent track rows early so
+    // an older header reports format 95 rather than the older local-net table error.
     let readable_vocabulary = readable_text_format || artwork_format;
+    if !artwork_format
+        && board.local_nets.as_ref().is_some_and(|rows| rows.iter().any(|row| matches!(row, crate::board::local_nets::Row::Track { .. })))
+    {
+        return Err(format!(
+            "board.json: imported copper and mask artwork (track rows in local_nets, unassigned zones and filled solder-mask drawings) requires board format {ARTWORK_COPPER_BOARD_FORMAT}, and that format requires one"
+        ));
+    }
     let silkscreen = board
         .silkscreen
         .as_ref()
@@ -5319,8 +5327,9 @@ impl BoardHeaderSteps {
 /// Emit optional board fields after accepted history and before matching groups.
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a slanted dimension, a solder mask rule, a matching-group
-/// path member, Keep layout, a code, a parallel run limit, or a matching-group pair member or pair
-/// skew limit, or readable text) takes precedence and there are no remaining pad overrides to recover it from.
+/// path member, Keep layout, a code, a parallel run limit, a matching-group pair member or pair
+/// skew limit, readable text, or imported copper or mask artwork) takes precedence and there are no
+/// remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if board.pad_override_format
@@ -5334,7 +5343,10 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || checks.drawing_format.has_code
             || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
             || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
-            || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()))
+            || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default())
+            || checks.drawing_format.has_mask_fill
+            || !board.local_nets.track_assignments().is_empty()
+            || board.zones.iter().any(crate::board::zones::Zone::is_floating))
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;

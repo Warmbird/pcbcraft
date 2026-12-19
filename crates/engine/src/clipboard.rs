@@ -822,16 +822,27 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
-/// Matching groups also name registry nets, so the geometry check omits them too.
+/// Matching groups and persistent track net assignments also name registry nets, so validate the
+/// track rows against the candidate's registry and board before omitting them with the temporary
+/// registry.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
+    if !project.board.local_nets.track_assignments().is_empty() {
+        if project.board.local_nets.track_assignments().values().any(|&net| !project.net_registry.has_canonical_record(net)) {
+            return Err(invalid("board.json: track assignment refers to an unregistered net"));
+        }
+        crate::board::local_nets::LocalNets::from_rows(project.board.local_nets.rows().to_vec(), &project.board).map_err(invalid)?;
+    }
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
     board.matching_groups = Arc::default();
+    if let Some(nets) = board.local_nets.without_track_assignments() {
+        board.local_nets = Arc::new(nets);
+    }
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
