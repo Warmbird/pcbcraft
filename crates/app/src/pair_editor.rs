@@ -7,9 +7,10 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-mod choices;
+pub(super) mod choices;
 mod classes;
 mod review;
+
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
 pub(super) struct Edit {
@@ -136,13 +137,27 @@ impl Edit {
     }
 }
 
-/// Include the full stable ID so distinct rows with equal display names remain addressable.
-fn choice_label(name: &str, id: Uuid) -> String {
+/// A chooser or table row label, `<name> · <uuid>`. The full stable UUID keeps records with
+/// equal display names distinct, both on screen and as accessible names; the pair chooser and
+/// the Matching groups window share this format.
+pub(super) fn choice_label(name: &str, id: Uuid) -> String {
     format!("{name} · {id}")
 }
 
 /// Render only the bounded page prepared outside the editor's popup code.
-fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>, filter_label: &str) {
+pub(super) fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
+    chooser_with_filter(ui, title, handle, label, rows, selected, "Filter choices");
+}
+
+fn chooser_with_filter(
+    ui: &mut egui::Ui,
+    title: &str,
+    handle: &str,
+    label: &str,
+    rows: &[choices::Entry],
+    selected: &mut Option<Uuid>,
+    filter_label: &str,
+) {
     let trigger = controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)
@@ -271,7 +286,6 @@ impl PcbApp {
                             &label,
                             pages.map_or(&[], |page| page.pairs.as_slice()),
                             &mut selected,
-                            "Filter choices",
                         );
                         if edit.selected.is_some() {
                             let new_pair = controls::button(ui, "New pair");
@@ -312,7 +326,7 @@ impl PcbApp {
                     ] {
                         ui.label(title);
                         let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
-                        chooser(ui, title, &format!("{scope}:{key}"), label, rows, field, "Filter choices");
+                        chooser(ui, title, &format!("{scope}:{key}"), label, rows, field);
                     }
                     let discard_button = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner;
                     automation::publish(ui, &discard_button, format!("{scope}:discard"));
