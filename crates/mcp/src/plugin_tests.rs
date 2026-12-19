@@ -13,7 +13,7 @@ use std::{
 use pcbcraft_engine::{SessionScope, plugin_host::approval_hash};
 use serde_json::{Value, json};
 
-use crate::{Headless, Server, TimingSink, timing::CallRecord};
+use crate::{Backend, Headless, Server, TimingSink, timing::CallRecord};
 
 fn fixture_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)
@@ -136,20 +136,20 @@ fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     assert_eq!(edit_out["result"], json!({"renamed": "Plugin Renamed", "placed": "resistor"}));
 
     let after_edit = parse_text_result(&tool_call(&mut server, 9, "inspect_project", json!({})));
-    assert_eq!(after_edit["name"], "Plugin Renamed");
-    assert_eq!(after_edit["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(after_edit["project"]["name"], "Plugin Renamed");
+    assert_eq!(after_edit["project"]["schematic"]["symbols"].as_array().unwrap().len(), 1);
 
     // One edit.undo reverts both edits together.
     let _ = parse_text_result(&tool_call(&mut server, 10, "execute", json!({"command": "edit.undo", "params": {}})));
     let after_undo = parse_text_result(&tool_call(&mut server, 11, "inspect_project", json!({})));
-    assert_eq!(after_undo["name"], before["name"]);
-    assert_eq!(after_undo["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 0);
+    assert_eq!(after_undo["project"]["name"], before["project"]["name"]);
+    assert_eq!(after_undo["project"]["schematic"]["symbols"].as_array().unwrap().len(), 0);
 
     // One edit.redo restores both edits together.
     let _ = parse_text_result(&tool_call(&mut server, 12, "execute", json!({"command": "edit.redo", "params": {}})));
     let after_redo = parse_text_result(&tool_call(&mut server, 13, "inspect_project", json!({})));
-    assert_eq!(after_redo["name"], "Plugin Renamed");
-    assert_eq!(after_redo["schematic"]["sheets"][0]["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(after_redo["project"]["name"], "Plugin Renamed");
+    assert_eq!(after_redo["project"]["schematic"]["symbols"].as_array().unwrap().len(), 1);
 
     // Verify #1103 timing log recorded the plugin phases with clamped_ns == 0.
     let log = std::fs::read_to_string(&log_path).unwrap();

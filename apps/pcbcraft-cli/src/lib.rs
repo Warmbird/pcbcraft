@@ -1061,7 +1061,7 @@ fn inspect_plugin_package(package: &Path) -> Result<Value, String> {
     #[cfg(feature = "plugins")]
     {
         let path = package.to_str().ok_or_else(|| "package path must be valid UTF-8".to_owned())?;
-        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path})).map_err(|failure| failure.message)
+        pcbcraft_mcp::plugin::inspect_from_params(&json!({"path": path})).map_err(|failure| failure.message().to_owned())
     }
     #[cfg(not(feature = "plugins"))]
     {
@@ -1093,7 +1093,8 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
             "params": opts.params,
         });
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (value, _) = pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0.message)?;
+        let (value, _) =
+            pcbcraft_mcp::plugin::run_on_session(&mut session, &params, cancelled, None).map_err(|err| err.0.message().to_owned())?;
         if let Some(destination) = opts.output {
             let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
             let encoding = pcbcraft_storage::conversion::encoding_for(&destination);

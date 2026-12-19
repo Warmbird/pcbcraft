@@ -249,11 +249,11 @@ mod plugin_tests {
         assert!(commands.iter().any(|c| c["id"] == RUN_COMMAND));
 
         let refusal = web_plugin_run_refusal();
-        assert_eq!(refusal.code, ErrorCode::Unavailable);
-        assert!(refusal.message.contains(NO_EXECUTION_HOST), "unexpected message: {}", refusal.message);
-        assert_eq!(refusal.details.as_ref().and_then(|d| d.get("kind")), Some(&json!("unsupported")));
+        assert_eq!(refusal.code(), ErrorCode::Unavailable.as_str());
+        assert!(refusal.message().contains(NO_EXECUTION_HOST), "unexpected message: {}", refusal.message());
+        assert_eq!(refusal.details().get("kind"), Some(&json!("unsupported")));
 
-        let manifest = r#"{"schema_version":1,"id":"web-check","name":"Web Check","version":"0.1.0","api_version":"0.2.0","runtime":{"module":"plugin.wasm","entries":[{"name":"run","title":"Run","summary":"Check","input_schema":{"type":"object","additionalProperties":false,"properties":{}}}]}}"#;
+        let manifest = r#"{"id":"web-check","name":"Web Check","version":"0.1.0","description":"Check","capabilities":["commands@0.2"],"runtime":{"module":"plugin.wasm","entries":[{"name":"run","effect":"read","input_schema":{"type":"object","additionalProperties":false,"properties":{}}}],"commands":[]}}"#;
         let wasm = [0x00_u8, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
         let mut app = PcbApp::default();
         let ctx = egui::Context::default();

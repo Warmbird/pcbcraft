@@ -55,15 +55,17 @@ pub fn failure_from_host_error(error: HostError) -> Failure {
         HostError::PermissionDenied { .. } => ErrorCode::OutOfScope,
         HostError::InvalidManifest { .. } | HostError::InvalidInput { .. } => ErrorCode::InvalidParams,
         HostError::LimitExceeded { .. } | HostError::OverCeiling { .. } | HostError::Exhausted { .. } => ErrorCode::CapExceeded,
-        HostError::Cancelled
-        | HostError::Unsupported { .. }
+        HostError::Cancelled => ErrorCode::Cancelled,
+        HostError::Unsupported { .. }
         | HostError::UnsupportedCapability { .. }
-        | HostError::InteractiveRequired { .. } => ErrorCode::Unavailable,
-        HostError::CommandFailed { .. } | HostError::UserStorageConflict { .. } | HostError::Trap { .. } => ErrorCode::CommandFailed,
+        | HostError::InteractiveRequired { .. }
+        | HostError::CommandFailed { .. }
+        | HostError::UserStorageConflict { .. }
+        | HostError::Trap { .. } => ErrorCode::Unavailable,
     };
     let message = error.to_string();
     let mut failure = Failure::new(code, message);
-    if let Ok(details) = serde_json::to_value(&error) {
+    if let Ok(Value::Object(details)) = serde_json::to_value(&error) {
         failure = failure.with_details(details);
     }
     failure

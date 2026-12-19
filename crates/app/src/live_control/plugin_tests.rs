@@ -170,8 +170,8 @@ fn live_editor_human_edit_during_plugin_run_returns_stale_revision_and_keeps_edi
 
     pump_until_done(&mut app, &ctx);
     let reply = client.receive(65536).unwrap().unwrap();
-    assert_eq!(reply["error"]["code"], "stale_revision", "{reply}");
-    assert_eq!(reply["error"]["details"]["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["code"], "stale_revision", "{reply}");
+    assert_eq!(reply["details"]["kind"], "stale_revision", "{reply}");
     assert_eq!(app.session.revision(), human_rev);
     assert_eq!(app.session.project().unwrap().name, "Human Edit During Run");
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
@@ -196,8 +196,8 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     app.cancel_remote_plugin_run();
     pump_until_done(&mut app, &ctx);
     let reply = client.receive(65536).unwrap().unwrap();
-    assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
-    assert_eq!(reply["error"]["details"]["kind"], "cancelled", "{reply}");
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert_eq!(reply["details"]["kind"], "cancelled", "{reply}");
     assert_eq!(app.session.revision(), rev_before);
     assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
@@ -205,18 +205,19 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     // Part B: MCP `Remote::execute_with_context` cancellation sends `plugin.cancel` over loopback.
     let endpoint = app.live_control.as_ref().unwrap();
     let port = endpoint.port();
-    let secret = endpoint.secret().to_owned();
+    let secret = endpoint.token.secret().to_owned();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_trigger = Arc::clone(&cancel_flag);
     let edit_dir_str = edit_dir.display().to_string();
     let approval_clone = approval.clone();
     let client_handle = thread::spawn(move || {
-        let mut remote = Remote::new(port, secret, Duration::from_secs(10));
+        let mut remote = Remote::new(port, &secret).unwrap();
         let context = CallContext { cancelled: cancel_flag, on_progress: None };
         remote.execute_with_context(
-            RUN_COMMAND,
-            &json!({"path": edit_dir_str, "approval": approval_clone, "entry": "rename-and-place", "params": {}}),
-            None,
+            json!({
+                "command": RUN_COMMAND,
+                "params": {"path": edit_dir_str, "approval": approval_clone, "entry": "rename-and-place", "params": {}}
+            }),
             &context,
         )
     });
@@ -236,7 +237,7 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     }
     pump_until_done(&mut app, &ctx);
     let err = client_handle.join().unwrap().expect_err("expected MCP cancellation");
-    assert_eq!(err.code, ErrorCode::Cancelled);
+    assert_eq!(err.code(), ErrorCode::Cancelled.as_str());
     assert_eq!(app.session.revision(), rev_before);
     assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
