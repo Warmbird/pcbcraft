@@ -122,6 +122,7 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
             message: format!("The {role} length {} of net {name} was not checked ({}): {reason}", mm(limit_nm as f64), measured.status),
             at,
             items,
+            clearance: None,
             nets: Vec::new(),
             length: Some(LengthFinding { rule, limit_nm, length_nm: None, with_vias_nm: None, deviation_nm: None }),
         });
@@ -145,6 +146,7 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
         ),
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
         length: Some(LengthFinding {
             rule,

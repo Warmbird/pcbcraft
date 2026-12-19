@@ -181,6 +181,7 @@ impl ParallelCheck {
                     message,
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
                     length: None,
                 });
@@ -292,6 +293,7 @@ impl ParallelCheck {
             ),
             at,
             items: items.into_iter().collect(),
+            clearance: None,
             nets: nets.into(),
             length: None,
         })
