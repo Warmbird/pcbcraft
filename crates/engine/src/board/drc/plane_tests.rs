@@ -56,7 +56,7 @@ fn findings<'a>(report: &'a serde_json::Value, kind: &str) -> Vec<&'a serde_json
 }
 
 /// Plane web findings in the row of test vias, away from the fixture's own pads.
-fn row<'a>(report: &'a serde_json::Value) -> Vec<&'a serde_json::Value> {
+fn row(report: &serde_json::Value) -> Vec<&serde_json::Value> {
     findings(report, "plane_perforation").into_iter().filter(|v| v["at"]["y_nm"].as_i64().unwrap() > 10 * MM).collect()
 }
 
