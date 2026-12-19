@@ -3975,15 +3975,15 @@ impl ItemShape {
     fn touches_shape(&self, other: &Self, ba: [f64; 4], bb: [f64; 4]) -> bool {
         match (self, other) {
             (Self::Single { contour: ca, layers: la }, Self::Single { contour: cb, layers: lb }) => layers_overlap(la, lb) && ca.touches(cb),
-            (Self::Layered(groups), Self::Single { contour: cb, layers: lb }) => {
-                groups.iter().any(|(ca, ga, la)| lb.as_ref().is_none_or(|b| la.iter().any(|l| b.contains(l))) && boxes_overlap(*ga, bb) && ca.touches(cb))
-            }
-            (Self::Single { contour: ca, layers: la }, Self::Layered(groups)) => {
-                groups.iter().any(|(cb, gb, lb)| la.as_ref().is_none_or(|a| lb.iter().any(|l| a.contains(l))) && boxes_overlap(ba, *gb) && ca.touches(cb))
-            }
-            (Self::Layered(ga), Self::Layered(gb)) => {
-                ga.iter().any(|(ca, ba, la)| gb.iter().any(|(cb, bb, lb)| la.iter().any(|l| lb.contains(l)) && boxes_overlap(*ba, *bb) && ca.touches(cb)))
-            }
+            (Self::Layered(groups), Self::Single { contour: cb, layers: lb }) => groups
+                .iter()
+                .any(|(ca, ga, la)| lb.as_ref().is_none_or(|b| la.iter().any(|l| b.contains(l))) && boxes_overlap(*ga, bb) && ca.touches(cb)),
+            (Self::Single { contour: ca, layers: la }, Self::Layered(groups)) => groups
+                .iter()
+                .any(|(cb, gb, lb)| la.as_ref().is_none_or(|a| lb.iter().any(|l| a.contains(l))) && boxes_overlap(ba, *gb) && ca.touches(cb)),
+            (Self::Layered(ga), Self::Layered(gb)) => ga
+                .iter()
+                .any(|(ca, ba, la)| gb.iter().any(|(cb, bb, lb)| la.iter().any(|l| lb.contains(l)) && boxes_overlap(*ba, *bb) && ca.touches(cb))),
         }
     }
 }

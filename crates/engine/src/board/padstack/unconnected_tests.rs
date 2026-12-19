@@ -1568,37 +1568,102 @@ fn restored_remove_via_and_pad_propagate_to_layer_local_neighbors() {
         assert_eq!(resumed.via_layers(via, &order), synchronous.via_layers(via, &order));
     }
 
-    // Part B: Restored dynamic plated through-hole pad (1.20 mm land, 0.30 mm drill, `remove`)
-    // propagates on In1 to a neighboring `remove` via 0.70 mm away on the same net, while In2
-    // stays bare for both.
+    // Part B: Restored dynamic plated through-hole pad (0.60 mm default, 1.20 mm In1 override,
+    // 0.30 mm drill, `remove`) propagates on In1 to a neighboring `remove` via 0.70 mm away on
+    // the same net, and symmetrically a restored 1.20 mm In1 `remove` via propagates to a
+    // neighboring 0.60 mm `remove` pad 2, while In2 stays bare for all four.
     let mut pad_session = super::tests::route_edit_fixture();
-    let [_p_front, p_in1, p_in2, _p_back] = four_copper(&pad_session);
+    let [p_front, p_in1, p_in2, _p_back] = four_copper(&pad_session);
     let fp_id = view(&pad_session).footprints().next().unwrap().id;
-    let pad_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
-    let mut th_pad = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
-    th_pad.opposite_copper = None;
-    th_pad.process = None;
-    th_pad.rotation = 0;
-    th_pad.width_nm = 1_200_000;
-    th_pad.height_nm = 1_200_000;
-    th_pad.shape = PadShape::Circle;
-    th_pad.corner_radius_nm = 0;
-    th_pad.drill_nm = Some(300_000);
-    th_pad.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    let pad1_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
+    let pad2_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "2").unwrap().center;
+    let mut th_pad1 = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad1.opposite_copper = None;
+    th_pad1.process = None;
+    th_pad1.rotation = 0;
+    th_pad1.width_nm = 600_000;
+    th_pad1.height_nm = 600_000;
+    th_pad1.shape = PadShape::Circle;
+    th_pad1.corner_radius_nm = 0;
+    th_pad1.drill_nm = Some(300_000);
+    th_pad1.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Inner { index: 1 },
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 1_200_000, height_nm: 1_200_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                    offset: pt(0, 0),
+                },
+            },
+        }],
+        unconnected_inner: Some(UnconnectedInner::None),
+        ..PadStack::default()
+    }));
     pad_session
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": pad_session.revision()}))
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad1, "expected_revision": pad_session.revision()}))
         .unwrap();
-    let neighbor_at = pt(pad_center.x_nm + 700_000, pad_center.y_nm);
-    // Neighboring via joins the pad on Front (0.60 + 0.30 = 0.90 > 0.70) and is `remove` on inner layers.
+    let mut th_pad2 = view(&pad_session).pad_properties(&fp_id, "2").unwrap().effective.clone();
+    th_pad2.opposite_copper = None;
+    th_pad2.process = None;
+    th_pad2.rotation = 0;
+    th_pad2.width_nm = 600_000;
+    th_pad2.height_nm = 600_000;
+    th_pad2.shape = PadShape::Circle;
+    th_pad2.corner_radius_nm = 0;
+    th_pad2.drill_nm = Some(300_000);
+    th_pad2.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
+    pad_session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "2", "properties": th_pad2, "expected_revision": pad_session.revision()}))
+        .unwrap();
+
+    // Pad 1 -> Via 1 propagation (0.70 mm spacing, joined on Front, far-side In1 track into pad 1).
+    let neighbor_at = pt(pad1_center.x_nm + 700_000, pad1_center.y_nm);
     add_via(&mut pad_session, neighbor_at, Some(json!({"unconnected_lands": "remove"})));
-    // Track enters the pad from the far side on In1 (does not touch the neighboring via).
+    let via1_id = view(&pad_session).vias()[0].id;
+    pad_session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": p_front, "width_nm": 200_000, "points": [pad1_center, neighbor_at], "expected_revision": pad_session.revision()}),
+        )
+        .unwrap();
     pad_session
         .apply(
             ADD_TRACKS,
             &json!({
                 "layer": p_in1,
                 "width_nm": 200_000,
-                "points": [pt(pad_center.x_nm - 2_000_000, pad_center.y_nm), pad_center],
+                "points": [pt(pad1_center.x_nm - 2_000_000, pad1_center.y_nm), pad1_center],
+                "expected_revision": pad_session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Via 2 -> Pad 2 propagation (0.70 mm spacing, joined on Front, far-side In1 track into via 2).
+    let via2_at = pt(pad2_center.x_nm + 700_000, pad2_center.y_nm);
+    add_via(
+        &mut pad_session,
+        via2_at,
+        Some(json!({
+            "copper": [
+                {"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 1_200_000}},
+            ],
+            "unconnected_lands": "remove",
+        })),
+    );
+    let via2_id = view(&pad_session).vias().iter().find(|v| v.id != via1_id).unwrap().id;
+    pad_session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": p_front, "width_nm": 200_000, "points": [pad2_center, via2_at], "expected_revision": pad_session.revision()}),
+        )
+        .unwrap();
+    pad_session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": p_in1,
+                "width_nm": 200_000,
+                "points": [via2_at, pt(via2_at.x_nm + 2_000_000, via2_at.y_nm)],
                 "expected_revision": pad_session.revision(),
             }),
         )
@@ -1606,16 +1671,28 @@ fn restored_remove_via_and_pad_propagate_to_layer_local_neighbors() {
 
     let p_board = view(&pad_session);
     let p_vias = p_board.inspect_vias();
-    let p_via_in1 = layer_entry(&p_vias[0], p_in1);
-    let p_via_in2 = layer_entry(&p_vias[0], p_in2);
-    assert_eq!(p_via_in1["connected"], json!(true), "restored plated pad must propagate to neighboring via on In1: {p_via_in1}");
-    assert_eq!(p_via_in1["reason"], "connected");
-    assert_eq!(p_via_in1["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
-    assert_eq!(p_via_in2["connected"], json!(false));
-    assert_eq!(p_via_in2["land"], json!("none"));
-    let pad_v = p_board.footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
-    assert!(pad_v.copper_land_on(p_in1).is_some());
-    assert!(pad_v.copper_land_on(p_in2).is_none());
+    let p_via1 = p_vias.iter().find(|v| v["id"] == json!(via1_id)).unwrap();
+    let p_via2 = p_vias.iter().find(|v| v["id"] == json!(via2_id)).unwrap();
+    let p_via1_in1 = layer_entry(p_via1, p_in1);
+    let p_via1_in2 = layer_entry(p_via1, p_in2);
+    let p_via2_in1 = layer_entry(p_via2, p_in1);
+    let p_via2_in2 = layer_entry(p_via2, p_in2);
+    assert_eq!(p_via1_in1["connected"], json!(true), "restored plated pad must propagate to neighboring via on In1: {p_via1_in1}");
+    assert_eq!(p_via1_in1["reason"], "connected");
+    assert_eq!(p_via1_in1["land"], json!({"shape": "circle", "diameter_nm": 600_000}));
+    assert_eq!(p_via1_in2["connected"], json!(false));
+    assert_eq!(p_via1_in2["land"], json!("none"));
+    assert_eq!(p_via2_in1["connected"], json!(true));
+    assert_eq!(p_via2_in1["land"], json!({"shape": "circle", "diameter_nm": 1_200_000}));
+    assert_eq!(p_via2_in2["connected"], json!(false));
+    assert_eq!(p_via2_in2["land"], json!("none"));
+    let fp_view = p_board.footprints().find(|f| f.id == fp_id).unwrap();
+    let pad1_v = fp_view.pads.iter().find(|p| p.number == "1").unwrap();
+    let pad2_v = fp_view.pads.iter().find(|p| p.number == "2").unwrap();
+    assert_eq!(pad1_v.copper_land_on(p_in1).map(|l| l.size_nm), Some((1_200_000, 1_200_000)));
+    assert!(pad1_v.copper_land_on(p_in2).is_none());
+    assert_eq!(pad2_v.copper_land_on(p_in1).map(|l| l.size_nm), Some((600_000, 600_000)));
+    assert!(pad2_v.copper_land_on(p_in2).is_none());
 
     let p_order = p_board.copper_order();
     let p_sync = super::inner_lands::InnerLandResolution::for_board(p_board);
@@ -1626,6 +1703,7 @@ fn restored_remove_via_and_pad_propagate_to_layer_local_neighbors() {
         assert_eq!(p_resumed.via_layers(via, &p_order), p_sync.via_layers(via, &p_order));
     }
     assert_eq!(p_resumed.pad_layers(&fp_id, "1"), p_sync.pad_layers(&fp_id, "1"));
+    assert_eq!(p_resumed.pad_layers(&fp_id, "2"), p_sync.pad_layers(&fp_id, "2"));
 }
 
 /// F2 regression: `pcb.replace_track_path` derives old contacts from source-layer resolved
@@ -1780,7 +1858,7 @@ fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
     // same-net track from Front to In2 restores the candidate In2 pad land and succeeds; with In2
     // statically omitted, the same layer change is refused naming the pad.
     let mut pad_session = super::tests::route_edit_fixture();
-    let [p_front, _p_in1, p_in2, _p_back] = four_copper(&pad_session);
+    let [p_front, _p_in1, p_in2, p_back] = four_copper(&pad_session);
     let fp_id = view(&pad_session).footprints().next().unwrap().id;
     let pad_center = view(&pad_session).footprints().next().unwrap().pads.iter().find(|p| p.number == "1").unwrap().center;
     let mut th_pad = view(&pad_session).pad_properties(&fp_id, "1").unwrap().effective.clone();
@@ -1796,7 +1874,8 @@ fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
     pad_session
         .apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": pad_session.revision()}))
         .unwrap();
-    // Anchor the track's net to pad 1 via a same-net via connected to pad 1 on Front.
+    // Anchor the track's net to pad 1 via a same-net via connected to pad 1 on Back (so the anchor
+    // track does not touch the Front run directly at p_start).
     let p_start = pt(pad_center.x_nm - 2_000_000, pad_center.y_nm + 400_000);
     let p_end = pt(pad_center.x_nm + 2_000_000, pad_center.y_nm + 400_000);
     add_via(&mut pad_session, p_start, None);
@@ -1804,7 +1883,7 @@ fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
         .apply(
             ADD_TRACKS,
             &json!({
-                "layer": p_front,
+                "layer": p_back,
                 "width_nm": 100_000,
                 "points": [pad_center, pt(pad_center.x_nm - 2_000_000, pad_center.y_nm), p_start],
                 "expected_revision": pad_session.revision(),
@@ -1821,7 +1900,8 @@ fn replace_track_path_uses_resolved_inner_via_and_pad_shapes() {
             &json!({"tracks": [pad_track_id], "points": [p_start, p_end], "layer": p_in2, "expected_revision": pad_session.revision()}),
         )
         .expect("moving same-net track onto dynamic remove PTH pad must restore candidate In2 land and keep contact");
-    assert!(view(&pad_session).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().copper_land_on(p_in2).is_some());
+    let pad_after = view(&pad_session).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+    assert!(pad_after.copper_land_on(p_in2).is_some());
 
     // Undo layer change, statically omit In2 on the pad, and verify moving to In2 is now refused.
     pad_session.apply("edit.undo", &Value::Null).unwrap();
@@ -2055,7 +2135,8 @@ fn remove_loops_uses_resolved_inner_via_lands_and_external_tails() {
         "commit must split long track {long_id}: {split_commit}"
     );
     assert!(!view(&split_session).tracks().iter().any(|t| t.id == long_id), "original long track must be replaced by its split tail");
-    let tail_tracks: Vec<_> = view(&split_session).tracks().iter().filter(|t| t.layer == s_in2 && t.start.y_nm == y_tail && t.end.y_nm == y_tail).collect();
+    let tail_tracks: Vec<_> =
+        view(&split_session).tracks().iter().filter(|t| t.layer == s_in2 && t.start.y_nm == y_tail && t.end.y_nm == y_tail).collect();
     assert_eq!(tail_tracks.len(), 1, "expected one surviving split tail on y_tail: {tail_tracks:?}");
     assert!(tail_tracks[0].start.x_nm.max(tail_tracks[0].end.x_nm) <= b2.x_nm, "redundant b2..b3 span must be trimmed: {:?}", tail_tracks[0]);
 }

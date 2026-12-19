@@ -474,7 +474,13 @@ impl ContactCheck {
     /// to be kept, `Ok(false)` while work remains, and refuses a path that would leave copper the
     /// run touched, naming the first lost contact in scan order. A pad split into layer groups
     /// counts as kept when any of its groups is touched.
-    pub(super) fn step(&mut self, source_view: BoardView<'_>, candidate_view: BoardView<'_>, lands: &[Land], budget: usize) -> Result<bool, CommandError> {
+    pub(super) fn step(
+        &mut self,
+        source_view: BoardView<'_>,
+        candidate_view: BoardView<'_>,
+        lands: &[Land],
+        budget: usize,
+    ) -> Result<bool, CommandError> {
         let pad_name = |key: &(String, String)| format!("pad {} of {}", key.1, key.0);
         let dynamic_candidate_pads = candidate_view.has_dynamic_pad_unconnected_inner();
         let mut remaining = budget.max(1);
