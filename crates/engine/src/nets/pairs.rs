@@ -53,6 +53,43 @@ pub struct Pair {
     /// Omission means active; review context survives save/reopen without physical qualification.
     #[serde(default, skip_serializing_if = "PairState::is_active", deserialize_with = "stored_state")]
     pub state: PairState,
+    /// Whether the link tolerates swapped members. Omission means a swap is an error; `null`
+    /// is not valid on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_inversion")]
+    pub inversion: Option<PolarityInversion>,
+}
+
+/// How the electrical rules check treats a member wired to a pin of the opposite polarity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolarityInversion {
+    /// The receivers tolerate lane inversion, so a swap is reported as a note.
+    Allowed,
+    /// Inversion is allowed and its note was reviewed, so a swap is counted but not listed.
+    Waived,
+}
+
+impl PolarityInversion {
+    /// Every value, in command and file order.
+    pub const ALL: [Self; 2] = [Self::Allowed, Self::Waived];
+
+    /// The command and file token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Waived => "waived",
+        }
+    }
+
+    /// Parse a command or file token.
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.as_str() == token)
+    }
+}
+
+/// A present `inversion` member must name a value; omission is the only way to clear it.
+fn stored_inversion<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<PolarityInversion>, D::Error> {
+    PolarityInversion::deserialize(de).map(Some)
 }
 
 /// Native records and review states are keyed objects, never positional aliases.
@@ -177,6 +214,11 @@ impl Registry {
         !self.pairs.is_empty()
     }
 
+    /// Whether any pair records an inversion choice, which only the newest project envelope stores.
+    pub(crate) fn has_pair_inversion(&self) -> bool {
+        self.pairs.iter().any(|pair| pair.inversion.is_some())
+    }
+
     /// Validate relationships within this registry; ownership comes from its single instance home.
     /// Historical members stay addressable without claiming a current routing/evaluation result.
     pub(crate) fn validate_pairs(&self) -> Result<(), String> {
@@ -299,6 +341,14 @@ impl PairMemberResolver {
                 }
             },
         }
+    }
+
+    /// Borrow the canonical anchor set of a resolved active network, without cloning.
+    pub(crate) fn network_anchors(&self, network_index: usize) -> Option<&std::collections::BTreeSet<super::Anchor>> {
+        let GraphState::Ready(Some(graph)) = &self.graph else {
+            return None;
+        };
+        graph.networks.get(network_index).map(|network| &network.anchors)
     }
 
     /// Resolve the display name of an active network only when a detailed finding needs it.

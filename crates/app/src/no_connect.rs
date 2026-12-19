@@ -583,6 +583,16 @@ impl PcbApp {
                             Row { target: None, label, summary, positions, issue: Some(finding.rule) }
                         }));
                     }
+                    if let Some(pairs) = diff_pair {
+                        built.extend(pairs.polarity_findings.iter().map(|finding| {
+                            let target = &finding.target;
+                            let label = format!("{} pin {}", target.part_reference, target.terminal);
+                            let severity = if finding.severity == "note" { "Note" } else { "Error" };
+                            let summary = format!("Differential pair {} · {severity} · {}", target.pair_name, finding.message);
+                            let positions = finding.appearances.iter().map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
                     let mut built: Vec<_> = built.into_iter().map(ErcRow::Navigable).collect();
                     if let Some(pairs) = diff_pair {
                         built.extend(pairs.findings.iter().map(|finding| ErcRow::DifferentialPair {
@@ -648,7 +658,7 @@ impl PcbApp {
             {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                    + diff_pair.map_or(0, |report| report.findings.len())
+                    + diff_pair.map_or(0, |report| report.findings.len() + report.polarity_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + pairing.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())

@@ -117,7 +117,7 @@ downward, before any rotation. The schematic grid is 1.27 mm (1,270,000 nm).
 | `name` | Shown in the parts browser, 1 to 64 characters. |
 | `reference_prefix` | 1 to 4 capital letters that start automatic references, such as `R`. |
 | `default_value` | The value a newly placed symbol shows, 1 to 64 characters. |
-| `terminals` | 1 to 1,024 logical connections, each with a stable `id` (the pin number: 1 to 8 letters, digits, `+`, `-` or `_`, unique in the symbol), an optional `name` up to 32 characters and an `electrical_type`: `passive`, `input`, `output`, `bidirectional`, `power_in`, `power_out`, `tri_state`, `open_collector`, `open_emitter`, `no_connect` or `unspecified`. Wires and footprints refer to a pin by its `id`. |
+| `terminals` | 1 to 1,024 logical connections, each with a stable `id` (the pin number: 1 to 8 letters, digits, `+`, `-` or `_`, unique in the symbol), an optional `name` up to 32 characters, an `electrical_type` (`passive`, `input`, `output`, `bidirectional`, `power_in`, `power_out`, `tri_state`, `open_collector`, `open_emitter`, `no_connect` or `unspecified`) and, in [symbol format 12](symbol-schema.md#differential-polarity), an optional explicit `differential_polarity` (`positive` or `negative`; omitted when unset and never inferred from pin names). Wires and footprints refer to a pin by its `id`. |
 | `units` | Drawn sections of the symbol. Each has an `id`, a `drawing` and `pins` that place each terminal. |
 
 Drawing strokes are `line` (`from_nm`, `to_nm`), `polyline` (`points_nm`, 2 to
@@ -170,6 +170,8 @@ The native parser and placement commands support:
   contact in the same unit. Format 8 extends the range of pins, pin leads and
   drawings to 500 mm. The Symbol Editor moves a draft to format 6 or 8 when an
   edit needs it. A placement must keep its pins within the sheet bounds.
+  Format 12 keeps format 11's rules and adds optional explicit differential
+  polarity on terminals.
 
 ## Native sources
 

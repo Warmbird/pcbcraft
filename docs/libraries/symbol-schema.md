@@ -20,6 +20,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
 | `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
 | `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
+| `pcbcraft-symbol/12` | [Version 12](../schemas/symbol-v12.schema.json) | Optional explicit differential polarity on logical terminals; retains version 11 |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
@@ -149,6 +150,21 @@ swap or move terminals or change connectivity. See [placed-part storage](../form
 The current project format stores alternate choices and designator locks
 independently. Project/56 remains readable for older projects that combine them.
 
+## Differential polarity
+
+A version-12 terminal can declare `"differential_polarity": "positive"` or
+`"differential_polarity": "negative"`. Omit the field for an unmarked terminal;
+`null` is not valid, and versions 1–11 refuse the field. All appearances of a
+logical terminal share the same declaration, including in inactive units.
+
+Polarity is preserved in pinned project copies and in editable
+`pcbcraft-library-item/19` drafts. Marked editor exports use symbol version 12;
+exports without polarity keep the older version their content needs.
+Projects and symbols that do not use the field are not migrated. ERC uses the
+declaration only for explicitly recorded differential pairs; pin names alone do
+not specify polarity. See the [symbol library guide](symbol-library.md) and the
+[ERC command documentation](../automation/board-commands.md).
+
 ## Explicit category defaults
 
 The version-3 field has this shape:
@@ -226,9 +242,9 @@ a hierarchy subtree, allocates that part only once.
 
 The symbol editor can add and select units through the shared authoring actions.
 It retains source unit order, inactive drawings and globally unique primitive IDs in
-the editable library item. Shared terminal name, type and alternate-list edits
-propagate to other appearances, and native export uses format 5 for any unit
-count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
+the editable library item. Shared terminal name, type, differential polarity and alternate-list edits
+propagate to other appearances. Native export for a new unmarked definition
+uses format 5 for any unit count. Explicit [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering)
 changes only the authored definition, including its shared terminal appearances;
 it adds no saved fields. It does not swap terminals/gates in placed instances or
 update their native package mappings. Alternative symbol definitions for a part,
@@ -246,8 +262,8 @@ stable part order. It never moves a part that already holds several units.
 
 The pinned symbol, Value, reusable part/manufacturer selection, package
 assignment, authored fields and part groups must match. A spare slot needs
-the same drawing and an unambiguous match for each pin's role, position and
-alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
+the same drawing and an unambiguous match for each pin's role, position,
+differential polarity and alternate functions. Shared pins keep their terminal numbers. Completion refuses the whole edit if
 reassignment changes which pins are connected or joins or splits a net.
 If a transfer would change net anchors, every meaningful net in the project
 must already have an active identity record with a saved net number. This

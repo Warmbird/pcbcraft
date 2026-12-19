@@ -155,6 +155,24 @@ pub struct AlternatePinFunction {
     pub electrical_type: ElectricalType,
 }
 
+/// Explicit differential-pair side on a symbol terminal; never inferred from pin names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DifferentialPolarity {
+    Positive,
+    Negative,
+}
+
+impl DifferentialPolarity {
+    /// Canonical schema and inspection token for this differential polarity.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Negative => "negative",
+        }
+    }
+}
+
 /// One pin of a symbol: its number, geometry, primary function and declared alternatives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinDefinition {
@@ -163,6 +181,8 @@ pub struct PinDefinition {
     pub offset: Point,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
+    /// Explicit differential polarity for `pcbcraft-symbol/12` terminals; never inferred from names.
+    pub differential_polarity: Option<DifferentialPolarity>,
     /// Declared alternatives, shared across every appearance of this terminal.
     pub alternates: Vec<AlternatePinFunction>,
     /// None preserves legacy definitions whose pin leads are separate drawing strokes.
@@ -170,6 +190,12 @@ pub struct PinDefinition {
 }
 
 impl PinDefinition {
+    /// Absolute position of this unit pin after mirroring and rotation about the placement center.
+    pub(crate) fn placed_position(&self, center: Point, turns: u8, mirrored: bool) -> Point {
+        let (x, y) = place(self.offset.x_nm, self.offset.y_nm, turns, mirrored);
+        Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y }
+    }
+
     /// Look up an alternate by its exact name, never by its presentation order.
     pub fn alternate(&self, name: &str) -> Option<&AlternatePinFunction> {
         self.alternates.iter().find(|function| function.name == name)
@@ -248,14 +274,8 @@ impl SymbolUnit {
     }
     /// Transform this unit's pin anchors into absolute schematic coordinates. A mirrored unit is
     /// reflected left-to-right about its center before it is turned.
-    pub fn pin_positions(&self, Point { x_nm, y_nm }: Point, turns: u8, mirrored: bool) -> Vec<Point> {
-        self.pins
-            .iter()
-            .map(|pin| {
-                let (x, y) = place(pin.offset.x_nm, pin.offset.y_nm, turns, mirrored);
-                Point { x_nm: x_nm + x, y_nm: y_nm + y }
-            })
-            .collect()
+    pub fn pin_positions(&self, center: Point, turns: u8, mirrored: bool) -> Vec<Point> {
+        self.pins.iter().map(|pin| pin.placed_position(center, turns, mirrored)).collect()
     }
 }
 
@@ -270,6 +290,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            12 => crate::library::SYMBOL_FORMAT_V12,
             11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
             9 => crate::library::SYMBOL_FORMAT_V9,
@@ -672,6 +693,9 @@ impl SymbolPlacement {
                 });
                 if let Some(name) = name {
                     pin["name"] = json!(name);
+                }
+                if let Some(polarity) = definition.differential_polarity {
+                    pin["differential_polarity"] = json!(polarity.as_str());
                 }
                 if !definition.alternates.is_empty() {
                     pin["alternates"] = json!(definition.alternates);

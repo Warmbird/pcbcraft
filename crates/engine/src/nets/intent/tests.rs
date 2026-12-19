@@ -458,6 +458,7 @@ fn authored_electrical_intent_composes_with_differential_pairs() {
             negative: negative.net,
             name: "TEST".into(),
             state: crate::nets::PairState::Active {},
+            inversion: None,
         };
         let mut project = session.project().unwrap().clone();
         Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair)]);

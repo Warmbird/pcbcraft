@@ -20,7 +20,7 @@ pub use overview::{CrossSheetNet, SHEET_OVERVIEW, SheetOverview, SheetOverviewBa
 mod pairs;
 pub use pair_commands::{CREATE_PAIR, PairEditJob, PairEditSource, PreparedPairEdit, REMOVE_PAIR, UPDATE_PAIR, is_pair_edit, new_pair_id};
 pub(crate) use pairs::name_schema as pair_name_schema;
-pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState};
+pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState, PolarityInversion};
 pub(crate) use pairs::{PairMemberResolver, PairMemberStatus};
 mod properties;
 mod reconcile;

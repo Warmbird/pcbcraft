@@ -95,7 +95,7 @@ fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
 }
 
-/// Check declared differential pairs for missing members without editing project state.
+/// Check declared differential pairs for missing members and pin-polarity swaps without editing project state.
 fn differential_pair_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::DifferentialPairCheck(differential_pair::check(project, revision))
 }
@@ -106,7 +106,7 @@ fn differential_pair_rule(project: &Project, revision: u64) -> RuleResult {
 pub enum RuleResult {
     /// The no-connect evaluator's report, exactly as `schematic.check_no_connects` returns it.
     NoConnectCheck(no_connect::Report),
-    /// Missing members of explicit differential pairs.
+    /// Missing members and pin-polarity swaps of explicit differential pairs.
     DifferentialPairCheck(differential_pair::Report),
     /// The bus rule's findings.
     BusCheck(buses::Report),
@@ -131,12 +131,12 @@ impl RuleResult {
         }
     }
 
-    /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
-    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    /// How many of [`Self::total_findings`] are errors rather than warnings or notes, including
+    /// findings beyond the detailed list. Every unmatched hierarchical label is an error.
     pub fn total_errors(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_errors,
-            Self::DifferentialPairCheck(report) => report.total_findings,
+            Self::DifferentialPairCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,

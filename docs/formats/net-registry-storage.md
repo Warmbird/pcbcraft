@@ -65,6 +65,15 @@ relationship keeps its original pair and member UUIDs without following
 successors and transitions to `needs_review` with a review reason. Creating a
 pair or changing its endpoints requires active (live) member nets.
 
+An optional `inversion` member says how the
+[electrical rules check](../automation/board-commands.md#electrical-rules-check) treats a
+member wired to a pin of the opposite explicit polarity: omitted, the swap is an error;
+`"allowed"` (for receivers that tolerate lane inversion) reports it as a note; `"waived"`
+also leaves that note out of the report. `null` and other values are refused. A project
+with any pair that has `inversion` is written as `pcbcraft-project/79`, so earlier
+readers report a newer file; that format requires such a pair, and its instance header
+is unchanged.
+
 The current project and instance formats accept optional pairs. Historical
 project/45 and instances/8 require pairs. A present `pairs` array must be
 nonempty. Registries can be fully numbered or fully unnumbered. Existing class

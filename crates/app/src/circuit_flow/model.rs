@@ -7,7 +7,7 @@ use std::{
 
 use pcbcraft_engine::{
     Project,
-    library::{SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SimulationBinding, SimulationModel, parts::Quantity},
+    library::{SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SYMBOL_FORMAT_V12, SimulationBinding, SimulationModel, parts::Quantity},
     netlist::{ComponentKind, Netlist, TerminalRef},
     schematic::{SymbolDefinition, Wire, WireEndpoint},
     wire::path_contains_point,
@@ -197,7 +197,7 @@ fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef
 /// Use authored model bindings for current definitions. The older assignments
 /// remain readable for already-pinned shipped passives and prototype circuits.
 fn binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
-    if matches!(definition.format(), SYMBOL_FORMAT_V10 | SYMBOL_FORMAT_V11) {
+    if matches!(definition.format(), SYMBOL_FORMAT_V10 | SYMBOL_FORMAT_V11 | SYMBOL_FORMAT_V12) {
         return definition.simulation.clone();
     }
     let model = match (definition.library.as_str(), definition.id.as_str(), definition.revision()) {

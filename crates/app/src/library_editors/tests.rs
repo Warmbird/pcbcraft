@@ -1723,11 +1723,21 @@ fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
     let mut app = PcbApp::default();
     let id = app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     app.run_window_command(&Context::default(), "app.library_focus", &json!({"document":id})).unwrap();
-    let Primitive::Pin { number, at, alternates, appearance, .. } = app.library_editors.documents[&id].session.snapshot().objects[&1].clone() else {
+    let Primitive::Pin { number, at, differential_polarity, alternates, appearance, .. } =
+        app.library_editors.documents[&id].session.snapshot().objects[&1].clone()
+    else {
         panic!("pin 1 expected")
     };
     assert_eq!(number, "1");
-    let vcc = Primitive::Pin { number, name: Some("VCC".into()), electrical_type: ElectricalType::PowerIn, alternates, at, appearance };
+    let vcc = Primitive::Pin {
+        number,
+        name: Some("VCC".into()),
+        electrical_type: ElectricalType::PowerIn,
+        differential_polarity,
+        alternates,
+        at,
+        appearance,
+    };
     app.library_editors.edit(id, 0, Action::Replace { object: 1, primitive: vcc.clone() }).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();

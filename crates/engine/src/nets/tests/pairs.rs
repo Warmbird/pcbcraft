@@ -14,7 +14,7 @@ fn paired(board: bool) -> (Session, Pair, String) {
     let positive = id_for(&session, &json!({"net_label":labels[0].object_id()}));
     let negative = id_for(&session, &json!({"net_label":labels[1].object_id()}));
     let label = labels[0].object_id();
-    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "Signal".into(), state: PairState::Active {} };
+    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "Signal".into(), state: PairState::Active {}, inversion: None };
     let mut project = project.clone();
     Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
     session.change(project).unwrap();
@@ -432,6 +432,7 @@ fn pair_resource_edges_are_bounded_and_history_shares_records() {
                     negative: Uuid::from_u128(2 * index as u128 + 2),
                     name: "界".repeat(MAX_PAIR_NAME_CHARS),
                     state: PairState::NeedsReview { reason: "界".repeat(MAX_PAIR_NAME_CHARS) },
+                    inversion: None,
                 })
             })
             .collect(),
@@ -577,6 +578,7 @@ fn pair_bytes_cross_the_registry_budget_without_publishing_edits() {
                     negative: members[1],
                     name: "界".repeat(MAX_PAIR_NAME_CHARS),
                     state: PairState::NeedsReview { reason: "界".repeat(MAX_PAIR_NAME_CHARS) },
+                    inversion: None,
                 })
             })
             .collect(),
@@ -629,6 +631,7 @@ fn pair_only_candidates_reject_atomically_with_an_empty_registry() {
         negative: Uuid::from_u128(9002),
         name: "Missing members".into(),
         state: PairState::default(),
+        inversion: None,
     })]);
     let mut unopened = Session::default();
     for target in [&mut session, &mut unopened] {
@@ -741,6 +744,70 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
                 assert_eq!(serde_json::from_slice::<Value>(&lower[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
+        }
+    }
+}
+
+/// The shared pair commands set, keep and clear a pair's inversion choice. Only a project with
+/// one is written as project/79, in both storage homes; clearing the last choice restores the
+/// earlier bytes, and readers refuse the choice in an earlier envelope, project/79 without one,
+/// an explicit null and an unknown value.
+#[test]
+fn pair_inversion_selects_project_79_and_round_trips_in_both_storage_homes() {
+    for board in [false, true] {
+        let (mut session, pair, _) = paired(board);
+        let plain = encode_documents(session.snapshot().unwrap()).unwrap();
+        let path = session.project().unwrap().instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
+        let edit = |inversion: Option<Value>| {
+            let mut params = json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative});
+            if let Some(inversion) = inversion {
+                params["inversion"] = inversion;
+            }
+            params
+        };
+        apply(&mut session, UPDATE_PAIR, edit(Some(json!("allowed"))));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Allowed));
+        let allowed = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&allowed[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
+        let mut stored: Value = serde_json::from_slice(&allowed[&path]).unwrap();
+        assert_eq!(stored_registry(&mut stored)["pairs"][0]["inversion"], "allowed");
+        if board {
+            assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
+        }
+        round_trip(&session);
+        assert_eq!(session.project().unwrap().inspect_net_registry().unwrap()["pairs"][0]["inversion"], "allowed");
+
+        // Omission keeps the choice; waived replaces it; null clears it and restores the old bytes.
+        apply(&mut session, UPDATE_PAIR, edit(None));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), allowed);
+        apply(&mut session, UPDATE_PAIR, edit(Some(json!("waived"))));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Waived));
+        round_trip(&session);
+        apply(&mut session, UPDATE_PAIR, edit(Some(Value::Null)));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, None);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), plain);
+        apply(&mut session, "edit.undo", json!({}));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Waived));
+        let mut unknown = edit(Some(json!("sometimes")));
+        unknown["expected_revision"] = json!(session.revision());
+        let revision = session.revision();
+        assert!(session.apply(UPDATE_PAIR, &unknown).is_err());
+        assert_eq!(session.revision(), revision);
+
+        // An earlier envelope cannot hold the choice, and project/79 requires one.
+        let mut earlier: Value = serde_json::from_slice(&allowed[ENTRY_POINT]).unwrap();
+        earlier["format"] = json!(crate::persistence::CURRENT_PROJECT_FORMAT);
+        let error = decode_documents(&replaced(&allowed, ENTRY_POINT, &earlier)).err().unwrap();
+        assert!(error.contains("requires pcbcraft-project/79"), "{error}");
+        let mut empty: Value = serde_json::from_slice(&plain[ENTRY_POINT]).unwrap();
+        empty["format"] = json!(crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
+        let error = decode_documents(&replaced(&plain, ENTRY_POINT, &empty)).err().unwrap();
+        assert!(error.contains("that format requires one"), "{error}");
+        for invalid in [Value::Null, json!("sometimes")] {
+            let mut stored: Value = serde_json::from_slice(&allowed[&path]).unwrap();
+            stored_registry(&mut stored)["pairs"][0]["inversion"] = invalid;
+            assert!(decode_documents(&replaced(&allowed, &path, &stored)).is_err());
         }
     }
 }

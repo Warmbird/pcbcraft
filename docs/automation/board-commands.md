@@ -260,8 +260,14 @@ The rules, in this order, are:
   with exact `total_findings` and `total_errors`.
 - `differential_pair`: `result.differential_pair_check` reports a `missing_positive_net`
   or `missing_negative_net` error for each member of an explicit net-registry pair
-  that no longer resolves to an active net. Names alone never declare pairs. The
-  report lists up to 256 findings and gives the exact total.
+  that no longer resolves to an active net. It reports `polarity_swapped` in
+  `polarity_findings` when an active member reaches a pin whose
+  [explicit polarity](../libraries/symbol-schema.md#differential-polarity) is the
+  opposite one; the message names the net, the pin and the part. A polarity finding
+  is an `error`, or a `note` when the pair's `inversion` is `allowed`; with
+  `inversion` `waived` it is left out and counted in `waived_findings`. Names alone
+  never declare pairs or polarity. The two arrays share one limit of 256 detailed
+  findings; `total_findings` and `total_errors` are exact.
 
 Two runs on one revision return identical bytes.
 

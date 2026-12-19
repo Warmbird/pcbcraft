@@ -75,7 +75,7 @@ pub(crate) fn write_intents(intents: &BTreeMap<String, ElectricalType>) -> Optio
 }
 
 /// One current drawing of a logical terminal, suitable for navigation and marker painting.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Appearance {
     pub sheet: SheetTarget,
     pub symbol: String,

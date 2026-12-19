@@ -81,6 +81,10 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with every one of its records optional, page references included, plus a required
+/// differential pair with an `inversion` choice. Written only while a pair has one, so earlier
+/// readers report a newer file instead of an unknown pair field, and other projects keep their header.
+pub const PAIR_INVERSION_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -426,13 +430,14 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
+                    | PAIR_INVERSION_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
-/// field is true.
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their
+/// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -442,8 +447,10 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+            || (matches!(
+                header.format.as_str(),
+                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | PAIR_INVERSION_PROJECT_FORMAT
+            ) && header.simulation_setup == Some(true))
     })
 }
 
@@ -469,11 +476,14 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    pair_inversion: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.page_references {
+    if needs.pair_inversion {
+        PAIR_INVERSION_PROJECT_FORMAT
+    } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
     } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
@@ -518,6 +528,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_thermal: project.net_classes.has_thermal(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        pair_inversion: project.net_registry.has_pair_inversion(),
     })
 }
 
@@ -718,7 +729,8 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | PAIR_INVERSION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1059,20 +1071,28 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`.
+    // `page_references`. Project/79 makes page references optional too and requires a
+    // differential pair with an `inversion` choice.
+    let pair_inversion_format = project.format == PAIR_INVERSION_PROJECT_FORMAT;
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
-        (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (required, Some(settings)) if required || pair_inversion_format => {
+            Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?)
+        }
         (false, None) => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
+    // Project/78 and /79 accept every earlier optional record.
+    let optional_superset = page_reference_format || pair_inversion_format;
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
-    let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let variable_format = optional_superset || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | PAIR_INVERSION_PROJECT_FORMAT, Some(true)) => {
+            true
+        }
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | PAIR_INVERSION_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1080,7 +1100,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     // Checked first, so an earlier header names the alternates rather than a later rule.
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
-        (false, true) if !page_reference_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
+        (false, true) if !optional_superset => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
         (true, false) => return Err(format!("{ENTRY_POINT}: {ALTERNATES_PROJECT_FORMAT} holds alternate parts, and that format requires them.")),
         _ => {}
     }
@@ -1524,6 +1544,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !lock_format && !recipe_format && !pin_function_format {
         check_project_field(&incoming_format, "differential pairs", pair_format, stored_registry.is_some_and(crate::nets::Registry::has_pairs))?;
     }
+    if pair_inversion_format != stored_registry.is_some_and(crate::nets::Registry::has_pair_inversion) {
+        return Err(format!(
+            "{ENTRY_POINT}: a differential pair inversion choice requires {PAIR_INVERSION_PROJECT_FORMAT}, and that format requires one."
+        ));
+    }
     // The project envelope versions authored net and class intent, including fields nested
     // inside the project-owned net-class catalog. Older projects cannot carry them.
     let net_intent = stored_registry.is_some_and(crate::nets::Registry::has_authored_intent);
@@ -1532,7 +1557,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
-    if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format {
+    if has_thermal && !class_thermal_format && !alternates_format && !optional_superset {
         return Err(format!(
             "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
         ));
@@ -2694,7 +2719,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V12)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -2792,7 +2817,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                     return Err(fail("invalid symbol identity".into()));
                 }
                 let value: serde_json::Value = parse(documents, &symbol_path)?;
-                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V12)?;
                 let definition = crate::library::read_saved_copy(value).map_err(|error| format!("{symbol_path}: {error}"))?;
                 if (definition.library.as_str(), definition.id.as_str(), definition.revision()) != (key.0.as_str(), key.1.as_str(), key.2) {
                     return Err(format!("{symbol_path}: saved symbol identity does not match its file name"));
@@ -3255,7 +3280,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
+    const NEWEST: &'static str = PAIR_INVERSION_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3883,6 +3908,7 @@ impl DocumentsEncoder {
                         class_thermal: p.net_classes.has_thermal(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        pair_inversion: p.net_registry.has_pair_inversion(),
                     });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3955,8 +3981,11 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
+                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some()
+                        || p.net_registry.has_pair_inversion())
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");

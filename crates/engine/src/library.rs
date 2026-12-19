@@ -97,6 +97,8 @@ pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
 pub const SYMBOL_FORMAT_V10: &str = "pcbcraft-symbol/10";
 /// Native symbol definitions with semiconductor models and ordered terminal mappings.
 pub const SYMBOL_FORMAT_V11: &str = "pcbcraft-symbol/11";
+/// Native symbols whose logical terminals may declare explicit differential-pair polarity.
+pub const SYMBOL_FORMAT_V12: &str = "pcbcraft-symbol/12";
 
 /// Solver-independent identity of a supported schematic primitive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,8 +346,17 @@ struct TerminalFile {
     #[serde(default)]
     name: Option<String>,
     electrical_type: ElectricalType,
+    #[serde(default, deserialize_with = "authored_differential_polarity")]
+    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
     #[serde(default, deserialize_with = "alternate_list")]
     alternates: Option<Vec<crate::schematic::AlternatePinFunction>>,
+}
+
+/// Reject explicit null or invalid differential-polarity spellings on library terminals.
+pub(crate) fn authored_differential_polarity<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::schematic::DifferentialPolarity>, D::Error> {
+    crate::schematic::DifferentialPolarity::deserialize(d).map(Some)
 }
 
 /// Preserve omission so older symbol envelopes can reject a present list.
@@ -396,10 +407,10 @@ struct PinFile {
 
 /// Parse and check one symbol file.
 ///
-/// The file must use one of formats 1–11 with no unknown fields.
+/// The file must use one of formats 1–12 with no unknown fields.
 /// Version 2 validates explicit electrical roles and instance defaults; version 3 adds an explicit category binding.
 /// A symbol has up to 1,024 logical terminals, each with a unique ID of 1 to 8 letters, digits, `+`, `-` or `_`.
-/// Formats 1–3 contain one unit; formats 4–11 support up to 32 units sharing the logical terminal table.
+/// Formats 1–3 contain one unit; formats 4–12 support up to 32 units sharing the logical terminal table.
 /// Format 5 adds alternate functions. Each unit has at most one appearance per terminal.
 /// Formats 1–5 require a nonempty unit and pins on the 1.27 mm grid within 12.7 mm of the origin.
 /// Format 6 permits pinless units and exact pin coordinates within 100 mm of the origin.
@@ -407,6 +418,8 @@ struct PinFile {
 /// Format 8 widens the reach of pins, lead ends and drawings from 100 mm to 500 mm.
 /// Format 9 keeps format 8 and adds an optional `source` provenance record, validated as a
 /// footprint's; earlier formats refuse the field.
+/// Format 12 adds an optional explicit `differential_polarity` (`positive` or `negative`) on
+/// logical terminals; earlier formats refuse the field.
 /// Drawings have at most 256 strokes within
 /// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
@@ -435,6 +448,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V10) => 10,
         Some(SYMBOL_FORMAT_V11) => 11,
         Some(SYMBOL_FORMAT_V9) => 9,
+        Some(SYMBOL_FORMAT_V12) => 12,
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -456,6 +470,11 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     }
     if format_version < 11 && value["simulation"].get("parameters").is_some() {
         return Err("Simulation model parameters require pcbcraft-symbol/11.".into());
+    }
+    if format_version < 12
+        && value["terminals"].as_array().is_some_and(|terminals| terminals.iter().any(|pin| pin.get("differential_polarity").is_some()))
+    {
+        return Err(format!("`differential_polarity` requires {SYMBOL_FORMAT_V12}."));
     }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == 3 && file.category.is_none() {
@@ -525,7 +544,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–11 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–12 support 1 to 32 units".into());
     }
     let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
@@ -573,6 +592,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
                 offset: Point { x_nm, y_nm },
                 name: terminal.name.clone(),
                 electrical_type: terminal.electrical_type,
+                differential_polarity: terminal.differential_polarity,
                 alternates: terminal.alternates.clone().unwrap_or_default(),
             });
         }
@@ -776,6 +796,7 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
                 id: &pin.number,
                 name: pin.name.as_deref(),
                 electrical_type: pin.electrical_type,
+                differential_polarity: pin.differential_polarity,
                 alternates: &pin.alternates,
             })
             .collect(),
@@ -838,6 +859,8 @@ struct SavedTerminal<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
     electrical_type: ElectricalType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
     #[serde(skip_serializing_if = "<[crate::schematic::AlternatePinFunction]>::is_empty")]
     alternates: &'a [crate::schematic::AlternatePinFunction],
 }

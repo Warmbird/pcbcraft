@@ -1552,3 +1552,113 @@ fn erc_dialog_runs_incrementally_and_discards_cancelled_superseded_edited_and_re
     assert!(!h.state().erc_pending());
     assert!(h.state().session.erc_report().is_none(), "reopened session must never publish pre-reopen ERC");
 }
+
+/// The ERC dialog and live MCP report the same differential-pair polarity-swap error for USB_P
+/// wired to D-, and the dialog's Show button navigates to the swapped part.
+#[test]
+fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
+    use pcbcraft_engine::{
+        erc,
+        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
+        net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "usb-parts",
+        "name": "USB Parts",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V12,
+        "id": "usb-port",
+        "revision": 1,
+        "name": "USB Port",
+        "reference_prefix": "U",
+        "default_value": "USB",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "differential_polarity": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "differential_polarity": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -1_270_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, 1_270_000]}
+            ]
+        }]
+    });
+    let lib_docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/usb-port.json".into(), symbol.to_string())]);
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.session.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": lib_docs})).unwrap();
+    let definition = app.session.libraries().symbol("usb-parts", "usb-port", 1).unwrap().clone();
+    let digest = symbol_digest(&definition).unwrap();
+    let rev = app.session.revision();
+    app.run(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "usb-parts",
+            "definition": "usb-port",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": rev
+        }),
+    );
+    let symbol_id = app.session.project().unwrap().symbols()[0].id();
+    let d_minus = app.session.project().unwrap().symbols()[0].pins()[1];
+    let rev = app.session.revision();
+    app.run(net_labels::ADD, &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": rev}));
+    let rev = app.session.revision();
+    app.run(net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": rev}));
+
+    let inspected = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pos_id = net_id("USB_P");
+    let neg_id = net_id("USB_N");
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    // Keep the current format; legacy project/45 cannot contain modern pinned symbols.
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
+        "id": "00000000-0000-0000-0000-000000009100",
+        "positive": pos_id,
+        "negative": neg_id,
+        "name": "USB"
+    }]);
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let revision = h.state().session.revision();
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins, Differential pairs"));
+    h.get_by_label("Differential pair USB · Error");
+    h.get_by_label("Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
+
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let ctx = egui::Context::default();
+    let request = json!({"method":"engine.execute","params":{"command":erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
+
+    click(&mut h, "Show U1 pin 2");
+    assert!(h.state().views.active.schematic.selection.symbols.contains(&symbol_id));
+}

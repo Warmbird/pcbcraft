@@ -316,8 +316,8 @@ fn offer(slots: &mut Slots, id: u64, owner: &Owner<'_>) {
     }
 }
 
-/// Match the selected drawing only when pins have uniquely corresponding roles, positions and
-/// alternate functions. Same-token matches take precedence for shared pins.
+/// Match the selected drawing only when pins have uniquely corresponding roles, positions,
+/// differential polarity and alternate functions. Same-token matches take precedence for shared pins.
 fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Terminal)>> {
     let from = symbol.unit_definition();
     let to = &symbol.definition.units[slot];
@@ -342,6 +342,7 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
                 pin.offset == other.offset
                     && pin.name == other.name
                     && pin.electrical_type == other.electrical_type
+                    && pin.differential_polarity == other.differential_polarity
                     && pin.alternates == other.alternates
                     && pin.appearance == other.appearance
             };

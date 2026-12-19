@@ -61,6 +61,9 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 /// Library item format 13 plus a finished-hole tolerance or press-fit, which it requires. Filled
 /// silkscreen artwork and rule areas that allow pad nets are optional here.
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
+/// A version-12 symbol draft whose terminals may declare explicit differential-pair polarity.
+/// It keeps every optional record of formats 12, 14 and 15.
+const DIFFERENTIAL_POLARITY_FORMAT: &str = "pcbcraft-library-item/19";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -138,6 +141,8 @@ pub enum Primitive {
         number: String,
         name: Option<String>,
         electrical_type: ElectricalType,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "library::authored_differential_polarity")]
+        differential_polarity: Option<crate::schematic::DifferentialPolarity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "library::authored_alternates")]
         alternates: Vec<crate::schematic::AlternatePinFunction>,
         at: Point,
@@ -238,10 +243,11 @@ impl Primitive {
                     height_max_nm: artwork.height_max_nm,
                 },
             },
-            Self::Pin { number, name, electrical_type, alternates, at: p, appearance } => Self::Pin {
+            Self::Pin { number, name, electrical_type, differential_polarity, alternates, at: p, appearance } => Self::Pin {
                 number: number.clone(),
                 name: name.clone(),
                 electrical_type: *electrical_type,
+                differential_polarity: *differential_polarity,
                 alternates: alternates.clone(),
                 at: at(*p)?,
                 appearance: appearance.clone(),
@@ -704,6 +710,7 @@ impl Item {
                     number: "1".into(),
                     name: Some("IN".into()),
                     electrical_type: ElectricalType::Passive,
+                    differential_polarity: None,
                     alternates: Vec::new(),
                     at: point(-5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance::default()),
@@ -716,6 +723,7 @@ impl Item {
                     number: "2".into(),
                     name: Some("OUT".into()),
                     electrical_type: ElectricalType::Passive,
+                    differential_polarity: None,
                     alternates: Vec::new(),
                     at: point(5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance { orientation: crate::schematic::PinOrientation::Left, ..Default::default() }),
@@ -837,6 +845,7 @@ impl Item {
                         number: pin.number.clone(),
                         name: pin.name.clone(),
                         electrical_type: pin.electrical_type,
+                        differential_polarity: pin.differential_polarity,
                         alternates: pin.alternates.clone(),
                         at: pin.offset,
                         appearance: pin.appearance.clone().or_else(|| fork.then(|| operations::legacy_pin(unit, pin, &mut consumed)).flatten()),
@@ -869,6 +878,7 @@ impl Item {
             library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V12 => item.format = DIFFERENTIAL_POLARITY_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
@@ -1054,6 +1064,25 @@ impl Item {
             .any(|p| matches!(p, Primitive::Pin { alternates, .. } if !alternates.is_empty()))
     }
 
+    /// Check whether any pin in the draft declares differential-pair polarity, including inactive units.
+    fn has_differential_polarity(&self) -> bool {
+        self.objects
+            .values()
+            .chain(self.other_units.values().flat_map(BTreeMap::values))
+            .any(|p| matches!(p, Primitive::Pin { differential_polarity: Some(_), .. }))
+    }
+
+    /// The native symbol format a polarity draft writes once no pin declares a polarity: the
+    /// narrowest one its other optional records need, so clearing every polarity drops format 12.
+    fn polarity_free_symbol_format(&self) -> &'static str {
+        match &self.simulation {
+            Some(binding) if binding.model.semiconductor().is_some() => library::SYMBOL_FORMAT_V11,
+            Some(_) => library::SYMBOL_FORMAT_V10,
+            None if self.original_source.is_some() => library::SYMBOL_FORMAT_V9,
+            None => library::SYMBOL_FORMAT_V8,
+        }
+    }
+
     /// Validate draft and native definitions through the same path. Newly authored symbols
     /// and footprints use their current native formats regardless of optional records.
     fn native_mode(&self, draft: bool) -> Result<Value, String> {
@@ -1073,10 +1102,16 @@ impl Item {
                 let mut drawing = Vec::new();
                 for object in objects.values() {
                     drawing.extend(match object {
-                        Primitive::Pin { number, name, electrical_type, alternates, at: point, appearance } => {
+                        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, at: point, appearance } => {
+                            if differential_polarity.is_some() && self.format != DIFFERENTIAL_POLARITY_FORMAT {
+                                return Err(format!("Differential pin polarity requires {DIFFERENTIAL_POLARITY_FORMAT}."));
+                            }
                             let mut terminal = json!({"id":number,"electrical_type":electrical_type});
                             if let Some(name) = name {
                                 terminal["name"] = json!(name);
+                            }
+                            if let Some(polarity) = differential_polarity {
+                                terminal["differential_polarity"] = json!(polarity.as_str());
                             }
                             if !alternates.is_empty() {
                                 terminal["alternates"] = json!(alternates);
@@ -1109,7 +1144,10 @@ impl Item {
                 units.push(json!({"id":id,"drawing":drawing,"pins":pins}));
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
+            let has_polarity = self.has_differential_polarity();
             let format = match self.format.as_str() {
+                DIFFERENTIAL_POLARITY_FORMAT if has_polarity => library::SYMBOL_FORMAT_V12,
+                DIFFERENTIAL_POLARITY_FORMAT => self.polarity_free_symbol_format(),
                 SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
                 SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
                 SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
@@ -1219,6 +1257,7 @@ impl Item {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | DIFFERENTIAL_POLARITY_FORMAT
                 ) =>
             {
                 MAX_EXACT_SYMBOL_OBJECTS
@@ -1239,6 +1278,9 @@ impl Item {
     }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
+        if self.format != DIFFERENTIAL_POLARITY_FORMAT && self.has_differential_polarity() {
+            return Err(format!("`differential_polarity` requires {DIFFERENTIAL_POLARITY_FORMAT}."));
+        }
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
         let limit = self.max_objects();
@@ -1262,12 +1304,17 @@ impl Item {
                 | FILLED_SILK_ITEM_FORMAT
                 | PAD_NET_AREA_ITEM_FORMAT
                 | FINISHED_HOLE_ITEM_FORMAT
+                | DIFFERENTIAL_POLARITY_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && self.original_source.is_some()
-                && !matches!(self.format.as_str(), SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT))
+                && !matches!(
+                    self.format.as_str(),
+                    SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | DIFFERENTIAL_POLARITY_FORMAT
+                ))
             || (self.simulation.is_some()
-                && (self.kind != Kind::Symbol || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT)))
+                && (self.kind != Kind::Symbol
+                    || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | DIFFERENTIAL_POLARITY_FORMAT)))
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1306,6 +1353,7 @@ impl Item {
                     | SOURCED_SYMBOL_FORMAT
                     | SIMULATION_SYMBOL_FORMAT
                     | SEMICONDUCTOR_SYMBOL_FORMAT
+                    | DIFFERENTIAL_POLARITY_FORMAT
             ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
@@ -1632,6 +1680,7 @@ impl Session {
                                 | SOURCED_SYMBOL_FORMAT
                                 | SIMULATION_SYMBOL_FORMAT
                                 | SEMICONDUCTOR_SYMBOL_FORMAT
+                                | DIFFERENTIAL_POLARITY_FORMAT
                         ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
@@ -1755,7 +1804,12 @@ impl Session {
                                 next.category = category;
                             }
                             if let Some(source) = settings.source {
-                                if source.is_some() && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT) {
+                                if source.is_some()
+                                    && !matches!(
+                                        next.format.as_str(),
+                                        SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | DIFFERENTIAL_POLARITY_FORMAT
+                                    )
+                                {
                                     next.format = SOURCED_SYMBOL_FORMAT.into();
                                 }
                                 next.original_source = source;
@@ -1881,22 +1935,31 @@ impl Session {
                     .objects
                     .values()
                     .filter_map(|object| match object {
-                        Primitive::Pin { number, name, electrical_type, alternates, .. } => {
-                            Some((number.clone(), (name.clone(), *electrical_type, alternates.clone())))
+                        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } => {
+                            Some((number.clone(), (name.clone(), *electrical_type, *differential_polarity, alternates.clone())))
                         }
                         _ => None,
                     })
                     .collect();
                 for object in next.other_units.values_mut().flat_map(|objects| objects.values_mut()) {
-                    if let Primitive::Pin { number, name, electrical_type, alternates, .. } = object
-                        && let Some((shared_name, shared_type, shared_alternates)) = metadata.get(number)
+                    if let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } = object
+                        && let Some((shared_name, shared_type, shared_polarity, shared_alternates)) = metadata.get(number)
                     {
                         *name = shared_name.clone();
                         *electrical_type = *shared_type;
+                        *differential_polarity = *shared_polarity;
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if !matches!(
+                if next.kind == Kind::Symbol && next.has_differential_polarity() && next.format != DIFFERENTIAL_POLARITY_FORMAT {
+                    // Like promotion to format 8, the move keeps refusing coincident pins when
+                    // the earlier format had no shared contacts.
+                    next.refuses_shared_contacts |= !matches!(
+                        next.format.as_str(),
+                        SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT | SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT
+                    );
+                    next.format = DIFFERENTIAL_POLARITY_FORMAT.into();
+                } else if !matches!(
                     next.format.as_str(),
                     PIN_FUNCTION_FORMAT
                         | EXACT_SYMBOL_FORMAT
@@ -1905,6 +1968,7 @@ impl Session {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | DIFFERENTIAL_POLARITY_FORMAT
                 ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -2406,6 +2470,7 @@ mod tests {
                         number,
                         name,
                         electrical_type,
+                        differential_polarity: None,
                         alternates: Vec::new(),
                         at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
@@ -2536,6 +2601,65 @@ mod tests {
         let mut alias = serde_json::to_value(&original).unwrap();
         alias["objects"] = json!({"01":original.objects[&1]});
         assert!(Item::decode(&serde_json::to_vec(&alias).unwrap()).is_err());
+    }
+
+    /// Marking a symbol pin with explicit differential polarity upgrades the draft to
+    /// `pcbcraft-library-item/19` and exports `pcbcraft-symbol/12`, while Undo restores the
+    /// prior unmarked draft/export format and older draft envelopes reject the field.
+    #[test]
+    fn marking_symbol_pin_versions_draft_and_export_and_undo_restores_native() {
+        use crate::schematic::DifferentialPolarity;
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        assert_eq!(s.snapshot().format, FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
+
+        let mut pin = s.snapshot().objects[&1].clone();
+        if let Primitive::Pin { differential_polarity, .. } = &mut pin {
+            *differential_polarity = Some(DifferentialPolarity::Positive);
+        }
+        s.execute(0, Action::Replace { object: 1, primitive: pin }).unwrap();
+        assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);
+        let exported = s.snapshot().export_native().unwrap();
+        assert_eq!(exported["format"], library::SYMBOL_FORMAT_V12);
+        assert_eq!(exported["terminals"][0]["differential_polarity"], "positive");
+        assert!(exported["terminals"][1].get("differential_polarity").is_none());
+
+        let encoded = s.snapshot().encode().unwrap();
+        assert_eq!(Item::decode(&encoded).unwrap().format, DIFFERENTIAL_POLARITY_FORMAT);
+        for older in [
+            FORMAT,
+            MULTI_UNIT_FORMAT,
+            PIN_FUNCTION_FORMAT,
+            EXACT_SYMBOL_FORMAT,
+            SHARED_CONTACT_FORMAT,
+            WIDE_SYMBOL_FORMAT,
+            SOURCED_SYMBOL_FORMAT,
+            SIMULATION_SYMBOL_FORMAT,
+            SEMICONDUCTOR_SYMBOL_FORMAT,
+        ] {
+            let mut downgraded: Value = serde_json::from_slice(&encoded).unwrap();
+            downgraded["format"] = json!(older);
+            let error = Item::decode(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err();
+            assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/19"), "{older}: {error}");
+        }
+        let mut null_polarity: Value = serde_json::from_slice(&encoded).unwrap();
+        null_polarity["objects"]["1"]["differential_polarity"] = Value::Null;
+        let error = Item::decode(&serde_json::to_vec(&null_polarity).unwrap()).unwrap_err();
+        assert!(error.contains("invalid type: null"), "{error}");
+
+        // Clearing the only polarity keeps the draft format but writes the narrowest native format.
+        let mut cleared = s.snapshot().objects[&1].clone();
+        if let Primitive::Pin { differential_polarity, .. } = &mut cleared {
+            *differential_polarity = None;
+        }
+        s.execute(1, Action::Replace { object: 1, primitive: cleared }).unwrap();
+        assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V8);
+        s.execute(2, Action::Undo).unwrap();
+
+        s.execute(3, Action::Undo).unwrap();
+        assert_eq!(s.snapshot().format, FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
     }
 }
 #[test]

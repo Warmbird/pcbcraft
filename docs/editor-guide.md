@@ -503,7 +503,9 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 The editor checks a snapshot in the background. **Cancel check** or closing the dialog stops
 the check. A new run supersedes the old one; edits and project reopening discard pending results.
 MCP reads the same completed report. ERC reports missing positive or negative nets for pairs
-explicitly declared in the net registry, not pairs inferred from names. ERC also checks no-connect markers and open endpoints,
+explicitly declared in the net registry, not pairs inferred from names. It also reports a pair
+member wired to a pin with the opposite explicit differential polarity, as an error, or as a note
+for a pair that allows inversion; **Show** goes to the pin. ERC also checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
 Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,

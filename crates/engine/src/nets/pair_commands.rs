@@ -1,6 +1,6 @@
 //! Authored relationship edits leave net identity and connectivity untouched.
 
-use super::{MAX_PAIRS, MAX_REGISTRY_BYTES, Pair, PairState, RecordEncoding, Registry, pairs::PairValidation};
+use super::{MAX_PAIRS, MAX_REGISTRY_BYTES, Pair, PairState, PolarityInversion, RecordEncoding, Registry, pairs::PairValidation};
 use crate::{
     CommandError, Project, Session,
     persistence::{PairDocumentBudget, PairDocumentProbe, document_row_framing_bytes},
@@ -13,7 +13,8 @@ use uuid::Uuid;
 /// Create a relationship with two explicitly ordered persistent members.
 pub const CREATE_PAIR: &str = "nets.create_pair";
 /// Replace a relationship's name and members, keeping its UUID; endpoint repair or
-/// `reviewed: true` with both members live clears `NeedsReview`.
+/// `reviewed: true` with both members live clears `NeedsReview`. An omitted `inversion` keeps
+/// the pair's current choice.
 pub const UPDATE_PAIR: &str = "nets.update_pair";
 /// Remove just the relationship; neither member net is deleted.
 pub const REMOVE_PAIR: &str = "nets.remove_pair";
@@ -148,7 +149,17 @@ fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, 
             }
             Some(pair) => pair.state.clone(),
         };
-        Some(Arc::new(Pair { id: pair_id, name: name.into(), positive, negative, state }))
+        let inversion = match params.get("inversion") {
+            None => before.as_ref().and_then(|pair| pair.inversion),
+            Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .and_then(PolarityInversion::parse)
+                    .ok_or_else(|| CommandError::InvalidParams("Expected inversion to be allowed, waived or null.".into()))?,
+            ),
+        };
+        Some(Arc::new(Pair { id: pair_id, name: name.into(), positive, negative, state, inversion }))
     };
     let draft = (before != after).then(|| PairDraft {
         index: index.unwrap_or_else(|index| index),

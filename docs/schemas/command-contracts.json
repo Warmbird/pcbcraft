@@ -2919,6 +2919,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "inversion": {
+            "enum": [
+              "allowed",
+              "waived",
+              null
+            ]
+          },
           "name": {
             "maxLength": 200,
             "minLength": 1,
@@ -4235,6 +4242,13 @@
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
+          },
+          "inversion": {
+            "enum": [
+              "allowed",
+              "waived",
+              null
+            ]
           },
           "name": {
             "maxLength": 200,

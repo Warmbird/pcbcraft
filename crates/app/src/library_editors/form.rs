@@ -84,7 +84,8 @@ impl Draft {
         let pad = self.value["type"] == "pad";
         let mut hidden = Vec::new();
         if self.value["type"] == "pin" {
-            hidden.push("alternates");
+            // Keep the typed polarity on Apply without exposing its storage string for editing.
+            hidden.extend(["alternates", "differential_polarity"]);
             if self.value.get("appearance").is_some() {
                 alternate_fields(ui, &mut self.value, scope);
             }
@@ -892,6 +893,38 @@ fn display(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod pin_form_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{authoring::Primitive, schematic::DifferentialPolarity};
+
+    /// The property form edits the pin name without exposing or losing its polarity.
+    #[test]
+    fn renaming_marked_pin_preserves_polarity_without_a_free_text_field() {
+        let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let mut pin = session.snapshot().objects[&1].clone();
+        let Primitive::Pin { differential_polarity, .. } = &mut pin else { panic!("expected pin") };
+        *differential_polarity = Some(DifferentialPolarity::Positive);
+        session.execute(0, Action::Replace { object: 1, primitive: pin }).unwrap();
+        let draft = Draft::new(&session.snapshot(), Some(1), session.revision());
+        let mut h =
+            Harness::builder().with_size(egui::vec2(900., 1000.)).build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "pin"), draft);
+        h.run();
+        assert!(h.query_by_label("Differential polarity").is_none());
+        h.get_by_label("Name").click();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.get_by_label("Name").type_text("D+");
+        h.run();
+        session.execute(h.state().revision, h.state().action().unwrap()).unwrap();
+        let item = session.snapshot();
+        let Primitive::Pin { name, differential_polarity, .. } = &item.objects[&1] else { panic!("expected edited pin") };
+        assert_eq!(name.as_deref(), Some("D+"));
+        assert_eq!(*differential_polarity, Some(DifferentialPolarity::Positive));
     }
 }
 

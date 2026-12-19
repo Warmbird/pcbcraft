@@ -232,7 +232,10 @@ without a parent placement. It also warns once per wired or named net with input
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
 one warning or error per conflicting net. Use **Show** to navigate to a receiver
 or a conflicting driver. An explicit differential pair with a missing positive or negative net
-produces an error for each missing member. ERC never infers pairs from net-name suffixes.
+produces an error for each missing member. A pair member wired to a pin with the opposite
+[explicit differential polarity](../libraries/symbol-schema.md#differential-polarity) produces an
+error naming the net and the pin, or a note when the pair allows inversion (a note can be waived
+per pair). ERC never infers pairs or polarity from names.
 Independent parent sheet-pin mismatch checks, other
 pin-type conflicts, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing

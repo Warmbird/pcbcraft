@@ -476,7 +476,14 @@ fn pin_function_storage_preserves_differential_pairs() {
         let mut project = session.project().unwrap().clone();
         let ids: Vec<_> = project.net_registry.records.iter().map(|record| record.id).collect();
         assert_eq!(ids.len(), 2);
-        let pair = Pair { id: uuid::Uuid::from_u128(9000), positive: ids[0], negative: ids[1], name: "Signal".into(), state: PairState::Active {} };
+        let pair = Pair {
+            id: uuid::Uuid::from_u128(9000),
+            positive: ids[0],
+            negative: ids[1],
+            name: "Signal".into(),
+            state: PairState::Active {},
+            inversion: None,
+        };
         Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
         session.change(project).unwrap();
         let before = encode_documents(session.snapshot().unwrap()).unwrap();

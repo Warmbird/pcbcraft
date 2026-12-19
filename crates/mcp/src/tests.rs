@@ -668,6 +668,126 @@ fn mcp_project_replacement_discards_previous_erc_report() {
     assert_eq!(exec(&mut s, erc::REPORT, json!({})), json!({"revision":s.revision(),"status":"not_run","rerun":erc::RUN}));
 }
 
+/// MCP's `schematic.run_erc` and `schematic.erc_report` report a differential-pair pin-polarity
+/// swap without mutating the project or its revision, and clear it once swapped back.
+#[test]
+fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
+    use pcbcraft_engine::{
+        PLACE_SYMBOL, erc,
+        library::sources::{Documents, LOAD as LOAD_LIBRARY_SOURCE, symbol_digest},
+        net_labels,
+        persistence::{ENTRY_POINT, decode_documents, encode_documents},
+    };
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "usb-parts",
+        "name": "USB Parts",
+        "license": "MIT OR Apache-2.0",
+    });
+    let symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V12,
+        "id": "usb-port",
+        "revision": 1,
+        "name": "USB Port",
+        "reference_prefix": "U",
+        "default_value": "USB",
+        "terminals": [
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "differential_polarity": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "differential_polarity": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -2_540_000], "max_nm": [2_540_000, 2_540_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -1_270_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, 1_270_000]}
+            ]
+        }]
+    });
+    let docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/usb-port.json".into(), symbol.to_string())]);
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": docs})).unwrap();
+    let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap().clone();
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "usb-parts",
+            "definition": "usb-port",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let pins = s.project().unwrap().symbols()[0].pins();
+    let (d_plus, d_minus) = (pins[0], pins[1]);
+    s.apply(
+        net_labels::ADD,
+        &json!({"name": "USB_P", "style": "local", "x_nm": d_minus.x_nm, "y_nm": d_minus.y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+
+    let inspected = s.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let pos_id = net_id("USB_P");
+    let neg_id = net_id("USB_N");
+    let pos_label = s.project().unwrap().net_labels()[0].object_id();
+    let mut project_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&project_docs[ENTRY_POINT]).unwrap();
+    // Keep the current format; legacy project/45 cannot contain modern pinned symbols.
+    entry["schematic_instances"]["net_registry"]["pairs"] = json!([{
+        "id": "00000000-0000-0000-0000-000000009100",
+        "positive": pos_id,
+        "negative": neg_id,
+        "name": "USB"
+    }]);
+    project_docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(decode_documents(&project_docs).unwrap());
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(ran["status"], "current");
+    let dp_rule = &ran["erc_report"]["rules"][1];
+    assert_eq!(dp_rule["rule"], "differential_pair");
+    assert_eq!(dp_rule["total_findings"], 1);
+    let finding = &dp_rule["result"]["differential_pair_check"]["polarity_findings"][0];
+    assert_eq!(finding["rule"], "polarity_swapped");
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["target"]["pair_name"], "USB");
+    assert_eq!(finding["target"]["net_name"], "USB_P");
+    assert_eq!(finding["target"]["part_reference"], "U1");
+    assert_eq!(finding["target"]["terminal"], "2");
+    assert_eq!(finding["target"]["pin_name"], "D-");
+    assert_eq!(crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap(), ran);
+
+    s.apply(
+        net_labels::SET,
+        &json!({"id": pos_label, "name": "USB_P", "style": "local", "x_nm": d_plus.x_nm, "y_nm": d_plus.y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let rerun = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    assert_eq!(rerun["erc_report"]["rules"][1]["total_findings"], 0);
+}
+
 /// The same public command accepts wire-end identity and returns termination findings even
 /// when callers omit the general inspection payload. No private GUI-only edit is involved.
 #[test]
