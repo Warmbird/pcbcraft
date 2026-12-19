@@ -326,7 +326,7 @@ struct Dynamic {
 pub(crate) struct Cache {
     flags: Option<(Weak<Board>, Dynamic)>,
     entries: Vec<(Key, Weak<InnerLandResolution>)>,
-    recent: VecDeque<Arc<InnerLandResolution>>,
+    recent: VecDeque<(Weak<Board>, Arc<InnerLandResolution>)>,
 }
 
 impl Cache {
@@ -338,13 +338,14 @@ impl Cache {
         self.entries.iter().find(|(entry, _)| entry.same(key)).and_then(|(_, resolution)| resolution.upgrade())
     }
 
-    /// Publish a finished resolution, dropping entries nobody holds any longer.
+    /// Publish a finished resolution, dropping entries whose board or resolution nobody holds.
     fn publish(&mut self, key: Key, resolution: &Arc<InnerLandResolution>) {
-        if !self.recent.iter().any(|held| Arc::ptr_eq(held, resolution)) {
-            self.recent.push_front(resolution.clone());
+        self.recent.retain(|(board, _)| board.strong_count() > 0);
+        if !self.recent.iter().any(|(_, held)| Arc::ptr_eq(held, resolution)) {
+            self.recent.push_front((key.board.clone(), resolution.clone()));
             self.recent.truncate(RECENT);
         }
-        self.entries.retain(|(entry, held)| held.strong_count() > 0 && !entry.same(&key));
+        self.entries.retain(|(entry, held)| entry.board.strong_count() > 0 && held.strong_count() > 0 && !entry.same(&key));
         self.entries.push((key, Arc::downgrade(resolution)));
     }
 }
