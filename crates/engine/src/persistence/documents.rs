@@ -460,11 +460,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 fn supports_setup_flag(format: &str) -> bool {
     matches!(
         format,
-        CLASS_THERMAL_PROJECT_FORMAT
-            | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT
-            | INSULATION_PROJECT_FORMAT
+        CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT | INSULATION_PROJECT_FORMAT
     )
 }
 
@@ -478,9 +474,8 @@ pub fn project_owns_comments(entry: &[u8]) -> bool {
         #[serde(default)]
         comments: Option<bool>,
     }
-    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == COMMENT_PROJECT_FORMAT || (header.format == INSULATION_PROJECT_FORMAT && header.comments == Some(true))
-    })
+    serde_json::from_slice::<Header>(entry)
+        .is_ok_and(|header| header.format == COMMENT_PROJECT_FORMAT || (header.format == INSULATION_PROJECT_FORMAT && header.comments == Some(true)))
 }
 /// Whether any placed part in the project pins a 3D model record.
 fn has_pinned_models(project: &Project) -> bool {
