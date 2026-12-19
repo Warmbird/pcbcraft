@@ -815,15 +815,15 @@ fn profile_preflight_reports_board_limit_during_matching_groups() {
     let mut padded = fill_board(&session, 0);
     session.execute(CREATE, &group(&session, &nets)).unwrap();
     Arc::make_mut(&mut Arc::make_mut(&mut padded).board).matching_groups = session.project().unwrap().board.matching_groups.clone();
-    let mut encoder = crate::persistence::DocumentsEncoder::new(padded);
+    let mut encoder = crate::persistence::DocumentsEncoder::size_preflight(padded);
     let error = loop {
-        match encoder.step_profile_preflight(128, true) {
+        match encoder.step_profile_preflight(128) {
             Ok(false) => continue,
             Ok(true) => panic!("oversized board passed preflight"),
             Err(error) => break error,
         }
     };
-    assert_eq!(error, "board document exceeds the 16 MiB limit");
+    assert_eq!(error, format!("board document exceeds the {} MiB limit", crate::persistence::MAX_DOCUMENT_BYTES >> 20));
 }
 
 /// The job keeps the native board limit exact: a create that brings the board document to one
