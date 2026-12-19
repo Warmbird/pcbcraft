@@ -5868,7 +5868,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: REMOVE_LOOPS,
         title: "Remove Loops",
-        summary: "Remove redundant closed paths of existing tracks, on every net or the listed ones, in one undo step. Each loop loses its longest removable chain until none remains; every pad, via and zone keeps its connection, no net is split and no dangling end is left. Locked copper and tracks a pad sits on are kept and listed in kept_locked. Returns each removed loop with its net, segment IDs and length; dry_run changes nothing, and a second run finds no loops.",
+        summary: "Remove redundant closed track loops in one undo step. Cleans every net or the listed ones, peeling each loop's longest removable chain while keeping every pad, via and zone connected, splitting no net and leaving no dangling end. Protected copper and tracks a pad sits on stay and are reported. Returns each removed loop with its net, segment IDs and length; dry_run changes nothing, and a second run finds no loops.",
         params: &[
             BOARD,
             Param { required: true, ..EXPECTED_REVISION },

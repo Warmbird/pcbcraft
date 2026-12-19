@@ -353,3 +353,255 @@ fn routing_with_loop_removal_reports_added_copper_not_loops() {
     assert!(report.get("loops").is_none(), "{report}");
     assert_eq!(report["added_tracks"].as_array().unwrap().len(), 3);
 }
+
+fn blank_two_layer_board() -> (Session, Uuid) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    let front = tests::copper_layers(&s)[0];
+    (s, front)
+}
+
+fn all_arcs(session: &Session) -> BTreeSet<Uuid> {
+    tests::view(session).arc_tracks().iter().map(|arc| arc.id).collect()
+}
+
+/// A padless branched loop whose only net ownership comes from an explicitly assigned via uses
+/// canonical explicit-address precedence for both `nets` filtering and the reported `net` name.
+#[test]
+fn via_only_explicit_net_ownership_controls_scope_and_reported_net() {
+    use crate::board::local_nets::{LocalNets, Row};
+    use crate::nets::{ClassTarget, NetAddress, State};
+
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let (membership, _, accepted) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let other = {
+        let project = s.project().unwrap();
+        let view = tests::view(&s);
+        project
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .map(|record| json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":record.id}))
+            .find(|target| {
+                let parsed = ClassTarget::parse(target).unwrap();
+                matches!(crate::board::power::resolve_net_membership(project, view, &parsed), Ok((resolved, _)) if resolved != membership)
+            })
+            .expect("the fixture has a second net")
+    };
+
+    // Padless branched loop far from all pads, anchored only by a via on the left spur.
+    let y = 40 * MM;
+    let spurs_left = add(&mut s, front, &[at(-2 * MM, y), at(0, y)]);
+    let spurs_right = add(&mut s, front, &[at(10 * MM, y), at(12 * MM, y)]);
+    let lower = add(&mut s, front, &[at(0, y), at(0, y - 4 * MM), at(10 * MM, y - 4 * MM), at(10 * MM, y)]);
+    let upper = add(&mut s, front, &[at(0, y), at(0, y + 6 * MM), at(10 * MM, y + 6 * MM), at(10 * MM, y)]);
+    s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(-2 * MM, y),"expected_revision":s.revision()})).unwrap();
+    let via = *all_vias(&s).iter().next().unwrap();
+    s.apply(crate::SET_VIA_NET, &json!({"vias":[via],"target":accepted,"expected_revision":s.revision()})).unwrap();
+
+    // Attach a shadowed local-net row to the same via; explicit net_assignment must win.
+    {
+        let mut project = s.project().unwrap().clone();
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        board_data.local_nets = std::sync::Arc::new(
+            LocalNets::from_rows(vec![Row::Net { id: 1, name: "SHADOW_LOCAL".into() }, Row::Copper { object: via, net: 1 }], board_data).unwrap(),
+        );
+        s.open_snapshot(std::sync::Arc::new(project));
+    }
+
+    let before_tracks = all_tracks(&s);
+    let revision = s.revision();
+
+    // Excluded when filtering for another net.
+    let excluded = remove_loops(&mut s, json!({"nets":[other]}));
+    assert_eq!(excluded["changed"], false, "{excluded}");
+    assert_eq!(excluded["loops"], json!([]));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(all_tracks(&s), before_tracks);
+
+    // Selected when filtering for the via's explicit net (preview leaves state unchanged).
+    let selected = remove_loops(&mut s, json!({"nets":[accepted],"dry_run":true}));
+    assert_eq!(selected["changed"], true, "{selected}");
+    assert_eq!(selected["dry_run"], true);
+    let found = loops(&selected);
+    assert_eq!(found.len(), 1, "{selected}");
+    assert_eq!(found[0]["net"], "ACCEPTED");
+    assert_eq!(ids(&found[0]["tracks"]), upper);
+    assert_length(&found[0], 22 * MM);
+    assert_eq!(s.revision(), revision);
+
+    // Unrestricted sweep removes the loop and reports the explicit net name, never null or shadowed local.
+    let unrestricted = remove_loops(&mut s, json!({}));
+    assert_eq!(unrestricted["changed"], true, "{unrestricted}");
+    let found = loops(&unrestricted);
+    assert_eq!(found.len(), 1, "{unrestricted}");
+    assert_eq!(found[0]["net"], "ACCEPTED");
+    assert_eq!(ids(&found[0]["tracks"]), upper);
+    assert_length(&found[0], 22 * MM);
+    assert_eq!(s.revision(), revision + 1);
+    let kept: BTreeSet<Uuid> = spurs_left.into_iter().chain(spurs_right).chain(lower).collect();
+    assert_eq!(all_tracks(&s), kept);
+    assert!(all_vias(&s).contains(&via));
+    assert_eq!(remove_loops(&mut s, json!({}))["changed"], false);
+
+    // An inactive explicit via address shadows any local row: unrestricted sweep reports null net.
+    let (mut s_unresolved, front) = blank_two_layer_board();
+    add(&mut s_unresolved, front, &[at(-2 * MM, 0), at(0, 0)]);
+    add(&mut s_unresolved, front, &[at(10 * MM, 0), at(12 * MM, 0)]);
+    add(&mut s_unresolved, front, &[at(0, 0), at(0, -4 * MM), at(10 * MM, -4 * MM), at(10 * MM, 0)]);
+    let upper = add(&mut s_unresolved, front, &[at(0, 0), at(0, 6 * MM), at(10 * MM, 6 * MM), at(10 * MM, 0)]);
+    s_unresolved.apply(ADD_VIA, &json!({"board":board(&s_unresolved),"at":at(-2 * MM, 0),"expected_revision":s_unresolved.revision()})).unwrap();
+    let via = *all_vias(&s_unresolved).iter().next().unwrap();
+    {
+        let mut project = s_unresolved.project().unwrap().clone();
+        let missing = NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(0x9876) };
+        assert_eq!(project.via_net_state(missing), "missing");
+        let board_data = std::sync::Arc::make_mut(&mut project.board);
+        board_data.vias.iter_mut().find(|v| v.id == via).unwrap().net_assignment = Some(missing);
+        board_data.local_nets = std::sync::Arc::new(
+            LocalNets::from_rows(vec![Row::Net { id: 1, name: "SHADOW_LOCAL".into() }, Row::Copper { object: via, net: 1 }], board_data).unwrap(),
+        );
+        s_unresolved.open_snapshot(std::sync::Arc::new(project));
+    }
+    let report = remove_loops(&mut s_unresolved, json!({}));
+    let found = loops(&report);
+    assert_eq!(found.len(), 1, "{report}");
+    assert_eq!(found[0]["net"], Value::Null, "inactive explicit address must shadow local net: {report}");
+    assert_eq!(ids(&found[0]["tracks"]), upper);
+}
+
+/// Removing a collapsed straight or circular corner stub includes its centerline length once in
+/// its owning loop's reported `length_nm`, matching the reported segment IDs.
+#[test]
+fn removed_corner_stub_length_is_included_in_loop_report() {
+    // 1) Straight corner stub (adapted from loop_tests with locked alternate path already present).
+    {
+        let (mut s, front) = blank_two_layer_board();
+        let step = DEFAULT_WIDTH_NM / 4;
+        let leg1 = *add(&mut s, front, &[at(0, 0), at(20 * MM - step, 0)]).iter().next().unwrap();
+        let stub = *add(&mut s, front, &[at(20 * MM - step, 0), at(20 * MM, step)]).iter().next().unwrap();
+        let leg2 = *add(&mut s, front, &[at(20 * MM, step), at(20 * MM, 20 * MM)]).iter().next().unwrap();
+        let alt = add(&mut s, front, &[at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)]);
+        let alt_vec: Vec<Uuid> = alt.iter().copied().collect();
+        s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":alt_vec,"locked":true,"expected_revision":s.revision()})).unwrap();
+
+        let report = remove_loops(&mut s, json!({}));
+        assert_eq!(report["changed"], true, "{report}");
+        let found = loops(&report);
+        assert_eq!(found.len(), 1, "{report}");
+        assert_eq!(ids(&found[0]["tracks"]), BTreeSet::from([leg1, stub, leg2]));
+        assert_eq!(found[0]["arcs"], json!([]));
+        let stub_len = (step as f64).hypot(step as f64).round() as i64;
+        let expected_len = 2 * (16 * MM - step) + stub_len;
+        let reported_len = found[0]["length_nm"].as_i64().unwrap();
+        assert!((reported_len - expected_len).abs() <= 2, "reported {reported_len} nm, expected {expected_len} nm (stub alone is {stub_len} nm)");
+        assert_eq!(remove_loops(&mut s, json!({}))["changed"], false);
+    }
+
+    // 2) Circular corner stub rounded at radius = DEFAULT_WIDTH_NM / 2.
+    {
+        let (mut s, front) = blank_two_layer_board();
+        let radius = DEFAULT_WIDTH_NM / 2;
+        let straight = add(&mut s, front, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)]);
+        let straight_vec: Vec<Uuid> = straight.iter().copied().collect();
+        s.apply(
+            crate::board::round_corners::ROUND_CORNERS,
+            &json!({"board":board(&s),"tracks":straight_vec,"radius_nm":radius,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let legs = all_tracks(&s);
+        let arcs = all_arcs(&s);
+        assert_eq!((legs.len(), arcs.len()), (2, 1));
+        let alt = add(&mut s, front, &[at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)]);
+        let alt_vec: Vec<Uuid> = alt.iter().copied().collect();
+        s.apply(SET_COPPER_LOCKED, &json!({"board":board(&s),"tracks":alt_vec,"locked":true,"expected_revision":s.revision()})).unwrap();
+
+        let report = remove_loops(&mut s, json!({}));
+        assert_eq!(report["changed"], true, "{report}");
+        let found = loops(&report);
+        assert_eq!(found.len(), 1, "{report}");
+        assert_eq!(ids(&found[0]["tracks"]), legs);
+        assert_eq!(ids(&found[0]["arcs"]), arcs);
+        let arc_len = (std::f64::consts::FRAC_PI_2 * radius as f64).round() as i64;
+        let expected_len = 2 * (16 * MM - radius) + arc_len;
+        let reported_len = found[0]["length_nm"].as_i64().unwrap();
+        assert!((reported_len - expected_len).abs() <= 10, "reported {reported_len} nm, expected {expected_len} nm (arc alone is {arc_len} nm)");
+        assert_eq!(remove_loops(&mut s, json!({}))["changed"], false);
+    }
+}
+
+/// At `MAX_TRACKS`, an earlier capacity-increasing island (+1 split tail) is revisited after a
+/// later island frees track slots (-3), so both clean in one atomic edit and a second run is empty.
+#[test]
+fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
+    let (mut s, front) = blank_two_layer_board();
+    let mut project = s.project().unwrap().clone();
+    let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+
+    let mk = |id: u128, start: Point, end: Point, locked: bool| Track {
+        id: Uuid::from_u128(id),
+        layer: front,
+        width_nm: DEFAULT_WIDTH_NM,
+        start,
+        end,
+        locked,
+    };
+
+    // Island 1 (smallest UUIDs -> visited first): splits one through track into two tails (+1).
+    let through_id = Uuid::from_u128(1);
+    tracks.push(mk(1, at(0, 0), at(20 * MM, 0), false));
+    tracks.push(mk(2, at(4 * MM, 0), at(4 * MM, 4 * MM), true));
+    tracks.push(mk(3, at(4 * MM, 4 * MM), at(16 * MM, 4 * MM), true));
+    tracks.push(mk(4, at(16 * MM, 4 * MM), at(16 * MM, 0), true));
+
+    // Island 2 (largest UUIDs -> visited last): simple branched loop frees three tracks (-3).
+    let y = -10 * MM;
+    let island2_base: u128 = 0x0000_0000_0000_4000_8000_ffff_0000_0000;
+    tracks.push(mk(island2_base + 1, at(-2 * MM, y), at(0, y), false));
+    tracks.push(mk(island2_base + 2, at(10 * MM, y), at(12 * MM, y), false));
+    tracks.push(mk(island2_base + 3, at(0, y), at(0, y - 2 * MM), false));
+    tracks.push(mk(island2_base + 4, at(0, y - 2 * MM), at(10 * MM, y - 2 * MM), false));
+    tracks.push(mk(island2_base + 5, at(10 * MM, y - 2 * MM), at(10 * MM, y), false));
+    let long_upper = BTreeSet::from([
+        Uuid::from_u128(island2_base + 6),
+        Uuid::from_u128(island2_base + 7),
+        Uuid::from_u128(island2_base + 8),
+    ]);
+    tracks.push(mk(island2_base + 6, at(0, y), at(0, y + 4 * MM), false));
+    tracks.push(mk(island2_base + 7, at(0, y + 4 * MM), at(10 * MM, y + 4 * MM), false));
+    tracks.push(mk(island2_base + 8, at(10 * MM, y + 4 * MM), at(10 * MM, y), false));
+
+    // Fill to MAX_TRACKS with isolated tracks between the two UUID ranges.
+    let filler_count = MAX_TRACKS - tracks.len();
+    for i in 0..filler_count {
+        let x = (i % 256) as i64 * 2 * MM;
+        let fy = (i / 256) as i64 * MM + 20 * MM;
+        tracks.push(mk(0x0000_0000_0000_4000_8000_0000_0001_0000 + i as u128, at(x, fy), at(x + MM, fy), false));
+    }
+    tracks.sort_by_key(|track| track.id);
+    assert_eq!(tracks.len(), MAX_TRACKS);
+    s.open_snapshot(std::sync::Arc::new(project));
+
+    let revision = s.revision();
+    let report = remove_loops(&mut s, json!({}));
+    assert_eq!(s.revision(), revision + 1, "both islands clean in one atomic edit");
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(loops(&report).len(), 2, "both the deferred split island and the freeing island must be cleaned: {report}");
+    assert_eq!(report["split_tracks"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["split_tracks"][0]["original"], json!(through_id));
+    assert_eq!(report["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+    let mut expected_removed = long_upper;
+    expected_removed.insert(through_id);
+    assert_eq!(ids(&report["removed_tracks"]), expected_removed);
+    assert_eq!(all_tracks(&s).len(), MAX_TRACKS - 2);
+
+    // Second run must be completely idempotent.
+    let rerun = remove_loops(&mut s, json!({}));
+    assert_eq!(rerun["changed"], false, "{rerun}");
+    assert_eq!(rerun["loops"], json!([]));
+    assert_eq!(rerun["removed_tracks"], json!([]));
+    assert_eq!(s.revision(), revision + 1);
+}

@@ -73,7 +73,7 @@ thread_local! {
 /// One redundant chain removed by `pcb.remove_loops`: the copper that closed a loop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RemovedLoop {
-    /// Net name of the pads on the island, when they all name the same net.
+    /// Resolved net name of the island when every net source on it agrees on one net.
     pub net: Option<String>,
     /// Straight track segments removed or split for this loop, in UUID order.
     pub tracks: Vec<Uuid>,
@@ -298,6 +298,17 @@ async fn remove_redundant_loops_async(
     let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
     let mut projected_track_count = n_tracks;
     let mut loops: Vec<RemovedLoop> = Vec::new();
+    let mut deferred: Vec<DeferredIsland> = Vec::new();
+    let sweep_nets = if sweep.is_some() {
+        let intent = candidate.board_intent_memberships();
+        let items =
+            super::CopperItems { lands: &lands, tracks: &candidate.board.tracks, vias: &candidate.board.vias, arcs: &candidate.board.arcs };
+        let intrinsic = crate::board::via_nets::node_membership_with_arcs(&candidate, items, &intent);
+        yield_unit().await;
+        Some((intent, intrinsic))
+    } else {
+        None
+    };
 
     for (island_idx, island) in members.iter().enumerate() {
         member_steps = member_steps.saturating_add(1);
@@ -315,26 +326,30 @@ async fn remove_redundant_loops_async(
         // address shadows that row (`node_membership_with_arcs`), even when the address is inactive.
         let local_nets = &candidate.board.local_nets;
         let mut safe_local_nets = BTreeSet::new();
-        // Accepted and board-local net memberships seen on the island, for a sweep's net scope.
+        // Canonical intrinsic net memberships seen on the island, for a sweep's net scope and report.
         let mut island_nets = BTreeSet::new();
+        let mut has_unresolved_via = false;
 
         for &node in island {
             member_steps = member_steps.saturating_add(1);
             if member_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
+            if let Some((_, intrinsic)) = &sweep_nets
+                && let Some(member) = intrinsic.get(node).copied().flatten()
+            {
+                island_nets.insert(member);
+            }
             if node < n_lands {
                 island_lands.push(node);
                 if let Some(member) = lands.get(node).and_then(|land| land.role_membership) {
                     safe_local_nets.insert(member);
-                    island_nets.insert(member);
                 }
             } else if let Some(ti) = node.checked_sub(n_lands) {
                 // The nodes follow as tracks, vias, then arcs; a strand index skips the vias.
                 let strand = if ti < n_tracks { Some(ti) } else { ti.checked_sub(n_vias).filter(|strand| *strand >= n_tracks) };
                 if let Some((index, strand)) = strand.and_then(|index| Some((index, strands.get(index)?))) {
                     island_tracks.push(index);
-                    island_nets.extend(local_nets.copper(strand.id()));
                     if added_tracks.contains(&strand.id()) {
                         has_added = true;
                         safe_local_nets.extend(local_nets.copper(strand.id()));
@@ -349,7 +364,9 @@ async fn remove_redundant_loops_async(
                     && let Some(via) = candidate.board.vias.get(vi)
                 {
                     island_vias.push(vi);
-                    island_nets.extend(local_nets.copper(via.id));
+                    if via.net_assignment.is_some_and(|address| candidate.via_net_state(address) != "active") {
+                        has_unresolved_via = true;
+                    }
                     if via.net_assignment.is_none() {
                         safe_local_nets.extend(local_nets.copper(via.id));
                     }
@@ -380,6 +397,7 @@ async fn remove_redundant_loops_async(
             }
         }
         let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
+        let checked_prior_tails = accepted_split_tails.len();
         let ctx = IslandContext {
             lands: &lands,
             tracks: &strands,
@@ -403,9 +421,13 @@ async fn remove_redundant_loops_async(
             pad_tracks: &BTreeSet::new(),
         };
         let mut outcome = ctx.solve_async().await?;
+        let island_net = sweep_nets
+            .as_ref()
+            .filter(|_| !outcome.loops.is_empty())
+            .and_then(|(intent, _)| sweep_island_net_name(&lands, &island_lands, &island_nets, has_unresolved_via, intent));
         // Reserve the entire island before publishing any tails or dependent removals. Whole
         // deletions free slots; each split reuses its original slot for the first tail.
-        let mut island_count = projected_track_count;
+        let mut freed = 0usize;
         // Arcs share the removal set until reporting, but never free a straight-track slot.
         for id in &outcome.removed_tracks {
             member_steps = member_steps.saturating_add(1);
@@ -413,41 +435,26 @@ async fn remove_redundant_loops_async(
                 yield_unit().await;
             }
             if candidate.board.tracks.binary_search_by_key(id, |track| track.id).is_ok() {
-                island_count = island_count.saturating_sub(1);
+                freed = freed.saturating_add(1);
             }
         }
+        let mut added_tails = 0usize;
         for split in &outcome.planned_splits {
             member_steps = member_steps.saturating_add(1);
             if member_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            island_count = island_count.saturating_add(split.tail_spans.len().saturating_sub(1));
+            added_tails = added_tails.saturating_add(split.tail_spans.len().saturating_sub(1));
         }
+        let island_count = projected_track_count.saturating_sub(freed).saturating_add(added_tails);
         if island_count > MAX_TRACKS {
-            extend_set_async(&mut kept_narrower, outcome.initial_kept_narrower).await;
-            extend_set_async(&mut kept_locked, outcome.initial_kept_locked).await;
-            extend_set_async(&mut kept_vias, outcome.initial_kept_vias).await;
+            deferred.push(DeferredIsland { outcome, freed, added_tails, net: island_net, checked_prior_tails });
             continue;
         }
         projected_track_count = island_count;
         // The external scan conservatively also checks earlier islands' original copper.
-        if island_idx + 1 < members.len() && !outcome.planned_splits.is_empty() {
-            for split in &outcome.planned_splits {
-                member_steps = member_steps.saturating_add(1);
-                if member_steps.is_multiple_of(WORK_CHUNK) {
-                    yield_unit().await;
-                }
-                let radius = split.original.width_nm as f64 / 2.;
-                for &(start, end) in &split.tail_spans {
-                    member_steps = member_steps.saturating_add(1);
-                    if member_steps.is_multiple_of(WORK_CHUNK) {
-                        yield_unit().await;
-                    }
-                    let contour = PadContour::capsule(start, end, radius);
-                    let bounds = contour.bounds();
-                    accepted_split_tails.push(AcceptedSplitTail { layer: split.original.layer, bounds, contour });
-                }
-            }
+        if (island_idx + 1 < members.len() || !deferred.is_empty()) && !outcome.planned_splits.is_empty() {
+            push_accepted_split_tails_async(&outcome.planned_splits, &mut accepted_split_tails, &mut member_steps).await;
         }
         extend_set_async(&mut removed_tracks, outcome.removed_tracks).await;
         extend_set_async(&mut removed_vias, outcome.removed_vias).await;
@@ -456,11 +463,48 @@ async fn remove_redundant_loops_async(
         extend_set_async(&mut kept_locked, outcome.kept_locked).await;
         extend_set_async(&mut kept_vias, outcome.kept_vias).await;
         if !outcome.loops.is_empty() {
-            let net = island_net_name(&lands, &island_lands);
             for found in &mut outcome.loops {
-                found.net.clone_from(&net);
+                found.net.clone_from(&island_net);
             }
             extend_vec_async(&mut loops, outcome.loops).await;
+        }
+    }
+
+    // Revisit islands that exceeded MAX_TRACKS before later islands freed straight-track slots.
+    let deferred_len = deferred.len();
+    for (deferred_idx, mut item) in deferred.into_iter().enumerate() {
+        member_steps = member_steps.saturating_add(1);
+        if member_steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let island_count = projected_track_count.saturating_sub(item.freed).saturating_add(item.added_tails);
+        let fits = island_count <= MAX_TRACKS
+            && verify_split_tails_clear_prior_tails_async(
+                &item.outcome.planned_splits,
+                accepted_split_tails.get(item.checked_prior_tails..).unwrap_or(&[]),
+            )
+            .await;
+        if !fits {
+            extend_set_async(&mut kept_narrower, item.outcome.initial_kept_narrower).await;
+            extend_set_async(&mut kept_locked, item.outcome.initial_kept_locked).await;
+            extend_set_async(&mut kept_vias, item.outcome.initial_kept_vias).await;
+            continue;
+        }
+        projected_track_count = island_count;
+        if deferred_idx + 1 < deferred_len && !item.outcome.planned_splits.is_empty() {
+            push_accepted_split_tails_async(&item.outcome.planned_splits, &mut accepted_split_tails, &mut member_steps).await;
+        }
+        extend_set_async(&mut removed_tracks, item.outcome.removed_tracks).await;
+        extend_set_async(&mut removed_vias, item.outcome.removed_vias).await;
+        extend_vec_async(&mut planned_splits, item.outcome.planned_splits).await;
+        extend_set_async(&mut kept_narrower, item.outcome.kept_narrower).await;
+        extend_set_async(&mut kept_locked, item.outcome.kept_locked).await;
+        extend_set_async(&mut kept_vias, item.outcome.kept_vias).await;
+        if !item.outcome.loops.is_empty() {
+            for found in &mut item.outcome.loops {
+                found.net.clone_from(&item.net);
+            }
+            extend_vec_async(&mut loops, item.outcome.loops).await;
         }
     }
 
@@ -612,6 +656,55 @@ async fn remove_redundant_loops_async(
         *found = sorted_loops_async(loops, &report.removed_arcs).await;
     }
     Ok((Arc::new(project), report))
+}
+
+/// An island whose planned cleanup exceeded `MAX_TRACKS` before later islands freed track slots.
+struct DeferredIsland {
+    outcome: IslandOutcome,
+    freed: usize,
+    added_tails: usize,
+    net: Option<String>,
+    checked_prior_tails: usize,
+}
+
+/// Append every split tail of `planned_splits` to `accepted_split_tails`, yielding periodically.
+async fn push_accepted_split_tails_async(
+    planned_splits: &[PlannedSplit],
+    accepted_split_tails: &mut Vec<AcceptedSplitTail>,
+    steps: &mut usize,
+) {
+    for split in planned_splits {
+        *steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let radius = split.original.width_nm as f64 / 2.;
+        for &(start, end) in &split.tail_spans {
+            *steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let contour = PadContour::capsule(start, end, radius);
+            let bounds = contour.bounds();
+            accepted_split_tails.push(AcceptedSplitTail { layer: split.original.layer, bounds, contour });
+        }
+    }
+}
+
+/// The resolved net name of an island when every canonical net source on it agrees on one net
+/// and no via on it carries an unresolved explicit net assignment.
+fn sweep_island_net_name(
+    lands: &[Land],
+    island_lands: &[usize],
+    island_nets: &BTreeSet<usize>,
+    has_unresolved_via: bool,
+    intent: &crate::board::via_nets::Memberships,
+) -> Option<String> {
+    if has_unresolved_via || island_nets.len() != 1 {
+        return None;
+    }
+    let member = *island_nets.first()?;
+    intent.names.get(&member).cloned().or_else(|| island_net_name(lands, island_lands))
 }
 
 /// The net name of an island's pads when they all name one net; `None` when none names a net
@@ -1947,11 +2040,15 @@ impl IslandContext<'_> {
                     kept.wider.push(stub.id());
                 } else {
                     outcome.removed_tracks.insert(stub.id());
-                    // A sweep reports the stub with the loop whose chain ran past it.
+                    // A sweep reports the stub and its centerline length with the loop whose chain ran past it.
                     if self.sweep {
-                        let beside = neighbors.iter().find_map(|&(edge, _)| strand(edges.get(edge)?.track_local)).map(|track| track.id());
-                        if let Some(found) = beside.and_then(|beside| outcome.loops.iter_mut().find(|found| found.tracks.contains(&beside))) {
+                        let owning = neighbors.iter().find_map(|&(edge, _)| {
+                            let beside = strand(edges.get(edge)?.track_local)?.id();
+                            outcome.loops.iter_mut().find(|found| found.tracks.contains(&beside))
+                        });
+                        if let Some(found) = owning {
                             found.tracks.push(stub.id());
+                            found.length_nm = found.length_nm.saturating_add(u64::try_from(stub.length_nm()).unwrap_or(u64::MAX));
                         }
                     }
                 }
@@ -4659,6 +4756,78 @@ async fn verify_split_tails_clear_external_copper_async(
         }
     }
 
+    true
+}
+
+/// Re-check a deferred island's split tails against split tails accepted after it was planned.
+async fn verify_split_tails_clear_prior_tails_async(planned_splits: &[PlannedSplit], prior_split_tails: &[AcceptedSplitTail]) -> bool {
+    if planned_splits.is_empty() || prior_split_tails.is_empty() {
+        return true;
+    }
+    let mut tail_layers: BTreeSet<Uuid> = BTreeSet::new();
+    let mut tail_contours: Vec<PadContour> = Vec::new();
+    let mut tail_bounds: Vec<[f64; 4]> = Vec::new();
+    let mut tail_layer_ids: Vec<Uuid> = Vec::new();
+    let mut union_bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut steps = 0usize;
+    for split in planned_splits {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let radius = split.original.width_nm as f64 / 2.;
+        for &(start, end) in &split.tail_spans {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let contour = PadContour::capsule(start, end, radius);
+            let b = contour.bounds();
+            union_bounds = [union_bounds[0].min(b[0]), union_bounds[1].min(b[1]), union_bounds[2].max(b[2]), union_bounds[3].max(b[3])];
+            tail_layers.insert(split.original.layer);
+            tail_layer_ids.push(split.original.layer);
+            tail_bounds.push(b);
+            tail_contours.push(contour);
+        }
+    }
+    if tail_contours.is_empty() {
+        return true;
+    }
+    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD {
+        let index = PairIndex::new_async(&tail_contours, WORK_CHUNK).await;
+        #[cfg(test)]
+        INDEXED_TAILS.set(tail_contours.len());
+        Some(index)
+    } else {
+        None
+    };
+    let mut search = Search::default();
+    let mut narrow_checks = 0usize;
+    for prev in prior_split_tails {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if !tail_layers.contains(&prev.layer) || !boxes_overlap(prev.bounds, union_bounds) {
+            continue;
+        }
+        if external_touches_any_tail_async(
+            Some(std::slice::from_ref(&prev.layer)),
+            prev.bounds,
+            ExternalContour::Ready(&prev.contour),
+            &tail_contours,
+            &tail_bounds,
+            &tail_layer_ids,
+            tail_index.as_ref(),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        )
+        .await
+        {
+            return false;
+        }
+    }
     true
 }
 

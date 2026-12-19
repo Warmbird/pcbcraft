@@ -382,7 +382,7 @@ test-point mark, copper touching a pour that may carry the net) is kept and list
 in `kept_locked`, as is a track with a pad sitting on it away from its ends,
 because removing it would cut that pad off. The response is `revision` plus
 `loop_removal`: `board`, `loops` (one entry per removed chain, ordered by net and
-first UUID, each with `net` (the island's pad net name, or null), `tracks`,
+first UUID, each with `net` (the island's resolved net name, or null), `tracks`,
 `arcs`, `vias` and the centreline `length_nm`), `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `split_tracks`, `kept_locked`, `kept_vias`,
 `changed` and `dry_run`. A dry run, or a board without loops, changes neither
