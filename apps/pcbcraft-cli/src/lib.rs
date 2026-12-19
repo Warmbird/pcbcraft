@@ -1008,6 +1008,7 @@ fn timing_summary(path: &Path) -> Result<(), String> {
 }
 
 /// Parsed options for `pcbcraft-cli plugin.run`.
+#[cfg_attr(not(feature = "plugins"), allow(dead_code))]
 struct PluginRunOptions {
     approval: String,
     entry: String,

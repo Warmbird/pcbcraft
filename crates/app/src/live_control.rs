@@ -91,6 +91,7 @@ pub(super) struct LiveControl {
     generation: Arc<AtomicU64>,
     /// Active plugin run's cancellation flag so an MCP `plugin.cancel` message can stop a running
     /// plugin immediately from the socket thread without blocking on the UI thread.
+    #[cfg(feature = "plugins")]
     plugin_cancel: Arc<PluginCancelSlot>,
     worker: Thread,
     /// Keeps the startup descriptor alive until the listener is revoked.
@@ -619,7 +620,19 @@ impl LiveControl {
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, plugin_cancel, worker: worker.thread().clone(), _connection_file: None })
+        #[cfg(not(feature = "plugins"))]
+        let _ = plugin_cancel;
+        Ok(Self {
+            port,
+            token,
+            requests,
+            stop,
+            generation,
+            #[cfg(feature = "plugins")]
+            plugin_cancel,
+            worker: worker.thread().clone(),
+            _connection_file: None,
+        })
     }
 
     /// Register or clear the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
