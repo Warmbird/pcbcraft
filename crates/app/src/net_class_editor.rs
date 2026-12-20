@@ -18,6 +18,7 @@ enum Page {
     Classes,
     Net,
     Voltage,
+    Lengths,
 }
 
 /// Text keeps its original integer even when the displayed unit rounds it.
@@ -141,6 +142,37 @@ struct VoltageDraft {
     report: Value,
     /// Review status for working voltage alone, independent of unreviewed length limits.
     voltage_requirement: Value,
+    length_requirement: Value,
+    lengths: [String; 2],
+    original_lengths: [String; 2],
+}
+
+const LENGTH_KEYS: [&str; 2] = ["min_length_nm", "max_length_nm"];
+
+impl VoltageDraft {
+    fn length_intent(&self, unit: units::Unit) -> Result<Value, String> {
+        let mut limits = json!({});
+        for (index, key) in LENGTH_KEYS.iter().copied().enumerate() {
+            let text = self.lengths[index].trim();
+            limits[key] = if text.is_empty() {
+                Value::Null
+            } else if self.lengths[index] == self.original_lengths[index] {
+                self.report["intent"][key].clone()
+            } else {
+                let nm = units::parse_length(text, unit).map_err(|error| error.to_string())?;
+                if !(1..=intent::MAX_LENGTH_NM).contains(&nm) {
+                    return Err("Use a length from 1 nm to 10 m.".into());
+                }
+                json!(nm)
+            };
+        }
+        if let (Some(min), Some(max)) = (limits["min_length_nm"].as_i64(), limits["max_length_nm"].as_i64())
+            && min > max
+        {
+            return Err("Minimum length exceeds maximum length.".into());
+        }
+        Ok(limits)
+    }
 }
 
 /// A modal owns one view/revision and immutable inspection snapshot. No idle-frame graph work.
@@ -323,7 +355,7 @@ impl Edit {
             nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
-            if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
+            if record["state"]["kind"] == "active" || record["authored_intent"].is_null() {
                 continue;
             }
             let Some(id) = record["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue };
@@ -429,7 +461,18 @@ impl Edit {
                 reference,
             }
         };
-        self.voltage = Some(VoltageDraft { owner: index, original: fields.clone(), fields, report, voltage_requirement });
+        let length_requirement = self.project.inspect_length_requirement(&owner.target).map_err(|error| error.to_string())?;
+        let lengths = LENGTH_KEYS.map(|key| report["intent"][key].as_i64().map(|nm| units::edit_label(nm, self.unit)).unwrap_or_default());
+        self.voltage = Some(VoltageDraft {
+            owner: index,
+            original: fields.clone(),
+            fields,
+            report,
+            voltage_requirement,
+            length_requirement,
+            original_lengths: lengths.clone(),
+            lengths,
+        });
         self.error = None;
         Ok(())
     }
@@ -460,6 +503,7 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|draft| draft.changed(self.unit)),
             Page::Net => self.classes != self.original_classes,
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| draft.fields != draft.original),
+            Page::Lengths => self.voltage.as_ref().is_some_and(|draft| draft.lengths != draft.original_lengths),
         }
     }
 
@@ -795,6 +839,9 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             )
             .show_ui(ui, |ui| {
                 for (index, owner) in edit.owners.iter().enumerate() {
+                    if edit.page == Page::Lengths && owner.net.is_none() {
+                        continue;
+                    }
                     let option = ui.selectable_value(pick_owner, Some(index), &owner.label);
                     automation::publish(ui, &option, format!("{scope}:owner:{}", owner.target));
                 }
@@ -803,7 +850,9 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             .accessible_name("Declared on");
         automation::publish(ui, &trigger, format!("{scope}:owner"));
     });
-    let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert working voltage changes")).inner;
+    let lengths = edit.page == Page::Lengths;
+    let revert =
+        ui.add_enabled_ui(dirty, |ui| controls::button(ui, if lengths { "Revert length changes" } else { "Revert working voltage changes" })).inner;
     automation::publish(ui, &revert, format!("{scope}:revert"));
     let discard = revert.clicked();
     let Some(draft) = &mut edit.voltage else {
@@ -814,6 +863,32 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
     let owner = &edit.owners[draft.owner];
     let scope = format!("{scope}:requirement:{}", owner.target);
     let historical = edit.owners.get(draft.owner).is_some_and(|owner| owner.historical);
+    if lengths {
+        if own_net.is_none() {
+            ui.label("Choose a saved net to set length limits.");
+            return discard;
+        }
+        ui.label("Two-pad route, including swept arc centerlines and excluding via barrels. Leave a field blank to clear it.");
+        if historical {
+            ui.label("This former net can only be cleared.");
+        } else if split_review(&draft.length_requirement) {
+            ui.label("This net split. Review both limits before saving them again.");
+        }
+        for (index, label) in ["Minimum length", "Maximum length"].iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(*label);
+                let field = form::length_field(ui, &mut draft.lengths[index], !historical, label.to_string());
+                automation::publish(ui, &field, format!("{scope}:{}", LENGTH_KEYS[index]));
+            });
+        }
+        if controls::button(ui, "Clear both limits").clicked() {
+            draft.lengths = Default::default();
+        }
+        if let Err(error) = draft.length_intent(edit.unit) {
+            ui.label(shell::error(error));
+        }
+        return discard;
+    }
     form::section(ui, "Requirement", |ui| {
         if historical {
             let removed = draft.voltage_requirement["reasons"].as_array().is_some_and(|reasons| reasons.iter().any(|reason| reason == "net_retired"));
@@ -950,6 +1025,7 @@ impl Edit {
             Page::Classes => "Save class",
             Page::Net => "Assign classes",
             Page::Voltage => "Save working voltage",
+            Page::Lengths => "Save length limits",
         }
     }
     /// Validate only this editor's staged fields; other setup pages retain independent drafts.
@@ -957,6 +1033,11 @@ impl Edit {
         match self.page {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
+            Page::Lengths => self.voltage.as_ref().is_some_and(|draft| {
+                self.owners[draft.owner].net.is_some()
+                    && (self.changed() || split_review(&draft.length_requirement))
+                    && draft.length_intent(self.unit).is_ok()
+            }),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
                 let confirm = draft.fields.declared && split_review(&draft.voltage_requirement);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
@@ -991,6 +1072,7 @@ impl Edit {
                     (Page::Classes, "classes", "Class definitions"),
                     (Page::Net, "net", "Effective net rules"),
                     (Page::Voltage, "voltage", "Working voltage"),
+                    (Page::Lengths, "lengths", "Net lengths"),
                 ],
                 &format!("{scope}:page"),
             )
@@ -1104,7 +1186,7 @@ impl Edit {
                     ui.label(shell::dim("No supported net selected"));
                 }
             }
-            Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner, &format!("{scope}:voltage")),
+            Page::Voltage | Page::Lengths => discard = voltage_page(ui, edit, dirty, &mut pick_owner, &format!("{scope}:voltage")),
         }
         if let Some(error) = &edit.error {
             ui.label(shell::error(error));
@@ -1242,8 +1324,9 @@ impl PcbApp {
                     edit.classes = edit.original_classes.clone();
                     edit.error = None;
                 }
-                Page::Voltage => {
+                Page::Voltage | Page::Lengths => {
                     if let Some(draft) = &mut edit.voltage {
+                        draft.lengths = draft.original_lengths.clone();
                         draft.fields = draft.original.clone();
                     }
                     edit.error = None;
@@ -1300,6 +1383,13 @@ impl PcbApp {
                             pcbcraft_engine::nets::SET_CLASSES,
                             &json!({"target":target,"classes":edit.classes,"expected_revision":edit.source.revision}),
                         );
+                    }
+                }
+                Page::Lengths => {
+                    if let (Some(draft), Some(target)) = (&edit.voltage, &chosen_owner)
+                        && let Ok(limits) = draft.length_intent(edit.unit)
+                    {
+                        self.run(intent::SET, &json!({"version":intent::CONTRACT_VERSION,"expected_revision":edit.source.revision,"target":target,"only":"length_limits","intent":limits}));
                     }
                 }
                 Page::Voltage => {

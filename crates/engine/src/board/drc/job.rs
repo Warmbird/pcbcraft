@@ -495,7 +495,7 @@ impl CheckJob {
             }
             14 => {
                 if let Some(g) = &self.geometry {
-                    let check = self.length_check.get_or_insert_with(|| super::length::LengthCheck::new(view, g));
+                    let check = self.length_check.get_or_insert_with(|| super::length::LengthCheck::new(view, g, &self.source.effective));
                     if !check.step(view, g, self.zone_fill.as_ref(), budget, &mut self.found) {
                         return false;
                     }

@@ -301,7 +301,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 36] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -336,6 +336,8 @@ impl Kind {
         Self::DecouplingDistance,
         Self::DecouplingUnavailable,
         Self::RuleArea,
+        Self::NetLength,
+        Self::NetLengthUnchecked,
     ];
 }
 
@@ -954,10 +956,10 @@ impl BoardView<'_> {
         Ok((total, first.into_values().collect()))
     }
 
-    /// Report an unavailable check without publishing partial findings; its single finding is
-    /// listed only when `page` covers canonical position 0.
+    /// Report an unavailable check without publishing partial measurements.
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
         let mut found = Findings::with_waivers(page, self);
+        length::unsupported(effective, &message, &mut found);
         found.push(Violation {
             kind: Kind::UnsupportedGeometry,
             message,
@@ -1038,7 +1040,7 @@ impl BoardView<'_> {
         while !drills.step(&geometry, 4096, &mut found) {}
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
-        let mut lengths = length::LengthCheck::new(self, &geometry);
+        let mut lengths = length::LengthCheck::new(self, &geometry, &effective);
         while !lengths.step(self, &geometry, fill.as_ref(), 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
 

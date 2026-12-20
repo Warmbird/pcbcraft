@@ -157,6 +157,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
         items: vec!["footprint-2".into(), "footprint-1".into()],
         clearance: None,
         nets: Vec::new(),
+        length: None,
         measure,
     };
     let waiver = |kind, measure| Waiver {
@@ -254,6 +255,7 @@ fn the_tightest_covering_waiver_is_used() {
         items: items.clone(),
         clearance: None,
         nets: Vec::new(),
+        length: None,
         measure: measure(value),
     };
     // The lenient waiver comes first in ID order.
@@ -280,6 +282,7 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
         items: items.clone(),
         clearance: None,
         nets: Vec::new(),
+        length: None,
         measure: measure(gap),
     };
     assert_eq!(waiver.covers(&finding(300_000)), Ok(()));
@@ -308,6 +311,7 @@ fn an_edge_contact_waiver_does_not_cover_a_crossing() {
         items: items.clone(),
         clearance: None,
         nets: Vec::new(),
+        length: None,
         measure: measure(crosses),
     };
     assert_eq!(waiver(false).covers(&finding(false)), Ok(()));
@@ -333,6 +337,7 @@ fn a_thermal_waiver_keeps_to_its_layer() {
         items: items.clone(),
         clearance: None,
         nets: Vec::new(),
+        length: None,
         measure: measure(layer),
     };
     let mut applied = Applied { open: vec![(waiver, None)], waived: Vec::new() };

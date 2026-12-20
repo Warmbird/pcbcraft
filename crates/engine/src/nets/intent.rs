@@ -595,8 +595,14 @@ impl IntentV1 {
                 if matches!(target, Target::NetClass { .. }) {
                     return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
                 }
-                let (min_length_nm, max_length_nm, length_splits_seen) =
-                    Self::checked_lengths(input.min_length_nm.flatten(), input.max_length_nm.flatten(), project, target)?;
+                // A scoped edit patches just the named bounds. Explicit null clears one;
+                // an empty section still clears both, including on a historical owner.
+                let previous = target.existing(project, false)?;
+                let (min, max) = match (input.min_length_nm, input.max_length_nm) {
+                    (None, None) => (None, None),
+                    (min, max) => (min.unwrap_or(previous.min_length_nm), max.unwrap_or(previous.max_length_nm)),
+                };
+                let (min_length_nm, max_length_nm, length_splits_seen) = Self::checked_lengths(min, max, project, target)?;
                 let before = target.existing(project, min_length_nm.is_some() || max_length_nm.is_some())?;
                 let intent = Self { voltage: before.voltage.clone(), min_length_nm, max_length_nm, length_splits_seen };
                 Ok((before, intent))
@@ -625,7 +631,7 @@ impl IntentV1 {
 
     /// Report where an authored requirement came from and whether it still describes current
     /// nets. Inspection itself does not verify board compliance (the design check measures length
-    /// limits on a board, while working voltage has no checker yet). An owner or reference that
+    /// limits on a board, while ERC uses the declared voltage for rating checks). An owner or reference that
     /// was split (even when one branch kept its UUID), merged, left ambiguous, retired by
     /// resolution or removed keeps the original declaration and reference but flags it for review;
     /// nothing is redirected.
@@ -843,6 +849,18 @@ impl Project {
     pub fn inspect_working_voltage_requirement(&self, target: &Value) -> Result<Value, CommandError> {
         let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
         Ok(target.existing(self, false)?.voltage_requirement(self, target))
+    }
+
+    /// Read the length section's review state independently of voltage and its reference.
+    pub fn inspect_length_requirement(&self, target: &Value) -> Result<Value, CommandError> {
+        let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
+        let intent = target.existing(self, false)?;
+        let Target::Net { address } = target else { return Ok(Value::Null) };
+        if intent.length_limits().next().is_none() {
+            return Ok(Value::Null);
+        }
+        let reasons = net_review_reason(self, address.net, intent.length_splits_seen, "net").into_iter().collect();
+        Ok(requirement_json("authored_on_net", reasons))
     }
 
     /// Share one read path between the command adapter and in-process editors.

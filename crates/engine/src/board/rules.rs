@@ -388,6 +388,15 @@ pub enum Source {
     Request,
 }
 
+/// Net-only limits resolve directly from electrical intent, without class or request overrides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetLengths {
+    /// Persistent owner, including ambiguous identities so the checker can report them unchecked.
+    pub address: crate::nets::NetAddress,
+    /// Authored bounds in minimum, maximum order, in nanometres.
+    pub limits: Vec<(crate::nets::intent::LengthKind, i64)>,
+}
+
 /// A resolved value set and per-property sources, derived without dirtying the project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Effective {
@@ -402,6 +411,9 @@ pub struct Effective {
     /// Limits on how long nets may run side by side; omitted when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parallel_runs: Vec<ParallelRun>,
+    /// Net-specific bounds from electrical intent; absent for legacy boards without limits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub net_lengths: Vec<NetLengths>,
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
@@ -423,7 +435,22 @@ impl<'a> BoardView<'a> {
         let sources =
             LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
         let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
-        Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
+        let project = self.project();
+        let net_lengths = project
+            .net_registry
+            .records
+            .iter()
+            .filter_map(|record| {
+                use crate::nets::{NetAddress, State};
+                if !matches!(record.state, State::Active {} | State::Ambiguous { .. }) {
+                    return None;
+                }
+                let limits: Vec<_> = record.authored_intent.length_limits().collect();
+                (!limits.is_empty())
+                    .then(|| NetLengths { address: NetAddress { project: project.id(), scope: project.net_scope(), net: record.id }, limits })
+            })
+            .collect();
+        Effective { values, hole_spacing, solder_mask, parallel_runs, net_lengths, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
