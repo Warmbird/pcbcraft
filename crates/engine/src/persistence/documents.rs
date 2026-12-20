@@ -672,7 +672,7 @@ struct ProjectDocument {
 }
 
 /// The shared reader accepts a missing `uuid` for legacy projects. Envelope validation requires
-/// it on every component and sheet schematic object in project/79 and forbids it in older formats.
+/// it on every component and sheet schematic object in project/81 and forbids it in older formats.
 /// Reading it separately preserves the record's own unknown-field checks.
 struct Identified<T> {
     record: T,
@@ -1409,7 +1409,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     // Check the original envelope, before variant and model headers are normalized below.
     // Every feature envelope selected by project_write_format_for inherits the base rule record.
-    // Project/68 introduced the record; project/79 keeps it next to the schematic UUIDs.
+    // Project/68 introduced the record; project/81 keeps it next to the schematic UUIDs.
     let supports_rules = project.format == PRE_OBJECT_ID_PROJECT_FORMAT || object_id_format || variant_format || model_format;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -1482,7 +1482,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
-    // Schematic object UUIDs are required in project/79 and forbidden in earlier formats.
+    // Schematic object UUIDs are required in project/81 and forbidden in earlier formats.
     if object_id_format {
         if saved_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
             return Err(format!("{ENTRY_POINT}: {CURRENT_PROJECT_FORMAT} requires a uuid on every component"));
@@ -3664,7 +3664,7 @@ pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
 /// it are only read, some with an older vocabulary. `None` as for [`newest_format`].
 pub(crate) fn oldest_written_format(format: &str) -> Option<&'static str> {
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
-    let oldest = [CURRENT_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
+    let oldest = [PRE_OBJECT_ID_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
     family(format).and_then(|wanted| oldest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
 
@@ -4069,7 +4069,7 @@ impl DocumentsEncoder {
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
-    /// In project/79 each component and sheet schematic object carries its required `uuid`.
+    /// In project/81 each component and sheet schematic object carries its required `uuid`.
     /// An expanded membership home that exceeds a byte limit restarts once using
     /// compact membership records. Only disposable encoding state changes; no project edit or Save refusal is
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
