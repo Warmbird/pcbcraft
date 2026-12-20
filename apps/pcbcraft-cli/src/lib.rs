@@ -1006,13 +1006,6 @@ fn is_archive(path: &Path) -> bool {
     std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok() && Encoding::detect(&head) == Encoding::Zip
 }
 
-/// The closest ancestor of `path` that exists, resolved through symlinks, so a destination under
-/// folders that don't exist yet is judged by where it would be created. `None` when no ancestor
-/// exists or can be resolved.
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
-}
-
 /// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
 /// appending any remaining normal components. A `..` after a component that does not exist (or
 /// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
@@ -1071,7 +1064,11 @@ fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, prot
     }
     match protected {
         Some(Protected::SourceFolder(folder)) => {
-            if nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder)) {
+            // A bare CLI filename has an empty parent, which storage treats as the current directory.
+            let Some(dest) = resolve_path(destination) else {
+                return Err(invalid(format!("{shown} could not be resolved; choose a valid destination outside the opened project folder.")));
+            };
+            if dest.starts_with(folder) {
                 return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
             }
         }
