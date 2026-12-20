@@ -214,13 +214,15 @@ Choose a distinct non-nil area UUID and use copper layer UUIDs from this board.
 Up to 64 areas can be saved. Both copper objects must share a selected layer.
 `entire` requires both objects' bounds to fit within the rectangle; `center`
 checks their bounding-box centers instead. Points on the boundary count.
-The winning area replaces the board and individual net-class spacing for
-that pair. For example, set 100000 nm in a BGA field on a board with a
-300000 nm minimum. A pair with only one member inside still needs 300000 nm
-or its stricter class minimum. An explicit pad minimum still applies on either
-side. An explicit diagnostic clearance ignores areas below the requested
-minimum without changing the saved rules. The separate [class-to-class resolver](../formats/net-classes.md#class-to-class-clearance)
-has no geometry; its entries do not participate in board checks yet.
+Board checks and routing inherit spacing from the board, individual net
+classes and applicable [class-to-class rules](../formats/net-classes.md#class-to-class-clearance).
+The winning area replaces that inherited spacing for the covered pair.
+For example, set 100000 nm in a BGA field on a board with a 300000 nm
+minimum. A pair with only one member inside still needs 300000 nm or its
+stricter class or class-pair minimum. An explicit pad minimum still applies
+on either side. Pour cuts are conservative: an area can enlarge a cut but
+cannot shrink the inherited cut. An explicit diagnostic clearance ignores
+areas below the requested minimum without changing the saved rules.
 Of overlapping areas the largest clearance wins, then the lowest UUID.
 These areas are not footprint keepouts or placement groups.
 

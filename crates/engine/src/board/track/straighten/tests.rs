@@ -141,6 +141,26 @@ fn routes_straightened_together_keep_clear_of_each_other() {
     assert!(!conflicts(&s), "{:?}", segments(&s));
 }
 
+fn center_area(s: &mut Session, clearance_nm: i64) {
+    let board = view(s).target.board;
+    let area = json!({"id":Uuid::from_u128(42),"name":"Corridor","layers":[copper_layers(s)[0]],"containment":"center",
+        "outline":{"min":p(9,36),"max":p(11,41)},"clearance_nm":clearance_nm});
+    run(s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+}
+
+#[test]
+fn board_rule_area_separates_two_new_shortcuts() {
+    let mut s = routed_fixture();
+    let mut first = route(&mut s, &[p(0, 40), p(0, 34), p(20, 34), p(20, 40)]);
+    let second = route(&mut s, &[p(1, 41), p(1, 47), p(19, 47), p(19, 41)]);
+    assign_local_nets(&mut s, &[(1, "A", &first), (2, "B", &second)]);
+    center_area(&mut s, MM);
+    first.extend(second);
+    assert!(!conflicts(&s));
+    assert_eq!(straighten(&mut s, &first)["changed"], true);
+    assert!(!conflicts(&s), "{:?}", segments(&s));
+}
+
 /// On the shipped example boards, where many routes move at once and make room for each other,
 /// one run leaves nothing for a second and breaks no clearance.
 #[test]
@@ -382,6 +402,30 @@ fn a_shortcut_divides_no_zone_that_joins_other_copper() {
     assert_eq!((&report["changed"], &report["skipped"]), (&json!(true), &json!([])), "{report}");
     assert!(segments(&s).contains(&[(10 * MM, 34 * MM), (10 * MM, 46 * MM)]));
     assert!(joined(&s));
+}
+
+/// The new horizontal leg stays a millimetre outside the zone outline. Only the area
+/// reaches across the four-millimetre neck, separating its two connected vias.
+#[test]
+fn board_rule_area_cut_outside_a_zone_still_protects_its_join() {
+    let mut s = routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (_, _, target) = net_pads(&s);
+    let front = copper_layers(&s)[0];
+    for x in [0, 20] {
+        run(&mut s, crate::ADD_VIA, json!({"at":p(x, 40),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    run(&mut s, crate::SET_VIA_NET, json!({"vias":vias,"target":target}));
+    let outline = [p(-2, 38), p(22, 38), p(22, 42), p(-2, 42)];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":target,"points":outline}));
+    let tracks = route(&mut s, &[p(6, 37), p(6, 29), p(14, 29), p(14, 37)]);
+    center_area(&mut s, 6 * MM);
+    let fill = crate::board::fill::compute(view(&s)).unwrap();
+    assert_eq!(fill.copper.vias[&vias[0]], fill.copper.vias[&vias[1]]);
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(report["changed"], false, "{report}");
+    assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
 }
 
 /// A route that holds back a zone stays when that zone would grow and separate the vias that a zone

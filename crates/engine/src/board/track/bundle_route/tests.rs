@@ -438,6 +438,33 @@ fn a_start_joins_the_copper_on_its_own_layer() {
     assert!(view(&f.s).tracks().iter().any(|track| track.start == copper), "{copper:?}");
 }
 
+#[test]
+fn board_rule_area_checks_bundle_lanes_on_the_routed_layer() {
+    for rounded in [false, true] {
+        for (minimum, gap, y, allowed) in
+            [(300_000, 200_000, 4, false), (300_000, 200_000, 9, true), (100_000, 150_000, 9, false), (100_000, 150_000, 4, true)]
+        {
+            let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+            let board = view(&f.s).target.board;
+            let area = json!({"id":Uuid::from_u128(42),"name":"Bundle","layers":[f.layers[0]],"containment":"entire",
+                "outline":{"min":p(4*MM,y*MM),"max":p(28*MM,(y+4)*MM)},"clearance_nm":minimum});
+            apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+            let mut params = request(&f, &[p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)]);
+            params["gap_nm"] = json!(gap);
+            if rounded {
+                params["corner_radius_nm"] = json!(MM);
+            }
+            if allowed {
+                route(&mut f.s, params).unwrap();
+                assert_clean(&f.s);
+            } else {
+                let error = refused(&mut f, params);
+                assert!(error.contains(&format!("{} nm clearance", minimum.max(200_000))), "{error}");
+            }
+        }
+    }
+}
+
 /// Rounded corners lay the tracks a few nanometres farther apart than asked. The asked gap is still
 /// what must keep the clearance.
 #[test]

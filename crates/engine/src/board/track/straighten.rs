@@ -308,8 +308,8 @@ impl Scene<'_> {
             let Some(&(member, _)) = self.chains.units[&other].members.first() else { continue };
             let record = &self.chains.tracks[&member];
             let theirs = &self.query.objects()[member].intended_nets;
-            let clearance = self.query.membership_clearance(nets, theirs) as f64;
-            let wide = reach + record.width_nm as f64 / 2. + clearance;
+            let base = self.query.membership_clearance(nets, theirs);
+            let wide = reach + record.width_nm as f64 / 2. + self.query.authority().clearance_nm() as f64;
             if apart(around, routes[at].bounds, wide) {
                 continue;
             }
@@ -317,8 +317,10 @@ impl Scene<'_> {
             // As for stationary copper: a contact from before may stay, also without a net.
             let met = nets == theirs && self.chains.contact(unit, other);
             for pair in routes[at].points.windows(2).filter(|pair| !apart(around, bounds(pair), wide)) {
-                let gap = contour.gap(&PadContour::capsule(pair[0], pair[1], record.width_nm as f64 / 2.));
-                let close = gap <= 0. || (!same && gap < clearance);
+                let candidate = PadContour::capsule(pair[0], pair[1], record.width_nm as f64 / 2.);
+                let clearance = self.query.scoped_spacing(base, (&contour, &[track.layer]), (&candidate, &[record.layer]));
+                let gap = contour.gap(&candidate);
+                let close = gap <= 0. || (!same && gap < clearance as f64);
                 if close && !(gap <= 0. && met && joins_openly(route, leg, [pair[0], pair[1]])) {
                     return Ok(false);
                 }
@@ -839,11 +841,20 @@ pub(super) async fn prepare(
         }
         let rings = std::iter::once(&zone.points).chain(&zone.holes);
         let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1))).map(|(a, b)| PadContour::capsule(*a, *b, 0.));
-        let spacing = zone_rules
-            .entry(zone.net)
-            .or_insert_with(|| zone_clearance_rules(view, zone.net).ok())
-            .as_ref()
-            .map(|(minimum, classes)| (zone.options.clearance_nm.unwrap_or_default().max(*minimum).max(rules.clearance_nm), classes.clone()));
+        // Refill can enlarge a cut around either the original or the replacement copper.
+        let area_max = query
+            .authority()
+            .rules()
+            .rule_areas
+            .iter()
+            .filter(|area| area.layers.iter().any(|layer| zone.layers.contains(layer)))
+            .map(|area| area.clearance_nm)
+            .max()
+            .unwrap_or_default();
+        let spacing = zone_rules.entry(zone.net).or_insert_with(|| zone_clearance_rules(view, zone.net).ok()).as_ref().map(|(minimum, classes)| {
+            let margin = zone.options.clearance_nm.unwrap_or_default().max(*minimum).max(rules.clearance_nm).max(area_max);
+            (margin, classes.clone())
+        });
         zones.push(Area { zone: index, nets: accepted.of(project, view, zone.net), edges: edges.collect(), spacing });
     }
     let mut scene = Scene { query, chains: &chains, outline: view.outline_edges(), rules, pairs, zones, view, placed: Placed::default() };

@@ -477,25 +477,26 @@ fn conflict(members: &[Member], tracks: &[Planned], coupled_only: bool, between:
             points.windows(2).map(capsule).collect()
         })
         .collect();
-    first_conflict(&copper, between)
+    first_conflict(&copper, between, None)
 }
 
 /// The first two members whose `copper` comes within the clearance `between` gives for them, if
 /// any. Bounding boxes settle most pairs without measuring them.
-fn first_conflict(copper: &[Vec<PadContour>], between: impl Fn(usize, usize) -> i64) -> Option<Refusal> {
+fn first_conflict(copper: &[Vec<PadContour>], between: impl Fn(usize, usize) -> i64, scope: Option<(&ClearanceQuery, Uuid)>) -> Option<Refusal> {
     let copper: Vec<Vec<([f64; 4], &PadContour)>> =
         copper.iter().map(|copper| copper.iter().map(|contour| (contour.bounds(), contour)).collect()).collect();
     for (first, left) in copper.iter().enumerate() {
         for (second, right) in copper.iter().enumerate().skip(first + 1) {
-            let clearance_nm = between(first, second);
-            let reach = clearance_nm as f64;
+            let base = between(first, second);
+            let reach = scope.map_or(base, |(query, _)| query.authority().clearance_nm().max(base)) as f64;
             for (a, left) in left {
                 for (b, right) in right {
                     if a[0] > b[2] + reach || b[0] > a[2] + reach || a[1] > b[3] + reach || b[1] > a[3] + reach {
                         continue;
                     }
+                    let clearance_nm = scope.map_or(base, |(query, layer)| query.scoped_spacing(base, (left, &[layer]), (right, &[layer])));
                     let gap_nm = left.gap(right);
-                    if gap_nm + 1e-3 < reach {
+                    if gap_nm + 1e-3 < clearance_nm as f64 {
                         return Some(Refusal::Close { members: [first, second], gap_nm, at: left.gap_midpoint(right), clearance_nm });
                     }
                 }
@@ -585,7 +586,7 @@ fn round(
     paths: &[Vec<Point>],
     centerline: &[Point],
     (layer, radius_nm, spacing, round_fans): (Uuid, i64, &Spacing, bool),
-    between: impl Fn(usize, usize) -> i64,
+    check: impl Fn(&[RoundedLane]) -> Result<Option<Refusal>, CommandError>,
 ) -> Result<Vec<RoundedLane>, CommandError> {
     let turns = geometry::turning_points(centerline);
     let bends = turns.get(1..turns.len().saturating_sub(1)).unwrap_or_default();
@@ -604,8 +605,7 @@ fn round(
     let mut refusal = None;
     for own in [true, false].into_iter().filter(|own| !*own || round_fans) {
         let rounded = lanes::round_lanes(&sharp, radius_nm, own, name)?;
-        let copper: Vec<Vec<PadContour>> = rounded.iter().map(contours).collect::<Result<_, _>>()?;
-        match first_conflict(&copper, &between) {
+        match check(&rounded)? {
             None => return Ok(rounded),
             Some(found) => refusal = refusal.or(Some(found)),
         }
@@ -709,7 +709,15 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     let memberships: Vec<usize> = lanes.iter().map(|lane| lane.start.membership).collect();
     let mut spacing = Spacing::resolve(view, &memberships, gap_nm, pair_gap_nm)?.with_wide(wide_gap_nm, wide_starts.as_deref(), lanes.len())?;
-    let between = |first: usize, second: usize| query.membership_clearance(&[lanes[first].start.membership], &[lanes[second].start.membership]);
+    let between = |first: usize, second: usize| query.membership_clearance(&[memberships[first]], &[memberships[second]]);
+    // Before laying out the lanes only the lowest possible spacing is known. Check the
+    // actual pieces (including both fans and any arcs) before accepting a layout.
+    let minimum = source.effective.rule_areas.iter().filter(|area| area.layers.contains(&layer)).map(|area| area.clearance_nm).min();
+    let floor = |a, b| between(a, b).min(minimum.unwrap_or(i64::MAX));
+    let check = |layout: &[RoundedLane]| -> Result<_, CommandError> {
+        let copper: Vec<Vec<PadContour>> = layout.iter().map(contours).collect::<Result<_, _>>()?;
+        Ok(first_conflict(&copper, between, minimum.map(|_| (&query, layer))))
+    };
     let members: Vec<Member> =
         lanes.iter().map(|lane| Member { start: lane.start.at, end: lane.end.as_ref().map(|end| end.at), width_nm: lane.width_nm }).collect();
     let widen_nm = corner_radius_nm.map_or(0, |_| ARC_ROUNDING_NM);
@@ -730,12 +738,20 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // A shift that creates fan room can put copper against an obstacle. Validate both
     // layouts against the same query before refusing a previously routable centerline.
     let checked = |shift, round_fans| {
-        let tracks = plan_course(&members, &centerline, &course.numbers, (&spacing, widen_nm), between, shift)
+        let tracks = plan_course(&members, &centerline, &course.numbers, (&spacing, widen_nm), floor, shift)
             .map_err(|refusal| explain(refusal, &spacing, &lanes))?;
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
-            Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), between)?,
-            None => sharp_lanes(&lanes, &points, layer)?,
+            Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), check)?,
+            None => {
+                let sharp = sharp_lanes(&lanes, &points, layer)?;
+                if minimum.is_some()
+                    && let Some(refusal) = check(&sharp)?
+                {
+                    return Err(explain(refusal, &spacing, &lanes));
+                }
+                sharp
+            }
         };
 
         // Every track against all other copper and the board edge, as DRC checks them.
