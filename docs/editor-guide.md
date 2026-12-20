@@ -1041,7 +1041,7 @@ Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
 Analyze contains checks, measurement, cross-probing, the BOM report and
 [Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
-fabrication outputs; Libraries contains library editors and sources; View contains
+fabrication outputs and [choosing test points](pcb/test-points.md); Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
 **Active layer**, **Track / line width** and **Via pad / drill** stay visible as
@@ -1333,7 +1333,8 @@ to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
 them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
-by side, closer than a gap, for too long. Courtyards on the same side are
+by side, closer than a gap, for too long. With [decoupling ties](pcb/decoupling.md), it reports
+capacitors too far from the supply pins they serve. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1420,9 +1421,12 @@ replace the displayed package or report an error. Clear the option to show only
 the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
-chosen User layer.
+chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
+holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft

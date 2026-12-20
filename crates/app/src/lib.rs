@@ -28,6 +28,7 @@ mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_drc;
+mod board_dxf;
 mod board_fills;
 mod board_length_guide;
 mod board_measure;
@@ -48,6 +49,7 @@ mod board_select_matching;
 mod board_setup;
 mod board_statistics;
 mod board_straighten;
+mod board_test_points;
 mod board_tracks;
 mod board_update;
 mod board_view_presets;
@@ -61,6 +63,7 @@ mod canvas_scheme_files;
 mod circuit_flow;
 mod clipboard;
 mod command_search;
+mod comments;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,6 +117,7 @@ mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
 mod offscreen;
+mod output_fields;
 mod output_setup;
 mod pad_properties;
 mod page_references;
@@ -458,6 +462,8 @@ enum Dialog {
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Probe limits and the pads and vias they would mark as test points.
+    TestPoints(Box<board_test_points::Edit>),
     /// Matching blocks to place and route like the selected one, before they change.
     CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
@@ -465,6 +471,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    /// The layers and units of a DXF export; nothing is stored in the project.
+    Dxf(Box<board_dxf::Draft>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
     BoardProperties(Box<board_properties::Edit>),
@@ -602,6 +610,7 @@ pub struct PcbApp {
     /// The one profile check that may be running at a time.
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
+    comments: comments::Comments,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -1658,6 +1667,7 @@ impl PcbApp {
             Dialog::Statistics(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
@@ -2086,6 +2096,15 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
             RibbonTool {
+                icon: ToolIcon::Shared("drawing_note"),
+                label: "Comments",
+                description: "Toggle Comments",
+                shortcut: "",
+                enabled: has_project && (schematic || board_nets),
+                active: has_project && self.comments.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
+            RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Properties",
                 description: "Toggle Properties",
@@ -2113,38 +2132,25 @@ impl PcbApp {
                 menu_check: Some(CheckKind::Toggle),
             },
         ];
-        match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(1) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(2) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(3) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(4) => {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
-                    self.message = Some(error);
-                }
-            }
-            Some(5) => {
+        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => Some(Panel::Browser),
+            Some(1) => Some(Panel::Parts),
+            Some(2) => Some(Panel::Nets),
+            Some(3) => Some(Panel::Comments),
+            Some(4) => Some(Panel::Properties),
+            Some(5) => Some(Panel::Filters),
+            Some(6) => {
                 let next = !self.views.active.board.pour_inspector.open;
                 self.views.active.board.pour_inspector.set_open(next);
                 self.repaint_editors(ui.ctx());
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(panel) = toggled
+            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
+        {
+            self.message = Some(error);
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
@@ -3969,10 +3975,12 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
@@ -4325,7 +4333,8 @@ impl PcbApp {
     /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
     /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
-    fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
+        let Some(mut request) = self.handle_check_job(ctx, request, false) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
