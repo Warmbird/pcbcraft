@@ -981,7 +981,9 @@ fn length_limits_share_live_and_headless_intent_and_check() {
         let check = json!({"command":"pcb.check_design","inspect":false,"params":{}});
         let report = call_editor(&mut live, &json!({"method":"engine.execute","params":check})).unwrap();
         assert_eq!(headless.call("engine.execute", check).unwrap(), report);
-        assert_eq!(report["counts"]["net_length_unchecked"].as_u64().unwrap_or_default(), u64::from(min.is_some()) + u64::from(max.is_some()));
+        let counts = &report["design_check"]["counts"];
+        assert!(counts.is_object(), "{report}");
+        assert_eq!(counts["net_length_unchecked"].as_u64().unwrap_or_default(), u64::from(min.is_some()) + u64::from(max.is_some()));
     }
 }
 
