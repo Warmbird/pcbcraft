@@ -108,7 +108,10 @@ fn twenty_thousand_terminals_fit_four_mcp_replies() {
         .symbols()
         .iter()
         .flat_map(|symbol| {
-            symbol.terminals().into_iter().map(|terminal| json!({"sheet":snapshot.sheet_target().id(), "endpoint":terminal.inspect()}))
+            symbol.terminals().into_iter().map(|terminal| {
+                let endpoint = pcbcraft_engine::board::correspondence::CommandTerminal::inspect(&snapshot, terminal).unwrap();
+                json!({"sheet":snapshot.sheet_target().id(), "endpoint":endpoint})
+            })
         })
         .collect();
     assert_eq!(actual, expected);
