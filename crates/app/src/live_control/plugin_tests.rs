@@ -55,6 +55,57 @@ fn pump_until_done(app: &mut PcbApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn live_plugin_version_pins_guard_inspection_and_worker_admission() {
+    use pcbcraft_engine::command_api::COMMAND_API_VERSION;
+
+    let path = fixture_dir("two-edits");
+    let approval = approval_hash(&std::fs::read(path.join("manifest.json")).unwrap(), &std::fs::read(path.join("plugin.wasm")).unwrap());
+    for timed in [false, true] {
+        let (mut app, ctx) = app_with_live(timed.then(|| TimingSink::memory().0));
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        for command in [INSPECT_COMMAND, RUN_COMMAND] {
+            let params =
+                if command == RUN_COMMAND { json!({"path": path, "approval": approval, "entry": "rename-and-place"}) } else { json!({"path": path}) };
+            for (version, error) in [
+                (json!(COMMAND_API_VERSION + 1), Some("version_mismatch")),
+                (json!("invalid"), Some("invalid_params")),
+                (json!(COMMAND_API_VERSION), None),
+            ] {
+                let body = json!({"method": "engine.execute_versioned", "params": {"command": command, "version": version, "params": params}});
+                let endpoint = app.live_control.as_ref().unwrap();
+                let mut client = Connection::connect(endpoint.port(), &endpoint.token, body, Duration::from_secs(20)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Some(request) = app.next_live_request() {
+                        app.run_live_request(&ctx, request);
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "missing {command} request");
+                    thread::yield_now();
+                }
+                assert_eq!(app.remote_plugin_run.busy(), command == RUN_COMMAND && error.is_none());
+                pump_until_done(&mut app, &ctx);
+                let reply = client.receive(65536).unwrap().unwrap();
+                if let Some(code) = error {
+                    assert_eq!(reply["code"], code, "{reply}");
+                } else if command == INSPECT_COMMAND {
+                    assert_eq!(reply["result"]["approval"], approval, "{reply}");
+                } else {
+                    assert_eq!(reply["result"]["changed"], true, "{reply}");
+                    assert_eq!(app.session.inspect()["can_undo"], true);
+                    continue;
+                }
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+                assert_eq!(app.session.revision(), revision);
+                assert_eq!(app.session.inspect()["can_undo"], false);
+                assert_eq!(app.session.inspect()["can_redo"], false);
+            }
+        }
+    }
+}
+
+#[test]
 fn live_editor_runs_read_and_two_edits_off_ui_thread_with_one_undo_and_timing() {
     let (sink, captured) = TimingSink::memory();
     let (mut app, ctx) = app_with_live(Some(sink));

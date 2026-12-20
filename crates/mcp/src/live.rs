@@ -698,7 +698,14 @@ pub fn normalize_request(request: &mut Value) -> Result<(), Failure> {
 /// # Errors
 /// Returns a version failure for a known engine command with a malformed or different version.
 pub fn check_deferred_version(id: &str, params: &Value) -> Result<(), Failure> {
-    if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
+    if params["version"].is_null() {
+        return Ok(());
+    }
+    // Host-provided plugin commands share the API version but are outside the engine catalog.
+    let known = pcbcraft_engine::command(id).is_some();
+    #[cfg(feature = "plugins")]
+    let known = known || crate::plugin::is_plugin_command(id);
+    if known {
         command_api::check_version(id, &params["version"], COMMAND_API_VERSION)?;
     }
     Ok(())
