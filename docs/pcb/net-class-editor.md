@@ -85,8 +85,10 @@ between two distinct net classes. Choose **First net class** and **Second net cl
 (or select an entry under **Declared pairs**), check **Declare insulation requirement**,
 choose the insulation type and any optional pollution degree, material group, or
 overvoltage category, and choose **Save insulation requirement**. Unselected optional
-fields stay **Missing (not declared)** and are never defaulted. **Status** shows
-per-field provenance and confirms that no clearance, creepage, or standard table
+fields stay **Missing (not declared)** and are never defaulted. Classes with the same
+name display their full UUIDs. Hover over a choice or declared pair to see its IDs.
+**Status** shows both UUIDs in canonical order, reports per-field provenance,
+and confirms that no clearance, creepage, or standard table
 check runs yet. Each save uses `creepage.set_requirement` in one Undo step and
 reads the same report as `creepage.inspect_requirements`.
 

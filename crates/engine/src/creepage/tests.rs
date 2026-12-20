@@ -30,6 +30,28 @@ fn edit_doc(docs: &crate::persistence::Documents, path: &str, f: impl FnOnce(&mu
     next
 }
 
+#[test]
+fn pollution_degree_accepts_integer_json_numbers_in_preview_and_apply() {
+    for raw in ["2.0", "2e0"] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).unwrap();
+        let a = create_class(&mut session, "Primary");
+        let b = create_class(&mut session, "Secondary");
+        let degree: Value = serde_json::from_str(raw).unwrap();
+        let mut args = json!({
+            "class_a": a, "class_b": b, "dry_run": true,
+            "requirement": {"insulation": "basic", "pollution_degree": degree}
+        });
+        let preview = apply(&mut session, SET_REQUIREMENT, args.clone());
+        assert_eq!(preview["requirement"]["pollution_degree"], 2);
+        assert!(session.project().unwrap().insulation_requirements().is_empty());
+        args["dry_run"] = json!(false);
+        apply(&mut session, SET_REQUIREMENT, args);
+        let report = session.execute(INSPECT_REQUIREMENTS, &json!({"class_a": a, "class_b": b})).unwrap();
+        assert_eq!(report["requirement"]["pollution_degree"], 2);
+    }
+}
+
 /// Canonical pair sorting (A-B == B-A), all enum values, explicit declared/missing provenance,
 /// dry_run preview, idempotent repeat, clearing (null and empty object), and single-step undo/redo.
 #[test]
@@ -411,6 +433,11 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
         v["insulation_requirements"][0]["pollution_degree"] = Value::Null;
     });
     assert!(decode_documents(&explicit_null_pd).is_err());
+
+    let floating_pd = edit_doc(&saved_docs, ENTRY_POINT, |v| {
+        v["insulation_requirements"][0]["pollution_degree"] = json!(2.0);
+    });
+    assert!(decode_documents(&floating_pd).is_err());
 
     let non_canonical = edit_doc(&saved_docs, ENTRY_POINT, |v| {
         let a = v["insulation_requirements"][0]["class_a"].clone();

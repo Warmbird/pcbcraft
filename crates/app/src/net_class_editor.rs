@@ -1003,9 +1003,15 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
         ui.label(shell::dim("Create at least two net classes to declare pairwise insulation requirements."));
         return false;
     }
-    let name_of = |id: Option<Uuid>, fallback: &str| {
-        id.and_then(|id| edit.project.net_classes().get(id)).map_or_else(|| fallback.to_owned(), |c| class_label(&edit.project, c))
+    let pair_label = |class: &Definition| {
+        if classes.iter().any(|other| other.id != class.id && other.name == class.name) {
+            format!("{} · {}", class.name, class.id)
+        } else {
+            class.name.clone()
+        }
     };
+    let name_of =
+        |id: Option<Uuid>, fallback: &str| id.and_then(|id| edit.project.net_classes().get(id)).map_or_else(|| fallback.to_owned(), pair_label);
     ui.add_enabled_ui(!dirty, |ui| {
         properties::field(ui, "First net class", |ui| {
             let trigger = controls::Choice::from_id_salt("insulation_class_a")
@@ -1013,8 +1019,7 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
                 .selected_text(name_of(*pick_a, "Choose first net class"))
                 .show_ui(ui, |ui| {
                     for class in classes {
-                        let label = class_label(&edit.project, class);
-                        let option = ui.selectable_value(pick_a, Some(class.id), &label);
+                        let option = ui.selectable_value(pick_a, Some(class.id), pair_label(class)).on_hover_text(class.id.to_string());
                         automation::publish(ui, &option, format!("{scope}:class_a:{}", class.id));
                     }
                 })
@@ -1028,8 +1033,7 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
                 .selected_text(name_of(*pick_b, "Choose second net class"))
                 .show_ui(ui, |ui| {
                     for class in classes {
-                        let label = class_label(&edit.project, class);
-                        let option = ui.selectable_value(pick_b, Some(class.id), &label);
+                        let option = ui.selectable_value(pick_b, Some(class.id), pair_label(class)).on_hover_text(class.id.to_string());
                         automation::publish(ui, &option, format!("{scope}:class_b:{}", class.id));
                     }
                 })
@@ -1045,7 +1049,7 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
                     let label =
                         format!("{} ↔ {} · {}", name_of(Some(req.class_a), "Unknown"), name_of(Some(req.class_b), "Unknown"), req.insulation.label());
                     let selected = edit.insulation.as_ref().is_some_and(|d| d.class_a == req.class_a && d.class_b == req.class_b);
-                    let button = ui.selectable_label(selected, &label);
+                    let button = ui.selectable_label(selected, &label).on_hover_text(format!("{} ↔ {}", req.class_a, req.class_b));
                     automation::publish(ui, &button, format!("{scope}:pair:{}:{}", req.class_a, req.class_b));
                     if button.clicked() {
                         *pick_a = Some(req.class_a);
@@ -1139,6 +1143,9 @@ fn insulation_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_a: &mut
         });
     });
     form::section(ui, "Status", |ui| {
+        for (label, id) in [("Class A ID", draft.class_a), ("Class B ID", draft.class_b)] {
+            properties::field(ui, label, |ui| ui.label(id.to_string()).accessible_name(format!("{label}: {id}")));
+        }
         let declared_saved = !draft.report["requirement"].is_null();
         let source = if declared_saved { "Entered on this class pair" } else { "Not declared" };
         properties::field(ui, "Source", |ui| ui.label(source).accessible_name(format!("Insulation source: {source}")));
