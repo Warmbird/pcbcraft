@@ -65,7 +65,7 @@ pub struct Server {
     backend: Box<dyn Backend>,
     initialized: bool,
     timing: Option<TimingSink>,
-    cancelled_ids: BTreeSet<String>,
+    cancelled_ids: PendingCancellations,
     #[cfg(not(target_arch = "wasm32"))]
     batch_transport: Option<(Arc<Mutex<Cancellations>>, SharedOutput)>,
 }
@@ -304,7 +304,7 @@ impl Server {
             backend,
             initialized: false,
             timing: None,
-            cancelled_ids: BTreeSet::new(),
+            cancelled_ids: PendingCancellations::default(),
             #[cfg(not(target_arch = "wasm32"))]
             batch_transport: None,
         }
@@ -362,15 +362,8 @@ impl Server {
                         let read_ns = duration_ns(Instant::now().saturating_duration_since(timed.started_at));
                         if let Frame::Message(ref bytes) = timed.frame
                             && let Ok(text) = std::str::from_utf8(bytes)
-                            && let Some(req_id) = parse_cancellation_id(text)
+                            && consume_cancellations(text, &reader_state)
                         {
-                            if let Ok(mut state) = reader_state.lock() {
-                                if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == req_id) {
-                                    flag.store(true, Ordering::Release);
-                                } else if state.pending.len() < 256 {
-                                    state.pending.insert(req_id);
-                                }
-                            }
                             continue;
                         }
                         let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -497,7 +490,7 @@ impl Server {
         if let Some(ref key) = req_id
             && let Ok(mut state) = cancellations.lock()
         {
-            if state.overloaded || state.pending.remove(key) {
+            if state.overloaded || state.pending.take(key) {
                 cancelled.store(true, Ordering::Release);
             }
             state.active = Some((key.clone(), Arc::clone(&cancelled)));
@@ -650,6 +643,22 @@ impl Server {
         self.handle_message(msg, None)
     }
 
+    fn notification(&mut self, method: &str, params: &Value) {
+        if method == "notifications/initialized" {
+            self.initialized = true;
+        } else if method == "notifications/cancelled"
+            && let Some(id) = params.get("requestId")
+        {
+            // The reader already consumed these in mixed batches. Keep the original wire
+            // bytes for the other members' duplicate-key checks, but never replay a cancel.
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.batch_transport.is_some() {
+                return;
+            }
+            self.cancelled_ids.insert(request_id_key(id));
+        }
+    }
+
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
     fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -674,17 +683,10 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            if method == "notifications/initialized" {
-                self.initialized = true;
-            } else if method == "notifications/cancelled"
-                && let Some(req_id) = params.get("requestId")
-                && self.cancelled_ids.len() < 256
-            {
-                self.cancelled_ids.insert(request_id_key(req_id));
-            }
+            self.notification(method, &params);
             return None;
         };
-        if self.cancelled_ids.remove(&request_id_key(&id)) {
+        if self.cancelled_ids.take(&request_id_key(&id)) {
             context.cancelled.store(true, Ordering::Release);
         }
         Some(match self.request_with_context(method, &params, raw_error, context) {
@@ -1060,17 +1062,10 @@ impl Server {
         };
         let params = o.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            if method == "notifications/initialized" {
-                self.initialized = true;
-            } else if method == "notifications/cancelled"
-                && let Some(req_id) = params.get("requestId")
-                && self.cancelled_ids.len() < 256
-            {
-                self.cancelled_ids.insert(request_id_key(req_id));
-            }
+            self.notification(method, &params);
             return None;
         };
-        if self.cancelled_ids.remove(&request_id_key(&id)) {
+        if self.cancelled_ids.take(&request_id_key(&id)) {
             context.cancelled.store(true, Ordering::Release);
         }
         details.check_args_ns = details.check_args_ns.saturating_add(elapsed_ns(dispatch_start));
@@ -1257,18 +1252,67 @@ fn request_id_key(id: &Value) -> String {
     id.to_string()
 }
 
-/// Extract the cancelled request id key when `text` is a `notifications/cancelled` frame.
+/// Once an id cannot be retained, no subsequent run on this connection can safely
+/// assume it wasn't cancelled. Fail closed until reconnect, including in-band dispatch.
+#[derive(Default)]
+struct PendingCancellations {
+    ids: BTreeSet<String>,
+    bytes: usize,
+    overflow: bool,
+}
+
+impl PendingCancellations {
+    fn insert(&mut self, key: String) {
+        if self.overflow || self.ids.contains(&key) {
+            return;
+        }
+        if self.ids.len() == 256 || key.len() > MAX_LINE - self.bytes {
+            self.overflow = true;
+            return;
+        }
+        self.bytes += key.len();
+        self.ids.insert(key);
+    }
+
+    fn take(&mut self, key: &str) -> bool {
+        if self.overflow {
+            return true;
+        }
+        if self.ids.remove(key) {
+            self.bytes -= key.len();
+            return true;
+        }
+        false
+    }
+}
+
+/// Deliver cancellations out of band. Only pure cancellation frames bypass the queue.
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_cancellation_id(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if !trimmed.contains("notifications/cancelled") {
-        return None;
+fn consume_cancellations(text: &str, state: &Mutex<Cancellations>) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(text.trim()) else { return false };
+    let messages = match &value {
+        Value::Array(batch) if batch.is_empty() || batch.len() > MAX_BATCH => return false,
+        Value::Array(batch) => batch.as_slice(),
+        _ => std::slice::from_ref(&value),
+    };
+    let mut only_cancellations = true;
+    for msg in messages {
+        if msg.get("id").is_none()
+            && msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+            && let Some(id) = msg.get("params").and_then(|p| p.get("requestId"))
+        {
+            let key = request_id_key(id);
+            let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == key) {
+                flag.store(true, Ordering::Release);
+            } else {
+                state.pending.insert(key);
+            }
+        } else {
+            only_cancellations = false;
+        }
     }
-    let value: Value = serde_json::from_str(trimmed).ok()?;
-    if value.get("id").is_some() || value.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
-        return None;
-    }
-    value.get("params")?.get("requestId").map(request_id_key)
+    only_cancellations
 }
 
 /// Adapter so `write_frame` can write through a `&mut dyn Write`.
@@ -1292,7 +1336,7 @@ struct Cancellations {
     queued_bytes: usize,
     overloaded: bool,
     active: Option<(String, Arc<AtomicBool>)>,
-    pending: BTreeSet<String>,
+    pending: PendingCancellations,
 }
 
 /// Shared stdout writer protected by a mutex for progress notifications and responses.

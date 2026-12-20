@@ -270,6 +270,7 @@ impl Write for SharedVecWriter {
 struct CancelOnProgress {
     input: Option<mpsc::SyncSender<Vec<u8>>>,
     output: SharedVecWriter,
+    frames: Vec<Vec<u8>>,
     overload: bool,
 }
 
@@ -280,16 +281,10 @@ impl Write for CancelOnProgress {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if let Some(tx) = self.input.take() {
-            for _ in 0..64 {
-                tx.send(b"{\"method\":\"notifications/initialized\"}\n".to_vec()).unwrap();
+            for frame in self.frames.drain(..) {
+                tx.send(frame).unwrap();
             }
-            if self.overload {
-                tx.send(b"{}\n".to_vec()).unwrap();
-                assert!(tx.send(Vec::new()).is_err());
-            } else {
-                tx.send(b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec()).unwrap();
-                tx.send(Vec::new()).unwrap();
-            }
+            assert_eq!(tx.send(Vec::new()).is_err(), self.overload);
         }
         Ok(())
     }
@@ -304,7 +299,11 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
             "command":"plugin.run", "params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
         }
     }}, {"jsonrpc":"2.0","id":18,"method":"ping"}]);
-    for (timed, overload) in [(false, false), (true, false), (false, true)] {
+    let cancel = r#"{"method":"notifications\/cancelled","params":{"requestId":17}}"#;
+    let mixed = format!(r#"[{cancel},{{"id":19,"method":"ping"}}]"#);
+    for (timed, notification) in [(false, cancel), (true, cancel), (false, mixed.as_str()), (true, mixed.as_str()), (false, "{}")] {
+        let overload = notification == "{}";
+        let is_batch = notification.starts_with('[');
         let temp = TempDir::new("batch");
         let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
         if timed {
@@ -314,7 +313,9 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
         let (tx, rx) = mpsc::sync_channel(0);
         let input = ChannelReader { rx, buf: format!("{batch}\n").into_bytes(), pos: 0 };
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), overload };
+        let mut frames = vec![b"{\"method\":\"notifications/initialized\"}\n".to_vec(); if is_batch { 63 } else { 64 }];
+        frames.push(format!("{notification}\n").into_bytes());
+        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload };
         let result = server.serve_cancellable(BufReader::new(input), writer);
         if overload {
             assert!(result.unwrap_err().to_string().contains("queue full"));
@@ -324,9 +325,62 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
         let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert_eq!(frames[0]["params"]["progressToken"], "batch");
-        let replies = frames.last().unwrap();
+        if is_batch {
+            assert_eq!(frames.last().unwrap()[0]["id"], 19);
+        }
+        let replies = frames.iter().find(|frame| frame.is_array()).unwrap();
         assert_eq!(replies[0]["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{text}");
         assert_eq!(replies[1]["id"], 18);
+        let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
+        assert_eq!(after["revision"], before["revision"]);
+        assert_eq!(after["project"], before["project"]);
+        if is_batch {
+            // The original mixed batch must not leave a second cancellation behind.
+            parse_text_result(&server.handle(batch[0].clone()).unwrap()["result"]);
+        }
+    }
+}
+
+#[test]
+fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
+    let dir = fixture_dir("two-edits");
+    let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
+    let edit = json!({"id":357,"method":"tools/call","params":{"name":"execute","arguments":{
+        "command":"plugin.run","params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
+    }}});
+    let mut busy = edit.clone();
+    busy["id"] = json!(17);
+    busy["params"]["_meta"] = json!({"progressToken":"busy"});
+    let mut queued: Vec<_> = (101..357).map(|id| json!({"id":id,"method":"ping"})).collect();
+    queued.push(edit.clone());
+    let cancels: Vec<_> = (101..=357).map(|id| json!({"method":"notifications/cancelled","params":{"requestId":id}})).collect();
+    for (timed, threaded) in [(false, false), (true, false), (false, true), (true, true)] {
+        let temp = TempDir::new("pending");
+        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        if timed {
+            server = server.with_timing(TimingSink::to_file(&temp.path().join("timing.jsonl")).unwrap());
+        }
+        let before = parse_text_result(&tool_call(&mut server, 1, "inspect_project", json!({})));
+        let reply = if threaded {
+            let (tx, rx) = mpsc::sync_channel(0);
+            let input = ChannelReader { rx, buf: format!("{busy}\n").into_bytes(), pos: 0 };
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let frames = vec![
+                format!("{}\n", json!(queued)).into_bytes(),
+                format!("{}\n", json!(cancels)).into_bytes(),
+                b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
+            ];
+            let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
+            server.serve_cancellable(BufReader::new(input), writer).unwrap();
+            let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+            let responses: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+            responses[256].clone()
+        } else {
+            assert!(server.handle_line(&json!(cancels).to_string()).is_none());
+            serde_json::from_str(&server.handle_line(&edit.to_string()).unwrap()).unwrap()
+        };
+        assert_eq!(reply["id"], 357);
+        assert_eq!(reply["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{reply}");
         let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
         assert_eq!(after["revision"], before["revision"]);
         assert_eq!(after["project"], before["project"]);
