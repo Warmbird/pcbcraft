@@ -68,18 +68,20 @@ impl Files {
         }
         let ticket = self.next.checked_add(1).ok_or("File request limit reached")?;
         let (send, receive) = mpsc::sync_channel(1);
-        let ctx = ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let picker = crate::native_picker::NativePicker::start(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("board-setup-file".into())
             .spawn(move || {
                 let result = native(job);
                 let _ = send.send(result);
-                ctx.request_repaint();
+                drop(picker);
             })
             .map_err(|e| e.to_string())?;
         #[cfg(target_arch = "wasm32")]
         {
+            let ctx = ctx.clone();
             let picker = match &job {
                 Job::ImportProfile => Some(pick_profile()),
                 Job::ImportIpc2581 => Some(pick_ipc2581()),
