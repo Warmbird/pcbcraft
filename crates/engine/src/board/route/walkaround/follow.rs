@@ -85,12 +85,12 @@ impl Walker<'_> {
         let mut blocker = if reached { None } else { confirmed.blocker.or(blocker) };
         let mut points = confirmed.points;
         let clearance_nm = self.query.membership_clearance(&self.route_nets, &self.route_nets);
-        if !super::super::legal_incoming(request, &points, clearance_nm).await {
+        if !super::super::legal_incoming(self.query.query(), request, &points, clearance_nm).await {
             // Legality only shrinks as legs are added, so the longest legal prefix is bisected.
             let (mut legal, mut illegal) = (1, points.len());
             while illegal - legal > 1 {
                 let middle = legal + (illegal - legal) / 2;
-                if super::super::legal_incoming(request, &points[..middle], clearance_nm).await {
+                if super::super::legal_incoming(self.query.query(), request, &points[..middle], clearance_nm).await {
                     legal = middle;
                 } else {
                     illegal = middle;
