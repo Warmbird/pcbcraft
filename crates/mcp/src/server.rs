@@ -350,9 +350,9 @@ impl Server {
     pub fn serve_cancellable<R: BufRead + Send + 'static, W: Write + Send + 'static>(&mut self, mut input: R, output: W) -> std::io::Result<()> {
         let cancellations = Arc::new(Mutex::new(Cancellations::default()));
         let reader_state = Arc::clone(&cancellations);
-        // Four queued lines (64 MiB payload). Never block behind ordinary frames: the next
+        // Up to 64 queued lines and 64 MiB payload. Never block behind ordinary frames: the next
         // line may cancel the running guest. On overflow fail the stream closed instead.
-        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(4);
+        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(64);
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
             loop {
                 match read_frame_timed(&mut input, MAX_LINE) {
@@ -373,18 +373,23 @@ impl Server {
                             }
                             continue;
                         }
-                        match tx.try_send(Ok((timed.frame, started, read_ns, timed.payload_bytes))) {
-                            Ok(()) => {}
-                            Err(mpsc::TrySendError::Disconnected(_)) => break,
-                            Err(mpsc::TrySendError::Full(_)) => {
-                                let mut state = reader_state.lock().expect("cancellation lock");
-                                state.overloaded = true;
-                                if let Some((_, flag)) = &state.active {
-                                    flag.store(true, Ordering::Release);
+                        let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let size = timed.payload_bytes.min(MAX_LINE);
+                        if state.queued_bytes + size <= 4 * MAX_LINE {
+                            match tx.try_send(Ok((timed.frame, started, read_ns, timed.payload_bytes))) {
+                                Ok(()) => {
+                                    state.queued_bytes += size;
+                                    continue;
                                 }
-                                break;
+                                Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                Err(mpsc::TrySendError::Full(_)) => {}
                             }
                         }
+                        state.overloaded = true;
+                        if let Some((_, flag)) = &state.active {
+                            flag.store(true, Ordering::Release);
+                        }
+                        break;
                     }
                     Err(error) => {
                         let _ = tx.send(Err(error));
@@ -397,9 +402,6 @@ impl Server {
         let shared_out: SharedOutput = Arc::new(Mutex::new(Box::new(output)));
         let mut loop_result: std::io::Result<()> = Ok(());
         for item in rx {
-            if cancellations.lock().expect("cancellation lock").overloaded {
-                return Err(std::io::Error::other("MCP input queue full; cancelling stream"));
-            }
             let (frame, started, read_ns, payload_bytes) = match item {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -407,6 +409,13 @@ impl Server {
                     break;
                 }
             };
+            {
+                let mut state = cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.overloaded {
+                    return Err(std::io::Error::other("MCP input queue full; cancelling stream"));
+                }
+                state.queued_bytes -= payload_bytes.min(MAX_LINE);
+            }
             let result = self.handle_cancellable_frame(frame, started, read_ns, payload_bytes, &cancellations, &shared_out);
             if let Err(error) = result {
                 loop_result = Err(error);
@@ -477,7 +486,7 @@ impl Server {
         }
         let context = Self::register(&msg, cancellations, shared_out);
         let result = self.dispatch_single(msg, trimmed, (started, stdio_read_ns, payload_bytes), &context, write_shared);
-        cancellations.lock().expect("cancellation lock").active = None;
+        cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
         result
     }
 
@@ -647,7 +656,7 @@ impl Server {
         if let Some((state, out)) = self.batch_transport.clone() {
             let context = Self::register(&msg, &state, &out);
             let reply = self.handle_message_with_context(msg, raw_error, &context);
-            state.lock().expect("cancellation lock").active = None;
+            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
             return reply;
         }
         self.handle_message_with_context(msg, raw_error, &CallContext::default())
@@ -1022,7 +1031,7 @@ impl Server {
         if let Some((state, out)) = self.batch_transport.clone() {
             let context = Self::register(&msg, &state, &out);
             let reply = self.handle_message_timed_with_context(msg, remap_error, details, &context);
-            state.lock().expect("cancellation lock").active = None;
+            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
             return reply;
         }
         self.handle_message_timed_with_context(msg, remap_error, details, &CallContext::default())
@@ -1280,6 +1289,7 @@ impl Write for WriteRef<'_> {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct Cancellations {
+    queued_bytes: usize,
     overloaded: bool,
     active: Option<(String, Arc<AtomicBool>)>,
     pending: BTreeSet<String>,

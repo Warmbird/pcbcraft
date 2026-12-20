@@ -280,7 +280,7 @@ impl Write for CancelOnProgress {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if let Some(tx) = self.input.take() {
-            for _ in 0..4 {
+            for _ in 0..64 {
                 tx.send(b"{\"method\":\"notifications/initialized\"}\n".to_vec()).unwrap();
             }
             if self.overload {
