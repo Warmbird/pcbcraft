@@ -30,6 +30,7 @@ mod board_drawing;
 mod board_drc;
 mod board_dxf;
 mod board_fills;
+mod board_mass;
 mod board_measure;
 mod board_move;
 mod board_nudge;
@@ -53,8 +54,11 @@ mod board_tracks;
 mod board_update;
 mod board_view_presets;
 mod board_voltage_drop;
+mod board_waivers;
 mod board_workspace;
 mod board_zones;
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_recovery;
 mod bus;
 mod canvas_camera;
 mod canvas_scheme_files;
@@ -139,7 +143,6 @@ mod project_versions;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
-#[cfg(not(target_arch = "wasm32"))]
 mod recovery_offer;
 mod render_workspace;
 mod schematic_pdf_export;
@@ -395,6 +398,8 @@ enum Dialog {
     Bom(Box<assembly_export::Table>),
     /// Board size, counts and smallest features, captured when the window opened.
     Statistics(Box<board_statistics::Report>),
+    /// What the board and its parts weigh, for the chosen build.
+    Mass(Box<board_mass::Report>),
     /// The board's results against fabrication profiles opened from files.
     FabricationCheck(Box<fabrication_check::Edit>),
     /// Lists a junction's branches and previews detaching the chosen one, for its opening view and revision.
@@ -447,6 +452,8 @@ enum Dialog {
     ViaZoneNet(Box<board_net_choice::ZoneChoice>),
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
+    /// The reason for accepting one design check finding.
+    Waive(Box<board_waivers::Draft>),
     ViewPreset(board_view_presets::Edit),
     /// The saved versions of the open project: its Local History and Git History tabs.
     #[cfg(not(target_arch = "wasm32"))]
@@ -513,7 +520,6 @@ enum Dialog {
     ModelImport(Box<library_editors::publishing::ModelImport>),
     /// Asks whether to save unsaved changes before closing, New Project or Open.
     SaveChanges(unsaved::Then),
-    #[cfg(not(target_arch = "wasm32"))]
     Recovery,
     SaveEncoding,
     /// The local issue report draft every reporting entry point opens.
@@ -706,7 +712,9 @@ pub struct PcbApp {
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The browser tab's recovery entry for unsaved work.
+    #[cfg(target_arch = "wasm32")]
+    browser_recovery: browser_recovery::Recorder,
     recovery: recovery_offer::Startup,
 }
 
@@ -877,6 +885,13 @@ impl PcbApp {
             },
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
+            #[cfg(target_arch = "wasm32")]
+            recovery: recovery_offer::Startup::start(browser_recovery::web::store().ok(), &cc.egui_ctx),
+            #[cfg(target_arch = "wasm32")]
+            browser_recovery: match browser_recovery::web::store() {
+                Ok(store) => browser_recovery::Recorder::with_lock(store, browser_recovery::web::hold_tab(&cc.egui_ctx)),
+                Err(reason) => browser_recovery::Recorder::unavailable(reason),
+            },
             #[cfg(not(target_arch = "wasm32"))]
             assistant: assistant::Assistant::from_setting(
                 cc.storage.and_then(|s| s.get_string(ASSISTANT_LAYOUT_KEY)).as_deref(),
@@ -1671,12 +1686,14 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::Statistics(report) => self.views.owner(report.view),
+            Dialog::Mass(report) => self.views.owner(report.view),
             Dialog::FabricationCheck(edit) => self.views.owner(edit.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::OutlinePreview { view, .. } => self.views.owner(*view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::Waive(draft) => self.views.owner(draft.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
@@ -2661,7 +2678,10 @@ impl PcbApp {
             },
             |ui| {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(notice) = self.autosave.notice() {
+                let recovery_notice = self.autosave.notice();
+                #[cfg(target_arch = "wasm32")]
+                let recovery_notice = self.browser_recovery.notice();
+                if let Some(notice) = recovery_notice {
                     // The notice is shown in the bar, cut short past 360 points so the grid and
                     // unit controls keep their room; hovering shows all of it.
                     ui.scope(|ui| {
@@ -3858,6 +3878,7 @@ impl PcbApp {
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
             Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
+            Dialog::Mass(report) => self.mass_dialog(ctx, report),
             Dialog::FabricationCheck(edit) => self.fabrication_check_dialog(ctx, edit),
             Dialog::DetachBranch(edit) => self.detach_branch_dialog(ctx, *edit),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
@@ -3942,6 +3963,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::BrowseRenderBoard(browse) => self.render_board_dialog(ctx, browse),
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
+            Dialog::Waive(draft) => self.waive_dialog(ctx, draft),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
@@ -4044,7 +4066,6 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
-            #[cfg(not(target_arch = "wasm32"))]
             Dialog::Recovery => self.recovery_dialog(ctx),
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
@@ -4453,7 +4474,6 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
         self.poll_startup_recovery(ctx);
     }
 
@@ -4531,8 +4551,6 @@ impl PcbApp {
             Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
-        #[cfg(target_arch = "wasm32")]
-        self.warn_before_leaving();
         self.views.sync(&self.session);
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -4610,6 +4628,27 @@ impl PcbApp {
             let now =
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
             self.autosave_tick(&ctx, now);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.warn_before_leaving();
+            let had_notice = self.browser_recovery.notice().is_some();
+            // After UI and dialog actions in this frame, so edits, replacements and closes land
+            // in browser storage before the frame ends.
+            let dirty = self.files.dirty(&self.session);
+            let mut repaint = false;
+            if let Some(error) = self.browser_recovery.tick(&mut self.session, dirty)
+                && self.message.is_none()
+            {
+                self.message = Some(format!("Could not remove the previous recovery copy: {error}"));
+                repaint = true;
+            }
+            if (!had_notice && self.browser_recovery.notice().is_some()) || repaint {
+                self.repaint_editors(&ctx);
+            }
+            if self.browser_recovery.has_pending_cleanup() {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
         }
         if self.frame_changed(&before) {
             self.repaint_editors(&ctx);

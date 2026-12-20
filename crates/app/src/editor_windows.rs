@@ -655,6 +655,9 @@ impl PcbApp {
             Dialog::ArrangeCircle(edit) => {
                 self.views.bind(edit.view());
             }
+            Dialog::Waive(draft) => {
+                self.views.bind(draft.view);
+            }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());
             }
@@ -811,6 +814,7 @@ impl PcbApp {
         }
         let dialog_view = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
+            Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
             _ => None,
