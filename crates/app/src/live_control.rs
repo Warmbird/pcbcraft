@@ -60,6 +60,8 @@ pub(crate) use crate::live_editor::{WINDOW_CATALOG_BUILDS, live_catalog_revision
 #[cfg(windows)]
 pub(crate) use connection_file::restrict_to_user;
 
+mod design_check;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the copied-configuration endpoint waits for a design or reference check, prepared
@@ -74,7 +76,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_PEERS: usize = 4;
 
 /// Shared slot holding the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
-type PluginCancelSlot = Mutex<Option<Arc<AtomicBool>>>;
+type PluginCancelSlot = Mutex<Option<(String, Arc<AtomicBool>)>>;
 
 /// Shared slot holding the active plugin run's latest `(fraction, message)` progress update.
 #[cfg(feature = "plugins")]
@@ -632,7 +634,7 @@ impl LiveControl {
 
     /// Register or clear the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
     #[cfg(feature = "plugins")]
-    fn set_plugin_cancel(&self, flag: Option<Arc<AtomicBool>>) {
+    fn set_plugin_cancel(&self, flag: Option<(String, Arc<AtomicBool>)>) {
         if let Ok(mut guard) = self.plugin_cancel.lock() {
             *guard = flag;
         }
@@ -707,12 +709,21 @@ impl LiveControl {
     }
 }
 
-/// One deferred read-only MCP check. The existing endpoint bounds additional peers;
-/// another check is refused while this slot is occupied, rather than growing a queue.
+/// One deferred read-only MCP checker queue, shared by the blocking command and the
+/// opt-in ticketed tool. An uncollected report occupies the same ticket slot.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
     queue: jobs::Queue<RemoteCheckJob>,
     request: Option<PendingCheck>,
+    ticketed: Option<design_check::TicketedCheck>,
+    stale: std::collections::VecDeque<design_check::StaleTicket>,
+}
+
+#[cfg(test)]
+impl RemoteCheck {
+    pub(super) fn idle(&self) -> bool {
+        self.ticketed.is_none() && self.request.is_none() && !self.queue.busy()
+    }
 }
 
 #[derive(Debug)]
@@ -1018,7 +1029,7 @@ impl RemotePackageCompletion {
 }
 
 #[cfg(feature = "plugins")]
-type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun, Failure>, u64, u64);
+type PluginRunOutcome = (Result<pcbcraft_engine::plugin_host::CompletedPluginRun, Failure>, pcbcraft_engine::plugin_host::RunReport, u64, u64);
 
 #[cfg(feature = "plugins")]
 struct PendingPluginRun {
@@ -1216,6 +1227,11 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired"))));
             return;
         }
+        self.retire_check_ticket();
+        if self.remote_check.ticketed.is_some() {
+            request.answer(Err(pcbcraft_mcp::design_check::busy()));
+            return;
+        }
         if self.remote_check.queue.busy() {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
@@ -1261,6 +1277,9 @@ impl PcbApp {
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
     /// In particular, explicit fill invalidation can make a check stale even at the same revision.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
+        if self.poll_check_ticket(ctx) {
+            return;
+        }
         if let Some(pending) = self.remote_check.request.as_ref() {
             let valid = pending.valid(self);
             // The captured source validates its board; MCP does not depend on the focused view.
@@ -1897,6 +1916,7 @@ impl PcbApp {
                 }
                 None => (0, None),
             };
+            let mut report = pcbcraft_engine::plugin_host::RunReport::default();
             let outcome = pcbcraft_mcp::plugin::read_package_dir(std::path::Path::new(&parsed.path))
                 .map_err(pcbcraft_mcp::plugin::failure_from_host_error)
                 .and_then(|pkg| {
@@ -1918,15 +1938,21 @@ impl PcbApp {
                             }
                         },
                     )
-                    .map_err(|err| pcbcraft_mcp::plugin::failure_from_host_error(err.0))
+                    .inspect(|completed| report = completed.report())
+                    .map_err(|err| {
+                        report = err.1;
+                        pcbcraft_mcp::plugin::failure_from_host_error(err.0)
+                    })
                 });
             let run_ns = run_start.map_or(0, elapsed_ns);
-            let _ = tx.try_send((outcome, queue_wait_ns, run_ns));
+            let _ = tx.try_send((outcome, report, queue_wait_ns, run_ns));
             worker_ctx.request_repaint();
         }) {
             Ok(_) => {
-                if let Some(live) = &self.live_control {
-                    live.set_plugin_cancel(Some(Arc::clone(&cancel)));
+                if let Some(live) = &self.live_control
+                    && let Some(id) = request.body()["params"]["plugin_run_id"].as_str()
+                {
+                    live.set_plugin_cancel(Some((id.to_owned(), Arc::clone(&cancel))));
                 }
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_plugin_run.pending = Some(PendingPluginRun {
@@ -1986,7 +2012,8 @@ impl PcbApp {
         if let Some(live) = &self.live_control {
             live.set_plugin_cancel(None);
         }
-        let Some(PendingPluginRun { cancel, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
+        // Keep the teardown guard alive through adoption, not just through this statement.
+        let Some(PendingPluginRun { cancel, _cancel_on_drop, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
             return;
         };
         let timed = request.timing.is_some();
@@ -1994,34 +2021,26 @@ impl PcbApp {
         let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::plugin_host::RUN_COMMAND);
         let result = match outcome {
             Err(error) => Err(error),
-            Ok((worker_result, queue_wait_ns, run_ns)) => {
+            Ok((worker_result, report, queue_wait_ns, run_ns)) => {
                 request.with_timing(|t| {
+                    let compile = duration_ns(report.compile);
+                    let execution = duration_ns(report.execution);
+                    let commands = duration_ns(report.commands);
+                    let overhead = run_ns.saturating_sub(compile.saturating_add(execution).saturating_add(commands));
                     t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(queue_wait_ns);
+                    t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead);
+                    t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile);
+                    t.editor.plugin_execution_ns = t.editor.plugin_execution_ns.saturating_add(execution);
+                    t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands);
                 });
                 if request.expired() {
-                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
                     Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
                 } else if let Some(failure) = refusal {
-                    request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
                     Err(failure)
                 } else {
                     match worker_result {
-                        Err(failure) => {
-                            request.with_timing(|t| t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(run_ns));
-                            Err(failure)
-                        }
+                        Err(failure) => Err(failure),
                         Ok(completed) => {
-                            let compile_ns = duration_ns(completed.report().compile);
-                            let instantiate_ns = duration_ns(completed.report().instantiate);
-                            let commands_ns = duration_ns(completed.report().commands);
-                            let plugin_worker_sum = compile_ns.saturating_add(instantiate_ns).saturating_add(commands_ns);
-                            let overhead_ns = run_ns.saturating_sub(plugin_worker_sum);
-                            request.with_timing(|t| {
-                                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead_ns);
-                                t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile_ns);
-                                t.editor.plugin_instantiate_ns = t.editor.plugin_instantiate_ns.saturating_add(instantiate_ns);
-                                t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands_ns);
-                            });
                             if completed.has_edits() && !request.authority.grant_commit(request.deadline) {
                                 Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired or disconnected before adoption"))
                             } else {
@@ -2088,9 +2107,15 @@ impl PcbApp {
             let what = request.body()["params"]["command"].as_str().map_or_else(|| "the request".to_owned(), |command| format!("`{command}`"));
             request.answer(Err(Failure::new(ErrorCode::Cancelled, stopped(&what))));
         };
-        let method = request.body()["method"].as_str().unwrap_or_default().to_owned();
-        let command = request.body()["params"]["command"].as_str().map(str::to_owned);
-        let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
+        let method = request.body()["method"].as_str().unwrap_or_default();
+        let params = &request.body()["params"];
+        let (method, command) = if method == pcbcraft_mcp::design_check::METHOD && params["action"] == "start" {
+            ("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN))
+        } else {
+            (method, params["command"].as_str())
+        };
+        let command = command.map(str::to_owned);
+        let verdict = crate::assistant::gate(self.assistant.mode(), method, command.as_deref(), |command| self.assistant.always_allowed(command));
         match (verdict, command) {
             (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
                 let detail = if request.authority.has_setup_upload() {
@@ -2116,10 +2141,11 @@ impl PcbApp {
     /// Run one chat request through the live dispatcher and answer it. An expired request is
     /// dropped unrun: its caller has already given up. An edit that leaves a named net
     /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
-    fn run_chat_request(&mut self, ctx: &egui::Context, mut request: Request) {
+    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
         if request.expired() {
             return;
         }
+        let Some(mut request) = self.handle_check_job(ctx, request, true) else { return };
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, true);
             return;
@@ -2326,7 +2352,7 @@ fn editor_details(editor_timing: EditorTiming, send_ns: u64, serialize_extra_ns:
         deferred_queue_wait_ns: editor_timing.deferred_queue_wait_ns,
         deferred_run_ns: editor_timing.deferred_run_ns,
         plugin_compile_ns: editor_timing.plugin_compile_ns,
-        plugin_instantiate_ns: editor_timing.plugin_instantiate_ns,
+        plugin_execution_ns: editor_timing.plugin_execution_ns,
         plugin_commands_ns: editor_timing.plugin_commands_ns,
         plugin_adoption_ns: editor_timing.plugin_adoption_ns,
         post_edit_inspect_ns: editor_timing.post_edit_inspect_ns,
@@ -2392,9 +2418,15 @@ fn serve_peer(
         return;
     };
     if body["method"].as_str() == Some("plugin.cancel") {
-        let cancelled = plugin_cancel.lock().ok().and_then(|guard| guard.as_ref().cloned()).is_some_and(|flag| {
-            flag.store(true, Ordering::Release);
-            true
+        let id = body["params"]["plugin_run_id"].as_str();
+        let cancelled = plugin_cancel.lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|(active, flag)| {
+                if Some(active.as_str()) != id {
+                    return false;
+                }
+                flag.store(true, Ordering::Release);
+                true
+            })
         });
         let _ = peer.send(&json!({"result": {"cancelled": cancelled}}));
         return;

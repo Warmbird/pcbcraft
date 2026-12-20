@@ -66,6 +66,8 @@ pub struct Server {
     initialized: bool,
     timing: Option<TimingSink>,
     cancelled_ids: BTreeSet<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    batch_transport: Option<(Arc<Mutex<Cancellations>>, SharedOutput)>,
 }
 
 fn response(id: Value, result: Value) -> Value {
@@ -298,7 +300,14 @@ fn raw_drawing_arc_error(mut text: &str, path: &[&str]) -> Option<String> {
 
 impl Server {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend, initialized: false, timing: None, cancelled_ids: BTreeSet::new() }
+        Self {
+            backend,
+            initialized: false,
+            timing: None,
+            cancelled_ids: BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            batch_transport: None,
+        }
     }
 
     /// Enable opt-in per-phase call timing on this server and its backend.
@@ -339,11 +348,11 @@ impl Server {
     /// `notifications/progress` frames on `output`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn serve_cancellable<R: BufRead + Send + 'static, W: Write + Send + 'static>(&mut self, mut input: R, output: W) -> std::io::Result<()> {
-        let active: ActiveRequestSlot = Arc::new(Mutex::new(None));
-        let pre_cancelled: PreCancelledSet = Arc::new(Mutex::new(BTreeSet::new()));
-        let active_reader = Arc::clone(&active);
-        let pre_reader = Arc::clone(&pre_cancelled);
-        let (tx, rx) = mpsc::channel::<FrameEnvelope>();
+        let cancellations = Arc::new(Mutex::new(Cancellations::default()));
+        let reader_state = Arc::clone(&cancellations);
+        // Up to 64 queued lines and 64 MiB payload. Never block behind ordinary frames: the next
+        // line may cancel the running guest. On overflow fail the stream closed instead.
+        let (tx, rx) = mpsc::sync_channel::<FrameEnvelope>(64);
         let reader = std::thread::Builder::new().name("mcp-stdin-reader".into()).spawn(move || {
             loop {
                 match read_frame_timed(&mut input, MAX_LINE) {
@@ -355,25 +364,32 @@ impl Server {
                             && let Ok(text) = std::str::from_utf8(bytes)
                             && let Some(req_id) = parse_cancellation_id(text)
                         {
-                            let mut matched = false;
-                            if let Ok(guard) = active_reader.lock()
-                                && let Some((current_id, flag)) = guard.as_ref()
-                                && *current_id == req_id
-                            {
-                                flag.store(true, Ordering::Release);
-                                matched = true;
-                            }
-                            if !matched
-                                && let Ok(mut set) = pre_reader.lock()
-                                && set.len() < 256
-                            {
-                                set.insert(req_id);
+                            if let Ok(mut state) = reader_state.lock() {
+                                if let Some((_, flag)) = state.active.as_ref().filter(|(id, _)| *id == req_id) {
+                                    flag.store(true, Ordering::Release);
+                                } else if state.pending.len() < 256 {
+                                    state.pending.insert(req_id);
+                                }
                             }
                             continue;
                         }
-                        if tx.send(Ok((timed.frame, started, read_ns, timed.payload_bytes))).is_err() {
-                            break;
+                        let mut state = reader_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let size = timed.payload_bytes.min(MAX_LINE);
+                        if state.queued_bytes + size <= 4 * MAX_LINE {
+                            match tx.try_send(Ok((timed.frame, started, read_ns, timed.payload_bytes))) {
+                                Ok(()) => {
+                                    state.queued_bytes += size;
+                                    continue;
+                                }
+                                Err(mpsc::TrySendError::Disconnected(_)) => break,
+                                Err(mpsc::TrySendError::Full(_)) => {}
+                            }
                         }
+                        state.overloaded = true;
+                        if let Some((_, flag)) = &state.active {
+                            flag.store(true, Ordering::Release);
+                        }
+                        break;
                     }
                     Err(error) => {
                         let _ = tx.send(Err(error));
@@ -381,7 +397,7 @@ impl Server {
                     }
                 }
             }
-        });
+        })?;
 
         let shared_out: SharedOutput = Arc::new(Mutex::new(Box::new(output)));
         let mut loop_result: std::io::Result<()> = Ok(());
@@ -393,14 +409,22 @@ impl Server {
                     break;
                 }
             };
-            let result = self.handle_cancellable_frame(frame, started, read_ns, payload_bytes, &active, &pre_cancelled, &shared_out);
+            {
+                let mut state = cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.overloaded {
+                    return Err(std::io::Error::other("MCP input queue full; cancelling stream"));
+                }
+                state.queued_bytes -= payload_bytes.min(MAX_LINE);
+            }
+            let result = self.handle_cancellable_frame(frame, started, read_ns, payload_bytes, &cancellations, &shared_out);
             if let Err(error) = result {
                 loop_result = Err(error);
                 break;
             }
         }
-        if let Ok(handle) = reader {
-            let _ = handle.join();
+        // A failed write does not imply EOF: stdin may still be blocked in read_frame_timed.
+        if loop_result.is_ok() {
+            let _ = reader.join();
         }
         loop_result
     }
@@ -408,15 +432,13 @@ impl Server {
     /// Dispatch one frame received on [`Self::serve_cancellable`], wiring per-request cancellation
     /// and JSON-RPC `notifications/progress` frames onto `shared_out`.
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
     fn handle_cancellable_frame(
         &mut self,
         frame: Frame,
         started: CallStart,
         stdio_read_ns: u64,
         payload_bytes: usize,
-        active: &ActiveRequestSlot,
-        pre_cancelled: &PreCancelledSet,
+        cancellations: &Arc<Mutex<Cancellations>>,
         shared_out: &SharedOutput,
     ) -> std::io::Result<()> {
         let write_shared = |bytes: &[u8]| -> std::io::Result<()> {
@@ -451,27 +473,34 @@ impl Server {
         };
         if msg.is_array() {
             let mut out = SharedWriter(Arc::clone(shared_out));
-            if self.timing.is_some() {
-                let _ = self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut out))?;
+            self.batch_transport = Some((Arc::clone(cancellations), Arc::clone(shared_out)));
+            let result = if self.timing.is_some() {
+                self.handle_line_timed(&line, started, stdio_read_ns, Some(&mut out)).map(|_| ())
             } else if let Some(reply) = self.handle_line_untimed(&line) {
-                write_frame(&mut out, reply.as_bytes())?;
-            }
-            return Ok(());
+                write_frame(&mut out, reply.as_bytes())
+            } else {
+                Ok(())
+            };
+            self.batch_transport = None;
+            return result;
         }
+        let context = Self::register(&msg, cancellations, shared_out);
+        let result = self.dispatch_single(msg, trimmed, (started, stdio_read_ns, payload_bytes), &context, write_shared);
+        cancellations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register(msg: &Value, cancellations: &Mutex<Cancellations>, shared_out: &SharedOutput) -> CallContext {
         let req_id = msg.get("id").map(request_id_key);
         let cancelled = Arc::new(AtomicBool::new(false));
-        if let Some(ref key) = req_id {
-            if self.cancelled_ids.remove(key) {
+        if let Some(ref key) = req_id
+            && let Ok(mut state) = cancellations.lock()
+        {
+            if state.overloaded || state.pending.remove(key) {
                 cancelled.store(true, Ordering::Release);
             }
-            if let Ok(mut set) = pre_cancelled.lock()
-                && set.remove(key)
-            {
-                cancelled.store(true, Ordering::Release);
-            }
-            if let Ok(mut guard) = active.lock() {
-                *guard = Some((key.clone(), Arc::clone(&cancelled)));
-            }
+            state.active = Some((key.clone(), Arc::clone(&cancelled)));
         }
         let progress_token = msg.get("params").and_then(|p| p.get("_meta")).and_then(|m| m.get("progressToken")).cloned();
         let on_progress: Option<ProgressCallback> = progress_token.map(|token| {
@@ -494,7 +523,18 @@ impl Server {
             });
             cb
         });
-        let context = CallContext { cancelled, on_progress };
+        CallContext { cancelled, on_progress }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dispatch_single(
+        &mut self,
+        msg: Value,
+        trimmed: &str,
+        (started, stdio_read_ns, payload_bytes): (CallStart, u64, usize),
+        context: &CallContext,
+        write_shared: impl Fn(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let raw_error = raw_duplicate_error(&msg, trimmed)
             .map(str::to_owned)
             .or_else(|| drawing_arc_params(&msg).and_then(|path| raw_drawing_arc_error(trimmed, path)));
@@ -504,7 +544,7 @@ impl Server {
             let (method, tool, command) = call_labels(&msg);
             let session = self.session_kind();
             let mut details = PhaseDetails { stdio_read_ns, ..PhaseDetails::default() };
-            if let Some((reply, ok)) = self.handle_message_timed_with_context(msg, raw_error.as_deref(), &mut details, &context) {
+            if let Some((reply, ok)) = self.handle_message_timed_with_context(msg, raw_error.as_deref(), &mut details, context) {
                 let ser_start = Instant::now();
                 let encoded = reply.to_string();
                 details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(ser_start));
@@ -514,11 +554,8 @@ impl Server {
                 let total_ns = elapsed_ns(started.instant);
                 sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, payload_bytes, encoded.len()));
             }
-        } else if let Some(reply) = self.handle_message_with_context(msg, raw_error.as_deref(), &context) {
+        } else if let Some(reply) = self.handle_message_with_context(msg, raw_error.as_deref(), context) {
             outcome = write_shared(reply.to_string().as_bytes());
-        }
-        if let Ok(mut guard) = active.lock() {
-            *guard = None;
         }
         outcome
     }
@@ -615,8 +652,14 @@ impl Server {
 
     /// Share JSON-RPC handling for programmatic messages and requests parsed from the wire.
     fn handle_message(&mut self, msg: Value, raw_error: Option<&str>) -> Option<Value> {
-        let context = CallContext::default();
-        self.handle_message_with_context(msg, raw_error, &context)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((state, out)) = self.batch_transport.clone() {
+            let context = Self::register(&msg, &state, &out);
+            let reply = self.handle_message_with_context(msg, raw_error, &context);
+            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
+            return reply;
+        }
+        self.handle_message_with_context(msg, raw_error, &CallContext::default())
     }
 
     fn handle_message_with_context(&mut self, msg: Value, raw_error: Option<&str>, context: &CallContext) -> Option<Value> {
@@ -985,8 +1028,13 @@ impl Server {
     /// Share timed JSON-RPC handling and return `(reply_value, ok)`.
     #[cfg(not(target_arch = "wasm32"))]
     fn handle_message_timed(&mut self, msg: Value, remap_error: Option<&'static str>, details: &mut PhaseDetails) -> Option<(Value, bool)> {
-        let context = CallContext::default();
-        self.handle_message_timed_with_context(msg, remap_error, details, &context)
+        if let Some((state, out)) = self.batch_transport.clone() {
+            let context = Self::register(&msg, &state, &out);
+            let reply = self.handle_message_timed_with_context(msg, remap_error, details, &context);
+            state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active = None;
+            return reply;
+        }
+        self.handle_message_timed_with_context(msg, remap_error, details, &CallContext::default())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1237,13 +1285,15 @@ impl Write for WriteRef<'_> {
     }
 }
 
-/// Shared slot holding the currently executing JSON-RPC request id and its cancellation flag.
+/// Dispatch transfers a request from pending to active under the reader's same lock.
 #[cfg(not(target_arch = "wasm32"))]
-type ActiveRequestSlot = Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>;
-
-/// Shared set of request ids cancelled before dispatch reached them.
-#[cfg(not(target_arch = "wasm32"))]
-type PreCancelledSet = Arc<Mutex<BTreeSet<String>>>;
+#[derive(Default)]
+struct Cancellations {
+    queued_bytes: usize,
+    overloaded: bool,
+    active: Option<(String, Arc<AtomicBool>)>,
+    pending: BTreeSet<String>,
+}
 
 /// Shared stdout writer protected by a mutex for progress notifications and responses.
 #[cfg(not(target_arch = "wasm32"))]

@@ -557,26 +557,39 @@ impl Backend for Remote {
     fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
         #[cfg(feature = "plugins")]
         if request["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND) {
+            if context.cancelled.load(Ordering::Acquire) {
+                return Err(crate::plugin::failure_from_host_error(pcbcraft_engine::plugin_host::HostError::Cancelled));
+            }
+            // A delayed cancellation must not stop another client's run.
+            static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let run_id = format!("{}:{}", std::process::id(), NEXT_RUN.fetch_add(1, Ordering::Relaxed));
+            let mut request = request;
+            request["plugin_run_id"] = json!(run_id);
             let port = self.port;
             let token = self.token.clone();
             let cancel = Arc::clone(&context.cancelled);
             let done = Arc::new(AtomicBool::new(false));
             let done_watch = Arc::clone(&done);
-            let watcher = std::thread::Builder::new().name("mcp-plugin-cancel".into()).spawn(move || {
-                while !done_watch.load(Ordering::Acquire) {
-                    if cancel.load(Ordering::Acquire) {
-                        let _ = Connection::connect(port, &token, json!({"method": "plugin.cancel", "params": {}}), Duration::from_secs(2))
-                            .and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
-                        break;
+            let watcher = std::thread::Builder::new()
+                .name("mcp-plugin-cancel".into())
+                .spawn(move || {
+                    while !done_watch.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Acquire) {
+                            let body = json!({"method": "plugin.cancel", "params": {"plugin_run_id": run_id}});
+                            let reply =
+                                Connection::connect(port, &token, body, Duration::from_secs(2)).and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
+                            // The control channel may still be waiting for the UI to register this run.
+                            if matches!(reply, Ok(Some(value)) if value["result"]["cancelled"] == true) {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            });
+                })
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Could not watch plugin cancellation: {error}")))?;
             let result = self.execute(request);
             done.store(true, Ordering::Release);
-            if let Ok(handle) = watcher {
-                let _ = handle.join();
-            }
+            let _ = watcher.join();
             return result;
         }
         let _ = context;
@@ -627,7 +640,7 @@ pub trait Editor {
     fn ui_command(&mut self, _id: &str, _params: &Value) -> Result<Value, Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "This editor does not support UI input automation"))
     }
-    /// Handle `plugin.inspect` or synchronous `plugin.run` fallback on the editor host.
+    /// Handle `plugin.inspect` or refuse direct `plugin.run` on the editor host.
     /// Live native desktop control channels intercept `plugin.run` ahead of this to execute off
     /// the UI thread; browser (`wasm32`) builds handle `plugin.inspect` and refuse `plugin.run`
     /// with "no execution host" here.
@@ -782,7 +795,9 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => call_session(editor.session(), method, params),
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
+            call_session(editor.session(), method, params)
+        }
         "editor.inspect" => Ok(editor.inspect()),
         "engine.execute" => {
             let id = command_id(params)?;
@@ -888,6 +903,7 @@ pub(crate) fn call_editor_with_commit_limit(
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
                     _ => Ok(result),
                 };
             }
@@ -938,7 +954,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
             call_session_timed(editor.session(), method, params, timing)
         }
@@ -1162,6 +1178,12 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => {
+                        let size_start = Instant::now();
+                        let checked = dxf_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => {
                         let size_start = Instant::now();
                         let checked = specctra_dsn_reply(result);
@@ -1215,6 +1237,14 @@ fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
     bounded_netlist_reply(
         result,
         "Board netlist reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_netlist in a headless session for the full export, or use dry_run for findings only.",
+    )
+}
+
+/// Cap the live DXF reply using the same budget as a board export.
+fn dxf_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "DXF export reply exceeds the live editor's 16 MiB limit. Choose fewer layers, or save the project and run pcb.export_dxf in a headless session.",
     )
 }
 

@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use crate::{Backend, Headless, Server, TimingSink, timing::CallRecord};
 
 fn fixture_dir(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)
+    std::env::var_os("PCBCRAFT_RUST_PROOF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins"))
+        .join(name)
 }
 
 fn new_headless_with_project(scope: SessionScope) -> Headless {
@@ -69,7 +72,7 @@ impl Drop for TempDir {
 fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     let temp = TempDir::new("timing");
     let log_path = temp.path().join("timing.jsonl");
-    let sink = TimingSink::open(&log_path).unwrap();
+    let sink = TimingSink::to_file(&log_path).unwrap();
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit))).with_timing(sink);
 
     // Discovery exposes both plugin.inspect and plugin.run.
@@ -154,11 +157,12 @@ fn headless_mcp_discovers_inspects_runs_and_records_plugin_timing_phases() {
     // Verify #1103 timing log recorded the plugin phases with clamped_ns == 0.
     let log = std::fs::read_to_string(&log_path).unwrap();
     let records: Vec<CallRecord> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    let run_records: Vec<&CallRecord> = records.iter().filter(|r| r.command.as_deref() == Some("plugin.run")).collect();
+    let run_records: Vec<&CallRecord> =
+        records.iter().filter(|r| r.tool.as_deref() == Some("execute") && r.command.as_deref() == Some("plugin.run")).collect();
     assert_eq!(run_records.len(), 2);
     for record in run_records {
         assert_eq!(record.clamped_ns, 0);
-        assert!(record.details.plugin_compile_ns + record.details.plugin_instantiate_ns + record.details.plugin_commands_ns > 0);
+        assert!(record.details.plugin_compile_ns + record.details.plugin_execution_ns + record.details.plugin_commands_ns > 0);
         assert!(record.phases.command_execution_ns >= record.details.plugin_compile_ns);
     }
 }
@@ -259,6 +263,92 @@ impl Write for SharedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+// Rendezvous with the reader while the guest is blocked in its first progress callback.
+// A second send returns only after the preceding line has been handled by the reader.
+struct CancelOnProgress {
+    input: Option<mpsc::SyncSender<Vec<u8>>>,
+    output: SharedVecWriter,
+    overload: bool,
+}
+
+impl Write for CancelOnProgress {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(tx) = self.input.take() {
+            for _ in 0..64 {
+                tx.send(b"{\"method\":\"notifications/initialized\"}\n".to_vec()).unwrap();
+            }
+            if self.overload {
+                tx.send(b"{}\n".to_vec()).unwrap();
+                assert!(tx.send(Vec::new()).is_err());
+            } else {
+                tx.send(b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec()).unwrap();
+                tx.send(Vec::new()).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overflow() {
+    let dir = fixture_dir("two-edits");
+    let approval = approval_hash(&std::fs::read(dir.join("manifest.json")).unwrap(), &std::fs::read(dir.join("plugin.wasm")).unwrap());
+    let batch = json!([{"jsonrpc":"2.0", "id":17, "method":"tools/call", "params":{
+        "_meta":{"progressToken":"batch"}, "name":"execute", "arguments":{
+            "command":"plugin.run", "params":{"path":dir,"approval":approval,"entry":"rename-and-place"}
+        }
+    }}, {"jsonrpc":"2.0","id":18,"method":"ping"}]);
+    for (timed, overload) in [(false, false), (true, false), (false, true)] {
+        let temp = TempDir::new("batch");
+        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        if timed {
+            server = server.with_timing(TimingSink::to_file(&temp.path().join("timing.jsonl")).unwrap());
+        }
+        let before = parse_text_result(&tool_call(&mut server, 1, "inspect_project", json!({})));
+        let (tx, rx) = mpsc::sync_channel(0);
+        let input = ChannelReader { rx, buf: format!("{batch}\n").into_bytes(), pos: 0 };
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), overload };
+        let result = server.serve_cancellable(BufReader::new(input), writer);
+        if overload {
+            assert!(result.unwrap_err().to_string().contains("queue full"));
+        } else {
+            result.unwrap();
+        }
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(frames[0]["params"]["progressToken"], "batch");
+        let replies = frames.last().unwrap();
+        assert_eq!(replies[0]["result"]["structuredContent"]["error"]["details"]["kind"], "cancelled", "{text}");
+        assert_eq!(replies[1]["id"], 18);
+        let after = parse_text_result(&tool_call(&mut server, 2, "inspect_project", json!({})));
+        assert_eq!(after["revision"], before["revision"]);
+        assert_eq!(after["project"], before["project"]);
+    }
+}
+
+#[test]
+fn failed_stdout_does_not_wait_for_stdin_eof() {
+    let (tx, rx) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
+        let input = BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 });
+        // An empty fixed-size destination fails the first write_all with WriteZero.
+        let output = std::io::Cursor::new([0_u8; 0]);
+        let _ = done.send(server.serve_cancellable(input, output));
+    });
+    tx.send(b"not-json\n".to_vec()).unwrap();
+    let response = result.recv_timeout(std::time::Duration::from_secs(5));
+    drop(tx);
+    server.join().unwrap();
+    assert_eq!(response.unwrap().unwrap_err().kind(), std::io::ErrorKind::WriteZero);
 }
 
 #[test]

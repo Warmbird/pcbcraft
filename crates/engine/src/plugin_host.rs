@@ -43,7 +43,7 @@ const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annot
 const APPROVAL_HASH_DOMAIN: &[u8] = b"pcbcraft-plugin-approval-v1\0";
 
 /// Upper bound on base64 input accepted for inline package inspection.
-const MAX_INLINE_COMPONENT_BASE64_BYTES: usize = MAX_COMPONENT_BYTES.div_ceil(3) * 4 + 4;
+const MAX_INLINE_COMPONENT_BASE64_BYTES: usize = MAX_COMPONENT_BYTES.div_ceil(3) * 4;
 
 /// Notifications delivered synchronously to the caller, not stored in the project.
 #[derive(Debug, PartialEq)]
@@ -58,7 +58,8 @@ pub enum Event<'a> {
 pub struct RunReport {
     pub begin: Duration,
     pub compile: Duration,
-    pub instantiate: Duration,
+    /// The runtime exposes no boundary between instantiation and guest execution.
+    pub execution: Duration,
     pub commands: Duration,
     pub commit: Duration,
     pub usage: Option<RunUsage>,
@@ -227,6 +228,10 @@ pub fn parse_manifest(manifest_bytes: &[u8], folder: &str) -> Result<Manifest> {
 /// without compiling or instantiating any WebAssembly code.
 pub fn inspect_package_bytes(folder: &str, manifest_bytes: &[u8], component_bytes: &[u8]) -> Result<InspectedPackage> {
     let manifest = parse_manifest(manifest_bytes, folder)?;
+    // This host runs commands, not format converters with larger component budgets.
+    if component_bytes.len() > MAX_COMPONENT_BYTES {
+        return Err(HostError::LimitExceeded { limit: format!("component size exceeds {MAX_COMPONENT_BYTES} bytes") });
+    }
     let host_limits = HostLimits::default();
     let within_host_limits = if let Some(runtime) = &manifest.runtime {
         let max_bytes = runtime.max_component_bytes();
@@ -262,10 +267,17 @@ pub fn inspect_from_inline_params(params: &Value) -> Result<InspectedPackage> {
     let manifest_value = params
         .get("manifest")
         .ok_or_else(|| HostError::InvalidInput { field: "manifest".into(), reason: "requires manifest text or object".into() })?;
+    let mut encoded_manifest;
     let manifest_bytes = match manifest_value {
-        Value::String(text) => text.as_bytes().to_vec(),
+        Value::String(text) => text.as_bytes(),
         Value::Object(_) => {
-            serde_json::to_vec(manifest_value).map_err(|error| HostError::InvalidInput { field: "manifest".into(), reason: error.to_string() })?
+            // Serialize into a fixed slice so oversized objects never produce an unbounded copy.
+            encoded_manifest = vec![0; MAX_MANIFEST_BYTES];
+            let mut remaining = encoded_manifest.as_mut_slice();
+            serde_json::to_writer(&mut remaining, manifest_value)
+                .map_err(|_| HostError::LimitExceeded { limit: format!("manifest size exceeds {MAX_MANIFEST_BYTES} bytes") })?;
+            let used = MAX_MANIFEST_BYTES - remaining.len();
+            &encoded_manifest[..used]
         }
         _ => return Err(HostError::InvalidInput { field: "manifest".into(), reason: "must be a JSON string or object".into() }),
     };
@@ -281,7 +293,7 @@ pub fn inspect_from_inline_params(params: &Value) -> Result<InspectedPackage> {
         }
         Some(_) => return Err(HostError::InvalidInput { field: "component_base64".into(), reason: "must be a base64 string".into() }),
     };
-    inspect_package_bytes(folder, &manifest_bytes, &component_bytes)
+    inspect_package_bytes(folder, manifest_bytes, &component_bytes)
 }
 
 /// One invocation's connection to an open electronics session. The caller supplies
@@ -435,10 +447,7 @@ impl Transaction {
         if !candidate.same_document(&self.base) {
             return Err(refused("a plugin cannot replace the open project"));
         }
-        if self.scratch.revision() == self.revision {
-            return Ok(());
-        }
-
+        // Read results describe the captured design too: validate before returning them.
         // A metadata-only save can swap snapshots without advancing the revision.
         // Independent catalogs can have equal generations; Arc<()> equality is not identity.
         if live.revision() != self.revision
@@ -454,6 +463,9 @@ impl Transaction {
             // cannot equal a `<project id>:<root revision>` document id.
             let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
+        }
+        if self.scratch.revision() == self.revision {
+            return Ok(());
         }
         // Keep the adopted revision at least as high as any revision the plugin observed
         // in the scratch session so a later live edit never reuses an observed number.
@@ -494,7 +506,7 @@ impl DetachedHost {
 
     fn finish_runtime_phase(&mut self) {
         if let Some(after_begin) = self.after_begin.take() {
-            self.report.instantiate = after_begin.elapsed().saturating_sub(self.report.commands);
+            self.report.execution = after_begin.elapsed().saturating_sub(self.report.commands);
         } else if self.report.compile.is_zero() {
             self.report.compile = self.run_started.elapsed();
         }

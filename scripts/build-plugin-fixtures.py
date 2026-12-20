@@ -5,7 +5,10 @@ Usage:
     python3 scripts/build-plugin-fixtures.py          # write fixtures/plugins/*
     python3 scripts/build-plugin-fixtures.py --check  # verify committed files match byte-for-byte
 
-Uses only the Python 3 standard library (no external tools or crates).
+    python3 scripts/build-plugin-fixtures.py --rust DIR  # Rust proof for the three native suites
+
+The Rust variant needs rustc (edition 2024, 1.88+) and the wasm32-unknown-unknown target.
+The checked-in bytecode controls need only the Python 3 standard library.
 """
 
 from __future__ import annotations
@@ -13,7 +16,9 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,15 +96,15 @@ def core_func_body(locals_spec: list[tuple[int, int]], body: bytes) -> bytes:
     return uleb(len(encoded)) + bytes(encoded)
 
 
-def build_memory_module() -> bytes:
+def build_memory_module(heap_start: int = 4096) -> bytes:
     """Core module 0: owns 1 page linear memory and a safe bump-allocating cabi_realloc."""
     # Type 0: (param i32 i32 i32 i32) (result i32)
     type_sec = section(1, vec([core_func_type([VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32])]))
     func_sec = section(3, vec([uleb(0)]))
     # Memory 0: min 1 page (64 KiB)
     mem_sec = section(5, vec([b"\x00" + uleb(1)]))
-    # Global 0: (mut i32) = 4096 (leaves 0..4096 for retptr and static string segments)
-    global_sec = section(6, vec([bytes([VAL_I32, 0x01, 0x41]) + sleb(4096) + b"\x0B"]))
+    # Start lowering after the logic module's stack and static data.
+    global_sec = section(6, vec([bytes([VAL_I32, 0x01, 0x41]) + sleb(heap_start) + b"\x0B"]))
     export_sec = section(
         7,
         vec(
@@ -407,9 +412,9 @@ def inst_decl_export_func(name: str, local_ty_idx: int) -> bytes:
     return b"\x04" + kebab_name(name) + b"\x01" + uleb(local_ty_idx)
 
 
-def build_component(logic_module: bytes) -> bytes:
+def build_component(logic_module: bytes, heap_start: int = 4096) -> bytes:
     """Wrap `logic_module` into a valid `craft:plugin@0.2.0` command-plugin component."""
-    mem_module = build_memory_module()
+    mem_module = build_memory_module(heap_start)
     parts = [b"\x00asm\x0D\x00\x01\x00"]
 
     # 1. Core module 0 (memory + cabi_realloc) & Core module 1 (logic)
@@ -741,7 +746,31 @@ def fixtures() -> dict[str, dict[str, bytes]]:
     }
 
 
+def rust_proof(destination: Path) -> None:
+    # Fail the link if the Rust stack/static data no longer fit the first page.
+    with tempfile.TemporaryDirectory() as tmp:
+        module = Path(tmp) / "proof.wasm"
+        subprocess.run([
+            "rustc", "--edition=2024", "--crate-type=cdylib", "--target=wasm32-unknown-unknown",
+            "-Copt-level=s", "-Cpanic=abort", "-Cstrip=symbols", "-Clink-arg=--import-memory",
+            "-Clink-arg=-zstack-size=16384", "-Clink-arg=--initial-memory=65536",
+            str(FIXTURES_DIR / "proof.rs"), "-o", str(module),
+        ], check=True)
+        component = build_component(module.read_bytes(), heap_start=65536)
+    for name in ("read-sheet", "two-edits"):
+        package = destination / name
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "manifest.json").write_bytes((FIXTURES_DIR / name / "manifest.json").read_bytes())
+        (package / "plugin.wasm").write_bytes(component)
+    print(f"Rust proof component: {hashlib.sha256(component).hexdigest()}")
+
+
 def main(argv: list[str]) -> int:
+    if argv[1:2] == ["--rust"]:
+        if len(argv) != 3:
+            raise SystemExit("--rust requires an output directory")
+        rust_proof(Path(argv[2]))
+        return 0
     check = "--check" in argv[1:]
     all_fixtures = fixtures()
     mismatches: list[str] = []
