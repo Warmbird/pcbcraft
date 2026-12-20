@@ -1,6 +1,6 @@
 //! Read-only output recipe capture and generation, independent of any destination.
 
-use super::{Archive, DrillChart, FabricationOptions, Manifest, MapChart, OutlineView, Output, Selection};
+use super::{Archive, DrillCensus, DrillChart, FabricationOptions, Manifest, MapChart, OutlineView, Output, Selection};
 use crate::{
     CommandError, Project, Session,
     board::{drc::CompletedCheck, fill::CapturedZoneFill, origin::Resolved, output_recipe::Units, rules, view::BoardTarget},
@@ -13,6 +13,7 @@ use uuid::Uuid;
 use web_time::SystemTime;
 
 mod capture_time;
+pub(super) use capture_time::format_utc;
 
 /// An immutable input for one fabrication run. It holds the source alive even if the
 /// session is edited or closed; dropping it without running produces no output.
@@ -91,6 +92,8 @@ pub struct RunRecord {
     /// Freshness and clean/failed/stale summary of the supplied completed DRC for this capture;
     /// never a release authorization or ERC verdict.
     pub drc: DrcFreshness,
+    /// Independent drill read-back for this run, absent when drills were not selected.
+    pub drill_census: Option<DrillCensus>,
     /// Generator version and integrity of exactly the delivered members, as in the default ZIP.
     #[serde(flatten)]
     pub manifest: Manifest,
@@ -143,7 +146,7 @@ impl GeneratedRun {
     pub(super) fn into_archive(self) -> Result<Archive, String> {
         let archive = match self.archive {
             Some(archive) => archive,
-            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes })?,
+            None => super::zip_with_manifest(&self.files, &self.record.manifest).map(|bytes| Archive { bytes })?,
         };
         if self.drill_map_chart.is_some() && archive.bytes().len() > super::review::MAX_ZIP_BYTES {
             return Err("Fabrication ZIP with drill map exceeds 64 MiB; export without the drill map.".into());
@@ -281,6 +284,8 @@ impl CapturedRun {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
         let mut fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), options)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, true);
+        manifest.variant = options.variant;
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let mut record = RunRecord {
             target: self.target,
@@ -294,14 +299,15 @@ impl CapturedRun {
             drill_chart_offset_nm: options.drill_maps.then_some(options.drill_chart_offset_nm),
             origin: fabrication.origin,
             drc: self.drc,
-            manifest: Manifest::from_outputs(&fabrication.files, true),
+            drill_census: fabrication.drill_census.clone(),
+            manifest,
         };
         let archive = if options.drill_maps {
             let (manifest, archive) = super::handoff::package(view, &mut fabrication, options, Some(&recipe.content), Some(&record))?;
             record.manifest = manifest;
             archive
         } else if recipe.content.assembly_layers {
-            Some(super::review_assembly_archive(&fabrication.files, true)?)
+            Some(super::review_assembly_archive(&fabrication.files, &record.manifest)?)
         } else {
             None
         };
@@ -317,8 +323,14 @@ impl CapturedRun {
 }
 
 /// Hash the logical folder encoding in sorted path order, framing each UTF-8 path and
-/// document by its byte length. Container metadata and filesystem state are not inputs.
-pub(super) fn snapshot_digest(project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+/// document by its byte length. Container metadata and filesystem state are not inputs, and neither
+/// are review comments: they are no part of any output, so writing one keeps the source revision.
+pub(super) fn snapshot_digest(mut project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+    if project.owns_comments {
+        let project = Arc::make_mut(&mut project);
+        project.review_comments = Arc::default();
+        project.owns_comments = false;
+    }
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:fabrication-snapshot:1\0");
     for (path, bytes) in encode_documents(project)? {

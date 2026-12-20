@@ -21,8 +21,8 @@ same way.
 
 Tool diameters are written to three decimal places (0.001 mm), rounded from
 integer nanometres with halves going up. Holes and slots whose sizes round to the
-same written diameter, such as 3.2 mm and 0.126 in (3.2004 mm), share one tool,
-so a file never declares the same size twice. The non-plated tool size is the
+same written diameter, such as 3.2 mm and 0.126 in (3.2004 mm), share one tool
+when their tolerance and press-fit requirements agree. The non-plated tool size is the
 finished diameter, with no plating allowance. A non-plated diameter that rounds
 to zero stops export instead of writing a zero-size tool. This is a file
 precision limit, not a fabrication rule.
@@ -76,6 +76,22 @@ stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
 IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
 and the Manufacturing review refuses a schedule row without a matching plated hit.
 
+### Export check
+
+The export record also carries a `drill_census` check that reads back the
+written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
+and routed-slot counts per plating kind, tool number and finished diameter (at the 0.001 mm
+drill unit) against the board snapshot. It reports `matched`, plated and
+non-plated totals, ordered per-tool `entries`, any `mismatches`, and
+`parse_errors` if a drill file could not be read. An unreadable file is kept
+apart from one with missing holes: its file total and per-tool file counts are
+null and its tools are not listed as mismatches, while the other drill file is
+still compared. Read-back reads every tool number the export writes, including
+`T100` and above when a file has more than 99 tools. It rejects coordinates
+in exponent notation and tool number 0, even if the hole counts
+would otherwise match. A census error is reported without changing the exported
+files.
+
 ## Optional Gerber drill maps and drill drawing
 
 Default fabrication export writes only the XNC drill files (`-PTH.drl`, and
@@ -108,7 +124,7 @@ Update PCB changes before exporting. Ordinary bare-board exports stay separate.
 The manifest's `handoff` records the logical project SHA-256, board, settings,
 symbols, resolved frame and, for saved recipes, capture time and recipe identity.
 ERC and saved-effective-rule DRC run on that snapshot. Counts are current at
-capture, not release approval; the exporter accepts no findings. Manufacturing
+capture, not release approval. The handoff lists findings covered by saved ERC and DRC waivers; export does not create waivers. Manufacturing
 shows the tables and check summary; **Compare source with open project** checks
 whether the logical documents and copper fill generation still match. On boards
 with zones, pour before export: the plots and DRC share the frozen fill. Removing
