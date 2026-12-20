@@ -169,6 +169,7 @@ fn a_capacitor_is_compared_with_the_usable_share_of_its_rating() {
 
     session.execute(erc::RUN, &json!({})).unwrap();
     let (run, _) = session.erc_report().unwrap();
+    crate::erc::tests::assert_batched_report(&session, &run);
     assert_eq!((run.total_findings, run.voltage_rating().unwrap().total_findings), (1, 1));
 }
 

@@ -305,12 +305,14 @@ fn child_only_join_does_not_create_parent_sheet_pin_conflict() {
     assert_eq!(flat.net_index_for_endpoint(parent_b), Some(flattened_net));
 
     let report = project.check_pin_conflicts(session.revision());
+    crate::erc::tests::assert_batched_report(&session, &run(project, session.revision()));
     assert_eq!(report.total_findings, 0, "remote-only join must be clean: {:?}", report.findings);
 
     wire_endpoints(&mut session, parent, parent_a, parent_b);
     let report = session.project().unwrap().check_pin_conflicts(session.revision());
     assert_eq!(report.total_findings, 1);
     let finding = &report.findings[0];
+    crate::erc::tests::assert_batched_report(&session, &run(session.project().unwrap(), session.revision()));
     assert_eq!(finding.cell, "interface_output:interface_output");
     assert_eq!(finding.severity, ConflictSeverity::Error);
     assert_eq!(finding.sheet, Some(parent));

@@ -1,5 +1,6 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
-//! drives it. Every visit to a project-sized collection first acquires one allowance.
+//! drives it. The graph and name passes meter individual visits; the registry evaluators
+//! for authored waivers and voltage ratings use a separate poll per synchronous call.
 mod buses;
 mod drivers;
 mod expressions;
@@ -82,8 +83,8 @@ impl ErcJob {
         };
         ErcProgress { revision: self.source.revision, stage, completed, total: 3 + RULES.len() }
     }
-    /// Visit at most `budget.max(1)` project records (including individual pins, wire ends
-    /// and junctions). This is not a wall-clock bound: lookups and bounded report details vary.
+    /// Allow `budget.max(1)` metered visits. Fingerprint checks for waived rules, voltage
+    /// ratings and final reply sizing are synchronous stages, not per-record or time bounds.
     pub fn step(&mut self, budget: usize) -> bool {
         let Some(future) = self.evaluation.as_mut() else { return true };
         self.meter.left.store(budget.max(1), Ordering::Relaxed);
@@ -429,6 +430,23 @@ impl Scratch<'_> {
     }
 }
 
+// Waivers are evaluated before truncation by the authoritative registry evaluator. Keep
+// unrelated rules on their resumable paths, even when a different finding has been waived.
+fn needs_screen(kind: RuleKind, project: &Project) -> bool {
+    project.erc_waivers().iter().any(|waiver| {
+        let Some((prefix, _)) = waiver.finding.key.split_once('/') else { return false };
+        match kind {
+            RuleKind::NoConnect => prefix.starts_with("no_connect_") || matches!(prefix, "unconnected_pin" | "dangling_wire"),
+            RuleKind::Bus => prefix.starts_with("bus_"),
+            RuleKind::HierarchyPairing => prefix == hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL,
+            RuleKind::UndrivenInput => prefix == undriven_input::RULE_ID,
+            RuleKind::MultiplyDriven => prefix == multiply_driven::RULE_ID,
+            RuleKind::PinConflict => prefix == pin_conflict::RULE_ID,
+            RuleKind::VoltageRating | RuleKind::ConnectedPin | RuleKind::NetNames => false,
+        }
+    })
+}
+
 async fn collect<'a>(
     project: &'a Project,
     revision: u64,
@@ -442,9 +460,22 @@ async fn collect<'a>(
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
-            // Use the registry's full circuit fingerprints for projects with authored waivers.
-            kind if !project.erc_waivers().is_empty() && !matches!(kind, RuleKind::ConnectedPin | RuleKind::NetNames) => {
-                rule.screened(project, revision, screen)
+            kind if needs_screen(kind, project) || (matches!(kind, RuleKind::VoltageRating) && !project.rating_rules.is_empty()) => {
+                if matches!(kind, RuleKind::NoConnect) {
+                    // The usual no-connect pass also prepares the driver index.
+                    for part in project.components.values() {
+                        meter.visit().await;
+                        for (order, pin) in part.definition.pins().iter().enumerate() {
+                            meter.pin().await;
+                            scratch.drivers.index(part.ordinal, order, &pin.number, project.effective_pin(part, pin).1);
+                        }
+                    }
+                }
+                meter.left.store(0, Ordering::Relaxed);
+                meter.visit().await;
+                let result = rule.screened(project, revision, screen);
+                meter.left.store(0, Ordering::Relaxed);
+                result
             }
             RuleKind::VoltageRating => rule.screened(project, revision, screen),
             RuleKind::PinConflict => {
@@ -453,7 +484,7 @@ async fn collect<'a>(
                     meter.visit().await;
                     hierarchy |= !sheet.labels.is_empty();
                 }
-                if hierarchy || !project.components.is_empty() {
+                if hierarchy || !scratch.contacts.wired.is_empty() || !scratch.contacts.shared.is_empty() {
                     scratch.net_names_work.ensure_graph(project, &scratch.contacts, meter).await;
                     scratch.net_names_work.assign_display_names(project, &scratch.contacts, meter).await;
                 }
@@ -560,11 +591,7 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     let report = if meter.discard.load(Ordering::Relaxed) {
         retire_rules(rules, meter.clone()).await
     } else {
-        let total_findings = rules.iter().map(|r| r.total_findings).sum();
-        let (waived, stale_waivers) = screen.finish();
-        let mut report = Report { project: project.id(), revision, rules, total_findings, waived, stale_waivers, waived_truncated: false };
-        budget::fit(&mut report, budget::MAX_FRAME_BYTES);
-        Some(report)
+        Some(finish_report(&project, revision, rules, screen))
     };
     meter.stage.store(3 + RULES.len(), Ordering::Relaxed);
     report

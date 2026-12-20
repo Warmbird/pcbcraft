@@ -492,6 +492,11 @@ pub fn run(project: &Project, revision: u64) -> Report {
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
+    finish_report(project, revision, rules, screen)
+}
+
+/// Both execution paths apply the same waiver accounting and complete-frame limit.
+fn finish_report(project: &Project, revision: u64, rules: Vec<RuleRun>, screen: Screen<'_>) -> Report {
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     let (waived, stale_waivers) = screen.finish();
     let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };

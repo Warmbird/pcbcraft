@@ -516,7 +516,8 @@ frees its own data. Desktop ERC and live MCP share the two snapshot worker slots
 with other checks. If both are busy, retry when a job finishes.
 In the browser, each poll takes at most 256 metered steps. These count pins,
 wire endpoints, junctions, index entries and discarded bus and driver findings. Other capped
-rule results are released at once. This limits work by step count, not elapsed time.
+rule results are released at once. Checking a rule with waivers, comparing voltage ratings
+and sizing the final reply can each take a full pass within one poll. The step count is not a time limit.
 While a canceled run is draining, browser polls release its partial indexes in
 batches before starting a replacement. Canceling that replacement during cleanup
 frees it immediately.

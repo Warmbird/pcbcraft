@@ -742,7 +742,7 @@ fn no_connect_pin_connected_checks_all_sheets() {
 }
 
 /// Compare editor batches with the independent whole-project graph on the same snapshot.
-fn assert_batched_report(s: &Session, expected: &Report) {
+pub(super) fn assert_batched_report(s: &Session, expected: &Report) {
     let mut job = s.prepare_erc(&json!({})).unwrap();
     while !job.step(1) {}
     assert_eq!(text(&job.take_report().unwrap()), text(expected));
