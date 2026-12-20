@@ -68,7 +68,7 @@ pub struct Finding {
     pub key: String,
     /// Stable rule identity (`"pin_conflict"`).
     #[serde(deserialize_with = "super::transport::label")]
-    pub rule: &'static str,
+    pub rule: super::transport::Label,
     /// Severity from the conflict table cell (`"warning"` or `"error"`).
     pub severity: ConflictSeverity,
     /// Canonical symmetric table cell key (`<first>:<second>`).
@@ -88,7 +88,7 @@ pub struct Finding {
     pub sheet: Option<SheetTarget>,
     /// Documented default rationale for this cell when present.
     #[serde(default, deserialize_with = "super::transport::conflict_reason", skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
+    pub reason: Option<super::transport::Label>,
     /// Exact count of endpoints of `first_kind` on this net (or sheet-local net).
     pub first_count: usize,
     /// Exact count of endpoints of `second_kind` on this net (or sheet-local net).
