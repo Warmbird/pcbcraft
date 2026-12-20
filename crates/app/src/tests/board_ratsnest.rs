@@ -244,8 +244,8 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         h.run();
     }
     h.get_by_label("U1 pin: 1 ↔ 2");
-    h.get_by_label("Pad 1: N1 → Unconnected (no-connect: unmarked → marked)");
-    h.get_by_label("Pad 2: Unconnected → N1 (no-connect: marked → unmarked)");
+    h.get_by_label("Pad 1: Net-0002 → Unconnected (no-connect: unmarked → marked)");
+    h.get_by_label("Pad 2: Unconnected → Net-0002 (no-connect: marked → unmarked)");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     type_field(&mut h, "Second ID", "1");
     assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
@@ -281,8 +281,15 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         let row = &response["back_annotation_preview"]["changes"][0];
         assert_eq!(row["kind"], "pin");
         assert_eq!(row["pads"][0]["pad"], "1");
-        assert!(row["pads"][0]["before_net"].is_string());
+        assert_eq!(row["pads"][0]["before_net"], "Net-0002");
         assert!(row["pads"][0]["after_net"].is_null());
+        assert_eq!(row["pads"][0]["before_no_connect"], false);
+        assert_eq!(row["pads"][0]["after_no_connect"], true);
+        assert_eq!(row["pads"][1]["pad"], "2");
+        assert!(row["pads"][1]["before_net"].is_null());
+        assert_eq!(row["pads"][1]["after_net"], "Net-0002");
+        assert_eq!(row["pads"][1]["before_no_connect"], true);
+        assert_eq!(row["pads"][1]["after_no_connect"], false);
         let apply = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_SWAP,"params":{
             "board":board,"plan_token":response["back_annotation_preview"]["plan_token"],"expected_revision":revision},"inspect":false}});
         use pcbcraft_engine::error_codes::ErrorCode;
