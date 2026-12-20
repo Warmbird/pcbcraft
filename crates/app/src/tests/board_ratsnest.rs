@@ -304,6 +304,10 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         editor.app.views.sync(&editor.app.session);
         h.run();
     }
+    // The compact viewport above exercises preview and discard. Give the expanded
+    // pad rows and the final action room before sending the pointer click.
+    h.set_size(egui::vec2(1400., 1000.));
+    h.run();
     let revision = h.state().session.revision();
     click(&mut h, "Swap pins or gates…");
     type_field(&mut h, "First ID", "1");
@@ -312,8 +316,12 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     for _ in 0..12 {
         h.run();
     }
+    h.get_by_label("U1 pin: 1 ↔ 2");
+    assert!(!h.get_by_label("Apply swap").accesskit_node().is_disabled());
+    h.get_by_label("Apply swap").scroll_to_me();
+    h.run();
     click(&mut h, "Apply swap");
-    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
 }
 
 /// Text selection exposes local properties and owner airwires while physical edit selection stays empty.
