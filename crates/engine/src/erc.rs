@@ -9,6 +9,7 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
+//! The pin-conflict rule checks per-net pin-type and hierarchical-interface conflicts ([`Project::check_pin_conflicts`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect, schematic::Connectivity};
 use serde::Serialize;
@@ -21,8 +22,13 @@ use std::{
 
 pub mod references;
 
+mod budget;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
+pub mod pin_conflict;
+pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -54,6 +60,9 @@ impl Rule {
                 None => project.check_buses(),
             }),
             Kind::HierarchyPairing => RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision)),
+            Kind::UndrivenInput => RuleResult::UndrivenInputCheck(undriven_input::check(project, revision)),
+            Kind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision)),
+            Kind::PinConflict => RuleResult::PinConflictCheck(project.check_pin_conflicts(revision)),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, batch).await),
         }
     }
@@ -63,6 +72,9 @@ enum Kind {
     NoConnect,
     Bus,
     HierarchyPairing,
+    UndrivenInput,
+    MultiplyDriven,
+    PinConflict,
     ReferenceDesignators,
 }
 
@@ -122,8 +134,17 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", kind: Ki
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", kind: Kind::HierarchyPairing };
 
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", kind: Kind::PinConflict };
+
+/// Warn once per resolved net containing inputs but no driver.
+pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", kind: Kind::UndrivenInput };
+
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", kind: Kind::MultiplyDriven };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, REFERENCE_DESIGNATORS];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, REFERENCE_DESIGNATORS];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -140,6 +161,12 @@ pub enum RuleResult {
     BusCheck(buses::Report),
     /// Unmatched hierarchical label findings for sheets without a parent placement.
     HierarchyPairing(hierarchy_pairing::Report),
+    /// Input nets without a driving terminal.
+    UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
     /// Duplicate and unannotated references.
     ReferenceDesignators(references::Report),
 }
@@ -151,6 +178,9 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_findings,
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
             Self::ReferenceDesignators(report) => report.total_findings,
         }
     }
@@ -162,6 +192,9 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.total_errors,
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
+            Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
             Self::ReferenceDesignators(report) => report.total_findings,
         }
     }
@@ -172,6 +205,9 @@ impl RuleResult {
             Self::NoConnectCheck(report) => report.truncated,
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
+            Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
             Self::ReferenceDesignators(report) => report.truncated,
         }
     }
@@ -180,7 +216,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::ReferenceDesignators(_) => None,
+            _ => None,
         }
     }
 
@@ -188,7 +224,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::ReferenceDesignators(_) => None,
+            _ => None,
         }
     }
 
@@ -196,7 +232,31 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::ReferenceDesignators(_) => None,
+            _ => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the undriven-input report for this rule only.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        match self {
+            Self::UndrivenInputCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Return the pin-conflict report for this rule only.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            _ => None,
         }
     }
 
@@ -265,6 +325,21 @@ impl Report {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
     }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
+    }
+
+    /// The undriven-input rule's report, if present in this run.
+    pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
+        self.rules.iter().find_map(|run| run.result.undriven_input())
+    }
+
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
     /// The reference designator rule's report, which the schematic findings list navigates.
     pub fn reference_designators(&self) -> Option<&references::Report> {
         self.rules.iter().find_map(|run| run.result.reference_designators())
@@ -285,7 +360,9 @@ async fn run_batched(project: &Project, revision: u64, graph: Option<&Connectivi
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
     }
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let mut report = Report { project: project.id(), revision, rules, total_findings };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 /// Immutable command input; cloning the snapshot handle never copies authored project data.
@@ -298,17 +375,19 @@ pub struct Input {
 impl Input {
     /// Evaluate the registry in resumable batches. Dropping the future leaves the session untouched.
     pub async fn compute(self) -> Prepared {
-        // Never wait on or hold the editor's lazy initializer. Both connectivity rules use
-        // the same topology and authored names; neither needs generated display names.
+        // Driver and conflict rules also read generated net names. Give a cold worker its
+        // own complete graph so none of the rules can enter the editor's lazy initializer.
         let mut batch = Batch::default();
-        let cold;
-        let graph = if let Some(cached) = self.project.named_graph.get() {
-            cached
+        let private;
+        let project = if self.project.named_graph.get().is_some() {
+            self.project.as_ref()
         } else {
-            cold = self.project.build_topology_batched(None, &mut batch).await;
-            &cold
+            let mut graph = self.project.build_topology_batched(None, &mut batch).await;
+            crate::nets::display::assign(&self.project, &mut graph);
+            private = Project { named_graph: Arc::new(graph.into()), ..self.project.as_ref().clone() };
+            &private
         };
-        let report = Arc::new(run_batched(&self.project, self.revision, Some(graph), batch).await);
+        let report = Arc::new(run_batched(project, self.revision, project.named_graph.get(), batch).await);
         Prepared { input: self, report }
     }
 }
@@ -339,7 +418,7 @@ impl Prepared {
 }
 
 fn current_reply(report: &Report) -> Value {
-    json!({"revision": report.revision, "status": Status::Current, "erc_report": report})
+    json!(budget::current(report))
 }
 
 impl Session {

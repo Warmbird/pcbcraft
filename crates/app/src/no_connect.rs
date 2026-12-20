@@ -221,6 +221,48 @@ impl<'a> ReferenceRows<'a> {
     }
 }
 
+/// Borrow net findings and resolve only visible destinations, not every pin on a large net.
+enum NetRow<'a> {
+    Conflict(usize, &'a erc::pin_conflict::Finding),
+    Undriven(&'a erc::undriven_input::Finding),
+    Contention(&'a erc::multiply_driven::Finding),
+}
+
+impl NetRow<'_> {
+    fn show(&self, ui: &mut Ui, enabled: bool, revision: u64, index: usize) -> Option<Navigation> {
+        use erc::pin_conflict::Endpoint;
+        let (label, summary, position) = match self {
+            Self::Conflict(number, finding) => {
+                let position = finding.members.iter().find_map(|member| match &member.endpoint {
+                    Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
+                    Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
+                        Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
+                    }
+                });
+                let reason = finding.reason.unwrap_or("Conflicting connection types");
+                let severity = finding.severity.as_str();
+                let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
+                (format!("pin conflict {number}"), summary, position)
+            }
+            Self::Undriven(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
+                let position = finding.receivers.iter().find_map(|pin| pin.appearances.first()).map(Navigation::from);
+                (label, summary, position)
+            }
+            Self::Contention(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                let position = finding.drivers.iter().find_map(|pin| pin.appearances.first()).map(Navigation::from);
+                (label, summary, position)
+            }
+        };
+        report_label(ui, summary);
+        let handle = format!("erc_report:report:{revision}:row:{index}:show");
+        if controls::named_button(ui, enabled && position.is_some(), format!("Show {label}"), handle).clicked() { position } else { None }
+    }
+}
+
 /// Display a single-line report caption without hiding the full text at narrow widths.
 fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
@@ -583,6 +625,17 @@ impl PcbApp {
         let current = current_report.is_some();
         let no_connect = current_report.and_then(|report| report.no_connect());
         let ref_report = current_report.and_then(|report| report.reference_designators());
+        let conflicts = current_report.and_then(erc::Report::pin_conflict);
+        let mut nets = Vec::new();
+        if let Some(report) = conflicts {
+            nets.extend(report.findings.iter().enumerate().map(|(i, finding)| NetRow::Conflict(i + 1, finding)));
+        }
+        if let Some(report) = current_report.and_then(erc::Report::undriven_input) {
+            nets.extend(report.findings.iter().map(NetRow::Undriven));
+        }
+        if let Some(report) = current_report.and_then(erc::Report::multiply_driven) {
+            nets.extend(report.findings.iter().map(NetRow::Contention));
+        }
         let rows = no_connect.map(PinRow::for_report).unwrap_or_default();
         let references = ReferenceRows::new(ref_report);
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
@@ -620,6 +673,12 @@ impl PcbApp {
                     ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     let total_markers = no_connect.map_or(0, |report| report.total_markers);
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
+                    if let Some(conflicts) = conflicts {
+                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                        if conflicts.findings.len() < conflicts.total_findings {
+                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                        }
+                    }
                     if ran.total_findings == 0 && total_markers == 0 {
                         ui.label("No problems found.");
                     }
@@ -645,10 +704,11 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + labels.len()
-                    + ref_report.map_or(0, |report| report.findings.len());
+                    + ref_report.map_or(0, |report| report.findings.len())
+                    + nets.len();
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = references.len() + rows.len() + labels.len();
+            let count = references.len() + nets.len() + rows.len() + labels.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 let revision = report_revision.unwrap_or_default();
@@ -665,7 +725,13 @@ impl PcbApp {
                         }
                         continue;
                     }
-                    let row_index = index - references.len();
+                    if let Some(row) = nets.get(index - references.len()) {
+                        if let Some(target) = row.show(ui, input.is_some(), revision, index) {
+                            navigate = Some(target);
+                        }
+                        continue;
+                    }
+                    let row_index = index - references.len() - nets.len();
                     if row_index >= rows.len() {
                         let finding = &labels[row_index - rows.len()];
                         let label = format!("{} ({})", finding.name, finding.child.sheet.path);
