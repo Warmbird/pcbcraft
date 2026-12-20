@@ -136,7 +136,7 @@ fn pinned_model_records_are_read_gated_to_project_70() {
 }
 
 /// A missing or unreadable pinned record never blocks the open. The binding stays as authored;
-/// re-encoding leaves the bad file out and keeps `pcbcraft-project/85`.
+/// re-encoding leaves the bad file out and keeps `pcbcraft-project/86`.
 #[test]
 fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
     let session = bound_fixture(true);
@@ -174,7 +174,7 @@ fn missing_or_unreadable_model_records_keep_the_binding_and_open() {
 }
 
 /// A binding whose record is not loaded still places without a pin and saves under the current
-/// project format (`pcbcraft-project/85`).
+/// project format (`pcbcraft-project/86`).
 #[test]
 fn a_binding_without_a_loaded_record_places_without_a_pin() {
     let mut session = bound_fixture(false);
@@ -194,7 +194,7 @@ fn a_binding_without_a_loaded_record_places_without_a_pin() {
     assert_eq!(decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap().documents, with_variant);
 }
 
-/// Projects with both pinned model records and assembly variants save under `pcbcraft-project/85`
+/// Projects with both pinned model records and assembly variants save under `pcbcraft-project/86`
 /// with `assembly_variants`, round-trip through split and packed codecs, and refuse an empty variant
 /// registry.
 #[test]

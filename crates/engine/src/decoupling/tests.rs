@@ -158,7 +158,7 @@ fn ties_are_stored_one_per_line() {
     apply(&mut session, EDIT, json!({"ties":ties,"default_max_distance_nm":3_000_000})).unwrap();
     let saved = save(&session);
     let text = entry(&saved);
-    assert!(text.contains("pcbcraft-project/85"));
+    assert!(text.contains("pcbcraft-project/86"));
     let added = text.lines().filter(|line| line.contains("\"capacitor\":")).count();
     assert_eq!(added, 2, "{text}");
     let opened = persistence::decode_documents(&saved).unwrap();
@@ -348,7 +348,7 @@ fn ties_and_review_comments_are_saved_together() {
     let path = format!("comments/{id}.json");
     let saved = save(&session);
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/80");
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/85"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -387,7 +387,7 @@ fn ties_and_review_comments_are_saved_together() {
 
     apply(&mut session, EDIT, json!({"remove":[ids[0]],"default_max_distance_nm":null})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/85"), Some(&json!(true))));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/86"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 

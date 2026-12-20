@@ -88,10 +88,10 @@ moving an object changes no comment.
 `project.json` records ownership, not a list of comments. The earlier `pcbcraft-project/79`
 implicitly owns the folder, even when empty. Two branches that each add a comment therefore change `project.json` in the same way
 and add two different files, so Git merges them. Two branches that reply to the same comment
-can still conflict in that comment's file. Deleting the last comment keeps the format, so a
+can still conflict in that comment's file. Deleting the last comment keeps ownership, so a
 comment that another branch adds is still there after a merge.
 
-The current `pcbcraft-project/85`, like `/80` through `/83`, has `"comments": true` in
+The current `pcbcraft-project/86`, like `/80` through `/85`, has `"comments": true` in
 `project.json` from its first saved comment on, also after the last one is deleted. The field is
 omitted while the project does not own the `comments` folder; `false` is refused, and so is the
 field in `/79` and earlier formats.

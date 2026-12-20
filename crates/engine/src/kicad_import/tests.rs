@@ -688,6 +688,15 @@ fn read_only_sessions_cannot_import() {
     assert!(matches!(result, Err(CommandError::OutOfScope { .. })), "{result:?}");
 }
 
+/// Pins that touch in the file connect there as one stack. Placing a mirrored part does not connect its
+/// pins on the way, which a stack that is not connected yet would refuse.
+#[test]
+fn a_mirrored_part_joins_a_stack_of_touching_pins() {
+    let items = place("T:Tri", "Q1", 0.0, 0.0, 0, "") + &place("T:Tri", "Q2", -7.62, 0.0, 180, "") + &place("T:Tri", "Q3", -7.62, 0.0, 0, "y");
+    let project = import(&file(&items), "Mirrored stack").unwrap().project;
+    assert!(nets(&project).iter().any(|pins| pins.is_superset(&net(&["Q1.1", "Q2.1", "Q3.1"]))), "{:?}", nets(&project));
+}
+
 #[test]
 fn the_net_check_refuses_a_project_whose_connections_differ_from_the_file() {
     let imported = import(DIVIDER, "Divider").unwrap();
@@ -1854,7 +1863,7 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
-/// refreshed for the project/85 UUID envelope. Before that upgrade the reference came
+/// refreshed for the project/86 UUID envelope. Before that upgrade the reference came
 /// from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
 /// kept imported notes' line breaks, and the two `divider.kicad_sch+…kicad_pcb` lines,
 /// recorded after #1110 derived board IDs from narrower seeds. After
@@ -1906,7 +1915,7 @@ fn existing_fixtures_import_byte_identical() {
     // (#897), and the paired board lines when board IDs got stable seeds (#1110), and the
     // `zone-keepout.kicad_pcb` pair when a zone's minimum width was imported (#855), so code
     // before #1029 no longer reproduces those digests.
-    assert_eq!(recorded, found, "review import differences against the project/85 reference before refreshing with PCBCRAFT_BLESS_IMPORT_DIGESTS=1");
+    assert_eq!(recorded, found, "review import differences against the project/86 reference before refreshing with PCBCRAFT_BLESS_IMPORT_DIGESTS=1");
 }
 
 /// Each sheet of a hierarchy is checked even after one is refused, so one refusal names every

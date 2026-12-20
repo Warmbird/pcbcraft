@@ -127,7 +127,7 @@ fn comments_are_saved_with_alternate_parts() {
 
     let saved = documents(&session);
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["components"][0]["alternates"]), (&json!("pcbcraft-project/85"), &alternates));
+    assert_eq!((&entry["format"], &entry["components"][0]["alternates"]), (&json!("pcbcraft-project/86"), &alternates));
     let mut session = reopened(&saved);
     assert_eq!(listed(&mut session, &id)["exists"], true);
     assert_eq!(documents(&session), saved, "a save after reopening changes nothing");
@@ -146,7 +146,7 @@ fn comments_are_saved_with_page_references() {
 
     let shown = documents(&session);
     let entry: Value = serde_json::from_slice(&shown[ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["page_references"]), (&json!("pcbcraft-project/85"), &json!({"limit":4})));
+    assert_eq!((&entry["format"], &entry["page_references"]), (&json!("pcbcraft-project/86"), &json!({"limit":4})));
     let mut session = reopened(&shown);
     assert_eq!(documents(&session), shown, "a save after reopening changes nothing");
     run(&mut session, crate::page_references::SET, json!({"show":false})).unwrap();

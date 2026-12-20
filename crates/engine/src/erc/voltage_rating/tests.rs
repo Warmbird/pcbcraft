@@ -307,7 +307,7 @@ fn rules_are_validated_saved_and_undone() {
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(text.contains("\"format\": \"pcbcraft-project/85\""), "{text}");
+    assert!(text.contains("\"format\": \"pcbcraft-project/86\""), "{text}");
     assert_eq!(text.lines().filter(|line| line.contains("\"percent\":50")).count(), 1);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.rating_rules(), session.project().unwrap().rating_rules());
@@ -323,6 +323,54 @@ fn quanta_are_exact() {
         assert_eq!(decimal(quanta(text).unwrap()), text);
     }
     assert_eq!(quanta(&"9".repeat(36)), None);
+}
+
+/// Class hole overrides take precedence over ratings and ERC waivers without replacing either.
+#[test]
+fn class_hole_limits_preserve_ratings_and_erc_waivers() {
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    apply(&mut session, SET, rules(50)).unwrap();
+    let check = |session: &Session, format: &str, ratings: bool, waivers: bool| {
+        crate::identity_tests::check_legacy_upgrade(session, format);
+        let saved = crate::persistence::encode_without_object_ids(session.project().unwrap());
+        let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+        assert_eq!(entry["format"], format);
+        assert_eq!(entry.get("rating_rules").is_some(), ratings);
+        assert_eq!(entry.get("erc_waivers").is_some(), waivers);
+        let opened = decode_documents(&saved).unwrap();
+        assert!(!crate::persistence::has_current_write_formats(&saved, &opened));
+        assert_eq!(encode_documents(opened).unwrap(), saved);
+        if format == "pcbcraft-project/84" && ratings {
+            let mut older = entry;
+            older["format"] = json!(if waivers { "pcbcraft-project/82" } else { "pcbcraft-project/81" });
+            let mut invalid = saved;
+            invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&older).unwrap());
+            assert!(decode_documents(&invalid).unwrap_err().contains("Class drill and slot limits require"));
+        }
+    };
+    check(&session, "pcbcraft-project/81", true, false);
+    let holes = json!({"min_plated_drill_nm":500_000});
+    apply(&mut session, net_classes::CREATE, json!({"name":"Power","rules":holes})).unwrap();
+    let id = session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Power").unwrap().id;
+    let update = |session: &mut Session, limits: Json| {
+        apply(session, net_classes::UPDATE, json!({"class":id,"name":"Power","rules":limits})).unwrap();
+    };
+    check(&session, "pcbcraft-project/84", true, false);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/81", true, false);
+    update(&mut session, holes);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, false);
+    apply(&mut session, SET, rules(50)).unwrap();
+    let key = report(&session).findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    check(&session, "pcbcraft-project/84", true, true);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    check(&session, "pcbcraft-project/84", false, true);
+    update(&mut session, json!({}));
+    check(&session, "pcbcraft-project/82", false, true);
 }
 
 /// A waived part is neither over nor within its limit. A higher voltage counts it again.
@@ -399,7 +447,7 @@ fn rules_and_review_comments_are_saved_together() {
     let path = format!("comments/{id}.json");
     let saved = save(&session);
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/85"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -438,7 +486,7 @@ fn rules_and_review_comments_are_saved_together() {
 
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/85"), Some(&json!(true))));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/86"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 
@@ -455,7 +503,7 @@ fn rules_and_decoupling_are_saved_together() {
     apply(&mut session, SET, rules(50)).unwrap();
     let saved = save(&session);
     let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], json!("pcbcraft-project/85"));
+    assert_eq!(entry["format"], json!("pcbcraft-project/86"));
     assert_eq!(entry["decoupling"], json!({"max_distance_nm":3_000_000}));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -463,5 +511,5 @@ fn rules_and_decoupling_are_saved_together() {
     assert_eq!(encode_documents(opened).unwrap(), saved);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
-    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/85"), json!("pcbcraft-project/85")));
+    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/86"), json!("pcbcraft-project/86")));
 }
