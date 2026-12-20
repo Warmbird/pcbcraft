@@ -4615,7 +4615,7 @@ impl DocumentsEncoder {
                             || has_placement_columns(p)
                             || p.net_classes.has_hole_limits()
                             || !p.schematic_matching_groups().is_empty()
-                            || has_insulation_requirements)
+                            || !p.insulation_requirements.is_empty())
                     {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
