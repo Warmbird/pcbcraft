@@ -45,10 +45,10 @@ fn editor() -> Harness<'static, PcbApp> {
     h
 }
 
-/// Open the table from Analyze > Reports, where the sibling review tools live.
+/// Open the Modify menu on the schematic's Capture ribbon.
 fn open(h: &mut Harness<'_, PcbApp>) {
-    click(h, "Analyze");
-    click(h, "Review and edit component fields in a table");
+    click(h, "Capture");
+    click_ribbon(h, "Review and edit component fields in a table", "Modify", "Edit Component Fields");
 }
 
 /// Click a table row by its reference, with real modifier state for Shift and Ctrl.
@@ -98,6 +98,347 @@ fn bytes(h: &Harness<'_, PcbApp>) -> std::collections::BTreeMap<String, Vec<u8>>
     encode_documents(h.state().session.snapshot().unwrap()).unwrap()
 }
 
+#[test]
+fn inline_enter_edits_only_one_cell_and_undo_restores_it() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R99".into()));
+    h.run();
+    assert_eq!(bytes(&h), before);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R99", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn rejected_inline_reference_can_be_corrected_without_reopening_the_cell() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R2".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("another component is already R2");
+    assert_eq!(bytes(&h), before);
+
+    // Append to the rejected text rather than replacing it or starting a new edit.
+    h.key_press(Key::End);
+    h.run();
+    h.event(egui::Event::Text("9".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R29", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn inline_draft_survives_window_focus_loss_and_scrolling_off_screen() {
+    let mut h = editor();
+    for i in 4..34 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_RESISTOR, &json!({"x_nm": i * 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    }
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R99".into()));
+    h.run();
+    h.input_mut().focused = false;
+    h.step();
+    h.input_mut().focused = true;
+    h.run();
+    let at = h.get_by_label("R3").rect().center();
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -30.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.query_by_label("R2").is_none());
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R99", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+}
+
+#[test]
+fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
+    let mut h = editor();
+    open(&mut h);
+    let before = bytes(&h);
+    let at = h.get_by_label("https://example.com/r.pdf").rect().center();
+    // Harness idle frames exceed the double-click interval. Send both clicks within 100 ms.
+    let start = h.ctx.input(|i| i.time) + 1.;
+    h.input_mut().time = Some(start);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for (index, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (index + 1) as f64 / 60.);
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run();
+    h.event(egui::Event::Text("cancelled".into()));
+    h.run();
+    assert!(h.query_by_label("https://example.com/r.pdf").is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(bytes(&h), before);
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R88".into()));
+    h.run();
+    h.state_mut().run("project.rename", &json!({"name":"Renamed"}));
+    let renamed = bytes(&h);
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("project changed");
+    assert_eq!(bytes(&h), renamed);
+
+    // Remove the first refusal without changing the revision or reopening the editor.
+    let Dialog::ComponentTable(table) = &mut h.state_mut().dialog else { panic!("component table closed") };
+    table.clear_error();
+    h.event(egui::Event::Text("R89".into()));
+    h.run();
+    assert!(h.query_by_label_contains("project changed").is_none());
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("project changed");
+    let editor = h.query_all_by_role(egui::accesskit::Role::TextInput).find(|node| node.is_focused()).expect("retry keeps the cell focused");
+    assert_eq!(editor.value().as_deref(), Some("R89"));
+    assert_eq!(bytes(&h), renamed);
+}
+
+#[test]
+fn fill_down_from_a_selected_cell_uses_one_undo_for_three_rows() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    click(&mut h, "https://example.com/r.pdf");
+    row(&mut h, "R3", Modifiers::SHIFT);
+    click(&mut h, "Preview fill-down");
+    h.get_by_label("2 field changes on 2 components");
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    for reference in ["R1", "R2", "R3"] {
+        assert_eq!(field_of(&h, reference, "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    }
+    assert_eq!(field_of(&h, "R4", "datasheet"), None);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn fill_and_replace_keep_optional_field_whitespace() {
+    let mut h = editor();
+    set_field(&mut h, "R1", "manufacturer", "Manufacturer", " ACME ");
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    row(&mut h, "R3", Modifiers::SHIFT);
+    field(&mut h, "Manufacturer");
+    click(&mut h, "Preview fill-down");
+    click(&mut h, "Apply");
+    for reference in ["R1", "R2", "R3"] {
+        assert_eq!(field_of(&h, reference, "manufacturer").as_deref(), Some(" ACME "));
+    }
+    for label in ["Find", "Replace with"] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text("ACME");
+        h.run();
+    }
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("No matching changes.");
+    h.get_by_label("Replace with").click();
+    h.run();
+    h.key_press(Key::End);
+    h.run();
+    h.event(egui::Event::Text("2".into()));
+    h.run();
+    click(&mut h, "Preview replacements in shown rows");
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some(" ACME2 "));
+}
+
+/// A secondary click on the range endpoint keeps the anchor and uses the clicked column,
+/// even if the grouped field picker points elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn selected_cell_menu_previews_fill_and_set_without_reselecting() {
+    use super::assembly_export::live_click;
+
+    let mut h = editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let rows = h.state().session.project().unwrap().component_rows();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        "part.set_fields",
+        &json!({"edits":[
+            {"component":rows[0].component,"value":"1.23k"}, {"component":rows[1].component,"value":"2.34k"}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "1.23k", Modifiers::NONE);
+    row(&mut h, "2.34k", Modifiers::SHIFT);
+    for action in ["fill", "set"] {
+        field(&mut h, "Manufacturer");
+        let pos = h.get_by_label("2.34k").rect().center();
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run();
+        h.get_by_label("5 components · 5 shown · 2 selected");
+        live_click(&mut h, &format!("component_table:{}/value:menu:{action}", rows[1].component));
+        let expected = if action == "set" {
+            h.event(egui::Event::Text("3k".into()));
+            h.run();
+            h.key_press(Key::Enter);
+            h.run();
+            h.get_by_label("2 field changes on 2 components");
+            "3k"
+        } else {
+            h.get_by_label("1 field changes on 1 components");
+            assert_eq!(h.query_all_by_label("1.23k").count(), 2);
+            "1.23k"
+        };
+        assert_eq!(bytes(&h), before);
+        click(&mut h, "Apply");
+        let edited = h.state().session.project().unwrap().component_rows();
+        assert_eq!(edited[0].value, expected);
+        assert_eq!(edited[1].value, expected);
+        assert_eq!(edited[2].value, rows[2].value);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(bytes(&h), before);
+    }
+}
+
+/// Named clicks select an idle cell, then focus the two replacement inputs independently.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_cell_and_replacement_targets_edit_the_chosen_column() {
+    use super::assembly_export::{command, live_click};
+
+    let mut h = editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    open(&mut h);
+    let rows = h.state().session.project().unwrap().component_rows();
+    let part = rows.iter().find(|row| row.reference == "R2").unwrap();
+    let cell = format!("component_table/{}/field:manufacturer", part.component);
+    let find = "dialog:component_table:find";
+    let replace = "dialog:component_table:replace";
+    let toggle = "dialog:component_table:toggle_replace";
+    live_click(&mut h, toggle);
+    assert!(h.query_by_label("Find").is_none());
+    h.get_by_label("Find and Replace · All shown rows (5), regardless of selection");
+    live_click(&mut h, toggle);
+    let y = h.get_by_label("Find").rect().center().y;
+    for label in ["Replace with", "Preview replacements in shown rows"] {
+        assert!((h.get_by_label(label).rect().center().y - y).abs() <= 1., "{label} is misaligned");
+    }
+    for name in [cell.as_str(), find, replace] {
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
+        assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == name && item["enabled"] == true), "{handles}");
+    }
+    live_click(&mut h, &cell);
+    h.get_by_label("5 components · 5 shown · 1 selected");
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("First Maker".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("First Maker"));
+    for (handle, text) in [(find, "Maker"), (replace, "Supplier")] {
+        live_click(&mut h, handle);
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+    }
+    live_click(&mut h, "button:Preview replacements in shown rows");
+    h.get_by_label("2 field changes on 2 components");
+    live_click(&mut h, "button:Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("First Supplier"));
+    assert_eq!(field_of(&h, "R3", "manufacturer").as_deref(), Some("Old Supplier"));
+}
+
+/// Even with no selection, the filter's input frame must already show the replacement scope.
+#[test]
+fn replacement_scope_updates_on_the_filter_input_frame() {
+    let mut h = editor();
+    open(&mut h);
+    field(&mut h, "Manufacturer");
+    for (label, text) in [("Find", "Old"), ("Replace with", "New")] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text(text);
+        h.run();
+    }
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.event(egui::Event::Text("R2".into()));
+    h.step();
+    h.get_by_label("5 components · 1 shown · 0 selected");
+    h.get_by_label("Find and Replace · All shown rows (1), regardless of selection");
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("1 field changes on 1 components");
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("New Maker"));
+    assert_eq!(field_of(&h, "R3", "manufacturer").as_deref(), Some("Old Maker"));
+}
+
+#[test]
+fn replacements_preview_each_distinct_result_and_apply_together() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    field(&mut h, "Reference");
+    for (label, text) in [("Find", "R"), ("Replace with", "RES")] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text(text);
+        h.run();
+    }
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("4 field changes on 4 components");
+    for n in 1..=4 {
+        assert_eq!(h.query_all_by_label(&format!("R{n}")).count(), 3);
+        h.get_by_label(&format!("RES{n}"));
+    }
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    let rows = h.state().session.project().unwrap().component_rows();
+    assert_eq!(rows.iter().map(|row| row.reference.as_str()).collect::<Vec<_>>(), ["RES1", "RES2", "RES3", "RES4", "U1"]);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
 /// One field set on three selected parts is previewed with every change, applied as one undo
 /// step, and leaves every other field and every unselected part untouched.
 #[test]
@@ -132,6 +473,27 @@ fn a_field_edit_across_several_parts_is_previewed_and_applied_as_one_undo_step()
     h.state_mut().run("edit.redo", &json!({}));
     h.run();
     assert_eq!(bytes(&h), after);
+}
+
+/// A matrix pick selects both units but must not center the blank gap at high zoom.
+#[test]
+fn variant_matrix_reveals_a_unit_of_a_spread_out_part() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let app = h.state_mut();
+    app.views.active.camera.set_zoom(32.);
+    app.open_variants();
+    h.run();
+    click(&mut h, "U1");
+    h.run();
+    let app = h.state();
+    let view = &app.views.active;
+    assert_eq!(view.schematic.selection.symbols.len(), 2);
+    let project = app.session.project().unwrap();
+    assert!(project.symbols().iter().any(|unit| {
+        project.reference(unit) == "U1" && view.camera.shows(egui::Rect::from_pos(view.camera.screen(unit.position, egui::Rect::ZERO)))
+    }));
+    assert_eq!(bytes(&h), before);
 }
 
 /// The two-unit amplifier is one row; editing its value changes the one component both units
@@ -518,6 +880,7 @@ fn grouped_component_rows_edit_all_members_in_one_undo_step() {
     let before = bytes(&h);
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
     click(&mut h, "Group identical parts");
     // R2 and R3 share Value=1k, empty footprint, Manufacturer="Old Maker" -> 1 group (4 groups total).
     h.get_by_label("5 components · 4 groups shown · 0 selected");
@@ -561,6 +924,7 @@ fn inline_cell_editing_previews_and_applies_multiple_cells_as_one_undo_step() {
     let before = bytes(&h);
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
 
     // Click R1's Reference cell, navigate right to Value, press Enter to open inline editor.
     row(&mut h, "R1", Modifiers::NONE);
@@ -644,6 +1008,7 @@ fn spreadsheet_range_paste_50_values_previews_and_undoes_in_one_step() {
     let revision = h.state().session.revision();
 
     open(&mut h);
+    click(&mut h, "Spreadsheet");
     h.get_by_label("50 components · 50 shown · 0 selected");
     // Focus R1's Value cell (Row 0, Col 1).
     row(&mut h, "R1", Modifiers::NONE);
@@ -697,6 +1062,7 @@ fn multi_column_range_paste_and_bounds_validation() {
     let before = bytes(&h);
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
 
     // Focus R1's Manufacturer cell (Column 3: Reference=0, Value=1, Footprint=2, Manufacturer=3, Part number=4).
     click(&mut h, "R1 — Manufacturer");
@@ -732,6 +1098,7 @@ fn query_predicate_filtering_and_locate_stay_read_only() {
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
 
     filter_mode(&mut h, "Query");
     h.get_by_label("Filter components").click();
@@ -795,6 +1162,7 @@ fn grouped_mode_separates_distinct_definitions_with_equal_display_fields() {
     h.run();
 
     open(&mut h);
+    click(&mut h, "Spreadsheet");
     click(&mut h, "Group identical parts");
     // R1 (unique fields), R2+R3 (grouped), R4 (resistor "SAME"), U1 (dual-amplifier "SAME") -> 4 groups.
     h.get_by_label("5 components · 4 groups shown · 0 selected");
@@ -809,6 +1177,7 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
     let mut h = editor();
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
 
     // Stage a new Value on R2 alone; R3 must keep the fixture's original value.
     let original = h.state().session.project().unwrap().components().find(|p| p.reference() == "R3").unwrap().value().to_owned();
@@ -860,6 +1229,7 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
 fn regrouping_commits_the_open_draft_against_the_previous_rows() {
     let mut h = editor();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
     row(&mut h, "R2", Modifiers::NONE);
     h.key_press(Key::ArrowRight);
     h.run();
@@ -886,6 +1256,7 @@ fn sorted_paste_keeps_the_preview_until_membership_changes() {
     let mut h = editor();
     let before = bytes(&h);
     open(&mut h);
+    click(&mut h, "Spreadsheet");
     h.query_all_by_label("Value").next().unwrap().click();
     h.run();
     row(&mut h, "R2", Modifiers::NONE);
@@ -927,6 +1298,7 @@ fn paste_refuses_when_active_cell_is_hidden_by_filter() {
     let before = bytes(&h);
     let revision = h.state().session.revision();
     open(&mut h);
+    click(&mut h, "Spreadsheet");
 
     // Select R2's Value cell.
     row(&mut h, "R2", Modifiers::NONE);

@@ -291,6 +291,43 @@ fn copied_pairs_keep_their_tie() {
     assert_eq!([tie.capacitor, tie.part].map(|id| format!("component-{id}")), [now[4].clone(), now[5].clone()]);
 }
 
+/// A capacitor is offered the parts on its nets, with the pins off its ground net first.
+#[test]
+fn parts_on_the_capacitors_nets_are_offered() {
+    let session = routed_fixture();
+    let ids = parts(&session);
+    let project = session.project().unwrap();
+    let offered = choices(project, &ids[1..]);
+    // Terminals 1 join all three parts and terminals 2 only the last two.
+    let listed: Vec<_> = offered[0].iter().map(|choice| choice.part.clone()).collect();
+    assert_eq!(listed, ids[2..], "the first part is only on the ground net");
+    assert_eq!(offered[0][0].pins.iter().map(|pin| (pin.number.as_str(), pin.ground)).collect::<Vec<_>>(), [("1", true), ("2", false)]);
+    assert_eq!(offered[0][0].suggested(), ["2"]);
+    assert!(!is_capacitor(project, &ids[0]));
+    assert!(choices(project, &["component-99".into()])[0].is_empty());
+}
+
+/// A net named as a ground is the ground, also when the supply net has more pins.
+#[test]
+fn a_named_ground_beats_the_larger_net() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    let at = session.project().unwrap().symbols()[2].pins()[1];
+    let label = json!({"name":"GND","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm});
+    apply(&mut session, crate::net_labels::ADD, label).unwrap();
+    let offered = choices(session.project().unwrap(), &ids[1..2]).remove(0);
+    assert_eq!(offered.iter().map(|choice| choice.part.clone()).collect::<Vec<_>>(), [ids[0].clone(), ids[2].clone()]);
+    assert_eq!(offered[1].suggested(), ["1"]);
+    // With both of its nets named as grounds, the capacitor serves no part.
+    let at = session.project().unwrap().symbols()[0].pins()[0];
+    let label = json!({"name":"AGND","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm});
+    apply(&mut session, crate::net_labels::ADD, label).unwrap();
+    assert!(choices(session.project().unwrap(), &ids[1..2])[0].is_empty());
+    for (name, ground) in [("AGND", true), ("gnd_usb", true), ("VSSA", true), ("0V", true), ("+3V3", false), ("VDD", false), ("10V", false)] {
+        assert_eq!(is_ground_name(name), ground, "{name}");
+    }
+}
+
 /// Review comments beside decoupling ties are owned through the `comments` field of the entry point, which
 /// stays after the last comment is deleted. `false` is refused, and so are comments without the
 /// field. The identified format keeps the flag even after the last tie is removed.
@@ -312,7 +349,7 @@ fn ties_and_review_comments_are_saved_together() {
     let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
     let path = format!("comments/{id}.json");
     let saved = save(&session);
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/81"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/84"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -350,7 +387,7 @@ fn ties_and_review_comments_are_saved_together() {
 
     apply(&mut session, EDIT, json!({"remove":[ids[0]],"default_max_distance_nm":null})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], &header(&left)["comments"]), (&json!("pcbcraft-project/81"), &json!(true)));
+    assert_eq!((&header(&left)["format"], &header(&left)["comments"]), (&json!("pcbcraft-project/84"), &json!(true)));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 

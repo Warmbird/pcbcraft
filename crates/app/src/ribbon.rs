@@ -274,6 +274,7 @@ const CAPTURE: &[Group] = &[
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", Some(keymap::EDIT_DELETE)),
             tool(Action::Slice, "Slice", Icon::Slice, "Slice selected wire", None),
             tool(Action::Heal, "Heal", Icon::Heal, "Heal selected wires", None),
+            tool(Action::Components, "Edit Component Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::LabelPins, "Label Pins…", Icon::NetLabel, "Add a wire and a label to the pins of the selected symbol", None),
             tool(Action::CleanUp, "Clean Up Wires…", Icon::Heal, "Review and redraw selected wires around symbols and labels", None),
             tool(
@@ -316,7 +317,6 @@ const ANALYZE: &[Group] = &[
                 "Find components, fields, nets and notes across all sheets",
                 Some(keymap::SCHEMATIC_SEARCH),
             ),
-            tool(Action::Components, "Fields", Icon::Bom, "Review and edit component fields in a table", None),
             tool(Action::Bom, "BOM", Icon::Bom, crate::assembly_export::BOM_DESCRIPTION, None),
             tool(Action::Variants, "Variants", Icon::Bom, crate::assembly_variants::VARIANTS_DESCRIPTION, None),
         ],

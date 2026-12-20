@@ -6,7 +6,7 @@
 use crate::{Dialog, PcbApp, ViewId};
 use egui::{Event, Key, Modifiers};
 use pcbcraft_chrome::{
-    controls,
+    automation, controls,
     library_workspace::{self as tables, ChoiceCell, ColumnSort, SelectableEditTable, TableEntry},
     properties, shell,
 };
@@ -78,6 +78,13 @@ enum Column {
 }
 
 impl Column {
+    fn edit_text<'a>(&self, text: &'a str) -> &'a str {
+        match self {
+            Self::Reference | Self::Value => text.trim(),
+            Self::Standard(_) | Self::Named(_) | Self::Footprint | Self::Quantity => text,
+        }
+    }
+
     /// Stable column key. Unlike the label it tells a custom field apart from a standard column
     /// with the same header.
     fn key(&self) -> String {
@@ -199,12 +206,44 @@ impl PendingValue {
     }
 }
 
+/// An inline draft belongs to a physical part, not a display index. Capture the revision on
+/// entry, before the user has had a chance to type over a concurrent edit.
+#[derive(Debug)]
+struct Draft {
+    component: String,
+    column: Column,
+    value: String,
+    revision: u64,
+    opening: bool,
+    /// A context-menu edit previews the selection instead of committing one cell on Enter.
+    selection: bool,
+}
+
+enum Operation {
+    Set(u64),
+    Fill,
+    Replace,
+    Inline(Draft),
+}
+
 /// What a preview was made from so any change to targets, fields, or staged cell edits drops a
 /// stale preview before Apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PreviewInputs {
-    Bulk { targets: Vec<String>, field: String, value: String, footprint: String },
-    Cells { pending: BTreeMap<(String, String), PendingValue>, visible_components: Vec<String> },
+    Bulk {
+        targets: Vec<String>,
+        anchor: Option<String>,
+        filter: String,
+        field: String,
+        value: String,
+        footprint: String,
+        find: String,
+        replacement: String,
+    },
+    Cells {
+        pending: BTreeMap<(String, String), PendingValue>,
+        visible_components: Vec<String>,
+    },
 }
 
 /// A dry-run reply held for review, with the exact rows and revision Apply submits and the
@@ -450,6 +489,11 @@ pub(crate) fn parse_spreadsheet_range(raw: &str) -> Result<Vec<Vec<String>>, Str
 #[derive(Debug)]
 pub(super) struct Table {
     source: ViewId,
+    spreadsheet: bool,
+    find: String,
+    replacement: String,
+    last_cell: Option<egui::Id>,
+    draft: Option<Draft>,
     filter: String,
     filter_mode: FilterMode,
     grouped: bool,
@@ -487,6 +531,11 @@ impl Table {
     fn new(source: ViewId) -> Self {
         Self {
             source,
+            spreadsheet: false,
+            find: String::new(),
+            replacement: String::new(),
+            last_cell: None,
+            draft: None,
             filter: String::new(),
             filter_mode: FilterMode::Text,
             grouped: false,
@@ -512,6 +561,10 @@ impl Table {
     /// The inputs a grouped-selection bulk preview of `targets` is made from now.
     fn bulk_inputs(&self, targets: &[&ComponentRow]) -> PreviewInputs {
         PreviewInputs::Bulk {
+            anchor: self.anchor.clone(),
+            filter: self.filter.clone(),
+            find: self.find.clone(),
+            replacement: self.replacement.clone(),
             targets: targets.iter().map(|row| row.component.clone()).collect(),
             field: self.field.clone(),
             value: self.value.clone(),
@@ -557,7 +610,7 @@ impl Table {
             let col_key = column.key();
             for member in &row.members {
                 let matches_base = match value {
-                    PendingValue::Text(text) => text.trim() == column.cell(member),
+                    PendingValue::Text(text) => column.edit_text(text) == column.cell(member),
                     PendingValue::Footprint { key, .. } => {
                         member.footprint.as_ref().is_some_and(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision) == *key)
                     }
@@ -663,7 +716,7 @@ impl Table {
                         edit.insert("footprint".into(), footprint_edit_value(project, row, def));
                     }
                     (Column::Standard(id), PendingValue::Text(v)) => {
-                        let value = v.trim();
+                        let value = v.as_str();
                         let name = row
                             .fields
                             .get(*id)
@@ -671,7 +724,7 @@ impl Table {
                         field_map.insert((*id).to_owned(), if value.is_empty() { Value::Null } else { json!({"name": name, "value": value}) });
                     }
                     (Column::Named(name), PendingValue::Text(v)) => {
-                        let value = v.trim();
+                        let value = v.as_str();
                         match named(row, name) {
                             Some((id, field)) => {
                                 let entry = if value.is_empty() { Value::Null } else { json!({"name": field.name, "value": value}) };
@@ -695,9 +748,115 @@ impl Table {
         Ok(edits)
     }
 
+    #[cfg(test)]
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    /// Render the same change list and confirmation controls for both editing modes.
+    fn review_controls(&self, ui: &mut egui::Ui) -> (bool, bool) {
+        let (mut apply, mut cancel) = (false, false);
+        if let Some(review) = &self.preview {
+            if review.changes.is_empty() {
+                ui.label("The selected components already have this value.");
+            } else {
+                let changes: Vec<TableEntry> = review
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, change)| TableEntry {
+                        key: index.to_string(),
+                        cells: vec![
+                            change["reference"].as_str().unwrap_or_default().to_owned(),
+                            change_field(change),
+                            change_text(&change["old"]),
+                            change_text(&change["new"]),
+                        ],
+                        selected: false,
+                        branch: None,
+                        nested: false,
+                    })
+                    .collect();
+                ui.label(format!("{} field changes on {} components", changes.len(), review.edits.as_array().map_or(0, Vec::len)));
+                ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
+                    tables::table(ui, &["Component", "Field", "Old", "New"], &changes, |_| {})
+                });
+            }
+            ui.horizontal(|ui| {
+                apply = controls::enabled_button(ui, !review.changes.is_empty(), "Apply").clicked();
+                cancel = controls::button(ui, "Cancel").clicked();
+            });
+        }
+        (apply, cancel)
+    }
+    fn replacement_toolbar(&mut self, ui: &mut egui::Ui, shown: usize) -> bool {
+        let mut preview = false;
+        controls::named_collapsing_unindented(
+            ui,
+            "component_table_replace",
+            &format!("Find and Replace · All shown rows ({shown}), regardless of selection"),
+            true,
+            None,
+            crate::dialog_target!("component_table", "toggle_replace").into(),
+            |ui| {
+                let height = pcbcraft_chrome::Tokens::get().control_height;
+                ui.spacing_mut().interact_size.y = height;
+                ui.horizontal_wrapped(|ui| {
+                    for (label, text, handle) in [
+                        ("Find", &mut self.find, crate::dialog_target!("component_table", "find")),
+                        ("Replace with", &mut self.replacement, crate::dialog_target!("component_table", "replace")),
+                    ] {
+                        let label = ui.label(label);
+                        ui.allocate_ui_with_layout(egui::vec2(200., height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let response = controls::text(ui, text).labelled_by(label.id);
+                            automation::publish(ui, &response, handle);
+                        });
+                    }
+                    preview = controls::enabled_button(ui, !self.find.is_empty() && shown > 0, "Preview replacements in shown rows").clicked();
+                });
+            },
+        );
+        preview
+    }
+
+    fn anchor_row<'a>(&self, targets: &[&'a ComponentRow]) -> Option<&'a ComponentRow> {
+        targets.iter().copied().find(|row| self.anchor.as_ref() == Some(&row.component))
+    }
+
+    fn proposals<'a>(
+        &self,
+        operation: &Operation,
+        column: &Column,
+        shown: &[&'a ComponentRow],
+        targets: &[&'a ComponentRow],
+    ) -> Vec<(&'a ComponentRow, String)> {
+        match operation {
+            Operation::Set(_) => targets.iter().map(|&row| (row, self.value.clone())).collect(),
+            Operation::Inline(draft) => {
+                shown.iter().copied().find(|row| row.component == draft.component).map(|row| (row, draft.value.clone())).into_iter().collect()
+            }
+            Operation::Fill => {
+                let Some(anchor) = self.anchor_row(targets) else { return Vec::new() };
+                let value = column.cell(anchor);
+                targets.iter().copied().filter(|row| column.cell(row) != value).map(|row| (row, value.to_owned())).collect()
+            }
+            Operation::Replace => shown
+                .iter()
+                .copied()
+                .filter_map(|row| {
+                    let old = column.cell(row);
+                    if !old.contains(&self.find) {
+                        return None;
+                    }
+                    let new = old.replace(&self.find, &self.replacement);
+                    (column.edit_text(&new) != old).then_some((row, new))
+                })
+                .collect(),
+        }
+    }
+
     /// Build one `part.set_fields` row per target that sets the chosen column to the typed value.
-    fn bulk_edits(&self, project: &Project, rows: &[&ComponentRow], column: &Column) -> Result<Vec<Value>, String> {
-        let value = self.value.trim();
+    fn edits(&self, project: &Project, rows: &[(&ComponentRow, String)], column: &Column) -> Result<Vec<Value>, String> {
         let footprint = match column {
             Column::Footprint => Some(
                 project
@@ -709,7 +868,8 @@ impl Table {
             _ => None,
         };
         rows.iter()
-            .map(|row| {
+            .map(|(row, text)| {
+                let value = column.edit_text(text);
                 let mut edit = json!({"component": row.component});
                 match column {
                     Column::Reference => edit["reference"] = json!(value),
@@ -1003,10 +1163,259 @@ impl PcbApp {
         }
     }
 
+    /// Draw the table and its grouped edit. A preview is a dry run of the exact rows Apply sends;
+    /// Apply carries the preview's revision, so an edit made elsewhere since is refused, and the
+    /// engine's refusals show as they are. Rows the filter hides are never edited.
+    pub(super) fn component_table_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
+        if table.spreadsheet {
+            return self.component_spreadsheet(ctx, table);
+        }
+        let Some(project) = self.session.snapshot() else { return };
+        let rows = project.component_rows();
+        let columns = data_columns(&rows);
+        let mut shown: Vec<&ComponentRow> = Vec::new();
+        let mut targets: Vec<&ComponentRow> = Vec::new();
+        let headers: Vec<String> = columns.iter().map(Column::label).collect();
+        let header_refs: Vec<_> = headers.iter().map(|s| (s.as_str(), 1.)).collect();
+        let keys: Vec<String> = columns.iter().map(Column::key).collect();
+        if !keys.contains(&table.field) {
+            table.field = Column::Value.key();
+        }
+        let mut preview = None;
+        let (mut apply, mut cancel, mut close) = (false, false, false);
+        let mut clicked = None;
+        let mut begin = None;
+        let mut editing = false;
+        let revision = self.session.revision();
+        if table.draft.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            table.draft = None;
+        }
+        let closing = shell::dialog_width(ctx, "component_table", "Component fields", 1040., |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if controls::named_button(ui, table.draft.is_none(), "Spreadsheet", crate::dialog_target!("component_table", "spreadsheet"))
+                    .on_hover_text("Group identical parts, filter by query or stage a range of cell edits")
+                    .clicked()
+                {
+                    table.spreadsheet = true;
+                    table.preview = None;
+                    table.error = None;
+                    ctx.request_repaint();
+                }
+                controls::search(ui, ui.make_persistent_id("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
+            });
+            // Use the post-search filter for both the proposed edits and the preview's input snapshot.
+            shown = rows.iter().filter(|row| matches_text(row, &table.filter)).collect();
+            table.sort.apply(&mut shown, |row, column| columns.get(column).map_or("", |c| c.cell(row)));
+            targets = shown.iter().copied().filter(|row| table.selected.contains(&row.component)).collect();
+            if table.preview.as_ref().is_some_and(|review| review.inputs != table.bulk_inputs(&targets)) {
+                table.preview = None;
+            }
+            let entries: Vec<TableEntry> = shown
+                .iter()
+                .map(|row| TableEntry {
+                    key: row.component.clone(),
+                    cells: columns.iter().map(|column| column.cell(row).to_owned()).collect(),
+                    selected: table.selected.contains(&row.component),
+                    branch: None,
+                    nested: false,
+                })
+                .collect();
+            ui.label(format!("{} components · {} shown · {} selected", rows.len(), shown.len(), targets.len()));
+            let active_row = table.draft.as_ref().and_then(|draft| shown.iter().position(|row| row.component == draft.component));
+            let can_fill = targets.len() > 1 && table.anchor_row(&targets).is_some();
+            let menu = [
+                tables::RowMenuItem { key: "fill", label: "Fill down", shortcut: "", separated: false, enabled: can_fill, danger: false },
+                tables::RowMenuItem { key: "set", label: "Set value for selection", shortcut: "", separated: false, enabled: true, danger: false },
+            ];
+            let row_click = tables::sortable_table_with_cells(
+                ui,
+                "component_table",
+                &header_refs,
+                &mut table.sort,
+                &entries,
+                ("No matching components", 360., active_row),
+                |ui, index, col| {
+                    let row = shown[index];
+                    let column = &columns[col];
+                    if *column == Column::Footprint {
+                        return false;
+                    }
+                    let handle = format!("component_table/{}/{}", row.component, keys[col]);
+                    if let Some(draft) = &mut table.draft
+                        && draft.component == row.component
+                        && draft.column == *column
+                    {
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let response = tables::cell_field(ui, &mut draft.value, std::mem::take(&mut draft.opening), &handle);
+                        // Widget focus survives switching applications, unlike Response::has_focus.
+                        editing = ctx.memory(|memory| memory.has_focus(response.id));
+                        if (editing || response.lost_focus()) && enter {
+                            preview = table.draft.take().map(|draft| {
+                                if draft.selection {
+                                    table.value = draft.value;
+                                    table.field = draft.column.key();
+                                    Operation::Set(draft.revision)
+                                } else {
+                                    Operation::Inline(draft)
+                                }
+                            });
+                        }
+                        return true;
+                    }
+                    let response = ui.interact(ui.max_rect(), ui.make_persistent_id((&handle, "select")), egui::Sense::click());
+                    let action = if entries[index].selected {
+                        tables::row_context_menu(ui, &response, "component_table", &format!("{}/{}", row.component, keys[col]), &menu)
+                    } else {
+                        None
+                    };
+                    automation::publish(ui, &response, handle);
+                    let enter = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // egui counts rapid clicks even when they land on different cells. A fast
+                    // Shift/Ctrl selection must not start an editor on the second row.
+                    let modifiers = ui.input(|i| i.modifiers);
+                    let double = response.double_clicked() && table.last_cell == Some(response.id) && !modifiers.shift && !modifiers.command;
+                    if action.is_some() {
+                        table.field.clone_from(&keys[col]);
+                    }
+                    if action == Some(0) {
+                        preview = Some(Operation::Fill);
+                    } else if action == Some(1) || double || enter {
+                        begin = Some(Draft {
+                            component: row.component.clone(),
+                            column: column.clone(),
+                            value: column.cell(row).to_owned(),
+                            revision,
+                            opening: true,
+                            selection: action == Some(1),
+                        });
+                    } else if response.clicked() {
+                        response.request_focus();
+                        table.last_cell = Some(response.id);
+                        clicked = Some((index, modifiers));
+                        if !modifiers.shift && *column != Column::Reference {
+                            table.field.clone_from(&keys[col]);
+                        }
+                    }
+                    false
+                },
+            );
+            if let Some(index) = row_click
+                && clicked.is_none()
+                && begin.is_none()
+                && !editing
+            {
+                clicked = Some((index, ui.input(|i| i.modifiers)));
+            }
+            if table.draft.as_ref().is_some_and(|draft| draft.selection) {
+                ui.label(format!("Enter to preview changes to {} selected rows · Escape to cancel", targets.len()));
+            }
+            let options: Vec<(&str, String)> = keys.iter().zip(&headers).map(|(key, label)| (key.as_str(), label.clone())).collect();
+            properties::choice(ui, "Field", "component_table_field", &mut table.field, &options);
+            if table.field == Column::Footprint.key() {
+                let catalog = project.footprint_catalog();
+                let keys: Vec<String> = catalog.iter().map(|d| footprint_key(&d.library, &d.id, d.revision)).collect();
+                let footprints: Vec<(&str, String)> = catalog
+                    .iter()
+                    .zip(&keys)
+                    .map(|(d, key)| (key.as_str(), format!("{} · {} / {} r{}", d.name, d.library, d.id, d.revision)))
+                    .collect();
+                properties::choice(ui, "Footprint", "component_table_footprint", &mut table.footprint, &footprints);
+            } else {
+                ui.horizontal(|ui| {
+                    let label = ui.label("New value");
+                    controls::text(ui, &mut table.value).labelled_by(label.id);
+                });
+            }
+            ui.horizontal(|ui| {
+                if controls::enabled_button(ui, !targets.is_empty(), format!("Preview change to {} selected", targets.len())).clicked() {
+                    preview = Some(Operation::Set(revision));
+                }
+                if table.field != Column::Footprint.key() {
+                    let anchor = table.anchor_row(&targets);
+                    if controls::enabled_button(ui, can_fill, "Preview fill-down").clicked() {
+                        preview = Some(Operation::Fill);
+                    }
+                    if let Some(row) = anchor {
+                        ui.label(format!("From {} in the chosen field", row.reference));
+                    }
+                }
+            });
+            if table.field != Column::Footprint.key() && table.replacement_toolbar(ui, shown.len()) {
+                preview = Some(Operation::Replace);
+            }
+            if let Some(error) = &table.error {
+                ui.label(shell::error(refusal(error, &rows)));
+            }
+            (apply, cancel) = table.review_controls(ui);
+            close = controls::named_button(ui, true, "Close", crate::dialog_target!("component_table", "close")).clicked();
+        });
+        if !editing {
+            table.draft = None;
+        }
+        if let Some(draft) = begin {
+            table.draft = Some(draft);
+            table.error = None;
+            table.preview = None;
+            ctx.request_repaint();
+        }
+        if cancel || clicked.is_some() || table.preview.as_ref().is_some_and(|review| review.inputs != table.bulk_inputs(&targets)) {
+            table.preview = None;
+        }
+        if let Some((index, modifiers)) = clicked {
+            let keys: Vec<&str> = shown.iter().map(|row| row.component.as_str()).collect();
+            click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
+        }
+        if let Some(operation) = preview {
+            table.preview = None;
+            table.error = None;
+            let (column, revision) = match &operation {
+                Operation::Inline(draft) => (&draft.column, draft.revision),
+                _ => {
+                    let revision = if let Operation::Set(start) = &operation { *start } else { revision };
+                    (columns.iter().find(|column| column.key() == table.field).unwrap_or(&Column::Value), revision)
+                }
+            };
+            let proposals = table.proposals(&operation, column, &shown, &targets);
+            match table.edits(&project, &proposals, column) {
+                Ok(edits) if edits.is_empty() => table.error = Some("No matching changes.".into()),
+                Ok(edits) => {
+                    let params = json!({"edits": edits, "dry_run": true, "expected_revision": revision});
+                    match self.session.execute(SET_FIELDS, &params) {
+                        Ok(reply) => {
+                            let changes = reply["changes"].as_array().cloned().unwrap_or_default();
+                            apply = matches!(operation, Operation::Inline(_));
+                            if !apply || !changes.is_empty() {
+                                table.preview =
+                                    Some(Preview { edits: params["edits"].clone(), revision, changes, inputs: table.bulk_inputs(&targets) });
+                            }
+                        }
+                        Err(error) => {
+                            table.error = Some(error.to_string());
+                            if let Operation::Inline(mut draft) = operation {
+                                // Enter surrendered focus. Reopen the same draft without rebasing its revision.
+                                draft.opening = true;
+                                table.draft = Some(draft);
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+                Err(error) => table.error = Some(error),
+            }
+        }
+        if apply && let Some(review) = table.preview.take() {
+            self.run(SET_FIELDS, &json!({"edits": review.edits, "expected_revision": review.revision}));
+            table.error = self.message.take();
+        }
+        if !close && !closing {
+            self.dialog = Dialog::ComponentTable(table);
+        }
+    }
+
     /// Draw the component table with text or query filtering, toggleable grouped-component rows,
     /// direct per-cell inline editing, multi-cell spreadsheet range paste, and grouped selection
     /// edits. Every change previews via `part.set_fields` (`dry_run`) and applies as one undo step.
-    pub(super) fn component_table_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
+    fn component_spreadsheet(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
         let Some(project) = self.session.snapshot() else { return };
         let rows = project.component_rows();
         let data_cols = data_columns(&rows);
@@ -1280,6 +1689,27 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "component_table", "Component fields", 1040., |ui| {
             // Toolbar: Filter input + Filter mode (Text / Query / Auto) + Group identical parts toggle.
             ui.horizontal_wrapped(|ui| {
+                if controls::named_button(
+                    ui,
+                    table.pending.is_empty() && table.editing.is_none(),
+                    "Single edits",
+                    crate::dialog_target!("component_table", "single_edits"),
+                )
+                .on_hover_text("Apply or discard staged edits before returning to direct edits and Find and Replace")
+                .clicked()
+                {
+                    table.spreadsheet = false;
+                    table.grouped = false;
+                    table.preview = None;
+                    table.error = None;
+                    table.notice = None;
+                    table.active_cell = None;
+                    if table.filter_mode != FilterMode::Text {
+                        table.filter.clear();
+                        table.filter_mode = FilterMode::Text;
+                    }
+                    ctx.request_repaint();
+                }
                 let search_width = 380.0_f32.min(ui.available_width().max(180.0));
                 ui.allocate_ui(egui::vec2(search_width, pcbcraft_chrome::Tokens::get().control_height), |ui| {
                     let id = ui.scope_id().with("component_table_filter");
@@ -1431,37 +1861,7 @@ impl PcbApp {
             if let Some(error) = &table.error {
                 ui.label(shell::error(refusal(error, &rows)));
             }
-            if let Some(review) = &table.preview {
-                if review.changes.is_empty() {
-                    ui.label("The selected components already have this value.");
-                } else {
-                    let changes: Vec<TableEntry> = review
-                        .changes
-                        .iter()
-                        .enumerate()
-                        .map(|(index, change)| TableEntry {
-                            key: index.to_string(),
-                            cells: vec![
-                                change["reference"].as_str().unwrap_or_default().to_owned(),
-                                change_field(change),
-                                change_text(&change["old"]),
-                                change_text(&change["new"]),
-                            ],
-                            selected: false,
-                            branch: None,
-                            nested: false,
-                        })
-                        .collect();
-                    ui.label(format!("{} field changes on {} components", changes.len(), review.edits.as_array().map_or(0, Vec::len)));
-                    ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
-                        tables::table(ui, &["Component", "Field", "Old", "New"], &changes, |_| {})
-                    });
-                }
-                ui.horizontal(|ui| {
-                    apply = controls::enabled_button(ui, !review.changes.is_empty(), "Apply").clicked();
-                    cancel = controls::button(ui, "Cancel").clicked();
-                });
-            }
+            (apply, cancel) = table.review_controls(ui);
             close = controls::named_button(ui, true, "Close", crate::dialog_target!("component_table", "close")).clicked();
         });
 
@@ -1562,7 +1962,8 @@ impl PcbApp {
             table.commit_inline_edit(&displayed, &cols);
             let column = data_cols.iter().find(|column| column.key() == table.field).cloned().unwrap_or(Column::Value);
             let inputs = table.bulk_inputs(&targets);
-            match table.bulk_edits(&project, &targets, &column) {
+            let proposals = table.proposals(&Operation::Set(self.session.revision()), &column, &visible_components, &targets);
+            match table.edits(&project, &proposals, &column) {
                 Ok(edits) => self.run_component_table_preview(&mut table, edits, inputs),
                 Err(error) => {
                     table.preview = None;

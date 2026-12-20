@@ -39,7 +39,7 @@ keeps that sheet's labels.
 
 ## Storage
 
-In `pcbcraft-project/79`, showing references adds `"page_references": {"limit": 5}`
+In `pcbcraft-project/84`, showing references adds `"page_references": {"limit": 5}`
 to `project.json` at the default limit. Turning them off removes the field without
-changing the format. The earlier `pcbcraft-project/78` requires this field.
+changing the format. Format `/78` requires this field; `/79` through `/83` permit it.
 See [native project storage](../formats/native-project-storage.md).

@@ -929,9 +929,9 @@ fn malformed_saved_object_ids_are_refused() {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/82"));
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/85"));
     assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/82; this version reads formats up to pcbcraft-project/81."),
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/85; this version reads formats up to pcbcraft-project/84."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -946,7 +946,7 @@ fn malformed_saved_object_ids_are_refused() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/81 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/84 requires a uuid on every component"), "{error}");
 
     // Labeling a UUID-less document set as project/79 is also refused.
     let mut mislabeled = documents.clone();

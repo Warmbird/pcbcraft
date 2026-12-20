@@ -1798,7 +1798,7 @@ fn buses_entries_and_bus_labels_import() {
     assert_eq!(label.style, crate::net_labels::Style::Bus);
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
-    assert_eq!(project.check_buses().total_findings, 0);
+    assert_eq!(project.check_buses(&mut Default::default()).total_findings, 0);
     let notes: Vec<_> = imported.report.notes().collect();
     assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();
@@ -1854,7 +1854,7 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// Each committed fixture, each committed board with the divider, and a small hierarchy are
 /// imported and packed. Compare SHA-256 of each result (or `refused`) with `fixture_digests.txt`.
 /// The pre-#1029 baseline evolved with multi-line notes (#897), stable board IDs (#1110),
-/// minimum widths (#855) and now project/81, whose UUID envelope changes every packed import.
+/// minimum widths (#855) and now project/84, whose UUID envelope changes every packed import.
 /// Use `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` only on the code whose output is the reference.
 #[test]
 fn existing_fixtures_import_byte_identical() {
@@ -1898,7 +1898,7 @@ fn existing_fixtures_import_byte_identical() {
         return;
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
-    assert_eq!(recorded, found, "compare with the project/81 packed import baseline before updating fixture_digests.txt");
+    assert_eq!(recorded, found, "compare with the project/84 packed import baseline before updating fixture_digests.txt");
 }
 
 /// Each sheet of a hierarchy is checked even after one is refused, so one refusal names every
