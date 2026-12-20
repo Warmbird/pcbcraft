@@ -236,6 +236,7 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
         items: vec![plane.zone.to_string()],
         clearance: None,
         nets: Vec::new(),
+        measure: Some(super::Measure { layer: Some(plane.layer), ..super::Measure::new(gap, limit.round() as i64) }),
     })
 }
 
@@ -253,5 +254,6 @@ fn unavailable(layer: &str, reason: &str, at: Point, zone: Uuid) -> Violation {
         items: vec![zone.to_string()],
         clearance: None,
         nets: Vec::new(),
+        measure: None,
     }
 }

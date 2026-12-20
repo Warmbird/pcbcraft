@@ -118,6 +118,9 @@ fn openings_closer_than_the_rule_are_flagged_once() {
     let message = found[0]["message"].as_str().unwrap();
     assert!(message.starts_with(&format!("{name} plane web ")), "{message}");
     assert!(message.ends_with("is below the 0.200 mm rule"), "{message}");
+    assert_eq!(found[0]["measure"]["limit"], 200_000);
+    assert_eq!(found[0]["measure"]["layer"], json!(layer));
+    assert!(found[0]["measure"]["value"].as_i64().unwrap() < 200_000);
     let web = web_mm(found[0]);
     assert!((0.09..=0.1).contains(&web), "{message}");
     assert_eq!(found[0]["items"], json!([zone.to_string()]));
