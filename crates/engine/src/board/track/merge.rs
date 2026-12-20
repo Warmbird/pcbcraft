@@ -199,6 +199,11 @@ impl Obstacles {
 /// Whether `report` encodes as compact JSON in at most `budget` bytes. Encoding stops at the
 /// limit without keeping a copy of the bytes.
 pub(crate) fn report_fits(report: &Value, budget: usize) -> bool {
+    report_size(report, budget).is_some()
+}
+
+/// Count a compact report once on the worker, stopping before it exceeds the budget.
+pub(super) fn report_size(report: &Value, budget: usize) -> Option<usize> {
     struct Budget(usize);
     impl std::io::Write for Budget {
         /// Count each encoded chunk, refusing before it crosses the remaining byte budget.
@@ -211,7 +216,9 @@ pub(crate) fn report_fits(report: &Value, budget: usize) -> bool {
             Ok(())
         }
     }
-    serde_json::to_writer(Budget(budget), report).is_ok()
+    let mut remaining = Budget(budget);
+    serde_json::to_writer(&mut remaining, report).ok()?;
+    Some(budget - remaining.0)
 }
 
 /// Greatest common divisor of two non-negative integers; zero only when both are zero.

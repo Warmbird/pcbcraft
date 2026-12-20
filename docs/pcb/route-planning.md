@@ -872,6 +872,8 @@ discard the preview. To apply, repeat the same board, nets, `keep_tracks` and
 `expected_revision`, omit `dry_run`, and pass `selected` with just the `selection` UUIDs
 you reviewed in `loop_removal.loops`. A stale or conflicting selection changes nothing;
 a successful selection takes one Undo step. Search again to review remaining paths.
+If the review exceeds 15 MiB, the command refuses it without editing the board. Try a
+smaller set of nets. A retained path counts each time it appears in a loop.
 
 ## Several nets side by side
 

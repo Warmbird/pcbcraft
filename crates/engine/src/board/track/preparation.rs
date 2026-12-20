@@ -150,6 +150,7 @@ pub struct PreparedCopperEdit {
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
     loop_removal: Option<LoopRemovalReport>,
+    loop_review_bytes: Option<usize>,
     dry_run: bool,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
     /// Identities of tracks and vias a creating command adds when this edit is published.
@@ -222,6 +223,10 @@ impl PreparedCopperEdit {
     /// Loop-removal diff produced when `pcb.add_tracks` runs with `remove_loops` or `dry_run`.
     pub fn loop_removal(&self) -> Option<&LoopRemovalReport> {
         self.loop_removal.as_ref()
+    }
+    /// Compact JSON size of the standalone `loop_removal` field value, without its envelope.
+    pub fn loop_review_bytes(&self) -> Option<usize> {
+        self.loop_review_bytes
     }
     /// Whether this prepared edit is a dry run that must not publish or touch history.
     pub fn dry_run(&self) -> bool {
@@ -957,7 +962,14 @@ impl CopperEditJob {
         if self.escape_documents.is_some() {
             return Ok(None);
         }
-        self.result.take().transpose()
+        let mut result = self.result.take().transpose()?;
+        if let Some(edit) = &mut result
+            && edit.command == REMOVE_LOOPS
+        {
+            let report = edit.loop_removal.as_ref().ok_or_else(|| CommandError::Unavailable("Missing loop review".into()))?;
+            edit.loop_review_bytes = Some(report.checked_size(edit.source.target().board, edit.dry_run)?);
+        }
+        Ok(result)
     }
     /// Whether a connected Highlight collisions drag asked to keep overlapping copper as warnings.
     fn allows_copper_collisions(&self) -> bool {
@@ -1140,6 +1152,7 @@ impl CopperEditJob {
             class_rules: self.class_rules.take(),
             report: self.take_report(),
             loop_removal,
+            loop_review_bytes: None,
             dry_run,
             via_inspection: self.via_inspection.take(),
             created: self.created.take(),
@@ -2278,6 +2291,7 @@ impl CopperEditJob {
                     class_rules: finalize.class_rules,
                     report: self.take_report(),
                     loop_removal,
+                    loop_review_bytes: None,
                     dry_run,
                     via_inspection,
                     created: self.created.take(),

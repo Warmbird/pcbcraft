@@ -807,6 +807,27 @@ fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64
 pub(super) struct RemoteCopper {
     queue: crate::board_drc::jobs::Queue<RemoteEditJob>,
     request: Option<(Request, bool, u16)>,
+    #[cfg(test)]
+    loop_reply_limit: Option<usize>,
+}
+
+impl RemoteCopper {
+    /// The worker counted the complete loop report. Substitute its byte count for a one-byte
+    /// placeholder and reserve the largest revision (publication may advance the ID watermark).
+    /// A copper-only sweep pins no new models, so it adds no model notices at publication.
+    fn check_loop_reply(&self, request: &Request, edit: &PreparedRemoteEdit) -> Result<(), Failure> {
+        let PreparedRemoteEdit::Copper(edit) = edit else { return Ok(()) };
+        let Some(bytes) = edit.loop_review_bytes() else { return Ok(()) };
+        let limit = pcbcraft_mcp::live::MAX_REPLY_BYTES;
+        #[cfg(test)]
+        let limit = self.loop_reply_limit.unwrap_or(limit);
+        let result = json!({"revision":u64::MAX,"loop_removal":0});
+        let frame = with_warnings(success_reply(request.body(), result), request.warnings.clone());
+        if serde_json::to_vec(&frame).is_ok_and(|v| (v.len() - 1).saturating_add(bytes) <= limit) {
+            return Ok(());
+        }
+        Err(Failure::new(ErrorCode::CapExceeded, "Loop review exceeds the live reply limit; narrow the net selection."))
+    }
 }
 
 /// One pair preparation or read-only review retains the original endpoint identity and request lease.
@@ -1449,6 +1470,7 @@ impl PcbApp {
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
+                    self.remote_copper.check_loop_reply(&request, &edit)?;
                     if edit.is_effectful() && !request.authority.grant_commit(request.deadline) {
                         let subject = edit_request_subject(command);
                         return Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired or disconnected before publication")));
@@ -4614,6 +4636,58 @@ mod copper_tests {
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+    }
+
+    /// Repeated retained paths must fit in the complete live frame before the commit grant.
+    #[test]
+    fn deferred_loop_review_budgets_shared_paths_before_publication() {
+        let (mut app, ctx, base) = fixture();
+        let mut params = base["params"]["params"].clone();
+        let point = |x: i64, y: i64| json!({"x_nm":x*1_000_000,"y_nm":y*1_000_000});
+        let mut add = |app: &mut PcbApp, points: Vec<Value>| {
+            params["points"] = Value::Array(points);
+            params["expected_revision"] = app.session.revision().into();
+            app.session.apply(pcbcraft_engine::ADD_TRACKS, &params).unwrap();
+        };
+        add(&mut app, (0..=10).map(|x| point(x, x % 2)).collect());
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let keep: Vec<_> = app.session.project().unwrap().board_view(target).unwrap().tracks().iter().map(|t| t.id).collect();
+        assert_eq!(keep.len(), 10);
+        add(&mut app, vec![point(-5, 0), point(0, 0)]);
+        add(&mut app, vec![point(10, 0), point(15, 0)]);
+        for y in [-6, 6] {
+            add(&mut app, vec![point(0, 0), point(0, y), point(10, y), point(10, 0)]);
+        }
+        app.session.apply("project.rename", &json!({"name":"Redo marker"})).unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        let before = app.session.inspect();
+        assert_eq!(before["can_redo"], true);
+        let original = pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap();
+        let revision = app.session.revision();
+        let mut body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::REMOVE_LOOPS,"inspect":false,
+            "params":{"expected_revision":revision,"keep_tracks":keep}}});
+        assert!(app.defer_copper(&body));
+        let preview = run(&mut app, &ctx, body.clone());
+        let rows = preview["result"]["loop_removal"]["loops"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{preview}");
+        for row in rows {
+            assert_eq!(row["retained"]["tracks"].as_array().unwrap().len(), keep.len());
+        }
+        body["params"]["params"]["selected"] = json!([rows[0]["selection"], rows[1]["selection"]]);
+        // Even when the report alone fits, the wrapper also has to fit.
+        app.remote_copper.loop_reply_limit = Some(serde_json::to_vec(&preview["result"]["loop_removal"]).unwrap().len());
+        let refused = run(&mut app, &ctx, body.clone());
+        assert_eq!(refused["code"], "cap_exceeded", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(app.session.inspect(), before);
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), original);
+        let limit = serde_json::to_vec(&preview).unwrap().len() + 32;
+        app.remote_copper.loop_reply_limit = Some(limit);
+        let applied = run(&mut app, &ctx, body);
+        assert_eq!(applied["result"]["revision"], revision + 1, "{applied}");
+        assert!(serde_json::to_vec(&applied).unwrap().len() <= limit);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), original);
     }
 
     /// Deferred `pcb.add_tracks` with `remove_loops` returns its `loop_removal` diff on both

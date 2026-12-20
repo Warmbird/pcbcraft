@@ -4,6 +4,13 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
+/// Leave room for the command and live transport envelopes.
+pub(super) const REPORT_BYTES: usize = 15 << 20;
+
+pub(super) fn oversized() -> CommandError {
+    CommandError::CapExceeded("Loop review exceeds 15 MiB; narrow the net selection.".into())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Path {
     tracks: BTreeSet<Uuid>,
@@ -117,6 +124,7 @@ impl IslandContext<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn describe_paths(
         &self,
         review: &Sweep,
@@ -125,7 +133,8 @@ impl IslandContext<'_> {
         adj: &[Vec<(usize, usize)>],
         removed: &Removed,
         outcome: &mut IslandOutcome,
-    ) {
+        retained_bytes: &mut usize,
+    ) -> Result<(), CommandError> {
         for &id in &outcome.kept_locked {
             let reason = if self.pour_items.contains(&id) {
                 "pour connection"
@@ -162,11 +171,16 @@ impl IslandContext<'_> {
                 if row.width_nm > width {
                     row.exclusion = Some("wider than retained path");
                 }
+                // A single surviving route can occur in thousands of rows. Charge every
+                // occurrence across islands before retaining it (quoted UUID = 38 bytes).
+                let count = path.tracks.len() + path.arcs.len() + path.vias.len();
+                *retained_bytes = retained_bytes.checked_sub(count.saturating_mul(38)).ok_or_else(oversized)?;
                 row.retained = path;
             } else {
                 row.exclusion = Some("no independent surviving path");
             }
         }
+        Ok(())
     }
 }
 

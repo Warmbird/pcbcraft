@@ -133,6 +133,11 @@ pub struct LoopRemovalReport {
 }
 
 impl LoopRemovalReport {
+    /// Measure the final sweep, including exclusions, split tails and regenerated teardrops.
+    pub(super) fn checked_size(&self, board: Uuid, dry_run: bool) -> Result<usize, CommandError> {
+        merge::report_size(&self.report(board, dry_run), review::REPORT_BYTES).ok_or_else(review::oversized)
+    }
+
     /// Whether any old track, circular track, via or teardrop was removed.
     pub fn changed(&self) -> bool {
         !self.removed_tracks.is_empty() || !self.removed_arcs.is_empty() || !self.removed_vias.is_empty() || !self.removed_teardrops.is_empty()
@@ -314,6 +319,7 @@ async fn remove_redundant_loops_async(
     let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
     let mut projected_track_count = n_tracks;
     let mut loops: Vec<RemovedLoop> = Vec::new();
+    let mut retained_bytes = review::REPORT_BYTES;
     let mut deferred: Vec<DeferredIsland> = Vec::new();
     let sweep_nets = if sweep.is_some() {
         let intent = candidate.board_intent_memberships();
@@ -452,7 +458,7 @@ async fn remove_redundant_loops_async(
             review: sweep.as_ref(),
             pad_tracks: &BTreeSet::new(),
         };
-        let mut outcome = ctx.solve_async().await?;
+        let mut outcome = ctx.solve_async(&mut retained_bytes).await?;
         report.exclusions.append(&mut outcome.exclusions);
         let island_net = sweep_nets
             .as_ref()
@@ -1435,7 +1441,7 @@ impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
     /// inside each `added`-containing biconnected block. Keep the island if a split
     /// would invalidate the compound edit's clearance check.
-    async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
+    async fn solve_async(&self, retained_bytes: &mut usize) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
         let vias = self.vias;
@@ -1961,7 +1967,7 @@ impl IslandContext<'_> {
             let kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
             let mut canceled = IslandOutcome { exclusions: outcome.exclusions, kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() };
             if let Some(review) = self.review {
-                scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut canceled).await;
+                scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut canceled, retained_bytes).await?;
                 // Before normalization tracks also include arcs. The veto cancels other
                 // blocks on this island too, even if they do not own the assignment.
                 for row in &outcome.loops {
@@ -2043,7 +2049,7 @@ impl IslandContext<'_> {
         }
 
         if let Some(review) = self.review {
-            scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
+            scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut outcome, retained_bytes).await?;
         }
         Ok(outcome)
     }

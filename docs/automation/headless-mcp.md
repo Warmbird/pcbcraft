@@ -407,6 +407,8 @@ Do not combine `remove_loops: true` with `corner_radius_nm` on the new route.
 `pcb.remove_loops` reviews existing copper without routing. Supply `expected_revision`,
 optionally `board` and `nets` (1–64 distinct net targets; omit for all nets).
 Without `selected` this is always a preview, even with `dry_run: false`.
+The `loop_removal` report is limited to 15 MiB, including repeated retained paths.
+On `cap_exceeded`, narrow `nets` and preview again. No edit was committed.
 
 1. Inspect `loop_removal.loops`. Each row gives the `net` (null if unresolved),
    proposed `tracks`, `arcs`, `vias` and centreline `length_nm`, and a `retained`
