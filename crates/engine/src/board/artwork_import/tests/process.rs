@@ -196,11 +196,11 @@ fn relabel(saved: &crate::persistence::Documents, format: &str) -> crate::persis
 }
 
 /// Imported copper on a persistent net, mask openings and unassigned pours are written as board
-/// format 96, which earlier formats (including hatched-zone format 95) refuse; format 96 also
+/// format 100, which earlier formats (including hatched-zone format 95) refuse; format 100 also
 /// carries hatched zones and sticky `pad_override_format`, and removing the artwork returns the
 /// board to its earlier format.
 #[test]
-fn imported_artwork_needs_board_format_96() {
+fn imported_artwork_needs_board_format_100() {
     let newest = crate::persistence::ARTWORK_COPPER_BOARD_FORMAT;
     let hatched = crate::persistence::HATCHED_ZONE_BOARD_FORMAT;
     let refusal = format!("requires board format {newest}");
@@ -222,8 +222,8 @@ fn imported_artwork_needs_board_format_96() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-    // An ordinary assigned zone alone does not upgrade the board to format 96; adding hatched fill
-    // saves as format 95, adding persistent-net tracks upgrades it to format 96 (preserving
+    // An ordinary assigned zone alone does not upgrade the board to format 100; adding hatched fill
+    // saves as format 95, adding persistent-net tracks upgrades it to format 100 (preserving
     // pad_override_format), and undoing the tracks steps back down to format 95.
     import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":dxf_text(&[LOGO],Some("4")),"origin":pt(0,20_000_000)})).unwrap();
     let assigned_logo_only = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -247,7 +247,7 @@ fn imported_artwork_needs_board_format_96() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
 
-    // A mask opening alone, then an unassigned pour alone, each need format 96 too.
+    // A mask opening alone, then an unassigned pour alone, each need format 100 too.
     let mut s = session();
     drc::tests::outline(&mut s);
     let plain = board_format(&encode_documents(s.snapshot().unwrap()).unwrap());
