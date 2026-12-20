@@ -112,14 +112,19 @@ fn main() {
 #[test]
 fn worker_dispatch_preserves_swap_refusals_and_fill_requests() {
     for reply in ["terminal-swap\nresult", "terminal-swap-error\ninvalid"] {
+        let mut filled = false;
         let response = dispatch_worker(
             "terminal-swap\nrequest",
             |input| {
                 assert_eq!(input, "terminal-swap\nrequest");
                 Some(reply.to_owned())
             },
-            |_| panic!("swap message reached the fill worker"),
+            |_| {
+                filled = true;
+                String::new()
+            },
         );
+        assert!(!filled);
         assert_eq!(response, reply);
     }
     let response = dispatch_worker("fill request", |_| None, |input| format!("received {input}"));
