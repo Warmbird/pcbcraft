@@ -234,10 +234,14 @@ pub(super) fn nurbs(degree: usize, knots: &[f64], control: &[P], weights: &[f64]
         if !begun {
             out.push(start);
             begun = true;
-        } else if let Some(&[x, y]) = out.last()
-            && (start[0] - x).hypot(start[1] - y) > 1e-9 * (1. + x.abs().max(y.abs()))
-        {
-            return Err(format!("it has a gap between ({x}, {y}) and ({}, {})", start[0], start[1]));
+        } else if let Some(&[x, y]) = out.last() {
+            // The tolerance is already in drawing units. Translating a spline must
+            // not change how large a discontinuity we allow between its spans.
+            let gap = (start[0] - x).hypot(start[1] - y);
+            if gap > detail.tolerance {
+                return Err(format!("it has a gap between ({x}, {y}) and ({}, {})", start[0], start[1]));
+            }
+            detail.error = detail.error.max(gap);
         }
         flatten_bezier(&curve, detail, MAX_DEPTH, out);
     }
@@ -255,8 +259,9 @@ fn project([x, y, w]: [f64; 3]) -> P {
 /// when the allowance or `depth` runs out first.
 fn flatten_bezier(curve: &[[f64; 3]], detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
     let last = curve.len() - 1;
-    let (start, end) = (project(curve[0]), project(curve[last]));
-    let error = curve[1..last].iter().map(|&point| distance_to_chord(project(point), start, end)).fold(0., f64::max);
+    // Bound the hull against the chord we actually emit, including a snapped span start.
+    let (start, end) = (*out.last().expect("spline start emitted"), project(curve[last]));
+    let error = curve[..last].iter().map(|&point| distance_to_chord(project(point), start, end)).fold(0., f64::max);
     if error <= detail.tolerance {
         detail.error = detail.error.max(error);
         out.push(end);

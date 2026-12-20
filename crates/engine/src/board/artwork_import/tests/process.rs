@@ -150,6 +150,78 @@ fn mask_gerber_and_floating_pour_keep_the_logo_hole() {
 }
 
 #[test]
+fn nested_positive_fills_keep_the_center_on_mask_and_assigned_copper() {
+    let (mut s, top, net) = assigned_board();
+    let mask = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask).unwrap().id;
+    let outer = &[(0, "SOLID"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (12, "0"), (22, "10"), (13, "10"), (23, "10")];
+    let center = pt(5_000_000, 15_000_000);
+    for (layer, kind) in [(mask, "SOLID"), (top, "SOLID"), (mask, "TRACE"), (top, "TRACE")] {
+        let inner = &[(0, kind), (10, "3"), (20, "3"), (11, "7"), (21, "3"), (12, "3"), (22, "7"), (13, "7"), (23, "7")];
+        let text = dxf_text(&[outer, inner], Some("4"));
+        let mut params = json!({"format":"dxf","layer":layer,"text":text,"origin":pt(0,20_000_000)});
+        if layer == top {
+            params["net"] = json!(net);
+        }
+        let result = import(&mut s, params).unwrap();
+        let rows = result["artwork_import"]["entities"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["kind"], kind);
+        assert!(rows.iter().all(|row| row["status"] == "exact"));
+        if layer == top {
+            let board = view(&s);
+            assert_eq!(board.zones().len(), 1);
+            let zone = &board.zones()[0];
+            assert_eq!(zone.net, net);
+            assert!(zone.holes.is_empty() && contains(&zone.points, center));
+        } else {
+            let drawings = drawings_on(&s, mask);
+            assert_eq!(drawings.len(), 1);
+            assert!(drawings[0].filled && contains(&drawings[0].points, center));
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn translated_spline_span_gap_uses_the_board_tolerance() {
+    let (mut s, top, net) = assigned_board();
+    for gap in ["0.005", "0.0005"] {
+        let spline = &[
+            (0, "SPLINE"),
+            (71, "1"),
+            (40, "0"),
+            (40, "0"),
+            (40, "1"),
+            (40, "1"),
+            (40, "2"),
+            (40, "2"),
+            (10, "10000000"),
+            (20, "0"),
+            (10, "10000001"),
+            (20, "0"),
+            (10, "10000001"),
+            (20, gap),
+            (10, "10000002"),
+            (20, gap),
+        ];
+        let line = &[(0, "LINE"), (10, "10000000"), (20, "2"), (11, "10000002"), (21, "2")];
+        let text = dxf_text(&[spline, line], Some("4"));
+        let params = json!({"format":"dxf","layer":top,"net":net,"text":text,"stroke_nm":250_000,"anchor":"center",
+            "origin":pt(5_000_000,15_000_000),"skip_unsupported":true,"dry_run":true});
+        let result = import(&mut s, params).unwrap();
+        let row = &result["artwork_import"]["entities"][0];
+        if gap == "0.005" {
+            assert_eq!(row["status"], "dropped");
+            assert!(row["reason"].as_str().unwrap().contains("gap"));
+            assert!(row.get("max_error_nm").is_none());
+        } else {
+            assert_eq!(row["status"], "approximated");
+            assert!((500..=1000).contains(&row["max_error_nm"].as_i64().unwrap()));
+        }
+    }
+}
+
+#[test]
 fn short_clearance_and_clipped_pour_preview_but_do_not_publish() {
     let (mut s, top, net) = assigned_board();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();

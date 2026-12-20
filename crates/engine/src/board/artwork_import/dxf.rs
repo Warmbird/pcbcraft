@@ -174,8 +174,15 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
     if entities.len() > MAX_ENTITIES {
         return Err(format!("it has more than {MAX_ENTITIES} entities"));
     }
-    let mut reader =
-        Reader { options, detail: Detail::new(options.tolerance_mm / mm, options.max_points), mm, parsed, contours: Vec::new(), points: 0 };
+    let mut reader = Reader {
+        options,
+        detail: Detail::new(options.tolerance_mm / mm, options.max_points),
+        mm,
+        parsed,
+        contours: Vec::new(),
+        solids: Vec::new(),
+        points: 0,
+    };
     let mut index = 0;
     while index < entities.len() {
         let entity = &entities[index];
@@ -192,7 +199,12 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
             reader.entity(entity, &[])?;
         }
     }
-    let Reader { mut parsed, contours, .. } = reader;
+    let Reader { mut parsed, contours, solids, .. } = reader;
+    // SOLID and TRACE add material, even inside another filled entity. Only loose
+    // boundaries toggle parity. Ignore nested positive rings to avoid duplicate pours.
+    if !solids.is_empty() {
+        parsed.shapes.push(Shape { contours: solids, fill_rule: FillRule::Ignore });
+    }
     if !contours.is_empty() {
         parsed.shapes.push(Shape { contours, fill_rule: FillRule::EvenOdd });
     }
@@ -207,6 +219,7 @@ struct Reader<'a> {
     mm: f64,
     parsed: Parsed,
     contours: Vec<Contour>,
+    solids: Vec<Contour>,
     points: usize,
 }
 
@@ -271,6 +284,7 @@ impl Reader<'_> {
             .collect();
         match fill_rule {
             Some(fill_rule) => self.parsed.shapes.push(Shape { contours, fill_rule }),
+            None if matches!(entity.kind, "SOLID" | "TRACE") => self.solids.extend(contours),
             None => self.contours.extend(contours),
         }
         Ok(())
