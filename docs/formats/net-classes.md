@@ -171,8 +171,9 @@ An entry must name a different existing class with a clearance in the
 `net_classes.update` replaces it when given and keeps the current entries when it
 is omitted, and `{}` clears them. `net_classes.remove` refuses a class that
 another class's entry names, even with `rebind`, and lists those classes; change
-or clear those entries first. Routing, clearance queries, DRC and fills do not
-apply class-to-class entries yet; they still use each object's own clearance.
+or clear those entries first. Routing, clearance queries, DRC and zone refill apply the same symmetric minimum
+for copper spacing. A stricter board, pad or zone clearance still wins. Refill
+zones after changing or removing an entry to see the updated copper.
 
 ## Shared commands
 
@@ -227,14 +228,14 @@ discard classes.
 
 Thermal settings and differential pair classes are versioned by the project header
 and the catalog's own. While a nonempty `pair_classes` list is present, the project
-is written as `pcbcraft-project/80` and its catalog as `pcbcraft-net-classes/5`
+is written as `pcbcraft-project/81` and its catalog as `pcbcraft-net-classes/5`
 or `/6` with class-to-class entries. Both accept optional class thermal settings;
-unreleased catalog formats 3 and 4 are not readable. Without pair classes, review
+unreleased catalog formats 3 and 4 are not readable. Without pair classes, decoupling, review
 comments, page references or alternate parts, thermal settings select `pcbcraft-project/75`;
 otherwise the project can keep its earlier header. Catalog format 5
 requires pair classes, format 2 requires a class with thermal settings (without pair
 classes), and format 1 refuses both, so each catalog has one encoding. Project/75
-requires thermal settings, projects /76, /78 and /79 allow them, project/80 accepts them alongside required pair classes,
+requires thermal settings, projects /76, /78, /79 and /80 allow them, project/81 accepts them alongside required pair classes,
 and other project formats refuse them. An older build reports that the project was
 saved by a newer version.
 
