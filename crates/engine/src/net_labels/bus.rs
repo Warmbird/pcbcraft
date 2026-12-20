@@ -272,8 +272,8 @@ fn pair_mismatches(parent_bus: &ParsedBus, child_bus: &ParsedBus, candidates: &B
 
 /// Report a boundary once even when several members differ. Multiple parent labels may
 /// supply disjoint parts of the same group, so compare their combined mapping.
-pub(crate) fn mismatched_ports(project: &Project) -> BTreeSet<u64> {
-    let mut mismatched = BTreeSet::new();
+pub(crate) fn mismatched_ports(project: &Project, record_circuits: bool) -> BTreeMap<String, Vec<String>> {
+    let mut mismatched = BTreeMap::new();
     for sheet in project.sheets() {
         let Some(parent) = project.for_sheet(sheet.target) else { continue };
         let index = std::cell::OnceCell::new();
@@ -283,7 +283,13 @@ pub(crate) fn mismatched_ports(project: &Project) -> BTreeSet<u64> {
                 let paired = index.get_or_init(|| ParentBuses::new(&parent)).paired(pin.at, &child);
                 let candidates = parent_members(&paired, &child);
                 if paired.iter().any(|(_, bus)| !pair_mismatches(bus, &child, &candidates).is_empty()) {
-                    mismatched.insert(pin.label.id);
+                    // Keep declarations in pairing order: first occurrences assign slots, and later
+                    // occurrences can add conflicting qualified names. The filtered candidates alone
+                    // lose the names and positions of members that did not match.
+                    let declarations = mismatched.entry(format!("label-{}", pin.label.id)).or_insert_with(Vec::new);
+                    if record_circuits {
+                        declarations.extend(paired.iter().map(|(label, _)| label.name.clone()));
+                    }
                 }
             }
         }

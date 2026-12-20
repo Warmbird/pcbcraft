@@ -74,7 +74,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
 pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let parented: BTreeSet<Uuid> = project.sheets.iter().flat_map(|sheet| sheet.subsheets.iter().map(|block| block.child)).collect();
 
-    let mismatched = crate::net_labels::bus::mismatched_ports(project);
+    let mismatched = crate::net_labels::bus::mismatched_ports(project, screen.watches());
     let mut all_findings = Vec::new();
     for own in project.sheets.iter() {
         if own.labels.is_empty() {
@@ -83,14 +83,14 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
         let sheet = SheetTarget { project: project.id(), sheet: own.sheet_id };
         let sheet_ref = Arc::new(SheetRef { sheet, name: own.sheet_name.clone(), path: own.sheet_name.clone() });
         for label in own.labels.iter() {
+            let label_id = format!("label-{}", label.id);
             let rule = if !parented.contains(&own.sheet_id) {
                 UNMATCHED_HIERARCHICAL_LABEL
-            } else if mismatched.contains(&label.id) {
+            } else if mismatched.contains_key(&label_id) {
                 BUS_MEMBER_MISMATCH
             } else {
                 continue;
             };
-            let label_id = format!("label-{}", label.id);
             let key = format!("{rule}/{}/{label_id}", own.sheet_id);
             all_findings.push(Finding {
                 key,
@@ -106,7 +106,13 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
 
     all_findings.sort_by(|a, b| a.key.cmp(&b.key));
     all_findings.retain(|finding| {
-        let circuit = || vec![finding.name.clone(), serde_json::json!(finding.direction).to_string()];
+        let circuit = || {
+            let mut parts = vec![finding.name.clone(), serde_json::json!(finding.direction).to_string()];
+            if finding.rule == BUS_MEMBER_MISMATCH {
+                parts.extend_from_slice(&mismatched[&finding.child.label]);
+            }
+            parts
+        };
         !screen.covers(&finding.key, None, circuit, || waivers::Finding::HierarchyPairing(finding.clone()))
     });
     let total_findings = all_findings.len();

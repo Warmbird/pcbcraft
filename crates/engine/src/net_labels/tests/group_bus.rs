@@ -125,6 +125,44 @@ fn group_bus_through_sheet_entry_and_mismatch_undo() {
     assert_eq!(crate::erc::hierarchy_pairing::check(s.project().unwrap(), s.revision()).total_findings, 1);
 }
 
+/// Accepting a missing DM must not hide a different mismatch at the same child port.
+#[test]
+fn bus_waiver_tracks_parent_members_and_undo() {
+    use crate::erc::{self, waivers};
+
+    let (mut s, parent, _, _, id, [p_dp, p_dm, c_dp, c_dm]) = usb_sheet_fixture();
+    let at = s.project().unwrap().for_sheet(parent).unwrap().net_labels().iter().find(|l| l.object_id() == id).unwrap().at;
+    let params = |name: &str| json!({"sheet":parent.id(),"id":id,"name":name,"style":"bus","x_nm":at.x_nm,"y_nm":at.y_nm});
+    apply(&mut s, SET, params("USB{DP}"));
+    let report = erc::run(s.project().unwrap(), s.revision());
+    let pairing = report.hierarchy_pairing().unwrap();
+    assert_eq!(pairing.total_findings, 1);
+    let key = &pairing.findings[0].key;
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key},"reason":"DM intentionally absent"}));
+    let assert_waived = |s: &Session| {
+        let report = erc::run(s.project().unwrap(), s.revision());
+        assert_eq!(report.hierarchy_pairing().unwrap().total_findings, 0);
+        assert_eq!(report.waived.len(), 1);
+        assert_eq!(&report.waived[0].id.key, key);
+        assert!(report.stale_waivers.is_empty());
+    };
+    assert_waived(&s);
+
+    apply(&mut s, SET, params("USB{XX DM}"));
+    let graph = s.project().unwrap().electrical_connectivity();
+    assert_ne!(graph.net_for(p_dp).unwrap(), graph.net_for(c_dp).unwrap());
+    assert_eq!(graph.net_for(p_dm).unwrap(), graph.net_for(c_dm).unwrap());
+    let changed = erc::run(s.project().unwrap(), s.revision());
+    let pairing = changed.hierarchy_pairing().unwrap();
+    assert_eq!(pairing.total_findings, 1);
+    assert_eq!(&pairing.findings[0].key, key);
+    assert!(changed.waived.is_empty());
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::Changed);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_waived(&s);
+}
+
 /// Parent pin inspection uses the colocated parent's qualified name and ignores the unrelated
 /// scalar `USB.DP` that would have matched the child's spelling instead.
 #[test]
