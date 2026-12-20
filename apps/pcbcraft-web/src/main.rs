@@ -90,15 +90,38 @@ fn loading_animation_ms(window: &web_sys::Window) -> f64 {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn pcbcraft_fill_worker(request: &str, progress: &js_sys::Function) -> String {
-    if let Some(response) = pcbcraft_engine::execute_terminal_swap_worker(request) {
-        return response;
-    }
-    pcbcraft_engine::board::fill::worker::execute_reporting(request, &mut |completed| {
-        let _ = progress.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from(completed as u32));
+    dispatch_worker(request, pcbcraft_engine::execute_terminal_swap_worker, |request| {
+        pcbcraft_engine::board::fill::worker::execute_reporting(request, &mut |completed| {
+            let _ = progress.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from(completed as u32));
+        })
     })
+}
+
+/// A recognized swap response, including a refusal, must not enter the copper-fill decoder.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn dispatch_worker(request: &str, swap: impl FnOnce(&str) -> Option<String>, fill: impl FnOnce(&str) -> String) -> String {
+    swap(request).unwrap_or_else(|| fill(request))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     eprintln!("pcbcraft-web only runs in a browser. Build it with `trunk build --release` from apps/pcbcraft-web.");
+}
+
+/// Swap replies short-circuit fill processing, while other messages reach it unchanged.
+#[test]
+fn worker_dispatch_preserves_swap_refusals_and_fill_requests() {
+    for reply in ["terminal-swap\nresult", "terminal-swap-error\ninvalid"] {
+        let response = dispatch_worker(
+            "terminal-swap\nrequest",
+            |input| {
+                assert_eq!(input, "terminal-swap\nrequest");
+                Some(reply.to_owned())
+            },
+            |_| panic!("swap message reached the fill worker"),
+        );
+        assert_eq!(response, reply);
+    }
+    let response = dispatch_worker("fill request", |_| None, |input| format!("received {input}"));
+    assert_eq!(response, "received fill request");
 }
