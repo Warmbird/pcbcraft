@@ -20,11 +20,7 @@ use super::super::{
     view::BoardTarget,
     work::{Progress, Source, yield_unit},
 };
-use crate::{
-    CommandError, Project, Session,
-    persistence::DocumentsEncoder,
-    schematic::WireEndpoint,
-};
+use crate::{CommandError, Project, Session, persistence::DocumentsEncoder, schematic::WireEndpoint};
 
 /// Preview an explicit pin or gate exchange for one placed footprint.
 pub const PREVIEW_SWAP: &str = "pcb.preview_terminal_swap";
