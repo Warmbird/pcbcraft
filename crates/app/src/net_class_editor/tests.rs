@@ -743,6 +743,48 @@ fn working_voltage_references_offer_only_named_nets() {
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
 }
 
+#[test]
+fn insulation_distinguishes_same_name_classes_with_matching_uuid_prefixes() {
+    use pcbcraft_engine::persistence::ENTRY_POINT;
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for name in ["Power", "Power", "Signal"] {
+        app.run(net_classes::CREATE, &json!({"name": name, "rules": {}, "expected_revision": app.session.revision()}));
+    }
+    // Give the two Power classes deterministic IDs differing only in the last digit.
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut project: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let definitions = project["net_classes"]["definitions"].as_array_mut().unwrap();
+    let [first, second, signal] = [1, 2, 3].map(Uuid::from_u128);
+    definitions.sort_by_key(|class| class["name"] == "Signal");
+    for (class, id) in definitions.iter_mut().zip([first, second, signal]) {
+        class["id"] = json!(id);
+    }
+    docs.insert(ENTRY_POINT.to_owned(), serde_json::to_vec_pretty(&project).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    app.begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "Signal");
+    for id in [first, second] {
+        h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+        h.run();
+        click(&mut h, &format!("Power · {id}"));
+        assert!(h.query_by_label(&id.to_string()).is_some());
+        assert!(h.query_by_label(&signal.to_string()).is_some());
+        click(&mut h, "Declare insulation requirement");
+        click(&mut h, "Save insulation requirement");
+    }
+    click(&mut h, &format!("Power · {first} ↔ Signal · Basic"));
+    click(&mut h, "Declare insulation requirement");
+    click(&mut h, "Save insulation requirement");
+    let project = h.state().session.project().unwrap();
+    assert!(project.insulation_requirement(first, signal).is_none());
+    assert!(project.insulation_requirement(second, signal).is_some());
+}
+
 /// The Insulation requirements tab authors, inspects, clears and undoes pairwise class
 /// declarations through `creepage.set_requirement`, keeps omitted fields missing, and displays
 /// explicit target-only unverified status.
