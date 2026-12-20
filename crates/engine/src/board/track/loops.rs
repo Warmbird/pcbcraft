@@ -502,6 +502,17 @@ async fn remove_redundant_loops_async(
             )
             .await;
         if !fits {
+            let reason = if island_count > MAX_TRACKS { "split would exceed track capacity" } else { "split would touch an accepted tail" };
+            // Before report normalization, row.tracks includes circular tracks too.
+            for row in &item.outcome.loops {
+                for &id in row.tracks.iter().chain(&row.vias) {
+                    member_steps = member_steps.saturating_add(1);
+                    if member_steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    report.exclusions.insert(id, reason);
+                }
+            }
             extend_set_async(&mut kept_narrower, item.outcome.initial_kept_narrower).await;
             extend_set_async(&mut kept_locked, item.outcome.initial_kept_locked).await;
             extend_set_async(&mut kept_vias, item.outcome.initial_kept_vias).await;
@@ -975,6 +986,8 @@ struct Edge {
     track_local: usize,
     sub_index: usize,
     length_nm: u128,
+    // The solver charges an indivisible arc once; a retained path may traverse only part of it.
+    span_nm: u64,
     is_added: bool,
     is_displaced: bool,
 }
@@ -1697,7 +1710,7 @@ impl IslandContext<'_> {
             let vs = vert_of(track_port_base + 2 * local_ti, &mut post_graph.uf, &mut verts);
             let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut post_graph.uf, &mut verts);
             let [start, end] = track.ends();
-            let mut seq: Vec<(usize, Point)> = vec![(vs, start)];
+            let mut seq = vec![(vs, start, 0.0)];
             if let Some(slot) = post_graph.interior.get_mut(local_ti) {
                 sort_interior_async(slot, &mut split_steps).await;
                 for &(s, port) in slot.iter() {
@@ -1715,21 +1728,22 @@ impl IslandContext<'_> {
                     } else if is_displaced && let Some(vert) = verts.get_mut(vm) {
                         vert.has_displaced = true;
                     }
-                    if seq.last().map(|&(v, _)| v) != Some(vm) {
+                    if seq.last().map(|&(v, _, _)| v) != Some(vm) {
                         // Only straight sub-edges can become physical tails. An arc is
-                        // indivisible; its interior ports need only the graph vertex.
+                        // indivisible; retain its sweep parameter for path measurement.
                         let point = match track {
                             Strand::Straight(line) => point_on_track(line, s),
                             Strand::Circular(..) => start,
                         };
-                        seq.push((vm, point));
+                        seq.push((vm, point, s));
                     }
                 }
             }
-            if seq.last().map(|&(v, _)| v) != Some(ve) {
-                seq.push((ve, end));
-            } else if let Some((_, last_pt)) = seq.last_mut() {
+            if seq.last().map(|&(v, _, _)| v) != Some(ve) {
+                seq.push((ve, end, 1.0));
+            } else if let Some((_, last_pt, last_s)) = seq.last_mut() {
                 *last_pt = end;
+                *last_s = 1.0;
             }
             let mut emitted = 0usize;
             let mut all_nonzero = true;
@@ -1739,7 +1753,7 @@ impl IslandContext<'_> {
                 if split_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if let [(u, start_pt), (v, end_pt)] = *pair {
+                if let [(u, start_pt, from), (v, end_pt, to)] = *pair {
                     if start_pt == end_pt {
                         all_nonzero = false;
                     }
@@ -1748,7 +1762,14 @@ impl IslandContext<'_> {
                         Strand::Circular(..) if emitted == 0 => track.length_nm(),
                         Strand::Circular(..) => 0,
                     };
-                    edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
+                    let span_nm = match track {
+                        Strand::Straight(_) => u64::try_from(length_nm).unwrap_or(u64::MAX),
+                        Strand::Circular(_, geometry) => {
+                            let length = geometry.radius() * geometry.sweep();
+                            ((length * to).round() - (length * from).round()) as u64
+                        }
+                    };
+                    edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, span_nm, is_added, is_displaced });
                     sub_pts.push((start_pt, end_pt));
                     emitted += 1;
                 }
@@ -1783,7 +1804,7 @@ impl IslandContext<'_> {
                 vert.has_added = true;
             }
             if u != v && seen_via_edges.insert((u.min(v), u.max(v))) {
-                edges.push(Edge { u, v, track_local: usize::MAX, sub_index: 0, length_nm: 0, is_added: true, is_displaced: false });
+                edges.push(Edge { u, v, track_local: usize::MAX, sub_index: 0, length_nm: 0, span_nm: 0, is_added: true, is_displaced: false });
             }
         }
         drop(seen_via_edges);

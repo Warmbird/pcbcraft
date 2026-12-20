@@ -233,7 +233,7 @@ impl Surviving<'_, '_> {
                 Strand::Straight(_) => path.tracks.insert(track.id()),
                 Strand::Circular(..) => path.arcs.insert(track.id()),
             };
-            path.length_nm = path.length_nm.saturating_add(u64::try_from(edge.length_nm).unwrap_or(u64::MAX));
+            path.length_nm = path.length_nm.saturating_add(edge.span_nm);
             v = prev;
         }
         Some((path, width))

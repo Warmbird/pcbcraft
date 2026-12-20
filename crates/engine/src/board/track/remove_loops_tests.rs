@@ -773,10 +773,34 @@ fn shared_track_corner_stubs_are_attributed_to_their_own_loops() {
     }
 }
 
-/// At `MAX_TRACKS`, an earlier capacity-increasing island (+1 split tail) is revisited after a
-/// later island frees track slots (-3), so both clean in one atomic edit and a second run is empty.
 #[test]
-fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
+fn retained_arc_length_counts_only_the_span_between_interior_contacts() {
+    use crate::board::arc::{ArcTrack, Direction};
+    for (x, direction) in [(-5 * MM, Direction::Clockwise), (5 * MM, Direction::Counterclockwise)] {
+        let (mut s, front) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let id = Uuid::from_u128(1);
+        std::sync::Arc::make_mut(&mut project.board).arcs.push(ArcTrack {
+            id,
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            center: at(0, 0),
+            start: at(x, 0),
+            end: at(-x, 0),
+            direction,
+        });
+        s.open_snapshot(std::sync::Arc::new(project));
+        let detour = add(&mut s, front, &[at(-3 * MM, -4 * MM), at(-3 * MM, -8 * MM), at(3 * MM, -8 * MM), at(3 * MM, -4 * MM)]);
+        let preview = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":[id]})).unwrap();
+        let row = &preview["loop_removal"]["loops"][0];
+        assert_eq!(ids(&row["tracks"]), detour, "{preview}");
+        assert_eq!(row["retained"]["arcs"], json!([id]));
+        // Central angle = twice asin(3/5), radius = 5 mm.
+        assert_length(&row["retained"], (10.0 * MM as f64 * 0.6_f64.asin()).round() as i64);
+    }
+}
+
+fn full_board(with_freeing_island: bool) -> (Session, Uuid, BTreeSet<Uuid>) {
     let (mut s, front) = blank_two_layer_board();
     let mut project = s.project().unwrap().clone();
     let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
@@ -810,6 +834,9 @@ fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
     tracks.push(mk(island2_base + 7, at(0, y + 4 * MM), at(10 * MM, y + 4 * MM), false));
     tracks.push(mk(island2_base + 8, at(10 * MM, y + 4 * MM), at(10 * MM, y), false));
 
+    if !with_freeing_island {
+        tracks.retain(|track| track.id.as_u128() < island2_base);
+    }
     // Fill to MAX_TRACKS with isolated tracks between the two UUID ranges.
     let filler_count = MAX_TRACKS - tracks.len();
     for i in 0..filler_count {
@@ -821,6 +848,28 @@ fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
     assert_eq!(tracks.len(), MAX_TRACKS);
     s.open_snapshot(std::sync::Arc::new(project));
 
+    (s, through_id, long_upper)
+}
+
+#[test]
+fn deferred_split_without_capacity_is_explained_and_not_selectable() {
+    let (mut s, through_id, _) = full_board(false);
+    let revision = s.revision();
+    let snapshot = s.snapshot().unwrap();
+    let can_undo = s.inspect()["can_undo"].clone();
+    let report = remove_loops(&mut s, json!({}));
+    assert_eq!(report["exclusions"][through_id.to_string()], "split would exceed track capacity");
+    assert!(loops(&report).is_empty());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect()["can_undo"], can_undo);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// At `MAX_TRACKS`, an earlier capacity-increasing island (+1 split tail) is revisited after a
+/// later island frees track slots (-3), so both clean in one atomic edit and a second run is empty.
+#[test]
+fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
+    let (mut s, through_id, long_upper) = full_board(true);
     let revision = s.revision();
     let report = remove_loops(&mut s, json!({}));
     assert_eq!(s.revision(), revision + 1, "both islands clean in one atomic edit");
