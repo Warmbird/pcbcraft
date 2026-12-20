@@ -31,6 +31,7 @@ fn known<E: serde::de::Error>(name: &str) -> Result<Label, E> {
         super::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL,
         super::undriven_input::RULE_ID,
         super::multiply_driven::RULE_ID,
+        super::pin_conflict::RULE_ID,
     ];
     LABELS.iter().copied().find(|id| *id == name).ok_or_else(|| E::custom("unknown ERC diagnostic identifier"))
 }
@@ -41,6 +42,15 @@ pub(crate) fn label<'de, D: Deserializer<'de>>(de: D) -> Result<Label, D::Error>
 
 pub(crate) fn labels<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<Label>, D::Error> {
     Vec::<String>::deserialize(de)?.iter().map(|s| known(s)).collect()
+}
+
+pub(super) fn conflict_reason<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Label>, D::Error> {
+    let reason = String::deserialize(de)?;
+    super::conflict_table::ConflictTable::default_cells()
+        .filter_map(|cell| cell.reason)
+        .find(|text| *text == reason)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("unknown pin conflict reason"))
 }
 
 /// Reuse the browser download encoders, including split-sheet and bus formats.
@@ -105,13 +115,21 @@ pub fn execute_worker(request: &str, progress: &mut dyn FnMut(usize)) -> Result<
     let revision = fields.next().ok_or("Missing ERC revision")?.parse::<u64>().map_err(|e| e.to_string())?;
     let bytes = STANDARD.decode(fields.next().ok_or("Missing ERC snapshot")?).map_err(|e| e.to_string())?;
     let project = decode_packed(&bytes)?.project;
-    let mut results = Vec::with_capacity(RULES.len());
+    let mut rules = Vec::with_capacity(RULES.len());
     for rule in RULES {
-        let result = rule.evaluate(&project, revision);
-        let errors = result.total_errors();
-        results.push((result, errors));
-        progress(results.len());
+        rules.push(super::rule_run(rule, &project, revision));
+        progress(rules.len());
     }
+    // Apply the shared frame budget before transferring any detail to the UI.
+    let fitted = report(&project, revision, rules);
+    let results = fitted
+        .rules
+        .into_iter()
+        .map(|run| {
+            let errors = run.result.total_errors();
+            (run.result, errors)
+        })
+        .collect();
     serde_json::to_string(&Response { request, project: project.id(), revision, results }).map_err(|e| e.to_string())
 }
 
@@ -133,6 +151,7 @@ pub(super) fn decode(response: &str, id: Uuid, project: &Project, revision: u64)
             RuleResult::HierarchyPairing(r) if rule.id == super::HIERARCHY_PAIRING.id && r.project == project.id() && r.revision == revision => {}
             RuleResult::UndrivenInputCheck(r) if rule.id == super::UNDRIVEN_INPUT.id && r.project == project.id() && r.revision == revision => {}
             RuleResult::MultiplyDrivenCheck(r) if rule.id == super::MULTIPLY_DRIVEN.id && r.project == project.id() && r.revision == revision => {}
+            RuleResult::PinConflictCheck(r) if rule.id == super::PIN_CONFLICT.id && r.project == project.id() && r.revision == revision => {}
             _ => return Err("ERC worker returned an unexpected rule or snapshot".into()),
         }
         rules.push(RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result });
