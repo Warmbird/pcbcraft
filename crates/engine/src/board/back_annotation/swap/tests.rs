@@ -273,7 +273,7 @@ fn terminal_swap_wire_shapes_preserve_exact_undo_history() {
 }
 
 /// Exercise the browser adapter itself, not the synchronous command, at the review's
-/// 1,000 legacy-placement scale. Late output must not take the newer client's token.
+/// 1,000-placement scale. Late output must not take the newer client's token.
 #[test]
 fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
     let (mut s, mut params) = fixture(true, false);
@@ -282,7 +282,7 @@ fn large_browser_swap_capture_yields_and_matches_native_after_replacement() {
     let template = original.symbols().last().unwrap();
     let part = &original.components[&template.component];
     let footprint = original.board.footprints().last().unwrap();
-    assert!(footprint.library.is_none());
+    assert_eq!(footprint.library.as_deref(), Some("basic-components"));
     for index in 0..1000u64 {
         let component = 10_000 + index * 3;
         let mut peer = part.clone();
@@ -383,6 +383,8 @@ fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports
     unsaved.layout = None;
     unsaved.circuit_use = None;
     unsaved.numeric_id_high_water = None;
+    unsaved.net_registry = Arc::default();
+    unsaved.net_records_proof = Default::default();
     for sheet in Arc::make_mut(&mut unsaved.sheets) {
         sheet.occurrence_id = None;
         sheet.connectivity = Arc::default();
@@ -461,7 +463,7 @@ fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
     // 1. Straight track
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     run(
         &mut s,
         ADD_TRACKS,
@@ -492,7 +494,7 @@ fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
     // 3. Circular arc (no straight tracks, vias or zones)
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     let arc = ArcTrack {
         id: Uuid::from_u128(0xa11c),
         layer,
@@ -764,7 +766,16 @@ fn swap_refuses_to_reconnect_an_already_routed_layout() {
     let (mut s, mut params) = fixture(true, true);
     run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
     run(&mut s, PREVIEW_SWAP, params.clone());
-    let layer = s.project().unwrap().board_setup().unwrap().layers()[0].id;
+    let layer = s
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
     run(
         &mut s,
         crate::ADD_TRACKS,
