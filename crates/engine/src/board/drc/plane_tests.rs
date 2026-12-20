@@ -377,6 +377,20 @@ fn hatched_plane_is_unavailable_and_combines_with_saved_rule() {
     let reopened = decode_documents(&both).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), both);
 
+    // The plane header also carries drill limits; clearing just the web restores format 98.
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let limits = Values { min_non_plated_drill_nm: 300_000, ..Default::default() };
+    let mut params = crate::board::rules::set_rules_params(board, s.revision(), Some(limits));
+    s.apply(SET_RULES, &params).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&combined[&path]).contains("pcbcraft-board/99"));
+    assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+    params["expected_revision"] = json!(s.revision());
+    params["planes"] = json!({});
+    s.apply(SET_RULES, &params).unwrap();
+    let drills = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&drills[&path]).contains("pcbcraft-board/98"));
+
     set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
 }

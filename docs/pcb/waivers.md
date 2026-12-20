@@ -15,7 +15,8 @@ each, and waivers are [saved with the board](../formats/native-project-storage.m
 ## When a waiver stops applying
 
 A waiver accepts the finding as it was: its kind, the objects it names, the measured value and the
-limit, and for thermal spokes the zone layer. The waiver moves to **Stale waivers** when it no
+limit, and for thermal spokes and plane webs the zone layer. A plane web waiver also follows the
+position of the narrow strip, so it cannot cover another strip elsewhere in the zone. The waiver moves to **Stale waivers** when it no
 longer covers a finding. A finding that is still on the board then counts again; one that is gone
 leaves only the stale waiver, with the status `resolved` or `object_missing`:
 
@@ -23,7 +24,7 @@ leaves only the stale waiver, with the status `resolved` or `object_missing`:
 | --- | --- |
 | `worse` | The value is further from the limit than was accepted. |
 | `limit_changed` | The rule now has another limit. For a parallel run, either the length or the gap. |
-| `moved` | A finding without a measured value, such as a courtyard overlap, is in another place. |
+| `moved` | A plane web or a finding without a measured value, such as a courtyard overlap, is in another place. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
 | `not_checked` | Part of the check could not be done, so the finding may be missing for that reason. |
@@ -63,8 +64,8 @@ Rules, areas and electrical rule check findings cannot be waived.
 lists them in `waived`, with the `waiver` UUID, the `reason` and the `finding`, and lists stale
 waivers in `stale_waivers` with their `status`. Both are omitted when empty. Findings that compare a
 value with a limit have a `measure` with `value` and `limit` in nanometres, or numbers of spokes for
-`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, a `thermal_spokes` measure
-the zone `layer`, and an `edge_clearance` measure `crosses: true` when the copper crosses the Board
+`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, a `thermal_spokes` or
+`plane_perforation` measure the zone `layer`, and an `edge_clearance` measure `crosses: true` when the copper crosses the Board
 Outline. Touching the outline and crossing it both measure zero, so a waiver for contact does not
 accept a crossing.
 

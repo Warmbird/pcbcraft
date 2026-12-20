@@ -2422,7 +2422,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || supports_relations;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 98
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 99
     // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format || relations_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
@@ -6048,7 +6048,8 @@ fn has_hole_limit_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool
     waivers.iter().any(|w| matches!(w.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth))
 }
 
-/// Select the native writer's generation from the board's features. A non-default drill or slot
+/// Select the native writer's generation from the board's features. A minimum plane web needs
+/// format 99. Otherwise a non-default drill or slot
 /// limit needs format 98, as does a waiver for one. Otherwise waivers need 97 and hatching needs 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
