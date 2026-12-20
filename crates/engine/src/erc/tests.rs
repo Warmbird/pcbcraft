@@ -763,6 +763,47 @@ fn scaled_labeled_project(sheets: usize, tiles_per_sheet: usize, with_wires_and_
     cold
 }
 
+/// A full sheet of coincident markers needs one contact star, not a clique.
+#[test]
+fn cold_coincident_labels_match_sync_topology_in_linear_batches() {
+    use crate::schematic::WireEndpoint;
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for i in 0..256 {
+        session
+            .apply(crate::net_labels::ADD, &json!({"name":format!("N{i}"),"style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let cold = cold_session(&session);
+    let project = cold.snapshot().unwrap();
+    let mut batch = Batch::default();
+    let mut future = std::pin::pin!(project.build_topology_batched(None, &mut batch));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut polls = 0;
+    let graph = loop {
+        polls += 1;
+        // Allow 32 batched items per label plus the sheet pause and final poll.
+        assert!(polls <= 2 + 32 * 256 / 64, "coincident contacts must not expand pairwise");
+        if let Poll::Ready(graph) = future.as_mut().poll(&mut cx) {
+            break graph;
+        }
+    };
+    assert!(polls > 2);
+    assert!(project.named_graph.get().is_none());
+    let sync = project.build_net_topology(None);
+    assert_eq!(graph.nets.len(), 1);
+    for label in project.net_labels() {
+        let end = WireEndpoint::NetLabel(label.id);
+        assert_eq!(graph.net_index_for_endpoint(end), Some(0));
+        assert_eq!(graph.net_index_for_endpoint(end), sync.net_index_for_endpoint(end));
+    }
+}
+
 /// Cold named-graph preparation builds in resumable batches, cancels without touching the
 /// project's cached graph, and matches synchronous `build_named_graph` on collinear, corner,
 /// endpoint, interior and multi-sheet labels.

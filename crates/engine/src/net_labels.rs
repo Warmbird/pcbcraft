@@ -477,6 +477,7 @@ impl Project {
                 contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
             }
             let routes = RouteIndex::build_batched(&project, batch).await;
+            let mut representatives = BTreeMap::new();
             let mut local = BTreeMap::new();
             for block in project.sheet_symbols() {
                 batch.item().await;
@@ -495,14 +496,29 @@ impl Project {
                 if global && let Some(previous) = globals.insert(name.to_string(), end) {
                     links.push([previous, end]);
                 }
-                // A child port contacts wires, but placing it over a bare pin or a
-                // different port does not create a new pin-to-pin connection.
-                if !matches!(end, WireEndpoint::Label(_))
-                    && let Some(ends) = contacts.get(&(at.x_nm, at.y_nm))
-                {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                // Prefer an ordinary marker: it can join all contacts at this coordinate.
+                let representative = representatives.entry((at.x_nm, at.y_nm)).or_insert(end);
+                if matches!(*representative, WireEndpoint::Label(_)) {
+                    *representative = end;
                 }
-                routes.visit_contacts(at, |target| links.push([end, target]));
+            }
+            for ((x_nm, y_nm), end) in representatives {
+                batch.item().await;
+                let before = links.len();
+                routes.visit_contacts(Point { x_nm, y_nm }, |target| links.push([end, target]));
+                // Child ports alone join one another only through a route, never a bare pin.
+                let ports_only = matches!(end, WireEndpoint::Label(_));
+                if ports_only && links.len() == before {
+                    continue;
+                }
+                if let Some(ends) = contacts.get(&(x_nm, y_nm)) {
+                    for &other in ends {
+                        batch.item().await;
+                        if other != end && (!ports_only || matches!(other, WireEndpoint::Label(_))) {
+                            links.push([end, other]);
+                        }
+                    }
+                }
             }
         }
         let mut graph = Connectivity::build_linked_batched(&symbols, &wires, links, batch).await;
