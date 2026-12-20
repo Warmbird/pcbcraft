@@ -316,6 +316,17 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // Each new symbol gets a fresh authoring ID. Compare everything else.
+                    for reply in [&mut headless, &mut live] {
+                        let item = engine::authoring::Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+                        assert!(item.id.starts_with("item-"));
+                        reply["item"]["id"] = json!("<new-symbol>");
+                    }
+                    assert_eq!(headless, live, "{id} reply");
+                    (headless, None)
+                }
                 Payload(payload @ ("radius_route" | "guide_route")) => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     // A dry run allocates a disposable arc UUID. Compare every geometric and
@@ -577,6 +588,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("library.available_revisions", Read, json!({})),
             ("library.check_land_pattern_deviation", Payload("report"), land_pattern_check),
             ("library.generate_land_pattern_footprint", Payload("item"), land_pattern_footprint),
+            ("library.generate_symbol_from_pin_table", Payload("draft"), json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"})),
             ("library.list_sources", Read, json!({})),
             ("library.parse_quantity", Read, json!({"quantity":"resistance","value":"100 mΩ"})),
             ("library.review_package_map", Payload("packages"), json!({"record":review_part,"package":"0402"})),
@@ -836,6 +848,7 @@ fn board_cases(coverage: &mut Coverage) {
                 }),
             ),
             ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
+            ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
@@ -1032,6 +1045,39 @@ fn board_cases(coverage: &mut Coverage) {
         &s,
         &[(pcbcraft_engine::board::via_nets::INSPECT_VIA_CONTACTS, Payload("vias"), json!({"board":board,"vias":[via],"expected_revision":null}))],
     );
+}
+
+/// Resolve a named schematic bus to its board connections and pads through both dispatchers.
+fn bus_selection_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    for (row, name) in ["D0", "D1"].into_iter().enumerate() {
+        let y_sch = (row as i64) * 10 * g;
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":0,"y_nm":y_sch}));
+        let left = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":20 * g,"y_nm":y_sch}));
+        let right = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
+        for pin in [left.terminals()[1], right.terminals()[0]] {
+            let at = s.project().unwrap().for_sheet(sheet).unwrap().terminal_position(pin).unwrap();
+            seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        let y_board = 5_000_000 + (row as i64) * 2_000_000;
+        for (symbol, x_nm) in [(left.id(), 5_000_000_i64), (right.id(), 15_000_000_i64)] {
+            seed(
+                &mut s,
+                "pcb.place_footprint",
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_board}),
+            );
+        }
+    }
+    seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * g}));
+    seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    seed(&mut s, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
+    coverage
+        .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
 /// Fill the assignment and placement cases without relying on any installed library source.
@@ -1317,6 +1363,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.set_outline_from_drawings",
             "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",
@@ -1501,6 +1548,7 @@ fn command_parity_catalog_and_successful_cases() {
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);
+    bus_selection_cases(&mut coverage);
     circular_guide_cases(&mut coverage);
     arc_cases(&mut coverage);
     placement_cases(&mut coverage);

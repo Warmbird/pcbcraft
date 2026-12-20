@@ -144,7 +144,8 @@ is not current. A caller adopting a plan later must check the authority again;
 
 `pcb.plan_route` takes `from`, `to` and a copper `layer` UUID, with optional
 `board`, `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped` (the elbow's
-other leg first), `previous`, `budget` and `expected_revision`. An omitted width
+other leg first), `previous`, `trace` (see [Trace mode](#trace-mode)), `budget` and
+`expected_revision`. An omitted width
 uses the head contact's net-class preference or the board's preferred width; an
 explicit width must satisfy board and applicable class minimums. A given
 `expected_revision` that is not current answers `stale`. `execute` returns
@@ -153,6 +154,52 @@ the revision, history and saved bytes do not change.
 
 The command is in the engine catalog, so headless MCP discovers it. The live
 editor forwards engine commands to its session like other read-only queries.
+
+## Trace mode
+
+In trace mode the route follows the path a pointer traced instead of the shortest
+elbow to the target. Pass the recorded pointer samples between `from` and `to` as
+`trace` (at most 256 points; `from` and `to` are the first and last samples).
+`board::route::trace` and `Session::plan_trace` take the same samples directly.
+
+The samples become a guide in whole nanometres:
+
+1. Repeated and forward-collinear samples merge (preserving reversals so excursions
+   are not erased), and Douglas–Peucker reduction drops samples within a quarter of
+   the track width of their chord, so pointer jitter is not copied as zigzags.
+2. Each remaining chord becomes a 45° elbow. A chord whose elbow corner lies more
+   than half a track width from it is halved until it does not. Each elbow picks the
+   sense that avoids a 180° fold and minimizes the turn against adjacent legs.
+3. Tiny interior legs at sharp corners are absorbed within tolerance, and every
+   corner of 90° or more is mitred with a 45° (or axis) leg cut at most an eighth of
+   the track width back along each side, and never more than a third of either leg.
+   A 135° corner takes two passes.
+
+The guide keeps the trace's first and last points, every leg is horizontal,
+vertical or exactly diagonal, no corner turns by more than 45°, and the guide stays
+within 0.95 track widths of the trace both ways. A guide that would need more than
+256 vertices, or whose folds or corners cannot be represented within those
+invariants, gives `incomplete` without probing; decimate the samples or split the
+stroke.
+
+The planner then follows the guide with the same exact probes as walkaround. A leg
+that is clear is kept as traced. Where the trace crosses other copper or the board
+edge clearance, the route walks round from the last kept point to the next guide
+vertex that is clear in itself, at the effective clearance, and follows the trace
+again from there. It tries at most four such vertices per obstruction; when none is
+reached, the route is `blocked` at the first try's last legal point and names the
+blocking copper. The whole path is confirmed with its complete membership, like a
+walkaround plan. A trace that loops back within its own track spacing keeps its
+longest prefix that a track path may carry and is `blocked` there without a
+blocker. Blocked plans with drawable copper report `adjusted_target`.
+
+Trace mode uses `mode: "walkaround"` and the `diagonal` posture only, and does not
+combine with `previous`; `flipped` does not apply because the trace chooses every
+elbow. Other modes, the `orthogonal` posture or a non-empty `previous` are invalid
+parameters. The same samples, board revision, width and budget give the same
+points on every platform: the guide uses exact integer tests and ranks candidate
+samples only with correctly rounded floating-point operations. A reached plan
+commits through `pcb.add_tracks` as one undo step, exactly like a walkaround plan.
 
 ## Interactive routing
 
@@ -859,6 +906,24 @@ changing anything.
 `length_spread_nm` is the difference between the longest and the shortest track; even it out
 with [Length tuning](length-tuning.md). Not yet covered: layer changes within
 the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+
+### Select a bus for routing
+
+`pcb.resolve_bus_connections` resolves a schematic bus label (for example `D[0..7]` or
+`D[7..0]`) to its board member connections (airwires) and pads in written bus order without
+editing the project. Pass `bus: {"name": "D[0..7]"}` (with optional `sheet` when the same bus
+name appears on more than one sheet) or `bus: {"sheet": "<sheet UUID>", "label": "net-label-N"}`.
+Each member entry reports `name`, `schematic_net`, `board_net`, `status`
+(`matched`, `pending_update`, `unavailable`, or `no_net`), `connections`
+(`{from, to}` with `{footprint, pad, at}`), and `pads` (`{footprint, pad}`). Only the bus's
+own members are returned; nets outside the bus are never included.
+
+Because `pcb.route_bundle` pad joints accept only `{"footprint", "pad"}` and reject extra fields
+such as `at`, do not pass raw `from`/`to` objects verbatim. Use `at` (or footprint identity) to
+orient each chosen airwire consistently so every member's start lies on the start side and its
+end lies on the far side, then project each chosen endpoint to `{"footprint": endpoint.footprint,
+"pad": endpoint.pad}` for `pcb.route_bundle`'s `starts` and `ends` (or pick `{footprint, pad}`
+entries from `pads` in the same start/end order).
 
 ### Interactive group routing
 
