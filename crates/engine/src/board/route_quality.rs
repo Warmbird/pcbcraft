@@ -141,12 +141,12 @@ impl ViaReach {
         }
         let groups = match resolved {
             Some(groups) => groups,
-            None if via.pad_stack.is_none() => return Self::Uniform(via.diameter_nm as f64 / 2.),
+            None if via.pad_stack.is_none() && via.span.is_none() => return Self::Uniform(via.diameter_nm as f64 / 2.),
             None => via.conductive_layer_groups(order),
         };
         match groups.as_slice() {
             [] => Self::Uniform(via.diameter_nm as f64 / 2.),
-            [(diameter, _)] => Self::Uniform(*diameter as f64 / 2.),
+            [(diameter, _)] if via.span.is_none() => Self::Uniform(*diameter as f64 / 2.),
             _ => Self::Layered(groups.into_iter().map(|(diameter, layers)| (diameter as f64 / 2., layers)).collect()),
         }
     }

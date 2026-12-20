@@ -272,7 +272,7 @@ impl TrackDrag {
                 neighbors.sort_unstable_by_key(|other| other.id);
                 let anchors = [t.start, t.end].map(|end| {
                     lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
-                        || view.vias().iter().any(|via| {
+                        || view.vias().iter().filter(|via| via.reaches(t.layer)).any(|via| {
                             let diameter =
                                 if order.is_empty() { via.diameter_nm } else { resolved_vias.via_conductive_diameter_on(via, &order, t.layer) };
                             let dx = i128::from(via.at.x_nm) - i128::from(end.x_nm);

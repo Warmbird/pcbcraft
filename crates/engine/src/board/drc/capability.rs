@@ -541,7 +541,7 @@ impl BoardView<'_> {
         }
         let order = self.copper_order();
         let resolved = super::super::padstack::inner_lands::InnerLandResolution::for_board(self);
-        for via in self.vias() {
+        for via in vias() {
             let mut push = |limit, message| outcome.push(limit, message, Some(via.at), vec![via.id.to_string()]);
             if let Some(least) = through.min_finished_hole_nm.filter(|least| via.drill_nm < *least) {
                 push(Limit::ThroughHole, below("Via hole", via.drill_nm, least));

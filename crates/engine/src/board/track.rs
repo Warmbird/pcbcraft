@@ -1193,11 +1193,12 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
         }
     };
     let shape = via_shape(via);
+    let reached = via.span_layers();
     let reach = shape.bounds();
     let near = |b: [f64; 4]| b[0] <= reach[2] && b[2] >= reach[0] && b[1] <= reach[3] && b[3] >= reach[1];
     let segment = |a: Point, b: Point, half: f64, layer: Uuid| {
         near([a.x_nm.min(b.x_nm) as f64 - half, a.y_nm.min(b.y_nm) as f64 - half, a.x_nm.max(b.x_nm) as f64 + half, a.y_nm.max(b.y_nm) as f64 + half])
-            && shape.touches_with_layers(None, &CopperShape::Linear(PadContour::capsule(a, b, half)), Some(&[layer]))
+            && shape.touches_with_layers(reached.as_deref(), &CopperShape::Linear(PadContour::capsule(a, b, half)), Some(&[layer]))
     };
     if view.tracks().iter().any(|t| segment(t.start, t.end, t.width_nm as f64 / 2., t.layer))
         || view.vias().iter().any(|v| {
@@ -1205,18 +1206,18 @@ pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool,
                 return false;
             }
             let other = via_shape(v);
-            near(other.bounds()) && shape.touches_with_layers(None, &other, None)
+            near(other.bounds()) && shape.touches_with_layers(reached.as_deref(), &other, v.span_layers().as_deref())
         })
         || lands_from_footprints(view.footprints_meeting(reach)).iter().any(|land| {
             let contour = land.contour();
-            near(contour.bounds()) && shape.touches_with_layers(None, &CopperShape::Linear(contour), Some(&land.layers))
+            near(contour.bounds()) && shape.touches_with_layers(reached.as_deref(), &CopperShape::Linear(contour), Some(&land.layers))
         })
     {
         return Ok(true);
     }
     for arc in view.arc_tracks() {
         let geom = CopperShape::Arc(ArcGeometry::from_track(arc)?);
-        if near(geom.bounds()) && shape.touches_with_layers(None, &geom, Some(&[arc.layer])) {
+        if near(geom.bounds()) && shape.touches_with_layers(reached.as_deref(), &geom, Some(&[arc.layer])) {
             return Ok(true);
         }
     }
@@ -2870,7 +2871,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             return Ok(CandidateEdit {
                 candidate: (next.board != project.board).then_some(next),
                 added: changed,
-                displaced,
+                displaced: BTreeSet::new(),
                 route: route_index,
                 replacements: None,
                 report: Some(changes),

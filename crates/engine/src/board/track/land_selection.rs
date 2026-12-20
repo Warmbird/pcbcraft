@@ -38,6 +38,7 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
         board.footprints[index].pad_overrides.insert(number.into(), pad);
         board.pad_override_format = true;
     }
+    validate(project, &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
     crate::board::padstack::validate_board(board).map_err(CommandError::InvalidParams)?;
     protect_locked(project, &next)?;
     let after = next.board_view(target).ok_or_else(|| invalid("Board unavailable"))?;

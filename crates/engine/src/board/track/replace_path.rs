@@ -440,7 +440,7 @@ impl ContactCheck {
                     let via = &source_view.vias()[via_index];
                     let dest_diam = self.via_diameter_on(candidate_view, via, self.layer, true);
                     let dest_shape = PadContour::capsule(via.at, via.at, dest_diam as f64 / 2.);
-                    self.record(format!("via {}", via.id), run, Some(vec![self.layer]), dest_shape);
+                    self.record(format!("via {}", via.id), run, via.span_layers(), dest_shape);
                 }
                 Subject::Land(index, shape) => {
                     let land = &lands[index];
@@ -505,6 +505,7 @@ impl ContactCheck {
                     None => self.advance(Stage::Vias),
                 },
                 Stage::Vias => match source_view.vias().get(index) {
+                    Some(via) if !via.reaches(self.run_layer) => 1,
                     Some(via) => {
                         let diam = self.via_diameter_on(source_view, via, self.run_layer, false);
                         self.consider(Subject::Via(index, PadContour::capsule(via.at, via.at, diam as f64 / 2.)))
