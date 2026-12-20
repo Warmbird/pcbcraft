@@ -87,6 +87,32 @@ fn cli_plugin_inspect_and_run_read_two_edits_and_reopen_without_package() {
 }
 
 #[test]
+fn cli_plugin_output_cannot_pollute_the_opened_project_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = create_saved_project(temp.path());
+    let package = fixture_dir("read-sheet");
+    let info = inspect_plugin_package(&package).unwrap();
+    let output = folder.join("sheets/copy.pc");
+    for source in [folder.clone(), folder.join(ENTRY_POINT)] {
+        let err = run_plugin_package(
+            &source,
+            &package,
+            PluginRunOptions {
+                approval: info["approval"].as_str().unwrap().to_owned(),
+                entry: "inspect-sheet".to_owned(),
+                params: json!({}),
+                output: Some(output.clone()),
+                scope: SessionScope::Edit,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("inside the opened project folder"), "{err}");
+        assert!(!output.exists());
+        load_project(&source, SessionScope::ReadOnly).unwrap();
+    }
+}
+
+#[test]
 fn cli_plugin_run_rejects_stale_hash_and_read_only_edits() {
     let temp = tempfile::tempdir().unwrap();
     let project_path = create_saved_project(temp.path());

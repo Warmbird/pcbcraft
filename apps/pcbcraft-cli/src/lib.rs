@@ -1143,7 +1143,9 @@ fn run_plugin_package(project_path: &Path, package: &Path, opts: PluginRunOption
         if let Some(destination) = opts.output {
             let snapshot = session.snapshot().ok_or_else(|| "no project snapshot after plugin run".to_owned())?;
             let encoding = pcbcraft_storage::conversion::encoding_for(&destination);
-            pcbcraft_storage::conversion::create(snapshot, &destination, encoding)?;
+            let source_folder = project_folder(project_path);
+            save_copy(snapshot, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
+                .map_err(|err| err.message().to_owned())?;
         }
         Ok(value)
     }
