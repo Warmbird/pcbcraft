@@ -31,9 +31,6 @@ pub(super) fn paint(p: &Painter, rect: Rect, camera: &Camera, view: BoardView<'_
     let Ok(report) = view.placement_length_guide(target, state.length_guide_metric(), pose) else {
         return;
     };
-    if report.status == GuideStatus::NoLimits || report.limits.is_empty() {
-        return;
-    }
     let region: Vec<Pos2> = report.region.as_deref().unwrap_or(&[]).iter().map(|&point| camera.screen(point, rect)).collect();
     let origin_screen = camera.screen(report.pose.at, rect);
     let indicator_at = origin_screen + vec2(0., -24.);
@@ -47,6 +44,7 @@ pub(super) fn paint(p: &Painter, rect: Rect, camera: &Camera, view: BoardView<'_
             format!("Length FAIL (-{})", units::label(over, unit))
         }
         GuideStatus::Unreachable => "Length FAIL (unreachable)".to_owned(),
+        GuideStatus::TooManyLimits => "Length unavailable (too many limits)".to_owned(),
         GuideStatus::NoLimits => return,
     };
     pcbcraft_chrome::board::placement_length_guide(p, &region, indicator_at, &label, report.pass);

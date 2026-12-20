@@ -84,6 +84,46 @@ fn guide_labels(h: &Harness<'_, PcbApp>) -> Vec<String> {
         .collect()
 }
 
+/// The only failing pair sorts after 64 passing pairs. Neither the query nor the canvas may
+/// present a partial intersection as a successful placement.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn authored_pair_overflow_never_draws_a_passing_prefix() {
+    let mut h = super::board_ratsnest::connected_board(true, 66);
+    let (_, target, _) = setup_30mm_limit(&mut h);
+    let last = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let mut far: Vec<_> = board.footprints().filter(|fp| fp.id != target).collect();
+        far.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(far.len(), 65);
+        assert!(far.iter().all(|fp| (fp.position.x_nm - 10_000_000).abs() + fp.position.y_nm.abs() < 30_000_000));
+        far.last().unwrap().id.clone()
+    };
+    let revision = h.state().session.revision();
+    command(
+        &mut h,
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":last,"x_nm":80_000_000,"y_nm":0,"rotation":0,"expected_revision":revision}),
+    )
+    .unwrap();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    assert_eq!(board.footprint(&last).unwrap().position.x_nm, 80_000_000);
+    for metric in [Metric::Manhattan, Metric::Octilinear] {
+        let report = board.placement_length_guide(&target, metric, None).unwrap();
+        assert_eq!(report.status, pcbcraft_engine::board::length_guide::GuideStatus::TooManyLimits);
+        assert!(!report.pass);
+        assert!(report.region.is_none() && report.min_margin_nm.is_none() && report.limits.is_empty());
+    }
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 10_000_000, y_nm: 0 });
+    h.state_mut().views.active.board.selection.clear();
+    h.state_mut().views.active.board.selection.insert(target);
+    h.run();
+    assert_eq!(guide_labels(&h), ["Length unavailable (too many limits)"]);
+    assert!(guide_polygons(&h, true).is_empty() && guide_polygons(&h, false).is_empty());
+}
+
 /// Pick a row of the View tab's Display menu.
 fn display_menu(h: &mut Harness<'_, PcbApp>, label: &str) {
     click(h, "Display menu");

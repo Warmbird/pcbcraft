@@ -7,23 +7,35 @@ use pcbcraft_engine::{
 
 /// Author and accept one connection through production commands before opening its PCB view.
 pub(super) fn board<'a>(accept: bool) -> Harness<'a, PcbApp> {
+    connected_board(accept, 2)
+}
+
+/// Connect the first terminal of each resistor to the same net.
+pub(super) fn connected_board<'a>(accept: bool, count: i64) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
     let mut symbols = Vec::new();
-    for index in 0..2 {
+    for index in 0..count {
         let revision = h.state().session.revision();
         h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*10_000_000,"y_nm":0,"expected_revision":revision}));
         let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
         symbols.push(symbol.clone());
         let revision = h.state().session.revision();
-        h.state_mut().run(PLACE_FOOTPRINT, &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":index*10_000_000,"y_nm":0,"expected_revision":revision}));
+        let x = if index < 2 { index * 10_000_000 } else { 11_000_000 + (index - 2) % 8 * 2_000_000 };
+        let y = if index < 2 { 0 } else { (index - 2) / 8 * 1_000_000 };
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x,"y_nm":y,"expected_revision":revision}),
+        );
     }
-    let revision = h.state().session.revision();
-    h.state_mut().run(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":revision}),
-    );
+    for pair in symbols.windows(2) {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"},"expected_revision":revision}),
+        );
+    }
     if accept {
         let revision = h.state().session.revision();
         h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));

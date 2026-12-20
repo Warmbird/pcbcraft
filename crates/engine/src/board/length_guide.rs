@@ -107,6 +107,8 @@ pub enum GuideStatus {
     NoLimits,
     /// The constraints have an empty intersection at this rotation and side.
     Unreachable,
+    /// More authored pad pairs than can be evaluated; no partial result is shown.
+    TooManyLimits,
 }
 
 /// Evaluation of one `(near_pad, far_pad)` maximum length constraint at the candidate pose.
@@ -152,7 +154,7 @@ pub struct GuideReport {
     pub pass: bool,
     pub min_margin_nm: Option<i64>,
     /// Vertices of the convex feasible placement region for the footprint origin in board
-    /// nanometres (counter-clockwise), or `None` when `no_limits` or `unreachable`.
+    /// nanometres (counter-clockwise), or `None` for `no_limits`, `unreachable` or `too_many_limits`.
     pub region: Option<Vec<Point>>,
     pub reason: Option<String>,
     pub limits: Vec<LimitResult>,
@@ -297,13 +299,13 @@ fn parse_pose(footprint: &Footprint, value: Option<&Value>) -> Result<Pose, Comm
     Ok(pose)
 }
 
+enum Resolution {
+    Complete(Vec<ResolvedLimit>),
+    Overflow,
+}
+
 /// Resolve authored `max_length_nm` constraints from `project.net_registry` for `target_id`.
-fn resolve_authored_limits(
-    project: &Project,
-    view: BoardView<'_>,
-    target_placement: &Footprint,
-    target_id: &str,
-) -> (Vec<ResolvedLimit>, Vec<String>) {
+fn resolve_authored_limits(project: &Project, view: BoardView<'_>, target_placement: &Footprint, target_id: &str) -> (Resolution, Vec<String>) {
     let mut warnings = Vec::new();
     let authored: Vec<(Uuid, i64)> = project
         .net_registry
@@ -315,7 +317,7 @@ fn resolve_authored_limits(
         })
         .collect();
     if authored.is_empty() {
-        return (Vec::new(), warnings);
+        return (Resolution::Complete(Vec::new()), warnings);
     }
 
     let counterparts = view.net_counterparts();
@@ -329,11 +331,11 @@ fn resolve_authored_limits(
         }
     }
     if by_membership.is_empty() {
-        return (Vec::new(), warnings);
+        return (Resolution::Complete(Vec::new()), warnings);
     }
 
     let Some(target_view) = view.footprint(target_id) else {
-        return (Vec::new(), warnings);
+        return (Resolution::Complete(Vec::new()), warnings);
     };
     let mut near_pads: BTreeMap<usize, Vec<(String, Point)>> = BTreeMap::new();
     for pad in &target_view.pads {
@@ -352,16 +354,11 @@ fn resolve_authored_limits(
         near_pads.entry(membership).or_default().push((pad.number.clone(), local));
     }
     if near_pads.is_empty() {
-        return (Vec::new(), warnings);
+        return (Resolution::Complete(Vec::new()), warnings);
     }
 
-    struct FarPad {
-        footprint: String,
-        reference: Option<String>,
-        pad: String,
-        center: Point,
-    }
-    let mut far_pads: BTreeMap<usize, Vec<FarPad>> = BTreeMap::new();
+    let mut limits = Vec::new();
+    let mut connected = std::collections::BTreeSet::new();
     for fp in view.footprints() {
         if fp.id == target_id {
             continue;
@@ -370,46 +367,36 @@ fn resolve_authored_limits(
             let Some(membership) = pad.net_membership else {
                 continue;
             };
-            if !near_pads.contains_key(&membership) {
+            let Some(near_list) = near_pads.get(&membership) else {
                 continue;
-            }
-            far_pads.entry(membership).or_default().push(FarPad {
-                footprint: fp.id.clone(),
-                reference: Some(fp.reference.as_ref().to_owned()),
-                pad: pad.number.clone(),
-                center: pad.center,
-            });
-        }
-    }
-
-    let mut limits = Vec::new();
-    for (membership, near_list) in &near_pads {
-        let Some(rules) = by_membership.get(membership) else {
-            continue;
-        };
-        let Some(far_list) = far_pads.get(membership) else {
-            for (net_id, net_name, _) in rules {
-                let label = net_name.as_deref().map_or_else(|| net_id.to_string(), str::to_owned);
-                warnings.push(format!("Net {label} has a maximum length limit but no pad on another footprint."));
-            }
-            continue;
-        };
-        for (net_id, net_name, max_length_nm) in rules {
-            for (near_pad, near_local) in near_list {
-                for far in far_list {
+            };
+            connected.insert(membership);
+            for (net_id, net_name, max_length_nm) in &by_membership[&membership] {
+                for (near_pad, near_local) in near_list {
+                    // A prefix cannot establish feasibility. Stop before allocating pair 65.
+                    if limits.len() == MAX_LIMITS {
+                        return (Resolution::Overflow, warnings);
+                    }
                     limits.push(ResolvedLimit {
                         net: Some(*net_id),
                         net_name: net_name.clone(),
                         near_pad: near_pad.clone(),
                         near_local: *near_local,
-                        far_footprint: far.footprint.clone(),
-                        far_reference: far.reference.clone(),
-                        far_pad: far.pad.clone(),
-                        far_position: far.center,
+                        far_footprint: fp.id.clone(),
+                        far_reference: Some(fp.reference.as_ref().to_owned()),
+                        far_pad: pad.number.clone(),
+                        far_position: pad.center,
                         max_length_nm: *max_length_nm,
                     });
                 }
             }
+        }
+    }
+
+    for membership in near_pads.keys().filter(|key| !connected.contains(*key)) {
+        for (net_id, net_name, _) in &by_membership[membership] {
+            let label = net_name.as_deref().map_or_else(|| net_id.to_string(), str::to_owned);
+            warnings.push(format!("Net {label} has a maximum length limit but no pad on another footprint."));
         }
     }
 
@@ -422,12 +409,7 @@ fn resolve_authored_limits(
             .then_with(|| a.far_footprint.cmp(&b.far_footprint))
             .then_with(|| a.far_pad.cmp(&b.far_pad))
     });
-    if limits.len() > MAX_LIMITS {
-        let total = limits.len();
-        limits.truncate(MAX_LIMITS);
-        warnings.push(format!("Truncated {total} pad-pair length limits to the maximum of {MAX_LIMITS} tightest constraints."));
-    }
-    (limits, warnings)
+    (Resolution::Complete(limits), warnings)
 }
 
 /// Resolve explicit what-if `limits` against the board snapshot.
@@ -619,9 +601,14 @@ fn evaluate_report(
     reference: Option<String>,
     metric: Metric,
     pose: Pose,
-    constraints: Vec<ResolvedLimit>,
+    constraints: Resolution,
     warnings: Vec<String>,
 ) -> GuideReport {
+    let overflow = matches!(constraints, Resolution::Overflow);
+    let constraints = match constraints {
+        Resolution::Complete(limits) => limits,
+        Resolution::Overflow => Vec::new(),
+    };
     if constraints.is_empty() {
         return GuideReport {
             version: REPORT_VERSION,
@@ -631,11 +618,15 @@ fn evaluate_report(
             metric,
             basis: ESTIMATED_BASIS,
             pose,
-            status: GuideStatus::NoLimits,
-            pass: true,
+            status: if overflow { GuideStatus::TooManyLimits } else { GuideStatus::NoLimits },
+            pass: !overflow,
             min_margin_nm: None,
             region: None,
-            reason: Some("No active maximum length limits apply to this footprint.".into()),
+            reason: Some(if overflow {
+                format!("More than {MAX_LIMITS} pad-pair limits apply; placement was not evaluated.")
+            } else {
+                "No active maximum length limits apply to this footprint.".into()
+            }),
             limits: Vec::new(),
             warnings,
         };
@@ -731,7 +722,7 @@ impl Session {
         let pose = parse_pose(placement, params.get("pose"))?;
         let reference = view.footprint(footprint).map(|fp| fp.reference.into_owned());
         let (constraints, warnings) = match params.get("limits").and_then(Value::as_array) {
-            Some(raw_limits) => (resolve_explicit_limits(project, view, placement, footprint, raw_limits)?, Vec::new()),
+            Some(raw_limits) => (Resolution::Complete(resolve_explicit_limits(project, view, placement, footprint, raw_limits)?), Vec::new()),
             None => resolve_authored_limits(project, view, placement, footprint),
         };
         let report = evaluate_report(board.board, footprint.to_owned(), reference, metric, pose, constraints, warnings);
