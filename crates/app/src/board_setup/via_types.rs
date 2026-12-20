@@ -74,7 +74,7 @@ impl Draft {
                     });
                     for (label, id) in [("Start", &mut t.start), ("End", &mut t.end)] {
                         let name = |id| setup.layers().iter().find(|l| l.id == id).map_or("Missing copper", |l| l.name.as_str());
-                        properties::select(ui, label, ui.id().with(label), name(*id), |ui| {
+                        properties::select(ui, label, ui.scope_id().with(label), name(*id), |ui| {
                             for c in setup.copper_stack() {
                                 changed |= ui.selectable_value(id, c.layer, name(c.layer)).changed();
                             }
