@@ -31,8 +31,8 @@ struct Plane {
     layer: Uuid,
     /// Display name of the layer, for messages.
     name: String,
-    /// Boxes around the zone's own thermal reliefs on this layer.
-    reliefs: Vec<[f64; 4]>,
+    /// Offset contours of the zone's own thermal reliefs on this layer.
+    reliefs: Vec<Regions>,
 }
 
 /// The openings of the island being inspected, as material, with their bounds index.
@@ -221,8 +221,16 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
     };
     let at = Point { x_nm: ((x0 + x1) / 2.).round() as i64, y_nm: ((y0 + y1) / 2.).round() as i64 };
     let (x, y) = (at.x_nm as f64, at.y_nm as f64);
-    if plane.reliefs.iter().any(|&[left, bottom, right, top]| (left..=right).contains(&x) && (bottom..=top).contains(&y)) {
-        return None;
+    for relief in &plane.reliefs {
+        let Some([left, bottom, right, top]) = relief.bounds_nm() else { continue };
+        if (left..=right).contains(&x) && (bottom..=top).contains(&y) {
+            // Box corners can contain unrelated webs outside a rounded or rotated pad.
+            match relief.contains([at.x_nm, at.y_nm]) {
+                Ok(Some(false)) => {}
+                Ok(Some(true) | None) => return None, // Include the spoke's landing on the gap boundary.
+                Err(error) => return unmeasured(error.to_string()),
+            }
+        }
     }
     match island.contains_open_segment([x0, y0], [x1, y1]) {
         Ok(true) => {}
@@ -238,6 +246,22 @@ fn measure(plane: &Plane, island: &Regions, holes: &[Regions], [a, b]: [usize; 2
         nets: Vec::new(),
         measure: Some(super::Measure { layer: Some(plane.layer), ..super::Measure::new(gap, limit.round() as i64) }),
     })
+}
+
+#[test]
+fn web_in_corner_of_round_thermal_bounds_is_reported() {
+    let relief = Regions::circle([0, 0], 10_600_000).unwrap();
+    let holes = [[4_150_000, 4_950_000], [4_950_000, 4_150_000]].map(|at| Regions::circle(at, 1_000_000).unwrap());
+    let mut island = Regions::circle([0, 0], 20_000_000).unwrap();
+    for hole in &holes {
+        island = island.boolean(hole, pcbcraft_geometry::planar::Operation::Difference).unwrap();
+    }
+    let plane = Plane { fill: 0, zone: Uuid::nil(), layer: Uuid::nil(), name: "Front".into(), reliefs: vec![relief] };
+    let finding = measure(&plane, &island, &holes, [0, 1], 200_000.).expect("the diagonal web clears the relief");
+    assert_eq!(finding.kind, Kind::PlanePerforation);
+    assert!((finding.at.x_nm - 4_550_000).abs() < 1_000);
+    assert!((finding.at.y_nm - 4_550_000).abs() < 1_000);
+    assert!(measure(&plane, &island, &holes, [0, 1], 100_000.).is_none());
 }
 
 /// The middle of a box, rounded to the board grid.

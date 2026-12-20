@@ -199,17 +199,22 @@ pub(super) struct Thermal {
 }
 
 impl Thermal {
+    /// Use the same offset contour for pouring and identifying intended spoke copper.
+    pub(super) fn gap_shape(contour: &Contour, gap: i64, memo: &Memo) -> Result<Regions, String> {
+        let margin = gap + CLEARANCE_RESERVE_NM;
+        match ContourPlacement::new(contour, margin) {
+            Some(placement) => placement.build(contour, margin, memo),
+            None => region(contour, margin),
+        }
+    }
+
     /// Prepare one pad's copper body, its clearance gap and its four candidate spokes.
     /// A contour without a compact placement is built in absolute coordinates and never
     /// uses a local template.
     pub(super) fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32, memo: &Memo) -> Result<Self, String> {
         let contour = &object.contour;
-        let margin = gap + CLEARANCE_RESERVE_NM;
-        let placement = ContourPlacement::new(contour, margin);
-        let gap_shape = match placement {
-            Some(placement) => placement.build(contour, margin, memo)?,
-            None => region(contour, margin)?,
-        };
+        let placement = ContourPlacement::new(contour, gap + CLEARANCE_RESERVE_NM);
+        let gap_shape = Self::gap_shape(contour, gap, memo)?;
         let body = ContourPlacement::new(contour, 0);
         let body_shape = match body {
             Some(body) => body.build(contour, 0, memo)?,

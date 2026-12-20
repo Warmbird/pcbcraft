@@ -274,8 +274,8 @@ fn own_thermal_spokes_are_not_webs() {
     assert!(!reliefs.is_empty(), "the plane's own pads have thermal reliefs");
     let report = s.check_design(&limit).unwrap();
     for finding in findings(&report, "plane_perforation") {
-        let (x, y) = (finding["at"]["x_nm"].as_i64().unwrap() as f64, finding["at"]["y_nm"].as_i64().unwrap() as f64);
-        assert!(!reliefs.iter().any(|&[x0, y0, x1, y1]| (x0..=x1).contains(&x) && (y0..=y1).contains(&y)), "{finding}");
+        let at = [finding["at"]["x_nm"].as_i64().unwrap(), finding["at"]["y_nm"].as_i64().unwrap()];
+        assert!(reliefs.iter().all(|relief| relief.contains(at).unwrap() == Some(false)), "{finding}");
     }
     assert!(findings(&report, "plane_perforation_unavailable").is_empty(), "{report}");
     assert_job_matches(&s, &limit);
