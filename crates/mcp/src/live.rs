@@ -2,6 +2,8 @@
 //! its undo history; window commands run through the editor's own handlers.
 
 use std::io;
+#[cfg(all(not(target_arch = "wasm32"), feature = "plugins"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
     path::Path,
@@ -24,7 +26,7 @@ use crate::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
-    backend::{Backend, Catalog, call_session_timed, legacy_api_metadata},
+    backend::{Backend, CallContext, Catalog, call_session_timed, legacy_api_metadata},
     timing::{EditorTiming, PhaseDetails, TIMING_ENVELOPE_OVERHEAD, WIRE_TIMING_KEY, elapsed_ns},
 };
 
@@ -78,6 +80,9 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
+        pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
+            "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
+        }
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
@@ -549,6 +554,48 @@ impl Backend for Remote {
         Ok((reply["result"].take(), warnings))
     }
 
+    fn execute_with_context(&mut self, request: Value, context: &CallContext) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(feature = "plugins")]
+        if request["command"].as_str() == Some(pcbcraft_engine::plugin_host::RUN_COMMAND) {
+            if context.cancelled.load(Ordering::Acquire) {
+                return Err(crate::plugin::failure_from_host_error(pcbcraft_engine::plugin_host::HostError::Cancelled));
+            }
+            // A delayed cancellation must not stop another client's run.
+            static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let run_id = format!("{}:{}", std::process::id(), NEXT_RUN.fetch_add(1, Ordering::Relaxed));
+            let mut request = request;
+            request["plugin_run_id"] = json!(run_id);
+            let port = self.port;
+            let token = self.token.clone();
+            let cancel = Arc::clone(&context.cancelled);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_watch = Arc::clone(&done);
+            let watcher = std::thread::Builder::new()
+                .name("mcp-plugin-cancel".into())
+                .spawn(move || {
+                    while !done_watch.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Acquire) {
+                            let body = json!({"method": "plugin.cancel", "params": {"plugin_run_id": run_id}});
+                            let reply =
+                                Connection::connect(port, &token, body, Duration::from_secs(2)).and_then(|mut peer| peer.receive(MAX_REPLY_BYTES));
+                            // The control channel may still be waiting for the UI to register this run.
+                            if matches!(reply, Ok(Some(value)) if value["result"]["cancelled"] == true) {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                })
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("Could not watch plugin cancellation: {error}")))?;
+            let result = self.execute(request);
+            done.store(true, Ordering::Release);
+            let _ = watcher.join();
+            return result;
+        }
+        let _ = context;
+        self.execute(request)
+    }
+
     /// Enable or disable per-phase timing on this live remote backend.
     fn set_timing_enabled(&mut self, enabled: bool) {
         self.timing_enabled = enabled;
@@ -592,6 +639,14 @@ pub trait Editor {
     /// Implementations without input automation retain an explicit refusal.
     fn ui_command(&mut self, _id: &str, _params: &Value) -> Result<Value, Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "This editor does not support UI input automation"))
+    }
+    /// Handle `plugin.inspect` or refuse direct `plugin.run` on the editor host.
+    /// Live native desktop control channels intercept `plugin.run` ahead of this to execute off
+    /// the UI thread; browser (`wasm32`) builds handle `plugin.inspect` and refuse `plugin.run`
+    /// with "no execution host" here.
+    #[cfg(feature = "plugins")]
+    fn plugin_command(&mut self, _id: &str, _params: &Value) -> Option<Result<Value, Failure>> {
+        None
     }
     /// Apply any host-owned preference returned by a successful session Undo or Redo.
     fn restore_local_history(&mut self) {}
@@ -643,7 +698,14 @@ pub fn normalize_request(request: &mut Value) -> Result<(), Failure> {
 /// # Errors
 /// Returns a version failure for a known engine command with a malformed or different version.
 pub fn check_deferred_version(id: &str, params: &Value) -> Result<(), Failure> {
-    if !params["version"].is_null() && pcbcraft_engine::command(id).is_some() {
+    if params["version"].is_null() {
+        return Ok(());
+    }
+    // Host-provided plugin commands share the API version but are outside the engine catalog.
+    let known = pcbcraft_engine::command(id).is_some();
+    #[cfg(feature = "plugins")]
+    let known = known || crate::plugin::is_plugin_command(id);
+    if known {
         command_api::check_version(id, &params["version"], COMMAND_API_VERSION)?;
     }
     Ok(())
@@ -684,8 +746,15 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
+/// Prepare the replacement before asking the host for permission to publish it.
+fn apply_group_rebind(session: &mut Session, params: &Value, authorize: impl FnOnce() -> Result<(), Failure>) -> Result<u64, Failure> {
+    let prepared = session.prepare_group_rebind(&params["params"])?.finish()?;
+    authorize()?;
+    Ok(session.commit_group_rebind(prepared)?)
+}
+
 /// Dispatch through the same live policy, letting the host authorize effectful package completion,
-/// bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
+/// group rebinds, bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
 /// not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
@@ -716,7 +785,7 @@ pub fn call_editor_with_package_commit_timed(
 /// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
 /// exports and the netlist comparison fail with their own message when their file is too large for
 /// a live reply. An unknown method is an invalid request.
-fn call_editor_with_commit_limit(
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -740,7 +809,9 @@ fn call_editor_with_commit_limit(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => call_session(editor.session(), method, params),
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
+            call_session(editor.session(), method, params)
+        }
         "editor.inspect" => Ok(editor.inspect()),
         "engine.execute" => {
             let id = command_id(params)?;
@@ -753,6 +824,13 @@ fn call_editor_with_commit_limit(
             }
             if let Some(failure) = editor.refusal_failure(id) {
                 return Err(failure);
+            }
+            #[cfg(feature = "plugins")]
+            if crate::plugin::is_plugin_command(id) {
+                check_deferred_version(id, params)?;
+                if let Some(result) = editor.plugin_command(id, &params["params"]) {
+                    return result;
+                }
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -775,6 +853,12 @@ fn call_editor_with_commit_limit(
                     authorize()?;
                 }
                 return editor.session().commit_package_completion(prepared).map_err(Failure::from);
+            }
+            if pcbcraft_engine::part_groups::is_rebind(id, &params["params"]) {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let revision = apply_group_rebind(session, params, authorize)?;
+                return Ok(if params["inspect"].as_bool() == Some(false) { json!({"revision": revision}) } else { session.inspect() });
             }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 check_deferred_version(id, params)?;
@@ -839,6 +923,7 @@ fn call_editor_with_commit_limit(
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
                     _ => Ok(result),
                 };
             }
@@ -852,7 +937,7 @@ fn call_editor_with_commit_limit(
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor_with_commit_limit_timed(
+pub(crate) fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -889,7 +974,7 @@ fn call_editor_with_commit_limit_timed(
             }
             Ok(Value::Array(commands))
         }
-        "project.inspect" | "project.cross_probe" | "project.resolve_counterparts" => {
+        "project.inspect" | "project.inspect_page" | "project.cross_probe" | "project.resolve_counterparts" => {
             timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
             call_session_timed(editor.session(), method, params, timing)
         }
@@ -926,6 +1011,19 @@ fn call_editor_with_commit_limit_timed(
             if let Some(failure) = editor.refusal_failure(id) {
                 timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
                 return Err(failure);
+            }
+            #[cfg(feature = "plugins")]
+            if crate::plugin::is_plugin_command(id) {
+                if let Err(error) = check_deferred_version(id, params) {
+                    timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                    return Err(error);
+                }
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                if let Some(result) = editor.plugin_command(id, &params["params"]) {
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                    return result;
+                }
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES)
                 && let Err(error) = check_deferred_version(id, params)
@@ -970,6 +1068,22 @@ fn call_editor_with_commit_limit_timed(
                 let result = editor.session().commit_package_completion(prepared).map_err(Failure::from);
                 timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(commit_start));
                 return result;
+            } else if pcbcraft_engine::part_groups::is_rebind(id, &params["params"]) {
+                let version = check_deferred_version(id, params);
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                version?;
+                let session = editor.session();
+                let exec_start = Instant::now();
+                let result = apply_group_rebind(session, params, authorize);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                let revision = result?;
+                if params["inspect"] == false {
+                    return Ok(json!({"revision": revision}));
+                }
+                let inspect_start = Instant::now();
+                let value = session.inspect();
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                return Ok(value);
             } else if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 if let Err(error) = check_deferred_version(id, params) {
                     timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
@@ -1082,7 +1196,12 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
+                if matches!(
+                    id,
+                    pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
+                ) {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
@@ -1092,6 +1211,12 @@ fn call_editor_with_commit_limit_timed(
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => {
                         let size_start = Instant::now();
                         let checked = board_netlist_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::board::dxf::EXPORT_DXF => {
+                        let size_start = Instant::now();
+                        let checked = dxf_reply(result);
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
@@ -1145,38 +1270,56 @@ fn call_editor_with_commit_limit_timed(
 
 /// Cap the live board export and retain its headless export and dry-run guidance.
 fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(
+    bounded_netlist_reply_with_limit(
         result,
+        MAX_REPLY_BYTES,
         "Board netlist reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_netlist in a headless session for the full export, or use dry_run for findings only.",
+    )
+}
+
+/// Cap the live DXF reply using the same budget as a board export.
+fn dxf_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply_with_limit(
+        result,
+        MAX_REPLY_BYTES,
+        "DXF export reply exceeds the live editor's 16 MiB limit. Choose fewer layers, or save the project and run pcb.export_dxf in a headless session.",
     )
 }
 
 /// Cap the live Specctra design reply with the board netlist's budget and point to the
 /// headless export for a design too large for the live editor.
 fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(
+    bounded_netlist_reply_with_limit(
         result,
+        MAX_REPLY_BYTES,
         "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
     )
 }
 
 /// Cap the live IPC-2581 reply with the same budget and point to the headless export.
 fn ipc2581_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(
+    bounded_netlist_reply_with_limit(
         result,
+        MAX_REPLY_BYTES,
         "IPC-2581 reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_ipc2581 in a headless session.",
     )
 }
 
 /// Cap the live comparison reply using the same budget as a board export.
 fn comparison_netlist_reply(result: Value) -> Result<Value, Failure> {
-    bounded_netlist_reply(result, "Netlist comparison reply exceeds the live editor's 16 MiB limit.")
+    comparison_netlist_reply_with_limit(result, MAX_REPLY_BYTES)
+}
+
+/// Cap a live comparison reply against `limit`, failing with `unavailable` when the escaped
+/// `result` frame would exceed it.
+pub fn comparison_netlist_reply_with_limit(result: Value, limit: usize) -> Result<Value, Failure> {
+    bounded_netlist_reply_with_limit(result, limit, "Netlist comparison reply exceeds the live editor's 16 MiB limit.")
 }
 
 /// Measure the escaped payload including its `result` envelope, without allocating another
 /// buffer. The framing newline is not counted by `Connection::receive`. An oversized reply
 /// fails with `unavailable` and the caller's message.
-fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failure> {
+fn bounded_netlist_reply_with_limit(result: Value, limit: usize, too_large: &str) -> Result<Value, Failure> {
     struct ReplyBudget(usize);
 
     impl io::Write for ReplyBudget {
@@ -1190,7 +1333,7 @@ fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failur
         }
     }
 
-    serde_json::to_writer(ReplyBudget(MAX_REPLY_BYTES - b"{\"result\":}".len()), &result)
+    serde_json::to_writer(ReplyBudget(limit.saturating_sub(b"{\"result\":}".len())), &result)
         .map_err(|_| Failure::new(ErrorCode::Unavailable, too_large))?;
     Ok(result)
 }
@@ -1273,6 +1416,20 @@ mod tests {
         assert!(refused.message().contains("16 MiB") && refused.message().contains("headless"), "{refused}");
         let dry = json!({"revision":7,"netlist":{"files":[{"name":"netlist.json"}],"findings":[]}});
         assert_eq!(board_netlist_reply(dry.clone()).unwrap(), dry);
+    }
+
+    /// DXF text expands on the wire; keep the export guidance when the escaped frame is too large.
+    #[test]
+    fn live_dxf_reply_counts_escaping_and_envelope() {
+        let report = |text: String| json!({"revision":7,"dxf":{"files":[{"name":"board.dxf","contents":text}]}});
+        let overhead = serde_json::to_vec(&json!({"result":report(String::new())})).unwrap().len();
+        let length = MAX_REPLY_BYTES - overhead;
+        let text = "\n".repeat(length / 2) + &"x".repeat(length % 2);
+        let fits = report(text.clone());
+        assert_eq!(dxf_reply(fits.clone()).unwrap(), fits);
+        let error = dxf_reply(report(text + "x")).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
+        assert!(error.message().contains("fewer layers") && error.message().contains("pcb.export_dxf"));
     }
 
     /// Compare replies use the same escaped frame budget but have their own diagnostic.

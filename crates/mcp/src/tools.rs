@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::timing::elapsed_ns;
 use crate::{
     Failure,
-    backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
+    backend::{Backend, CallContext, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
     compact::{COMPACT_LIST_BUDGET, compact_list_admitted, continuation},
     timing::PhaseDetails,
 };
@@ -33,15 +33,19 @@ enum Effect {
     Edits,
 }
 
-fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+fn tool_with_schema(name: &str, title: &str, desc: &str, input_schema: Value, effect: Effect) -> Value {
     let read_only = matches!(effect, Effect::ReadOnly);
     json!({
         "name": name,
         "title": title,
         "description": desc,
-        "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
+        "inputSchema": input_schema,
         "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": false},
     })
+}
+
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    tool_with_schema(name, title, desc, json!({"type": "object", "properties": props, "required": required, "additionalProperties": false}), effect)
 }
 
 /// Every tool, as `tools/list` gives them.
@@ -79,10 +83,18 @@ pub fn tool_definitions() -> Vec<Value> {
             &["command"],
             Effect::Edits,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        tool_with_schema(
+            crate::design_check::METHOD,
+            "Run a cancellable PCB design check",
+            "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
+            crate::design_check::input_schema(),
+            Effect::ReadOnly,
+        ),
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
-            "Provide either terminal or pad using the address shown by inspect_project.",
+            "Provide either terminal or pad using the address shown by inspect_project. From a paged terminal row pass its endpoint as terminal, without the sheet.",
             json!({"terminal": {"type":"object"}, "pad": {"type":"object"}}),
             &[],
             Effect::ReadOnly,
@@ -104,6 +116,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "effective_fields": {"type": "boolean", "default": false}
             }),
             &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "inspect_project_page",
+            "Read one project inspection page",
+            "Select a collection with kind, or use summary for fixed-size hex chunks without page_size. Pass next_cursor unchanged to continue.",
+            json!({
+                "kind": {"type": "string", "enum": ["summary", "terminal", "track", "via"]},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": pcbcraft_engine::inspection_page::MAX_PAGE_SIZE},
+                "cursor": {"type": "object"}
+            }),
+            &["kind"],
             Effect::ReadOnly,
         ),
         tool(
@@ -342,7 +366,7 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
 /// as the structured result, so a client that reads only `structuredContent` still sees the
 /// result (#860); a success without warnings is text only. A failure is a coded tool error.
-fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>) -> Value {
+fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>, context: &CallContext) -> Value {
     let (request, picture) = measure(recorder, check_args_slot, || {
         let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
         if let Some(version) = args.get("version") {
@@ -350,7 +374,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         }
         (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
     });
-    let executed = on_backend(backend, recorder, |backend| backend.execute(request));
+    let executed = on_backend(backend, recorder, |backend| backend.execute_with_context(request, context));
     measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
@@ -513,18 +537,31 @@ fn listed_commands(all: &[Value], args: &Value, backend: &dyn Backend) -> Vec<Va
 /// refuses, and `allowed_only` drops them from the list. With a `recorder`, the same dispatch
 /// also adds backend execution, argument checks, catalog revision hashing and tool-result
 /// formatting to it; `None` runs the call untimed.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: Option<&mut PhaseDetails>) -> Value {
+    call_tool_with_context(backend, name, args, recorder, &CallContext::default())
+}
+
+/// Like [`call_tool`], forwarding a [`CallContext`] for cancellation and progress reporting.
+pub(crate) fn call_tool_with_context(
+    backend: &mut dyn Backend,
+    name: &str,
+    args: &Value,
+    mut recorder: Option<&mut PhaseDetails>,
+    context: &CallContext,
+) -> Value {
     let recorder = &mut recorder;
     match name {
         "list_commands" => list_commands(backend, args, recorder),
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),
-        "execute" => execute(backend, args, recorder),
-        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
+        "execute" => execute(backend, args, recorder, context),
+        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_project_page" | "design_check_job" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),
                 "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
                 "inspect_project" => ("project.inspect", args.clone()),
+                "inspect_project_page" => ("project.inspect_page", args.clone()),
+                "design_check_job" => ("design_check_job", args.clone()),
                 _ => ("editor.inspect", json!({})),
             };
             let result = on_backend(backend, recorder, |backend| backend.call(method, params));

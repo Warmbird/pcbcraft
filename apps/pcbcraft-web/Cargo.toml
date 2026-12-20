@@ -10,9 +10,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Web always builds with plugin description/inspection only (no Wasmtime on wasm32).
+plugins = []
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-pcbcraft-app = { workspace = true }
-pcbcraft-engine = { workspace = true }
+pcbcraft-app = { workspace = true, features = ["plugins"] }
+pcbcraft-engine = { workspace = true, features = ["plugins"] }
 eframe = { workspace = true }
 log = { workspace = true }
 js-sys = "0.3"

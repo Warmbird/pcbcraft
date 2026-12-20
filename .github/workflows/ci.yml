@@ -83,6 +83,7 @@ jobs:
       - run: python -B scripts/check-footprint-schemas.py
       - run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - run: node --test scripts/test-part-field-name-contract.cjs
       - run: node scripts/test-native-library-picker.cjs
 
   quick-compile:
@@ -147,6 +148,15 @@ jobs:
         run: python -B scripts/ci/native.py
         env:
           CI_MODE: ${{ needs.changes.outputs.mode }}
+      - name: Exercise the Rust component through the desktop editor, MCP and CLI
+        if: needs.changes.outputs.mode == 'full'
+        env:
+          PCBCRAFT_RUST_PROOF: ${{ runner.temp }}/rust-proof
+        run: |
+          rustup target add wasm32-unknown-unknown
+          python -B scripts/build-plugin-fixtures.py --rust "$PCBCRAFT_RUST_PROOF"
+          cargo test --locked --profile ci -p pcbcraft-app -p pcbcraft-mcp -p pcbcraft-cli --features plugins --lib plugin_tests
+          cargo test --locked --profile ci -p pcbcraft-cli --features plugins --test plugin_output
       - name: Test command-contract workflow baseline
         run: python -B -m unittest discover -s scripts -p 'test_command_contract_workflow.py'
 
