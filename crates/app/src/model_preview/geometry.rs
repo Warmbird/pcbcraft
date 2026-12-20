@@ -1,5 +1,6 @@
 //! Disposable STEP surface geometry; no session, files, or viewport state live here.
-use pcbcraft_engine::library::parts::{ModelRecord, UpAxis};
+use crate::model_frame::{alignment_transform, point};
+use pcbcraft_engine::library::parts::ModelRecord;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
 use solidcraft_viewport_gpu::view::{GpuScene, Palette, PaletteIndex};
@@ -13,11 +14,6 @@ pub(super) struct Mesh {
     pub bounds: Bounds,
     pub scene: GpuScene,
     pub triangles: usize,
-}
-
-/// Use the shared engine alignment transform so the board viewer, package editor and inspection agree.
-pub(crate) fn alignment_transform(alignment: Option<pcbcraft_engine::library::parts::Alignment>) -> pcbcraft_geometry::Transform {
-    pcbcraft_engine::board::model_pose::alignment_transform(alignment)
 }
 
 /// Keep one verified tessellation while editing offsets and rotations.
@@ -127,19 +123,6 @@ fn pack(
         return Err("The STEP file has no renderable solid geometry.".into());
     }
     Ok(count)
-}
-
-/// Apply F = T(offset) · Rx(+90°) for Y-up records, then convert nm to renderer millimetres.
-fn point([x, y, z]: [i64; 3], record: &ModelRecord) -> Vec3 {
-    let [x, y, z] = [x as f64, y as f64, z as f64];
-    let frame = record.source_frame;
-    let [x, y, z] = if frame.is_some_and(|frame| frame.up_axis == Some(UpAxis::Y)) { [x, -z, y] } else { [x, y, z] };
-    let offset = frame.and_then(|frame| frame.origin_offset);
-    Vec3::new(
-        (x + offset.map_or(0, |offset| offset.x_nm) as f64) / 1_000_000.0,
-        (y + offset.map_or(0, |offset| offset.y_nm) as f64) / 1_000_000.0,
-        (z + offset.map_or(0, |offset| offset.z_nm) as f64) / 1_000_000.0,
-    )
 }
 
 fn array(point: Vec3) -> [f32; 3] {
