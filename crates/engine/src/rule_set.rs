@@ -3,12 +3,15 @@
 //! The document carries board limits, net classes and scoped design rules in the fields and
 //! integer nanometres their own commands use, checked by the same functions. It leaves out
 //! everything tied to one design: which nets are in a class, differential pairs, matching groups,
-//! zones, rule areas, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
+//! zones, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
 //! A class's electrical intent, such as its working voltage, is left out too; an import keeps the
 //! value the receiving project has.
 //!
 //! [`plan`] compares a document with a project without changing it, and [`commands`] publishes an
 //! accepted comparison as one undo step.
+//!
+//! Rule areas refer to the source board's outline coordinates and layer IDs. They are not
+//! exported, and applying board limits preserves the receiving board's own rule areas.
 
 use crate::{
     board::{
