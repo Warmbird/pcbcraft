@@ -213,7 +213,7 @@ impl Ends {
                             layers.into_iter().map(move |layer| End {
                                 kind: EndKind::Via,
                                 id: via.id,
-                                layer: Some(layer),
+                                layers: Some(vec![layer]),
                                 at: via.at,
                                 shaft_end: None,
                                 radius: diameter as f64 / 2.,
@@ -221,7 +221,14 @@ impl Ends {
                         })
                         .collect::<Vec<_>>()
                 } else {
-                    vec![End { kind: EndKind::Via, id: via.id, layer: None, at: via.at, shaft_end: None, radius: via.diameter_nm as f64 / 2. }]
+                    vec![End {
+                        kind: EndKind::Via,
+                        id: via.id,
+                        layers: via.span_layers(),
+                        at: via.at,
+                        shaft_end: None,
+                        radius: via.diameter_nm as f64 / 2.,
+                    }]
                 }
             }))
             .collect();

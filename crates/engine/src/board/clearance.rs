@@ -1156,6 +1156,7 @@ mod tie_clearance_tests {
         let stale_addr = NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(0xdead_beef) };
         let via_id = Uuid::from_u128(0xabc2);
         Arc::make_mut(&mut Arc::make_mut(&mut project).board).vias.push(Via {
+            span: None,
             stitch_group: None,
             id: via_id,
             at: via_at,

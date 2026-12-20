@@ -198,7 +198,6 @@ fn build_five_track_proposal(fixture: &BoardFixture, query: &ClearanceQuery) -> 
                     diameter_nm: DEFAULT_VIA_DIAMETER_NM,
                     drill_nm: DEFAULT_VIA_DRILL_NM,
                     test_points: Default::default(),
-                    pad_stack: None,
                 },
                 source_idx,
                 hint.clone(),

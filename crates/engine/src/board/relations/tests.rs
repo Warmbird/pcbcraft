@@ -2105,6 +2105,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::ADD_VIA => {
                 assert!(props.remove("pad_stack").is_some());
+                assert!(props.remove("span").is_some());
             }
             crate::netlist::COMPARE_NETLIST => {
                 assert!(props.remove("inputs").is_some());
@@ -2333,7 +2334,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 }
             }
             // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
-            crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
+            crate::ADD_VIA_ARRAY => {
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
             }
             // Optional recorded pointer samples for trace-mode routing; shares the `previous`

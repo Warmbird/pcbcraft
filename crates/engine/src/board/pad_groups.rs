@@ -364,7 +364,7 @@ fn check_placed_tie(
             if (via.has_pad_stack() || via.span.is_some()) && !order.is_empty() {
                 resolved.via_conductive_layer_groups(via, &order).into_iter().any(|(diameter, layers)| {
                     let contour = Contour::capsule(via.at, via.at, diameter as f64 / 2.0);
-                    layers.into_iter().any(|layer| touches(Some(layer), &contour))
+                    touches(Some(&layers), &contour)
                 })
             } else {
                 touches(None, &Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.0))

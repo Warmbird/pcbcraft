@@ -604,17 +604,18 @@ impl Contacts {
             let contour = land.contour();
             pad_contours.push(contour.clone());
             shapes.push(CopperShape::Linear(contour));
-            layers.push(land.layers.clone());
+            layers.push(Some(land.layers.clone()));
         }
         for track in tracks {
             yield_unit().await;
             shapes.push(CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
-            layers.push(vec![track.layer]);
+            layers.push(Some(vec![track.layer]));
         }
         for (index, via) in vias.iter().enumerate() {
             yield_unit().await;
             let groups = via_groups.and_then(|all| all.get(index)).map(Vec::as_slice);
             shapes.push(CopperShape::via_with_groups(via, copper_order, groups));
+            layers.push(via.span_layers());
         }
         for shape in &shapes {
             yield_unit().await;
@@ -661,7 +662,7 @@ impl Contacts {
                 continue;
             }
             let touching = if pads_only {
-                self.layers[node].iter().any(|layer| self.layers[other].contains(layer))
+                super::shares_layer(self.layers[node].as_ref(), self.layers[other].as_ref())
                     && self.pad_contours[node].overlaps(&self.pad_contours[other])
             } else {
                 let (a, b) = (self.bounds[node], self.bounds[other]);
@@ -671,9 +672,9 @@ impl Contacts {
                     && a[1] <= b[3]
                     && b[1] <= a[3]
                     && self.shapes[node].touches_with_layers(
-                        self.layers.get(node).map(Vec::as_slice),
+                        self.layers.get(node).and_then(Option::as_deref),
                         &self.shapes[other],
-                        self.layers.get(other).map(Vec::as_slice),
+                        self.layers.get(other).and_then(Option::as_deref),
                     )
             };
             if touching {

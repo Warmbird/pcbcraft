@@ -468,7 +468,17 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> Resu
     if lands.len() + view.tracks().len() + view.vias().len() > MAX_VIA_REPORT_OBJECTS {
         return Err(format!("Via resolution supports at most {MAX_VIA_REPORT_OBJECTS} projected lands, tracks and vias combined."));
     }
-    let (copper, members) = track::islands(&lands, view.tracks(), view.vias());
+    let (copper, members) = track::islands_with_arc_geoms(
+        track::CopperItems {
+            lands: &lands,
+            tracks: view.tracks(),
+            vias: view.vias(),
+            arcs: &[],
+            copper_order: &view.copper_order(),
+            via_groups: view.resolve_via_conductive_groups_if_dynamic().as_deref(),
+        },
+        &[],
+    );
     let via_start = lands.len() + view.tracks().len();
     let nets: Vec<_> = lands.iter().map(|land| Pad::parse(&land.key.0, &land.key.1).and_then(&pad_net)).collect();
     let mut result = BTreeMap::new();

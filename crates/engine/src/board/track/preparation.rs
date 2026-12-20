@@ -676,6 +676,7 @@ impl CopperEditJob {
         matches!(
             self.command,
             ESCAPE_PADS
+                | SET_VIA_PAD_STACK
                 | REPLACE_TRACK_PATH
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
