@@ -918,7 +918,7 @@ mod tests {
         assert!(!root.exists());
     }
 
-    /// A pair-class project (project/80) owns `variants/` only while it lists variants. Without
+    /// A pair-class project (project/81) owns `variants/` only while it lists variants. Without
     /// them, a user file there is left alone; the first variant refuses a conflicting file, and
     /// once saved the variants reopen, preview, refuse a stray document and count for Trash.
     #[test]
@@ -933,7 +933,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -947,7 +947,7 @@ mod tests {
 
         session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         let listed = format!("variants/{id}.json");
         assert!(authored.contains_key(&listed));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
@@ -977,9 +977,9 @@ mod tests {
         assert_eq!(load(&recycled).unwrap(), authored);
     }
 
-    /// A pair-class project (project/80) without Simulation setups leaves an unmanaged
+    /// A pair-class project (project/81) without Simulation setups leaves an unmanaged
     /// `simulation.json` untouched; saving the first setup sets `simulation_setup: true` and
-    /// refuses to overwrite it, and once saved project/80 owns, reloads, previews and recycles
+    /// refuses to overwrite it, and once saved project/81 owns, reloads, previews and recycles
     /// `simulation.json`.
     #[test]
     fn pair_class_project_owns_simulation_setup_only_when_declared() {
@@ -996,7 +996,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let unmanaged = root.join(SIMULATION_SETUP_PATH);
@@ -1008,7 +1008,7 @@ mod tests {
         let sheet = session.project().unwrap().sheet_target().id();
         session.apply(SET_SETUP, &json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         assert!(authored.contains_key(SIMULATION_SETUP_PATH));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
         assert!(refusal.contains(SIMULATION_SETUP_PATH), "{refusal}");
@@ -1028,9 +1028,9 @@ mod tests {
         assert_eq!(load(&recycled).unwrap(), authored);
     }
 
-    /// A pair-class project (project/80) without review comments leaves an unmanaged `comments/`
+    /// A pair-class project (project/81) without review comments leaves an unmanaged `comments/`
     /// file untouched; saving the first comment sets `comments: true` and refuses to overwrite a
-    /// conflicting comment file, and once saved project/80 owns, reloads, previews and recycles
+    /// conflicting comment file, and once saved project/81 owns, reloads, previews and recycles
     /// `comments/`.
     #[test]
     fn pair_class_project_owns_comments_only_when_declared() {
@@ -1044,7 +1044,7 @@ mod tests {
             .apply("pair_classes.set", &json!({"class":class,"name":"Wide","priority":0,"pairs":[],"expected_revision":session.revision()}))
             .unwrap();
         let classes = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&classes[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         save(&root, None, &classes, &mut |_| Ok(())).unwrap();
 
         let id = "00000000-0000-0000-0000-000000000084";
@@ -1061,7 +1061,7 @@ mod tests {
             .unwrap();
         let comment_id = reply["comment"].as_str().unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/80"));
+        assert_eq!(document_format(&authored[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/81"));
         assert!(authored.contains_key(&format!("comments/{comment_id}.json")));
         let refusal = save(&root, Some(&classes), &authored, &mut |_| Ok(())).unwrap_err();
         assert!(refusal.contains("comments"), "{refusal}");

@@ -197,6 +197,7 @@ impl OccurrencePreparation {
             Instances {
                 circuit_uses: vec![CircuitUse { id: self.circuit }],
                 sheet_occurrences: self.records,
+                component_instances: Vec::new(),
                 net_registry: None,
                 part_group_memberships: None,
             },
