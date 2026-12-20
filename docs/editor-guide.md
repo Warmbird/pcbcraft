@@ -867,11 +867,14 @@ sort change only the display, never the saved project. Click a row or cell to se
 frame the selected component on its sheet. Double-click an editable cell (or press
 **Enter** / **F2**) for direct inline editing, paste a tab-separated spreadsheet range
 from the clipboard starting at the active cell, or use the **Field** / **New value**
-controls for a grouped selection edit. An empty value removes an optional field and its
+controls for a grouped selection edit. A paste accepts up to 1 MiB, 4,096 rows, 128 columns
+and 16,384 cells. After expanding groups, the incoming cells and other pending edits must
+fit within 16,384 cells and 1 MiB of values. An empty value removes an optional field and its
 saved appearance on every unit. Reference and Value require nonempty text, and Reference
 stays read-only on multi-part grouped rows. **Preview** runs a dry-run validation and
 lists every change, old and new, on the shown rows; hidden rows are never edited, and
-changing the filter, selection, staged cell edits or field inputs drops the preview.
+changing the shown components or staged edits drops a cell preview. Sorting alone keeps
+that preview. Changing the selection or field inputs invalidates a grouped selection preview.
 **Apply** commits all previewed edits as one undo step and **Cancel** discards them. A
 duplicate reference, a footprint whose pins and pads do not match, an out-of-bounds
 paste, or an edit made elsewhere since the preview is refused with the reason, and
