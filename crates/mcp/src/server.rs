@@ -1362,3 +1362,40 @@ impl Write for SharedWriter {
         guard.flush()
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn decoded_notifications_reach_active_and_pending_without_consuming_mixed_batches() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let state = Mutex::new(Cancellations { active: Some(("17".into(), flag.clone())), ..Default::default() });
+        let mixed = r#"[{"method":"ping","id":1},{"method":"notifications\/cancelled","params":{"requestId":17}}]"#;
+        assert!(!consume_cancellations(mixed, &state));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(consume_cancellations(r#"[{"method":"notifications/\u0063ancelled","params":{"requestId":18}}]"#, &state));
+        let mut state = state.lock().unwrap();
+        assert!(!state.pending.take("17"));
+        assert!(state.pending.take("18"));
+        assert!(!state.pending.take("18"));
+    }
+
+    #[test]
+    fn pending_capacity_fails_closed_only_on_new_overflow() {
+        let mut pending = PendingCancellations::default();
+        for id in 0..256 {
+            pending.insert(id.to_string());
+        }
+        pending.insert("0".into());
+        assert!(!pending.take("256"));
+        assert!(pending.take("1"));
+        pending.insert("256".into());
+        pending.insert("257".into());
+        assert!(pending.take("257"));
+        assert!(pending.take("258"));
+        let mut bytes = PendingCancellations { bytes: MAX_LINE, ..Default::default() };
+        bytes.insert("1".into());
+        assert!(bytes.take("2"));
+    }
+}
