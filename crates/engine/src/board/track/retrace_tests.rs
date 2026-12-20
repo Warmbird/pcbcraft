@@ -42,14 +42,85 @@ fn track(s: &Session, id: Uuid) -> Track {
     view(s).tracks().iter().find(|t| t.id == id).unwrap().clone()
 }
 
-/// Minimal retrace params for `ids` at the current revision.
+/// Original rule-retrace scenarios explicitly opt in to both shrinking and partial fits.
 fn basic(s: &Session, board: Uuid, ids: &[Uuid]) -> Value {
-    json!({"board":board,"tracks":ids,"expected_revision":s.revision()})
+    json!({"board":board,"tracks":ids,"expected_revision":s.revision(),"match_preferred":true,"largest_fit":true})
 }
 
 /// Execute `pcb.retrace_tracks` and return its report.
 fn run(s: &mut Session, p: &Value) -> Value {
-    s.execute(RETRACE_TRACKS, p).unwrap()["retrace_tracks"].clone()
+    let mut params = p.clone();
+    if params["dry_run"] != true {
+        params["dry_run"] = json!(true);
+        let preview = s.execute(RETRACE_TRACKS, &params).unwrap();
+        params["dry_run"] = json!(false);
+        params["reviewed"] = preview["retrace_tracks"]["changes"].clone();
+    }
+    s.execute(RETRACE_TRACKS, &params).unwrap()["retrace_tracks"].clone()
+}
+
+/// Exact and fallback widening never take width away. Only Match preferred may shrink.
+#[test]
+fn retrace_width_policies_and_no_fit() {
+    let (mut s, b, l) = fixture(300_000);
+    let ids = add(&mut s, b, l, 400_000, &[(0, 0), (5_000_000, 0)]);
+    let mut p = json!({"board":b,"tracks":ids,"expected_revision":s.revision()});
+    assert_eq!(run(&mut s, &p)["segments"][0]["stop"]["reason"], "widen_only");
+    p["largest_fit"] = json!(true);
+    assert_eq!(run(&mut s, &p)["changed"], false);
+    p["match_preferred"] = json!(true);
+    p["largest_fit"] = json!(false);
+    assert_eq!(run(&mut s, &p)["segments"][0]["narrowed"], true);
+    assert_eq!(track(&s, ids[0]).width_nm, 300_000);
+    for (pitch, width) in [(330_000, 200_000), (350_000, 240_000)] {
+        let (mut s, b, _, ids) = pair(300_000, [200_000, 200_000], pitch, true);
+        let mut p = json!({"board":b,"tracks":[ids[0]],"expected_revision":s.revision()});
+        let exact = run(&mut s, &p);
+        assert_eq!(exact["changed"], false);
+        assert_eq!(exact["segments"][0]["stop"]["blocker"], json!(ids[1]));
+        p["largest_fit"] = json!(true);
+        assert_eq!(run(&mut s, &p)["segments"][0]["new_width_nm"], width);
+    }
+}
+
+/// Reviewed subsets keep the original shared fit; forged and stale changes leave history alone.
+#[test]
+fn retrace_reviewed_routes() {
+    let (mut s, b, _, ids) = pair(300_000, [200_000, 200_000], 370_000, true);
+    let before = s.snapshot().unwrap();
+    let mut p = json!({"board":b,"all_routes":true,"largest_fit":true,"expected_revision":s.revision(),"dry_run":true});
+    let mut changes = run(&mut s, &p)["changes"].clone();
+    assert_eq!(changes.as_object().unwrap().len(), 2);
+    changes.as_object_mut().unwrap().remove(&ids[1].to_string());
+    p["dry_run"] = json!(false);
+    assert!(s.execute(RETRACE_TRACKS, &p).is_err());
+    for key in ["revision", "old_width_nm", "requested_width_nm", "new_width_nm"] {
+        p["reviewed"] = changes.clone();
+        p["reviewed"][ids[0].to_string()][key] = json!(999_999);
+        assert!(s.execute(RETRACE_TRACKS, &p).is_err());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+    p["reviewed"] = changes;
+    s.execute(RETRACE_TRACKS, &p).unwrap();
+    assert_eq!(ids.map(|id| track(&s, id).width_nm), [240_000, 200_000]);
+    assert!(s.execute(RETRACE_TRACKS, &p).is_err());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids.map(|id| track(&s, id).width_nm), [200_000, 200_000]);
+}
+
+/// Excluding a shrink cannot silently change or invalidate the reviewed growth beside it.
+#[test]
+fn retrace_rechecks_joint_clearance() {
+    let (mut s, b, _, ids) = pair(300_000, [200_000, 400_000], 440_000, true);
+    let before = s.snapshot().unwrap();
+    let mut p = json!({"board":b,"all_routes":true,"match_preferred":true,"expected_revision":s.revision(),"dry_run":true});
+    let mut changes = run(&mut s, &p)["changes"].clone();
+    assert_eq!(changes.as_object().unwrap().len(), 2);
+    changes.as_object_mut().unwrap().remove(&ids[1].to_string());
+    p["reviewed"] = changes;
+    p["dry_run"] = json!(false);
+    assert!(matches!(s.execute(RETRACE_TRACKS,&p),Err(CommandError::InvalidParams(msg)) if msg.contains("unsafe")));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
 /// Retrace a named net to its class width, leaving free copper alone. A placed pad relation
@@ -77,6 +148,12 @@ fn retrace_net_class_steps_through_relation_contacts() {
     let counts = |s: &mut Session| s.execute(crate::CHECK_DESIGN, &json!({"board":b})).unwrap()["design_check"]["counts"].clone();
     let baseline = counts(&mut s);
     let mut p = json!({"board":b,"target":target,"expected_revision":s.revision()});
+    p["dry_run"] = json!(true);
+    let preview = run(&mut s, &p);
+    let nets = json!({"board":b,"targets":[target],"expected_revision":s.revision(),"dry_run":true});
+    assert_eq!(run(&mut s, &nets), preview);
+    p["dry_run"] = json!(false);
+    p["reviewed"] = preview["changes"].clone();
     let mut job = s.prepare_copper_edit_owned(RETRACE_TRACKS, p.clone()).unwrap();
     let mut saw_contacts = false;
     while !job.step(1) {
@@ -88,6 +165,7 @@ fn retrace_net_class_steps_through_relation_contacts() {
     assert_eq!(track(&s, chosen[0]), Track { width_nm: 300_000, ..before });
     assert_eq!(track(&s, free[0]).width_nm, 200_000);
     assert_eq!(counts(&mut s), baseline);
+    p.as_object_mut().unwrap().remove("reviewed");
     p["expected_revision"] = json!(s.revision());
     assert_eq!(run(&mut s, &p)["changed"], false);
     s.apply("edit.undo", &json!({})).unwrap();
@@ -211,7 +289,7 @@ fn lock(s: &mut Session, b: Uuid, ids: &[Uuid]) {
     s.apply(SET_COPPER_LOCKED, &json!({"board":b,"tracks":ids,"locked":true,"expected_revision":s.revision()})).unwrap();
 }
 
-/// Locked copper is the only exemption this base has.
+/// Explicit locks protect copper independently of routing constraints.
 #[test]
 fn widen_skips_locked_and_exempt() {
     // This base has only fixed copper, not a separate cleanup exemption flag.
@@ -498,6 +576,7 @@ fn retrace_defers_work_to_resumable_worker_and_cancels_cleanly() {
     assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
 
     // Apply validates once on the worker and publishes without re-running full preparation.
+    params["reviewed"] = preview_report.as_ref().unwrap()["retrace_tracks"]["changes"].clone();
     let mut stale_job = s.prepare_copper_edit_owned(RETRACE_TRACKS, params.clone()).unwrap();
     while !stale_job.step(8) {}
     let stale_prepared = stale_job.take_result().unwrap().unwrap();
@@ -554,7 +633,11 @@ fn retrace_refuses_read_only_non_linear_copper_and_oversized_report() {
 
     // Oversized report is refused with CapExceeded on both dry_run and apply.
     for dry_run in [true, false] {
-        let params = json!({"board": b, "tracks": chosen, "dry_run": dry_run, "expected_revision": rev});
+        let mut params = json!({"board": b, "tracks": chosen, "dry_run": true, "expected_revision": rev});
+        if !dry_run {
+            params["reviewed"] = run(&mut s, &params)["changes"].clone();
+            params["dry_run"] = json!(false);
+        }
         assert!(matches!(s.retrace_tracks_within(&params, 32), Err(CommandError::CapExceeded(_))));
         assert_eq!(s.revision(), rev);
         assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));

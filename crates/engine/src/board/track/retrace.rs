@@ -299,6 +299,15 @@ impl Probe<'_, '_> {
     }
 }
 
+/// Apply accepts only exact entries from the current revision's proposal.
+pub(crate) fn review_schema() -> Value {
+    let width = json!({"type":"integer","minimum":MIN_WIDTH_NM,"maximum":MAX_WIDTH_NM});
+    json!({"type":"object","maxProperties":MAX_SELECTION,"propertyNames":{"format":"uuid"},"additionalProperties":{
+        "type":"object","additionalProperties":false,"required":["revision","old_width_nm","requested_width_nm","new_width_nm"],
+        "properties":{"revision":{"type":"integer","minimum":0},"old_width_nm":width,"requested_width_nm":width,"new_width_nm":width}
+    }})
+}
+
 /// Per-copper-layer widening steps, parsed only through [`parse_widen`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -471,7 +480,7 @@ async fn widen(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], s
             yield_unit().await;
             let layer = rows[group[0]].track.layer;
             if !spec.steps_nm.get(&layer).is_some_and(|steps| steps.contains(&width))
-                || group.iter().any(|&i| rows[i].stop.is_some() || width <= rows[i].preferred)
+                || group.iter().any(|&i| rows[i].stop.is_some() || width <= rows[i].preferred || width <= rows[i].width_nm)
             {
                 continue;
             }
@@ -562,6 +571,42 @@ async fn grow_together(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut 
     Ok(())
 }
 
+/// Try the exact targets together. Restoring a rejected shrink can invalidate a neighbour's
+/// growth, so repeat until stable. Each unsuccessful pass permanently excludes at least one row.
+async fn exact(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
+    for (row, target) in rows.iter_mut().zip(targets) {
+        yield_unit().await;
+        if let Some(target) = target {
+            if let Some(stop) = &target.pad_stop {
+                row.stop = Some(stop.clone());
+            } else {
+                row.install(overlay, row.preferred)?;
+            }
+        }
+    }
+    loop {
+        let mut rejected = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            yield_unit().await;
+            if row.width_nm == row.track.width_nm {
+                continue;
+            }
+            let probe = row.probe(overlay, outline);
+            if let Some(stop) = probe.clearance(row.width_nm, &row.contacts)?.or_else(|| probe.retain_contacts(row.width_nm, &row.contacts)) {
+                rejected.push((i, stop));
+            }
+        }
+        if rejected.is_empty() {
+            return Ok(());
+        }
+        for (i, stop) in rejected {
+            let row = &mut rows[i];
+            row.install(overlay, row.track.width_nm)?;
+            row.stop = Some(stop);
+        }
+    }
+}
+
 /// Reserve minimum widths, then recover existing legal copper before sharing remaining
 /// clearance. This settles forced shrinkage (including rule areas) before any growth.
 /// Derive stops from the final overlay, not from a transient collision during planning.
@@ -599,6 +644,53 @@ async fn retrace(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row],
         }
     }
     Ok(())
+}
+
+/// Rebuild the proposal before accepting any selected changes. Restore excluded widths on
+/// the overlay first, then check the complete remaining combination without replanning it.
+async fn review(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], params: &Value, revision: u64) -> Result<Value, CommandError> {
+    let mut changes = serde_json::Map::new();
+    for row in rows.iter().filter(|row| row.width_nm != row.track.width_nm) {
+        changes.insert(
+            row.track.id.to_string(),
+            json!({"revision":revision,"old_width_nm":row.track.width_nm,
+            "requested_width_nm":row.preferred,"new_width_nm":row.width_nm}),
+        );
+    }
+    if params["dry_run"] == true {
+        if params.get("reviewed").is_some() {
+            return Err(CommandError::InvalidParams("Omit reviewed when requesting a preview.".into()));
+        }
+    } else {
+        let reviewed =
+            params["reviewed"].as_object().ok_or_else(|| CommandError::InvalidParams("Preview with dry_run and supply reviewed changes.".into()))?;
+        if reviewed.iter().any(|(id, change)| changes.get(id) != Some(change)) {
+            return Err(CommandError::InvalidParams("Reviewed widths or revision do not match the current preview.".into()));
+        }
+        for row in rows.iter_mut() {
+            yield_unit().await;
+            if row.width_nm != row.track.width_nm && !reviewed.contains_key(&row.track.id.to_string()) {
+                row.install(overlay, row.track.width_nm)?;
+                row.stop = Some(Stop::new("excluded", None));
+                row.steps_taken_nm.clear();
+                row.narrowed = None;
+            }
+        }
+        changes.retain(|id, _| reviewed.contains_key(id));
+    }
+    for row in rows.iter().filter(|row| row.width_nm != row.track.width_nm) {
+        yield_unit().await;
+        let probe = row.probe(overlay, outline);
+        if let Some(stop) = probe.clearance(row.width_nm, &row.contacts)?.or_else(|| probe.retain_contacts(row.width_nm, &row.contacts)) {
+            return Err(CommandError::InvalidParams(format!(
+                "Reviewed set is unsafe at {}: {} {}",
+                row.track.id,
+                stop.reason,
+                stop.blocker.unwrap_or_default()
+            )));
+        }
+    }
+    Ok(Value::Object(changes))
 }
 
 /// Result of a completed retrace preparation, ready for shared validation and atomic commit.
@@ -656,15 +748,25 @@ async fn prepare(
     report_budget: usize,
 ) -> Result<PreparedRetrace, CommandError> {
     let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board".into()))?;
-    let (mut selected, membership) = match (params.get("tracks"), params.get("target")) {
-        (Some(_), None) => (super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?, None),
-        (None, Some(net)) => {
-            let net = crate::nets::ClassTarget::parse(net)?;
-            let (membership, _) = crate::board::power::resolve_net_membership(snapshot, view, &net)?;
-            (BTreeSet::new(), Some(membership))
+    let mut memberships = BTreeSet::new();
+    let all = params["all_routes"] == true;
+    let mut selected = match (params.get("tracks"), params.get("target"), params.get("targets"), params.get("all_routes")) {
+        (Some(_), None, None, None) => super::ids(params, "tracks", |id| view.tracks().binary_search_by_key(id, |track| track.id).is_ok())?,
+        (None, Some(_), None, None) | (None, None, Some(_), None) => {
+            for value in params.get("target").into_iter().chain(params["targets"].as_array().into_iter().flatten()) {
+                yield_unit().await;
+                let net = crate::nets::ClassTarget::parse(value)?;
+                let (membership, _) = crate::board::power::resolve_net_membership(snapshot, view, &net)?;
+                memberships.insert(membership);
+            }
+            BTreeSet::new()
         }
-        _ => return Err(CommandError::InvalidParams("give either tracks or target".into())),
+        (None, None, None, Some(_)) if all => BTreeSet::new(),
+        _ => return Err(CommandError::InvalidParams("give tracks, target, targets or all_routes: true".into())),
     };
+    let allow_shrink = params["match_preferred"] == true;
+    let partial = params["largest_fit"] == true;
+    let reserved = super::straighten::Reserved::for_retrace(snapshot, view, query)?;
     let mut spec: Option<Widen> = params.get("widen").map(parse_widen).transpose().map_err(CommandError::InvalidParams)?;
     let mut sorted = false;
     if let Some(spec) = &mut spec {
@@ -686,7 +788,7 @@ async fn prepare(
         }
         if item.kind == ObjectKind::Track
             && let Ok(id) = Uuid::parse_str(&item.name)
-            && (selected.contains(&id) || membership.is_some_and(|net| item.intended_nets.contains(&net)))
+            && (all || selected.contains(&id) || item.intended_nets.iter().any(|net| memberships.contains(net)))
         {
             selected.insert(id);
             if selected.len() > MAX_SELECTION {
@@ -712,7 +814,8 @@ async fn prepare(
         let policy = policies.and_then(|p| p.rules_for(&query.objects()[source].name));
         let hard = policy.map_or(rules, |p| p.hard_values(rules));
         let minimum = hard.min_track_width_nm.max(MIN_WIDTH_NM);
-        let preferred = if track.locked { track.width_nm } else { policy.map_or(Ok(rules.preferred_track_width_nm), |p| p.track_width(None))? };
+        let preferred = policy.map_or(Ok(rules.preferred_track_width_nm), |p| p.track_width(None))?;
+        let protected = if track.locked { Some("locked") } else { reserved.reason(&query.objects()[source]) };
         let contacts = Contacts::capture(query, source, track)?;
         let row = Row {
             track: track.clone(),
@@ -723,9 +826,9 @@ async fn prepare(
             contacts,
             narrowed: None,
             steps_taken_nm: Vec::new(),
-            stop: track.locked.then(|| Stop::new("locked", None)),
+            stop: protected.or_else(|| (!allow_shrink && track.width_nm > preferred).then_some("widen_only")).map(|reason| Stop::new(reason, None)),
         };
-        let target_rule = if track.locked {
+        let target_rule = if row.stop.is_some() {
             None
         } else {
             let (capped, pad_stop) = match &row.contacts.land_cap {
@@ -735,15 +838,27 @@ async fn prepare(
             if capped < minimum {
                 return Err(CommandError::InvalidParams(format!("Track {} has no width satisfying the minimum and joined pad limit.", track.id)));
             }
-            Some(Target { minimum, capped, pad_stop })
+            if !allow_shrink && capped < track.width_nm {
+                let mut row = row;
+                row.stop = pad_stop;
+                rows.push(row);
+                targets.push(None);
+                continue;
+            }
+            Some(Target { minimum: if allow_shrink { minimum } else { minimum.max(track.width_nm) }, capped, pad_stop })
         };
         rows.push(row);
         targets.push(target_rule);
     }
-    retrace(&mut overlay, &outline, &mut rows, &targets).await?;
+    if partial {
+        retrace(&mut overlay, &outline, &mut rows, &targets).await?;
+    } else {
+        exact(&mut overlay, &outline, &mut rows, &targets).await?;
+    }
     if let Some(spec) = &spec {
         widen(&mut overlay, &outline, &mut rows, spec, params["widen_scope"] == "whole_track").await?;
     }
+    let changes = review(&mut overlay, &outline, &mut rows, params, revision).await?;
     let changed: BTreeMap<_, _> = rows.iter().filter(|r| r.width_nm != r.track.width_nm).map(|r| (r.track.id, r.width_nm)).collect();
     let narrowings: Vec<_> = rows
         .iter()
@@ -754,13 +869,14 @@ async fn prepare(
     let segments: Vec<_> = rows
         .iter()
         .map(|r| {
-            json!({"track":r.track.id,"old_width_nm":r.track.width_nm,"new_width_nm":r.width_nm,
+            json!({"track":r.track.id,"layer":r.track.layer,"start":r.track.start,"end":r.track.end,
+            "old_width_nm":r.track.width_nm,"requested_width_nm":r.preferred,"new_width_nm":r.width_nm,"narrowed":r.width_nm < r.track.width_nm,
         "steps_taken_nm":r.steps_taken_nm,"stop":r.stop.clone().unwrap_or_else(|| Stop::new("last_step", None))})
         })
         .collect();
     let locked: Vec<_> = rows.iter().filter(|r| r.track.locked).map(|r| r.track.id).collect();
     let report = json!({"board":target.board,"changed":!changed.is_empty(),"locked_count":locked.len(),"locked":locked,
-        "steps_sorted":sorted,"narrowed":narrowings,"segments":segments});
+        "changes":changes,"steps_sorted":sorted,"narrowed":narrowings,"segments":segments});
     yield_unit().await;
     if !report_fits(&report, report_budget) {
         return Err(CommandError::CapExceeded("Retrace report exceeds 1 MiB; select fewer tracks.".into()));

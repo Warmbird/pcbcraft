@@ -311,12 +311,25 @@ the current chain; unchanged chains release their slots. If either limit is
 exceeded, or strong gloss cannot establish a fixed point within its bounded
 search, gloss returns `cap_exceeded` without edits. Gloss fewer tracks at once.
 
-`pcb.retrace_tracks` takes an explicit `board`, `expected_revision`, and either `tracks`
-(straight track UUIDs) or `target` (one scoped net). Select 1–512 segments either way.
-It reapplies the effective preferred width without moving centerlines. Both retracing and
+`pcb.retrace_tracks` takes an explicit `board`, `expected_revision`, and one of `tracks`
+(straight track UUIDs), `target` (one scoped net), `targets` (a list of scoped nets) or
+`all_routes: true`. Select 1–512 segments. Centerlines stay fixed. By default only exact
+widening to the effective preferred width is proposed. `match_preferred: true` also permits
+narrowing. Independently, `largest_fit: true` accepts partial widths up to the target;
+it cannot authorize narrowing by itself. Pair and length-matched tracks are excluded.
+
+Preview with `dry_run: true`. Review `retrace_tracks.segments` (track, layer, endpoints,
+old, requested and achieved widths, narrowing flag, steps and stop). Copy the returned
+`retrace_tracks.changes` map into `reviewed`, deleting any unwanted track keys. Repeat
+the same request with `dry_run: false` and the preview revision as `expected_revision`.
+Each selected entry must match the recomputed revision and widths. The command rechecks
+the combination with excluded copper restored and refuses an unsafe subset rather than
+adjusting it. An empty map commits nothing. Cancel by discarding the preview.
+
+Both retracing and
 stepped widening stop at footprint track restrictions and name the blocking area in
 `stop.blocker` with `stop.reason: "rule_area"`.
-When the preferred width does not fit, it reports the largest legal width and the blocker;
+With partial fits enabled, it reports the largest legal width and the blocker;
 a width edit that would detach copper or cannot meet the minimum is refused. Every selected
 track is planned against the same state (tracks that must narrow are narrowed first), so the
 result does not depend on selection or UUID order; when two selected tracks would both grow

@@ -529,12 +529,25 @@ impl Accepted {
 
 /// The nets a length rule or a pair depends on, by membership index.
 #[derive(Default)]
-struct Reserved {
+pub(super) struct Reserved {
     pairs: BTreeSet<usize>,
     matched: BTreeSet<usize>,
 }
 
 impl Reserved {
+    /// Protect the same pair and length constraints during fixed-centerline width edits.
+    pub(super) fn for_retrace(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
+        if project.differential_pairs().is_empty() && project.board.matching_groups.is_empty() {
+            return Ok(Self::default());
+        }
+        Self::new(project, view, query, &Accepted::new(project)?)
+    }
+
+    /// Stable exclusion reason for a protected track.
+    pub(super) fn reason(&self, object: &crate::board::clearance::Object) -> Option<&'static str> {
+        self.skip(object).map(Skip::reason)
+    }
+
     /// Resolve the board's differential pairs and matching groups. A net that no longer exists
     /// has no copper to protect and is passed over.
     ///

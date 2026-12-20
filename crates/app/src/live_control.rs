@@ -4345,6 +4345,11 @@ mod copper_tests {
             .expect("retrace preview completes");
         assert_eq!(preview["result"]["retrace_tracks"]["changed"], json!(true));
         assert_eq!(preview["result"]["retrace_tracks"]["segments"][0]["new_width_nm"], json!(400_000));
+        let make_body = |revision, dry_run| {
+            let mut body = make_body(revision, dry_run);
+            body["params"]["params"]["reviewed"] = preview["result"]["retrace_tracks"]["changes"].clone();
+            body
+        };
         assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);

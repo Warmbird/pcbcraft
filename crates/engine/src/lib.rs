@@ -475,6 +475,8 @@ enum ParamKind {
     TrackId,
     TrackIds,
     RetraceIds,
+    RetraceTargets,
+    RetraceReview,
     RetraceWiden,
     RetraceScope,
     LayerChanges,
@@ -1129,6 +1131,10 @@ impl ParamKind {
                 schema["maxItems"] = json!(board::track::retrace::MAX_SELECTION);
                 schema
             }
+            Self::RetraceTargets => {
+                json!({"type":"array","minItems":1,"maxItems":board::track::retrace::MAX_SELECTION,"items":Self::ClassTarget.schema()})
+            }
+            Self::RetraceReview => board::track::retrace::review_schema(),
             Self::RetraceWiden => board::track::retrace::widen_schema(),
             Self::RetraceScope => json!({"type":"string","enum":["segment","whole_track"]}),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
@@ -1699,6 +1705,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::RetraceIds if board::track::retrace::valid_track_ids(value) => Ok(()),
+            Self::RetraceTargets if value.as_array().is_some_and(|items| (1..=board::track::retrace::MAX_SELECTION).contains(&items.len()) && items.iter().all(|item| nets::ClassTarget::parse(item).is_ok())) => Ok(()),
+            Self::RetraceReview if value.as_object().is_some_and(|items| items.len() <= board::track::retrace::MAX_SELECTION) => Ok(()),
             Self::RetraceWiden if board::track::retrace::valid_widen(value) => Ok(()),
             Self::RetraceScope if matches!(value.as_str(), Some("segment" | "whole_track")) => Ok(()),
             Self::LayerChanges
@@ -2233,6 +2241,8 @@ impl ParamKind {
             Self::GlossScope => Err("must be selected"),
             Self::GlossStrength => Err("must be off, weak, or strong"),
             Self::RetraceIds => Err("must contain 1 to 512 unique non-nil track UUIDs"),
+            Self::RetraceTargets => Err("must contain 1 to 512 scoped nets"),
+            Self::RetraceReview => Err("must be a map of at most 512 reviewed track changes"),
             Self::RetraceWiden => Err("must contain per-layer lists of unique supported widths"),
             Self::RetraceScope => Err("must be segment or whole_track"),
             Self::HierarchyId
@@ -2644,7 +2654,10 @@ impl Command {
             schema["if"] = review_comments::add_needs_at();
             schema["then"] = json!({"required": ["at"]});
         }
-        if matches!(self.id, STRAIGHTEN_TRACKS | RETRACE_TRACKS) {
+        if self.id == RETRACE_TRACKS {
+            schema["oneOf"] = json!([{"required":["tracks"]},{"required":["target"]},{"required":["targets"]},{"required":["all_routes"]}]);
+        }
+        if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
         }
         if self.id == TUNE_TRACK_LENGTH {
@@ -6017,12 +6030,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: RETRACE_TRACKS,
         title: "Retrace Tracks",
-        summary: "Reapply width rules to selected tracks in one undo step. Keeps fixed centerlines, reports every narrowing and optional widening step, and supports dry_run.",
+        summary: "Reapply width rules to selected tracks in one undo step. Preview with dry_run, then submit reviewed changes. Widen only by default; match_preferred permits narrowing and largest_fit permits partial fits.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
-            Param { name: "tracks", required: false, summary: "Selected track UUIDs; exclusive with target", kind: ParamKind::RetraceIds },
-            Param { name: "target", required: false, summary: "One scoped net; exclusive with tracks", kind: ParamKind::ClassTarget },
+            Param { name: "tracks", required: false, summary: "Selected track UUIDs", kind: ParamKind::RetraceIds },
+            Param { name: "target", required: false, summary: "One scoped net", kind: ParamKind::ClassTarget },
+            Param { name: "targets", required: false, summary: "Selected scoped nets", kind: ParamKind::RetraceTargets },
+            Param { name: "all_routes", required: false, summary: "Select all straight tracks on the board", kind: ParamKind::Flag },
+            Param { name: "match_preferred", required: false, summary: "Allow narrowing to match preferred width", kind: ParamKind::Flag },
+            Param { name: "largest_fit", required: false, summary: "Allow partial fit up to preferred width", kind: ParamKind::Flag },
+            Param {
+                name: "reviewed",
+                required: false,
+                summary: "Subset of preview changes keyed by track UUID for apply",
+                kind: ParamKind::RetraceReview,
+            },
             Param {
                 name: "widen",
                 required: false,

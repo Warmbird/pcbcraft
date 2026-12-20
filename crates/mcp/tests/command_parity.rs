@@ -302,6 +302,12 @@ impl Coverage {
             if params.get("expected_revision") == Some(&Value::Null) {
                 params["expected_revision"] = json!(revision);
             }
+            if id == "pcb.retrace_tracks" {
+                params["dry_run"] = json!(true);
+                let preview = pair.same_reply("engine.execute", json!({"command":id,"params":params,"inspect":false}));
+                params["dry_run"] = json!(false);
+                params["reviewed"] = preview["retrace_tracks"]["changes"].clone();
+            }
             if id == "pcb.apply_reference_rename" {
                 let report = pair.same_reply("engine.execute", json!({"command":"pcb.preview_reference_renumber","params":{"board":params["board"],"expected_revision":revision},"inspect":false}));
                 params["token"] = report["back_annotation_preview"]["token"].clone();

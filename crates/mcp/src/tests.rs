@@ -6057,6 +6057,7 @@ fn retrace_width_report_and_preview_over_mcp() {
     let preview = body(&preview);
     assert_eq!(preview["revision"], before["revision"]);
     assert_eq!(preview["retrace_tracks"]["segments"][0]["new_width_nm"], 250_000);
+    params["reviewed"] = preview["retrace_tracks"]["changes"].clone();
     params["dry_run"] = json!(false);
     let applied = body(&call(&mut server, "execute", json!({"command":command,"inspect":false,"params":params})));
     assert_eq!(applied["retrace_tracks"], preview["retrace_tracks"]);
