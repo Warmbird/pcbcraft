@@ -809,5 +809,26 @@ mod tests {
         check(&session, true);
         session.apply("edit.undo", &serde_json::Value::Null).unwrap();
         check(&session, false);
+
+        // Hide tracks to isolate the via triangles, including when a track lies outside the new span.
+        for start in [0, 1] {
+            session
+                .apply("pcb.set_via_span", &json!({"vias":[via],"span":{"start":order[start],"end":order[3]},"expected_revision":session.revision()}))
+                .unwrap();
+            for policy in ["keep", "remove"] {
+                session
+                    .apply("pcb.set_via_pad_stack", &json!({"vias":[via],"unconnected_lands":policy,"expected_revision":session.revision()}))
+                    .unwrap();
+                let board = session.project().unwrap().boards().next().unwrap();
+                let mut rendered = std::collections::BTreeSet::new();
+                visit(board, 1_600_000, RASTER_OFFSET_MM, CHORD_NM, u128::MAX, Visibility { tracks: false, ..Visibility::ALL }, |layer, _| {
+                    rendered.extend(layer);
+                })
+                .unwrap();
+                for (i, layer) in order.iter().enumerate() {
+                    assert_eq!(rendered.contains(layer), (start..=3).contains(&i) && (policy == "keep" || i == 0 || i == 2));
+                }
+            }
+        }
     }
 }

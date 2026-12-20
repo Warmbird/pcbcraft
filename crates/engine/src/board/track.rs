@@ -1343,9 +1343,17 @@ impl CopperShape {
 /// Build linear revision-comparison islands, including direct pad contact, using
 /// the same exact contact predicate as routed islands. The count measures unordered
 /// bounds overlaps before the contact test; dense envelopes can still be expensive.
-pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via], ties: &DirectPadTies) -> (Vec<Vec<usize>>, usize) {
+pub(super) fn comparison_islands(
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    ties: &DirectPadTies,
+    view: Option<BoardView<'_>>,
+) -> (Vec<Vec<usize>>, usize) {
     // This traversal supplies its own candidates; skip building the pair index.
-    let mut builder = IslandBuilder::new(lands, tracks, vias);
+    let order = view.map(BoardView::copper_order).unwrap_or_default();
+    let groups = view.and_then(BoardView::resolve_via_conductive_groups_if_dynamic);
+    let mut builder = IslandBuilder::linear(lands, tracks, vias, &order, groups.as_deref(), |_| true);
     let index = BoundsIndex::new(builder.bounds.clone());
     let mut candidates = 0;
     for (i, envelope) in builder.bounds.iter().copied().enumerate() {
@@ -1426,11 +1434,22 @@ impl IslandBuilder {
 
     /// Capture bounded linear primitive contours once against the board's copper `order`.
     pub(super) fn with_order(lands: &[Land], tracks: &[Track], vias: &[Via], order: &[Uuid]) -> Self {
+        Self::linear(lands, tracks, vias, order, None, compares_every_pair)
+    }
+
+    fn linear(
+        lands: &[Land],
+        tracks: &[Track],
+        vias: &[Via],
+        order: &[Uuid],
+        groups: Option<&[super::padstack::inner_lands::ViaConductiveGroups]>,
+        pairwise: impl FnOnce(usize) -> bool,
+    ) -> Self {
         let shapes: Vec<_> = lands
             .iter()
             .map(|l| CopperShape::Linear(l.contour()))
             .chain(tracks.iter().map(|t| CopperShape::Linear(PadContour::capsule(t.start, t.end, t.width_nm as f64 / 2.))))
-            .chain(vias.iter().map(|v| CopperShape::via(v, order)))
+            .chain(vias.iter().enumerate().map(|(i, v)| CopperShape::via_with_groups(v, order, groups.map(|g| g[i].as_slice()))))
             .collect();
         let bounds: Vec<_> = shapes.iter().map(CopperShape::bounds).collect();
         let layers: Vec<_> = lands
@@ -1439,7 +1458,7 @@ impl IslandBuilder {
             .chain(tracks.iter().map(|t| Some(vec![t.layer])))
             .chain(vias.iter().map(Via::span_layers))
             .collect();
-        let pairwise = compares_every_pair(shapes.len());
+        let pairwise = pairwise(shapes.len());
         Self::with_path(lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(lands)
     }
 

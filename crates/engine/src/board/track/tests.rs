@@ -58,7 +58,7 @@ fn indexed_compare_visits_only_sparse_neighbors() {
         .collect();
     for size in [1_024, 8_192, count] {
         let start = std::time::Instant::now();
-        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[], &DirectPadTies::default());
+        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[], &DirectPadTies::default(), None);
         eprintln!("{size} straight segments: {candidates} candidate pairs in {:?}", start.elapsed());
         assert_eq!(candidates, size / 2);
         assert_eq!(members.len(), size / 2);
@@ -83,7 +83,7 @@ fn indexed_compare_is_sparse_at_native_track_limit() {
     }
     let board = view(&session);
     assert_eq!(board.tracks().len(), MAX_TRACKS);
-    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias(), &DirectPadTies::default());
+    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias(), &DirectPadTies::default(), None);
     assert_eq!(candidates, MAX_TRACKS - rows);
     assert_eq!(members.len(), rows);
 }
@@ -115,7 +115,7 @@ fn indexed_compare_matches_mixed_copper_contact_oracle() {
     let (_, expected) =
         build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[], copper_order: &[], via_groups: None }, Some(&DirectPadTies::default()))
             .unwrap();
-    let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default());
+    let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default(), None);
     assert_eq!(actual, expected);
     assert!(actual.iter().any(|nodes| nodes.contains(&0) && nodes.contains(&(lands.len() - 2))));
     assert!(actual.contains(&vec![lands.len() - 1]));

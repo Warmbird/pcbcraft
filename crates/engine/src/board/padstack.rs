@@ -207,7 +207,7 @@ impl ViaPadStack {
             })
     }
 
-    /// Whether this via pad stack authors an `unconnected_lands` policy (requiring board format 97).
+    /// Whether this via pad stack authors an `unconnected_lands` policy (requiring board format 101).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }
@@ -514,7 +514,7 @@ fn present_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 }
 
 impl PadStack {
-    /// Whether this pad stack authors an `unconnected_lands` policy (requiring format 26 / board 96).
+    /// Whether this pad stack authors an `unconnected_lands` policy (requiring format 27 / board 101).
     pub fn has_unconnected_inner(&self) -> bool {
         self.unconnected_inner.is_some()
     }

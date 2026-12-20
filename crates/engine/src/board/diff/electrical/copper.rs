@@ -124,7 +124,7 @@ pub(super) fn measure(
         })
         .collect();
     let mut metrics: Vec<_> = (0..nets.len()).map(|_| Metrics::default()).collect();
-    let (islands, _) = comparison_islands(&lands, tracks, vias, &crate::board::pad_groups::DirectPadTies::capture(view));
+    let (islands, _) = comparison_islands(&lands, tracks, vias, &crate::board::pad_groups::DirectPadTies::capture(view), Some(view));
     let start = fallback.len();
     for (island, members) in islands.into_iter().enumerate() {
         let mut local = BTreeSet::new();

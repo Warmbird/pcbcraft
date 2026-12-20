@@ -648,7 +648,10 @@ fn digest_via_refs(mut sorted: Vec<&Via>) -> Result<String, CommandError> {
         hash_i64(&mut hasher, via.drill_nm);
         hash_json(&mut hasher, &via.net_assignment)?;
         hash_json(&mut hasher, &via.test_points)?;
-        hash_json(&mut hasher, &via.pad_stack)?;
+        if let Some(stack) = &via.pad_stack {
+            hasher.update(b"pad_stack");
+            hash_json(&mut hasher, stack)?;
+        }
         // Boards with through vias only keep their digest.
         if let Some(span) = &via.span {
             hasher.update(b"span");

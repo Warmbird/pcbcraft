@@ -599,7 +599,7 @@ mod tests {
             logical.sort_unstable();
             resumable.sort_unstable();
             assert_eq!(resumable, logical);
-            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties);
+            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties, None);
             compared.sort_unstable();
             assert_eq!(compared, logical);
         }
