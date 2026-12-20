@@ -705,10 +705,10 @@ fn pin_function_storage_with_output_recipes_keeps_the_current_header() {
     assert_eq!(encode_documents(decode_documents(&cleared).unwrap()).unwrap(), cleared);
 }
 
-/// Project/79 is a superset of project/68. A pair class beside a pin choice and a designator
+/// Project/86 is a superset of project/68. A pair class beside a pin choice and a designator
 /// lock round-trips all three through the folder and packed codecs. /68 cannot carry pair classes.
 #[test]
-fn pair_classes_with_pin_functions_and_designator_lock_write_project_79() {
+fn pair_classes_with_pin_functions_and_designator_lock_write_project_86() {
     for board in [false, true] {
         let mut session = fixture(board);
         session.apply(SET, &params(&session, json!("ADC_IN"))).unwrap();
@@ -723,7 +723,7 @@ fn pair_classes_with_pin_functions_and_designator_lock_write_project_79() {
         let saved = session.snapshot().unwrap();
         let docs = encode_documents(saved.clone()).unwrap();
         let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-        assert_eq!(stored["format"], "pcbcraft-project/81");
+        assert_eq!(stored["format"], "pcbcraft-project/86");
         assert_eq!(stored["net_classes"]["pair_classes"][0]["name"], "Wide");
         assert_eq!(stored["components"][0]["pin_functions"], json!([{"terminal":"1","function":"ADC_IN"}]));
         assert_eq!(stored["components"][0]["designator_locked"], true);
@@ -740,7 +740,7 @@ fn pair_classes_with_pin_functions_and_designator_lock_write_project_79() {
             malformed.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
             let error = decode_documents(&malformed).unwrap_err();
             if format == "pcbcraft-project/68" {
-                assert!(error.contains("pcbcraft-project/81 and a nonempty pair-class catalog require each other."), "{error}");
+                assert!(error.contains("pcbcraft-project/86 and a nonempty pair-class catalog require each other."), "{error}");
             }
         }
     }
