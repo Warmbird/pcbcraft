@@ -435,7 +435,11 @@ arcs, teardrops or copper zones. It does not reroute copper or run DRC. Each exc
 must map to one physical pad. Both gate drawings must be placed, with matching
 attachment positions for equivalent roles. The engine refuses exchanges that
 would move generated wire attachments or cause unrelated connectivity changes.
-No new saved records or format versions are needed.
+Gate swaps need no new saved records or format versions. Pin swaps persist sparse
+`pin_slots` overrides on the affected symbol placement using sheet format
+`pcbcraft-sheet/21` (which also allows drawings, wire locks, buses, bus entries
+and multi-line notes); sheets without pin swaps keep their earlier format and
+exact bytes, and swapping back to identity restores the earlier format.
 
 ## Following slices
 

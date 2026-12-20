@@ -46,6 +46,7 @@ const TEXT_FIELDS: &[&str] = &[
     "pad",
     "mapping",
     "pad_overrides",
+    "pin_slots",
     "unconnected_pads",
     "file_stem",
     "unit",

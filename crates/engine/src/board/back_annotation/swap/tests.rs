@@ -733,12 +733,17 @@ fn pin_swap_preview_reports_no_connect_changes_and_undo_restores_them() {
     assert!(s.project().unwrap().components[&s.project().unwrap().symbols()[0].component].no_connects.contains_key("2"));
     assert!(!s.project().unwrap().components[&s.project().unwrap().symbols()[0].component].no_connects.contains_key("3"));
 
-    // Apply moves the marker from terminal 2 to terminal 3; Undo restores it.
+    // Apply moves the marker from terminal 2 to terminal 3 at the same drawing slot; Undo restores it.
+    let before_marks: Vec<_> = before.no_connect_appearances().collect();
+    assert_eq!(before_marks.len(), 1);
     let report = run(&mut s, PREVIEW_SWAP, swap_params);
     s.apply(APPLY_SWAP, &approval(&report)).unwrap();
     let owner = s.project().unwrap().symbols()[0].component;
     assert!(!s.project().unwrap().components[&owner].no_connects.contains_key("2"));
     assert!(s.project().unwrap().components[&owner].no_connects.contains_key("3"));
+    let after_marks: Vec<_> = s.project().unwrap().no_connect_appearances().collect();
+    assert_eq!(after_marks.len(), 1);
+    assert_eq!(after_marks[0].1, before_marks[0].1, "no-connect marker stays at its fixed drawing slot");
 
     run(&mut s, "edit.undo", json!({}));
     assert_same_content(&before, &s.snapshot().unwrap());
@@ -951,4 +956,37 @@ fn swap_approval_refuses_foreign_cancelled_replaced_or_stale_previews() {
     stale["expected_revision"] = json!(s.revision());
     assert!(matches!(s.apply(APPLY_SWAP, &stale), Err(CommandError::Unavailable(_))));
     assert!(Arc::ptr_eq(&edited, &s.snapshot().unwrap()));
+}
+
+/// Persisted `pin_slots` must use sheet format 21, form a valid swap-group bijection, and refuse
+/// gate swaps whose target unit does not declare a matching pin swap group.
+#[test]
+fn pin_slots_validation_and_gate_swap_after_pin_swap() {
+    let (mut s, params) = fixture(true, true);
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params.clone()));
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+
+    // Unit b has no pin swap group for 5/6, so gate swap a <-> b must refuse cleanly.
+    assert_preview_refused(&mut s, params, "pin-swapped gate roles must share pin swap groups");
+
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let sheet_path = format!("sheets/{}.json", s.project().unwrap().sheet_target().id());
+    let edit_sheet = |mutate: &dyn Fn(&mut Value)| {
+        let mut altered = docs.clone();
+        let mut sheet: Value = serde_json::from_slice(&altered[&sheet_path]).unwrap();
+        mutate(&mut sheet);
+        altered.insert(sheet_path.clone(), serde_json::to_vec_pretty(&sheet).unwrap());
+        decode_documents(&altered).unwrap_err()
+    };
+    assert!(edit_sheet(&|v| v["format"] = json!("pcbcraft-sheet/20")).contains("sheet format 21"));
+    assert!(
+        edit_sheet(&|v| {
+            v["symbols"][0].as_object_mut().unwrap().remove("pin_slots");
+        })
+        .contains("sheet format 21")
+    );
+    assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({})).contains("nonempty"));
+    assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({"2": "2"})).contains("map to itself"));
+    assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({"2": "3"})).contains("bijection"));
+    assert!(edit_sheet(&|v| v["symbols"][0]["pin_slots"] = json!({"1": "2", "2": "1"})).contains("do not share a pin swap group"));
 }

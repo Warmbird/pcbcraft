@@ -273,9 +273,15 @@ impl Connectivity {
         // one local point in its unit. The contact joins them even without a wire.
         for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
             let mut by_point = BTreeMap::new();
-            for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
+            let unit = symbol.unit_definition();
+            for (pin, def) in symbol.terminals().into_iter().zip(unit.pins()) {
                 let end = WireEndpoint::Terminal(pin);
-                let key = (def.offset.x_nm, def.offset.y_nm);
+                let slot = if symbol.pin_slots.is_empty() {
+                    def
+                } else {
+                    unit.pin_index(symbol.slot_pin(&def.number)).map(|index| &unit.pins()[index]).unwrap_or(def)
+                };
+                let key = (slot.offset.x_nm, slot.offset.y_nm);
                 if let Some(first) = by_point.insert(key, end) {
                     adjacency.entry(first).or_default().push(end);
                     adjacency.entry(end).or_default().push(first);

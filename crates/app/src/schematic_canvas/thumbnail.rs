@@ -10,6 +10,7 @@ const MAX_POINTS: usize = 100_000;
 #[derive(Debug)]
 struct Symbol {
     placement: SymbolPlacement,
+    graphics: Vec<Shape>,
     fields: Vec<pcbcraft_engine::schematic::fields::Drawn>,
 }
 
@@ -39,9 +40,8 @@ impl Thumbnail {
         let mut bounds = Rect::NOTHING;
         let mut symbols = Vec::new();
         for symbol in project.symbols() {
-            points += symbol
-                .unit_definition()
-                .graphics()
+            let graphics = project.symbol_graphics(symbol);
+            points += graphics
                 .iter()
                 .map(|shape| match shape {
                     Shape::Graphic(graphic) => graphic.paths().iter().map(Vec::len).sum(),
@@ -62,7 +62,7 @@ impl Thumbnail {
             if points > MAX_POINTS {
                 return None;
             }
-            symbols.push(Symbol { placement: symbol.clone(), fields });
+            symbols.push(Symbol { placement: symbol.clone(), graphics, fields });
         }
         let mut wires = Vec::new();
         for wire in project.wires() {
@@ -255,7 +255,7 @@ impl Thumbnail {
             let placement = &symbol.placement;
             paint_symbol(
                 &painter,
-                placement.unit_definition().graphics(),
+                symbol.graphics.clone(),
                 screen(grid_pos(placement.position)),
                 step,
                 placement.turns(),

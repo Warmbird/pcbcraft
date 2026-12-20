@@ -629,14 +629,15 @@ fn variant_path(id: Uuid) -> String {
     format!("variants/{id}.json")
 }
 
-/// Select the sheet writer generation that expresses the sheet: format 20 when the sheet has a
-/// drawing and a locked wire, else format 19 when it has a drawing and a bus or bus entry, else
-/// format 18 for drawings alone, else format 17 when it has a bus or bus entry and a locked
-/// wire, else format 15 when it has a bus or bus entry (formats 15, 17, 18, 19 and 20 also carry
-/// multi-line notes, and 20 also carries bus records), else format 16 when a wire is locked and
-/// a note holds a line break, else format 12 when a wire is locked, else format 14 when the
-/// sheet has a multi-line note, else format 11 when a parent-pin position is authored, else 10.
-/// Every format from 11 on carries parent-pin positions.
+/// Select the sheet writer generation that expresses the sheet: format 21 when any symbol has
+/// swapped `pin_slots`, else format 20 when the sheet has a drawing and a locked wire, else
+/// format 19 when it has a drawing and a bus or bus entry, else format 18 for drawings alone, else
+/// format 17 when it has a bus or bus entry and a locked wire, else format 15 when it has a bus
+/// or bus entry (formats 15 and 17 to 21 also carry multi-line notes, and 20 and 21 also carry
+/// bus records), else format 16 when a wire is locked and a note holds a line break, else format
+/// 12 when a wire is locked, else format 14 when the sheet has a multi-line note, else format 11
+/// when a parent-pin position is authored, else 10. Every format from 11 on carries parent-pin
+/// positions.
 fn sheet_write_format(
     has_parent_pin: bool,
     has_multiline_note: bool,
@@ -670,12 +671,12 @@ fn sheet_write_format(
     }
 }
 
-/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19 and 20 may carry.
+/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19, 20 and 21 may carry.
 fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
     !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
 }
 
-/// Whether any note holds a line break, which only sheet formats 14 to 20 may carry.
+/// Whether any note holds a line break, which only sheet formats 14 to 21 may carry.
 fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
     texts.iter().any(|text| text.text.contains('\n'))
 }
