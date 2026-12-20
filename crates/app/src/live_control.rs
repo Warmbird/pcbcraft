@@ -650,14 +650,6 @@ impl LiveControl {
         })
     }
 
-    /// Register or clear the active plugin run's cancellation flag for out-of-band `plugin.cancel`.
-    #[cfg(feature = "plugins")]
-    fn set_plugin_cancel(&self, flag: Option<(String, Arc<AtomicBool>)>) {
-        if let Ok(mut guard) = self.plugin_cancel.lock() {
-            *guard = flag;
-        }
-    }
-
     /// Start a new request generation, revoking every request that arrived before: the chat
     /// calls it when a reply starts, stops or the chat resets, so a request belonging to an
     /// earlier turn never runs in a later one, however it was delayed on its way.
@@ -1127,7 +1119,8 @@ struct PendingPluginRun {
     result: Receiver<PluginRunOutcome>,
     request: Request,
     chat: bool,
-    port: u16,
+    // Identifies the originating listener even if a replacement reuses its port and generation.
+    slot: Arc<PluginCancelSlot>,
 }
 
 /// One deferred `plugin.run` executing on a worker thread off the UI thread, adopting its
@@ -2025,6 +2018,11 @@ impl PcbApp {
         self.remote_plugin_run.cancel();
     }
 
+    #[cfg(feature = "plugins")]
+    fn plugin_control(&self, chat: bool) -> Option<&LiveControl> {
+        if chat { self.assistant.plugin_control() } else { self.live_control.as_ref() }
+    }
+
     /// Validate policy, version, parameters and capture an immutable scratch transaction on the UI
     /// thread, then execute the WebAssembly plugin on a background worker thread (#100 PR D).
     #[cfg(feature = "plugins")]
@@ -2086,6 +2084,11 @@ impl PcbApp {
             }
         };
 
+        let Some(control) = self.plugin_control(chat) else {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Plugin endpoint disconnected")));
+            return;
+        };
+        let slot = Arc::clone(&control.plugin_cancel);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let progress: PluginProgressSlot = Arc::new(Mutex::new(Some((0.0, "Starting plugin...".to_owned()))));
@@ -2134,12 +2137,11 @@ impl PcbApp {
             worker_ctx.request_repaint();
         }) {
             Ok(_) => {
-                if let Some(live) = &self.live_control
-                    && let Some(id) = request.body()["params"]["plugin_run_id"].as_str()
+                if let Some(id) = request.body()["params"]["plugin_run_id"].as_str()
+                    && let Ok(mut guard) = slot.lock()
                 {
-                    live.set_plugin_cancel(Some((id.to_owned(), Arc::clone(&cancel))));
+                    *guard = Some((id.to_owned(), Arc::clone(&cancel)));
                 }
-                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_plugin_run.pending = Some(PendingPluginRun {
                     cancel: Arc::clone(&cancel),
                     _cancel_on_drop: CancelOnDrop(cancel),
@@ -2147,7 +2149,7 @@ impl PcbApp {
                     result,
                     request,
                     chat,
-                    port,
+                    slot,
                 });
                 ctx.request_repaint();
             }
@@ -2166,36 +2168,24 @@ impl PcbApp {
     /// thread if the design revision is unchanged and neither Stop nor MCP cancellation triggered.
     #[cfg(feature = "plugins")]
     pub(super) fn poll_remote_plugin_run(&mut self, ctx: &egui::Context) {
-        let Some(valid) = self.remote_plugin_run.pending.as_ref().map(|pending| {
-            !pending.request.expired()
-                && if pending.chat {
-                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
-                } else {
-                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
-                }
-        }) else {
-            return;
+        let Some(pending) = &self.remote_plugin_run.pending else { return };
+        let valid = !pending.request.expired()
+            && (!pending.chat || self.assistant.turn_open())
+            && self.plugin_control(pending.chat).is_some_and(|live| {
+                Arc::ptr_eq(&live.plugin_cancel, &pending.slot) && live.current() == pending.request.generation()
+            });
+        let outcome = if valid {
+            match pending.result.try_recv() {
+                Ok(outcome) => Ok(outcome),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::new(ErrorCode::Unavailable, "Plugin worker exited without returning a result")),
+            }
+        } else {
+            pending.cancel.store(true, Ordering::Release);
+            Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired, disconnected or stopped"))
         };
-        if !valid {
-            if let Some(live) = &self.live_control {
-                live.set_plugin_cancel(None);
-            }
-            if let Some(pending) = self.remote_plugin_run.pending.take() {
-                pending.cancel.store(true, Ordering::Release);
-                pending.request.answer(Err(Failure::new(ErrorCode::Cancelled, "Plugin run expired, disconnected or stopped")));
-            }
-            return;
-        }
-        let outcome = match self.remote_plugin_run.pending.as_ref().map(|pending| pending.result.try_recv()) {
-            Some(Ok(outcome)) => Ok(outcome),
-            Some(Err(mpsc::TryRecvError::Empty)) => return,
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                Err(Failure::new(ErrorCode::Unavailable, "Plugin worker exited without returning a result"))
-            }
-            None => return,
-        };
-        if let Some(live) = &self.live_control {
-            live.set_plugin_cancel(None);
+        if let Ok(mut guard) = pending.slot.lock() {
+            *guard = None;
         }
         // Keep the teardown guard alive through adoption, not just through this statement.
         let Some(PendingPluginRun { cancel, _cancel_on_drop, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
