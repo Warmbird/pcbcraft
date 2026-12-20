@@ -193,7 +193,8 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         let package = json!({"format":"pcbcraft-footprint/1","library":"swap-demo","id":"link-package","revision":1,"name":"Demo package",
             "license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Synthetic test","locator":"link-package"},
             "pads":[{"number":"1","center":{"x_nm":0,"y_nm":0},"width_nm":500000,"height_nm":500000,"rotation":0,"shape":"rectangle","copper":"component_side"},
-                    {"number":"2","center":{"x_nm":1000000,"y_nm":0},"width_nm":500000,"height_nm":500000,"rotation":0,"shape":"rectangle","copper":"component_side"}]});
+                    {"number":"2","center":{"x_nm":1000000,"y_nm":0},"width_nm":500000,"height_nm":500000,"rotation":0,"shape":"rectangle","copper":"component_side"}],
+            "graphics":[]});
         s.execute(
             "library.load_source",
             &json!({"source":"swap-demo","documents":{
@@ -201,6 +202,7 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
             }}),
         )
         .unwrap();
+        assert!(s.libraries().footprint("swap-demo", "link-package", 1).is_some());
         let digest = symbol_digest(&s.libraries().latest_symbol("swap-demo", "link").unwrap()).unwrap();
         s.apply(
             PLACE_SYMBOL,
