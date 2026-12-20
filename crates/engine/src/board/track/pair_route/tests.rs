@@ -607,26 +607,44 @@ fn refuses_a_gap_below_the_clearance_between_the_nets() {
 
 #[test]
 fn a_smaller_pair_gap_needs_area_coverage_on_the_routed_layer() {
-    let mut f = fixture();
-    let board = view(&f.s).target.board;
-    let back = copper_layers(&f.s)[1];
-    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
-    params["gap_nm"] = json!(150_000);
-    for (layer, y, allowed) in [(back, 4, false), (f.layer, 9, false), (f.layer, 4, true)] {
-        let area = json!({"id":Uuid::from_u128(42),"name":"BGA","layers":[layer],"containment":"entire",
-            "outline":{"min":p(4*MM,y*MM),"max":p(26*MM,(y+4)*MM)},"clearance_nm":100_000});
-        apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
-        let revision = f.s.revision();
-        for dry_run in [true, false] {
-            params["dry_run"] = json!(dry_run);
-            let result = route(&mut f.s, params.clone());
-            if allowed {
-                assert_eq!(result.unwrap()["route_pair"]["dry_run"], dry_run);
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.contains("200000 nm clearance"), "{error}");
+    // Rounded offsets add 3 nm on either side, enough to hide a 2 nm shortfall.
+    for gap in [150_000, 199_998, 200_000] {
+        for (wrong_layer, y, change_layer) in [(true, 4, false), (false, 9, false), (false, 4, false), (false, 4, true)] {
+            let mut f = fixture();
+            let board = view(&f.s).target.board;
+            let back = copper_layers(&f.s)[1];
+            let layer = if wrong_layer { back } else { f.layer };
+            let area = json!({"id":Uuid::from_u128(42),"name":"BGA","layers":[layer],"containment":"entire",
+                "outline":{"min":p(4*MM,y*MM),"max":p(26*MM,(y+4)*MM)},"clearance_nm":100_000});
+            apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(13 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+            params["gap_nm"] = json!(gap);
+            if gap != 150_000 {
+                params["corner_radius_nm"] = json!(MM);
             }
-            assert_eq!(f.s.revision() != revision, allowed && !dry_run);
+            if change_layer {
+                params["layer_changes"] = json!([change(1, back)]);
+            }
+            let allowed = gap == 200_000 || (!wrong_layer && y == 4 && !change_layer);
+            let revision = f.s.revision();
+            let before = f.s.project().unwrap().clone();
+            for dry_run in [true, false] {
+                params["dry_run"] = json!(dry_run);
+                let result = route(&mut f.s, params.clone());
+                if allowed {
+                    assert_eq!(result.unwrap()["route_pair"]["dry_run"], dry_run);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.contains(&format!("gap_nm {gap} is below the 200000 nm clearance")), "{error}");
+                }
+                assert_eq!(f.s.revision() != revision, allowed && !dry_run);
+                if !allowed || dry_run {
+                    let after = f.s.project().unwrap();
+                    assert_eq!(after.board.tracks, before.board.tracks);
+                    assert_eq!(after.board.arcs, before.board.arcs);
+                    assert_eq!(after.board.vias, before.board.vias);
+                }
+            }
         }
     }
 }

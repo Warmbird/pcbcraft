@@ -677,7 +677,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     }
     let between = query.membership_clearance(&[positive_membership], &[negative_membership]);
     // Only reject on net membership alone when no area on a routed layer could allow
-    // this gap. The actual track and via bounds below decide coverage and overlaps.
+    // this gap. Check the requested gap on the coupled runs once their ends are known.
     let may_relax = |area: &crate::board::rule_area::RuleArea| area.clearance_nm <= gap_nm && area.layers.iter().any(|id| layers.contains(id));
     if gap_nm < between && !query.geometry().areas.iter().any(may_relax) {
         return Err(CommandError::InvalidParams(format!(
@@ -828,6 +828,24 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     }
     for index in [first_run, last_run] {
         runs[index] = [offset(&sections[index], Side::Left)?, offset(&sections[index], Side::Right)?];
+    }
+    // Both offsets have one vertex per trimmed centerline point. Rounding can widen the
+    // actual pitch, but cannot make an undersized request legal on an uncovered leg.
+    if !query.geometry().areas.is_empty() {
+        for (section, [left, right]) in sections.iter().zip(&runs) {
+            let layers = [section.layer];
+            for (a, b) in left.windows(2).zip(right.windows(2)) {
+                let first = PadContour::capsule(a[0], a[1], half_width_nm);
+                let second = PadContour::capsule(b[0], b[1], half_width_nm);
+                let minimum = query.scoped_spacing(between, (&first, &layers), (&second, &layers));
+                if gap_nm < minimum {
+                    return Err(CommandError::InvalidParams(format!(
+                        "gap_nm {gap_nm} is below the {minimum} nm clearance between {} and {} on layer {}; widen the gap or relax the rule",
+                        members[0].name, members[1].name, section.layer
+                    )));
+                }
+            }
+        }
     }
     // A member's coupled track in each section, on its side there (see [`Section::side`]).
     let run = |index: usize, side: Side| &runs[index][usize::from(sections[index].side(side) == Side::Right)];
