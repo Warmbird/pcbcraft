@@ -523,6 +523,27 @@ fn missing_classes_are_removed_only_when_asked_and_unused() {
     assert!(session.project().unwrap().design_rules().is_empty());
 }
 
+#[test]
+fn rule_set_removal_preserves_both_ends_of_an_insulation_requirement() {
+    let mut session = empty();
+    let a = class(&mut session, "Primary", json!({}));
+    let b = class(&mut session, "Secondary", json!({}));
+    let pair = json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}});
+    edit(&mut session, crate::creepage::SET_REQUIREMENT, pair).unwrap();
+    let options = json!({"remove_missing":true,"apply_looser_limits":true});
+    let document = export(&mut empty());
+    let review = refused(&mut session, &document, options.clone());
+    let errors = review["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{review}");
+    for name in ["Primary", "Secondary"] {
+        let mut messages = errors.iter().filter_map(Value::as_str);
+        assert!(messages.any(|error| error.contains(name) && error.contains("pairwise insulation requirement")));
+    }
+    edit(&mut session, crate::creepage::SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null})).unwrap();
+    import(&mut session, &document, options);
+    assert!(session.project().unwrap().net_classes().definitions.is_empty());
+}
+
 /// A class stays while a rule that remains names it, and goes together with one that does not.
 #[test]
 fn a_removed_class_is_checked_against_the_rules_that_remain() {

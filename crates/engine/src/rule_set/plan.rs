@@ -397,7 +397,7 @@ struct Next {
 }
 
 impl Next {
-    /// One message for each removed class that nets or remaining rules still use, naming both.
+    /// Name each removed class and the nets, requirements or remaining rules that still use it.
     fn removed_classes_in_use(&self, project: &Project) -> Vec<String> {
         let remaining: BTreeSet<Uuid> = self.classes.iter().map(|class| class.id).collect();
         let rules = self.rules.as_deref().unwrap_or(project.design_rules());
@@ -417,6 +417,9 @@ impl Next {
                 self.classes.iter().filter(|other| other.clearance_to.contains_key(&class.id)).map(|other| format!("net class \"{}\"", other.name)),
             );
             users.extend(rules.iter().filter(|rule| rule.scope.names_class(class.id)).map(|rule| format!("design rule \"{}\"", rule.name)));
+            if project.insulation_requirements().iter().any(|requirement| requirement.references(class.id)) {
+                users.push("a pairwise insulation requirement".into());
+            }
             if runs.iter().any(|run| run.classes.contains(&Some(class.id))) {
                 users.push("a parallel run limit of the board".into());
             }
@@ -469,6 +472,7 @@ impl Next {
         }
         // Check every record again, changed or not: a class can lose or gain users in any section.
         candidate.net_classes.validate()?;
+        crate::creepage::validate_stored(candidate.insulation_requirements(), candidate.net_classes())?;
         design_rules::validate(&candidate, &candidate.design_rules)?;
         let runs = candidate.board.rules.iter().flat_map(|settings| &settings.parallel_runs);
         if let Some(missing) = runs.flat_map(|run| run.classes).flatten().find(|class| candidate.net_classes.get(*class).is_none()) {
