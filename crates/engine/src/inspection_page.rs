@@ -538,7 +538,7 @@ mod tests {
                 "expected_revision": rev
             }),
         )?;
-        let comp = session.project().unwrap().components.keys().next().copied().unwrap();
+        let comp = session.project().unwrap().components.values().next().unwrap().id();
         let rev = session.revision();
         session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev}))?;
 
