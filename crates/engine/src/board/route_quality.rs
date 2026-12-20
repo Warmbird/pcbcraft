@@ -136,8 +136,12 @@ impl ViaReach {
     /// one conductive diameter the way island building does. `resolved` is
     /// the via's dynamically resolved grouping, when the board has one.
     fn new(via: &Via, order: &[Uuid], resolved: Option<Vec<(i64, Vec<Uuid>)>>) -> Self {
+        let nominal = || {
+            let radius = via.diameter_nm as f64 / 2.;
+            via.span_layers().map_or(Self::Uniform(radius), |layers| Self::Layered(vec![(radius, layers)]))
+        };
         if order.is_empty() {
-            return Self::Uniform(via.diameter_nm as f64 / 2.);
+            return nominal();
         }
         let groups = match resolved {
             Some(groups) => groups,
@@ -145,7 +149,7 @@ impl ViaReach {
             None => via.conductive_layer_groups(order),
         };
         match groups.as_slice() {
-            [] => Self::Uniform(via.diameter_nm as f64 / 2.),
+            [] => nominal(),
             [(diameter, _)] if via.span.is_none() => Self::Uniform(*diameter as f64 / 2.),
             _ => Self::Layered(groups.into_iter().map(|(diameter, layers)| (diameter as f64 / 2., layers)).collect()),
         }
