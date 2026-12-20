@@ -55,6 +55,22 @@ fn rings(report: &Value) -> u64 {
     report["counts"]["annular_ring"].as_u64().unwrap_or(0)
 }
 
+#[test]
+fn drill_map_preserves_waivers_and_reports_the_applied_finding() {
+    let (mut s, [a, ..]) = board();
+    let ring = finding(&report(&s), "annular_ring", &a);
+    let id = waive(&mut s, &ring, "Accepted ring").unwrap();
+    let board = view(&s).target.board;
+    s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board,"symbols":{"pth:450000":"H"},"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.waivers, s.project().unwrap().board.waivers);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let archive = reopened.export_fabrication_archive(&json!({"drill_maps":true})).unwrap();
+    let package = crate::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert_eq!(package.handoff.unwrap().accepted_findings, vec![json!({"drc":{"waiver":id,"reason":"Accepted ring","finding":ring}})]);
+}
+
 /// One waived finding leaves the counts and is listed with its reason, also after save and
 /// reopen; undo and removal bring it back, and a board without waivers saves as before.
 #[test]

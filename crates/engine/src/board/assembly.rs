@@ -847,7 +847,7 @@ impl<'a> Tables<'a> {
         max_rows: Option<usize>,
     ) -> (String, usize, usize) {
         let frame = origin.frame();
-        let header = columns.iter().map(|column| cell(column.header())).collect::<Vec<_>>().join(",");
+        let header = placement_header(columns);
         let mut lines = vec![header];
         let mut total_rows = 0usize;
         for part in self.parts.iter().filter(|part| self.fitted(part) && !part.metadata.attributes.exclude_from_position_files) {
@@ -918,6 +918,10 @@ pub(super) fn is_custom(id: &str) -> bool {
 /// Every fixed column header of the three files.
 const FIXED: [&str; 11] =
     ["Reference", "References", "Value", "Footprint", "Manufacturer", "MPN", "Datasheet", "Description", "DNP", "Component ID", "Quantity"];
+
+pub(super) fn placement_header(columns: &[PlacementColumn]) -> String {
+    columns.iter().map(|column| cell(column.header())).collect::<Vec<_>>().join(",")
+}
 
 fn csv(lines: impl Iterator<Item = String>) -> String {
     lines.map(|line| line + "\r\n").collect()

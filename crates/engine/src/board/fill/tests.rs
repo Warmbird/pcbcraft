@@ -1783,7 +1783,7 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     let error = decode_documents(&with_header("pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 97.
+    // newer-release probe sits above the reader ceiling at 98.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97 or 98"), "{error}");
     let error = decode_documents(&with_header("pcbcraft-board/99")).err().unwrap();
@@ -1873,7 +1873,7 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling at 97.
+    // newer-release probe sits above the reader ceiling at 98.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97 or 98"), "{error}");
     let error = with_header(&both, "pcbcraft-board/99");

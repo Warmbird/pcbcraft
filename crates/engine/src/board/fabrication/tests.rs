@@ -5142,10 +5142,13 @@ fn drill_map_variant_controls_bom_placement_and_x3() {
     s.apply(SET_VARIANT_POPULATION, &json!({"variant":id,"population":{component:false},"expected_revision":s.revision()})).unwrap();
     let mut configuration = full_recipe(&s, "lite");
     configuration["assembly_layers"] = json!(true);
+    configuration["placement_columns"] = json!([{"field":"reference","title":"Ref, build"},{"field":"x_mm"}]);
     let params = json!({"configuration":configuration,"drill_maps":true,"variant":id});
     let archive = s.export_fabrication_archive(&params).unwrap();
     let package = review::Package::read(archive.bytes()).unwrap();
+    assert_eq!(embedded_manifest(&archive)["variant"], json!(id));
     assert_eq!(package.handoff.unwrap().variant, Some(id));
+    assert_eq!(file(&package.assembly, "-Placement.csv"), "\"Ref, build\",X (mm)\r\n");
     assert!(file(&package.assembly, "-BOM.csv").contains(",DNP,"));
     assert_eq!(file(&package.assembly, "-Placement.csv").lines().count(), 1);
     assert!(!package.layers.iter().any(|layer| layer.role == review::LayerRole::BottomAssembly));
