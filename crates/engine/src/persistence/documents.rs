@@ -5671,8 +5671,9 @@ const HEADER_MATERIALS: u8 = 1;
 const HEADER_LAYERS: u8 = 2;
 const HEADER_STRATA: u8 = 3;
 const HEADER_GROUPS: u8 = 4;
-const HEADER_CLOSE: u8 = 5;
-const HEADER_DONE: u8 = 6;
+const HEADER_VIA_TYPES: u8 = 5;
+const HEADER_CLOSE: u8 = 6;
+const HEADER_DONE: u8 = 7;
 
 /// Resumable board metadata header. Zone, arc, teardrop, pad-stack and write-format checks ran in
 /// the preceding metered passes; optional records are omitted when absent. One step writes the
@@ -5695,6 +5696,7 @@ impl BoardHeaderSteps {
                 .saturating_add(setup.layers().len())
                 .saturating_add(stackup.strata.len())
                 .saturating_add(stackup.layer_groups.len())
+                .saturating_add(stackup.via_types.len())
         })
     }
 
@@ -5764,7 +5766,7 @@ impl BoardHeaderSteps {
                     None => {
                         bytes.write_all(b"      ]").map_err(io)?;
                         if stackup.layer_groups.is_empty() {
-                            self.enter(HEADER_CLOSE);
+                            self.enter(HEADER_VIA_TYPES);
                         } else {
                             bytes.write_all(b",\n      \"layer_groups\": [\n").map_err(io)?;
                             self.enter(HEADER_GROUPS);
@@ -5776,9 +5778,26 @@ impl BoardHeaderSteps {
                     Some(false) => return Ok(false),
                     None => {
                         bytes.write_all(b"      ]").map_err(io)?;
-                        self.enter(HEADER_CLOSE);
+                        self.enter(HEADER_VIA_TYPES);
                     }
                 },
+                HEADER_VIA_TYPES => {
+                    if stackup.via_types.is_empty() {
+                        self.enter(HEADER_CLOSE);
+                        continue;
+                    }
+                    if wrote {
+                        return Ok(false);
+                    }
+                    if self.index == 0 {
+                        bytes.write_all(b",\n      \"via_types\": [\n").map_err(io)?;
+                    }
+                    self.row(bytes, &stackup.via_types, &mut wrote)?;
+                    if self.index == stackup.via_types.len() {
+                        bytes.write_all(b"      ]").map_err(io)?;
+                        self.enter(HEADER_CLOSE);
+                    }
+                }
                 HEADER_CLOSE => {
                     if wrote {
                         return Ok(false);

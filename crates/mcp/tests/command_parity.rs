@@ -1046,6 +1046,8 @@ fn board_cases(coverage: &mut Coverage) {
                 ],"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
+            ("pcb.set_via_types", Payload("review"), json!({"via_types":[{"id":"00000000-0000-0000-0000-000000000014","name":"Thru",
+                "kind":"through","start":copper_stack[0],"end":copper_stack[1],"diameter_nm":600000,"drill_nm":300000}],"dry_run":true,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
             ("pcb.preroute_check", Payload("preroute_check"), json!({"board":board})),
             ("pcb.find_matching_objects", Payload("matching_objects"), json!({"object":track,"properties":["layer","width"]})),

@@ -587,6 +587,9 @@ pub struct FabricationProfile {
     /// Optional self-contained stackups referencing embedded pinned materials.
     #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
     pub offered_stackups: Vec<OfferedStackup>,
+    /// Optional portable constructions. Selectors resolve only against the destination board.
+    #[serde(default, deserialize_with = "keyed_list", skip_serializing_if = "Vec::is_empty")]
+    pub via_types: Vec<super::setup::via_types::PortableViaType>,
 }
 
 impl FabricationProfile {
@@ -610,6 +613,7 @@ impl FabricationProfile {
             units: CanonicalUnits::default(),
             constraints,
             offered_stackups,
+            via_types: Vec::new(),
         };
         profile.validate()?;
         Ok(profile)
@@ -661,6 +665,7 @@ impl FabricationProfile {
         validate_source("Profile provenance", &self.provenance)?;
         self.units.validate()?;
         self.constraints.validate()?;
+        super::setup::via_types::validate_portable(&self.via_types)?;
         if self.offered_stackups.len() > MAX_OFFERED_STACKUPS {
             return Err(format!("Fabrication profile supports at most {MAX_OFFERED_STACKUPS} offered stackups."));
         }
@@ -668,6 +673,9 @@ impl FabricationProfile {
         let mut stackup_names = BTreeSet::new();
         for stackup in &self.offered_stackups {
             stackup.validate()?;
+            if !stackup.setup.stackup().via_types.is_empty() {
+                return Err("Fabrication profile via types require portable selectors, not board layer IDs.".into());
+            }
             if !stackup_ids.insert(stackup.id) {
                 return Err("Offered stackup IDs must be unique within a fabrication profile.".into());
             }

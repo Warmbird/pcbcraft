@@ -21,6 +21,7 @@ mod presets;
 pub mod preview;
 pub mod profile;
 mod solder_mask;
+pub mod via_types;
 pub use presets::StackupPreset;
 pub use solder_mask::SolderMask;
 
@@ -201,6 +202,9 @@ pub struct Stackup {
     /// Authored named memberships only; physical/role groups are computed on inspection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_groups: Vec<groups::UserLayerGroup>,
+    /// Named construction presets; placed vias keep their own geometry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via_types: Vec<via_types::ViaType>,
     /// Nominal finished board thickness.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub finished_thickness_nm: Option<i64>,
@@ -225,6 +229,7 @@ impl Stackup {
             id,
             strata,
             layer_groups: Vec::new(),
+            via_types: Vec::new(),
             finished_thickness_nm: None,
             finished_thickness_tolerance_nm: None,
             declared_minimum_thickness_nm: None,
@@ -430,6 +435,7 @@ impl TryFrom<SetupRecords> for BoardSetup {
             return Err("every copper layer must occur in the stackup".to_owned());
         }
         groups::validate(&mut records.stackup, &mut ids, &copper)?;
+        via_types::validate(&records.stackup)?;
         records.layers.sort_unstable_by_key(|layer| layer.id);
         Ok(Self { materials: records.materials, layers: records.layers, stackup: records.stackup })
     }
@@ -764,7 +770,7 @@ impl BoardSetup {
                 }
             }},
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
-                "layer_groups":groups::schema(),
+                "layer_groups":groups::schema(), "via_types":via_types::schema(),
                 "finished_thickness_nm":stack_thickness, "finished_thickness_tolerance_nm":stack_tolerance, "declared_minimum_thickness_nm":stack_thickness,
                 "front_solder_mask":solder_mask::schema(), "back_solder_mask":solder_mask::schema(),
                 "id":id, "strata":{"type":"array", "minItems":3, "maxItems":2*MAX_COPPER-1, "items":{"oneOf":[

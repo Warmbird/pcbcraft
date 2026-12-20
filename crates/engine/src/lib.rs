@@ -441,6 +441,7 @@ enum ParamKind {
     /// A schematic selection for moves and transforms, whose lists all default to empty.
     TransformSelection,
     BoardSetup,
+    ViaTypes,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -1222,6 +1223,7 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
+            Self::ViaTypes => board::setup::via_types::schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -2050,6 +2052,8 @@ impl ParamKind {
                 Ok(())
             }
             Self::SolderMask => Err("must be an object with an optional min_mask_sliver_nm length"),
+            Self::ViaTypes if value.as_array().is_some_and(|items| items.len() <= board::setup::via_types::MAX_TYPES) => Ok(()),
+            Self::ViaTypes => Err("must be an array of at most 64 via types"),
             Self::FabricationProfile if value.is_object() => Ok(()),
             Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::RuleSet if value.is_object() => Ok(()),
@@ -2889,6 +2893,8 @@ pub const DELETE_FOOTPRINTS: &str = "pcb.delete_footprints";
 pub const INITIALIZE_BOARD_SETUP: &str = "pcb.initialize_board_setup";
 /// Atomically replace a validated board setup while retaining its profile identity.
 pub const SET_BOARD_SETUP: &str = "pcb.set_board_setup";
+/// Preview or replace the board's named via constructions, without changing placed vias.
+pub const SET_VIA_TYPES: &str = "pcb.set_via_types";
 pub use board::setup::groups::INSPECT_LAYER_GROUPS;
 pub use board::setup::preview::{CANCEL_BOARD_SETUP_PREVIEW, PREVIEW_BOARD_SETUP};
 /// Set board-local physical silkscreen text height, stroke width and pad clearance.
@@ -4849,6 +4855,30 @@ const CATALOG: &[Command] = &[
                 summary: "Complete staged setup; its copper count must match copper_layers and occupied drawings must retain valid layers",
                 kind: ParamKind::BoardSetup,
             },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: SET_VIA_TYPES,
+        title: "Set Via Types",
+        summary: "Preview or replace named constructions without editing placed vias. Supply via_types or import_profile, not both.",
+        params: &[
+            BOARD,
+            Param { required: false, name: "via_types", summary: "Complete replacement list with board copper IDs", kind: ParamKind::ViaTypes },
+            Param {
+                required: false,
+                name: "import_profile",
+                summary: "Resolve portable via types from this profile",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param {
+                required: false,
+                name: "profile",
+                summary: "Active process to check independently of the import",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param { required: false, name: "enforce", summary: "Block explicit process conflicts instead of comparing", kind: ParamKind::Flag },
+            MATCHING_GROUP_DRY_RUN,
             EXPECTED_REVISION,
         ],
     },
@@ -9736,7 +9766,7 @@ impl Session {
             | rule_set::PREVIEW
             | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
-            SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
+            SET_VIA_TYPES | SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
             "edit.undo" => !self.undo.is_empty(),
             "edit.redo" => !self.redo.is_empty(),
@@ -9953,6 +9983,9 @@ impl Session {
             return self.relation_command(id, params, usize::MAX);
         }
         self.refuse_stale(id, params)?;
+        if id == SET_VIA_TYPES {
+            return self.set_via_types(params);
+        }
         if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::round_corners::ROUND_CORNERS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
             let result = match id {
@@ -10635,6 +10668,9 @@ impl Session {
 
     /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
     fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == SET_VIA_TYPES {
+            return self.execute(id, params);
+        }
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             return self.execute(id, params);
         }
@@ -10822,6 +10858,10 @@ impl Session {
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         self.net_names_lost.clear();
+        if id == SET_VIA_TYPES {
+            self.execute(id, params)?;
+            return Ok(self.revision);
+        }
         if id == SET_BOARD_SETUP {
             return self.apply_board_setup_with_commit(params, || Ok(()));
         }
@@ -11098,6 +11138,7 @@ impl Session {
             && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some())
             || id == CANCEL_BOARD_SETUP_PREVIEW;
         let check_copper_geometry = id.starts_with("pcb.")
+            && id != SET_VIA_TYPES
             && !reviews_reference_intent
             && !matches!(
                 id,
@@ -11190,6 +11231,7 @@ impl Session {
                 | TIDY_FOOTPRINT_REFERENCES
                 | DELETE_FOOTPRINTS
                 | INITIALIZE_BOARD_SETUP
+                | SET_VIA_TYPES
                 | SET_BOARD_SETUP
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
