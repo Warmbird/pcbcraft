@@ -113,7 +113,8 @@ fn nets(cases: &mut Cases) {
     // The existing two-resistor migration fixture predates eager net numbering.
     let legacy = pcbcraft_engine::persistence::decode(include_bytes!("../../../../app/tests/fixtures/two-resistors.pc")).unwrap();
     let mut legacy_session = Session::default();
-    legacy_session.open_snapshot(std::sync::Arc::new(legacy.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap()));
+    let legacy = std::sync::Arc::new(legacy.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
+    legacy_session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(legacy).unwrap());
     cases.edit(
         &legacy_session,
         "nets.promote",

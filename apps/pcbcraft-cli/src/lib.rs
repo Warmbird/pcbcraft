@@ -1549,7 +1549,9 @@ mod tests {
     fn versions_are_listed_and_restored() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let entry = source_project(&root);
+        // A no-op restore requires saved identities. Two opens of an unsaved legacy
+        // project deliberately allocate different UUIDs.
+        let entry = current_project(&root, Encoding::Json).join(ENTRY_POINT);
         let open = |scope| headless(scope, Some(entry.as_path()), Some(load_project(&entry, scope).unwrap()));
         let run = |session: &mut Headless, command: &str, params: serde_json::Value| {
             pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": command, "params": params}), None)
