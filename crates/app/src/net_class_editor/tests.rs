@@ -762,7 +762,9 @@ fn insulation_distinguishes_same_name_classes_with_matching_uuid_prefixes() {
     }
     docs.insert(ENTRY_POINT.to_owned(), serde_json::to_vec_pretty(&project).unwrap());
     app.session.open_snapshot(decode_documents(&docs).unwrap());
-    app.begin_rules();
+    app.views.active.bind_opened_project(&app.session);
+    h.run();
+    h.state_mut().begin_rules();
     h.run();
     click(&mut h, "Insulation requirements");
     h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
