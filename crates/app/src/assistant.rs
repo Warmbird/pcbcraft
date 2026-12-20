@@ -1325,7 +1325,8 @@ mod chat_tests {
         )?;
         app.assistant.detection = Some(Default::default());
         let script = Arc::new(Mutex::new(Script::default()));
-        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Disconnecting a refused session can take more than four repaints to settle on Retry.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         click(&mut harness, "Assistant");
         let ctx = harness.ctx.clone();
