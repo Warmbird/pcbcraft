@@ -2012,7 +2012,8 @@ impl PcbApp {
         if let Some(live) = &self.live_control {
             live.set_plugin_cancel(None);
         }
-        let Some(PendingPluginRun { cancel, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
+        // Keep the teardown guard alive through adoption, not just through this statement.
+        let Some(PendingPluginRun { cancel, _cancel_on_drop, request, chat, .. }) = self.remote_plugin_run.pending.take() else {
             return;
         };
         let timed = request.timing.is_some();
@@ -2023,13 +2024,13 @@ impl PcbApp {
             Ok((worker_result, report, queue_wait_ns, run_ns)) => {
                 request.with_timing(|t| {
                     let compile = duration_ns(report.compile);
-                    let instantiate = duration_ns(report.instantiate);
+                    let execution = duration_ns(report.execution);
                     let commands = duration_ns(report.commands);
-                    let overhead = run_ns.saturating_sub(compile.saturating_add(instantiate).saturating_add(commands));
+                    let overhead = run_ns.saturating_sub(compile.saturating_add(execution).saturating_add(commands));
                     t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(queue_wait_ns);
                     t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(overhead);
                     t.editor.plugin_compile_ns = t.editor.plugin_compile_ns.saturating_add(compile);
-                    t.editor.plugin_instantiate_ns = t.editor.plugin_instantiate_ns.saturating_add(instantiate);
+                    t.editor.plugin_execution_ns = t.editor.plugin_execution_ns.saturating_add(execution);
                     t.editor.plugin_commands_ns = t.editor.plugin_commands_ns.saturating_add(commands);
                 });
                 if request.expired() {
@@ -2351,7 +2352,7 @@ fn editor_details(editor_timing: EditorTiming, send_ns: u64, serialize_extra_ns:
         deferred_queue_wait_ns: editor_timing.deferred_queue_wait_ns,
         deferred_run_ns: editor_timing.deferred_run_ns,
         plugin_compile_ns: editor_timing.plugin_compile_ns,
-        plugin_instantiate_ns: editor_timing.plugin_instantiate_ns,
+        plugin_execution_ns: editor_timing.plugin_execution_ns,
         plugin_commands_ns: editor_timing.plugin_commands_ns,
         plugin_adoption_ns: editor_timing.plugin_adoption_ns,
         post_edit_inspect_ns: editor_timing.post_edit_inspect_ns,

@@ -58,7 +58,8 @@ pub enum Event<'a> {
 pub struct RunReport {
     pub begin: Duration,
     pub compile: Duration,
-    pub instantiate: Duration,
+    /// The runtime exposes no boundary between instantiation and guest execution.
+    pub execution: Duration,
     pub commands: Duration,
     pub commit: Duration,
     pub usage: Option<RunUsage>,
@@ -446,10 +447,7 @@ impl Transaction {
         if !candidate.same_document(&self.base) {
             return Err(refused("a plugin cannot replace the open project"));
         }
-        if self.scratch.revision() == self.revision {
-            return Ok(());
-        }
-
+        // Read results describe the captured design too: validate before returning them.
         // A metadata-only save can swap snapshots without advancing the revision.
         // Independent catalogs can have equal generations; Arc<()> equality is not identity.
         if live.revision() != self.revision
@@ -465,6 +463,9 @@ impl Transaction {
             // cannot equal a `<project id>:<root revision>` document id.
             let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
+        }
+        if self.scratch.revision() == self.revision {
+            return Ok(());
         }
         // Keep the adopted revision at least as high as any revision the plugin observed
         // in the scratch session so a later live edit never reuses an observed number.
@@ -505,7 +506,7 @@ impl DetachedHost {
 
     fn finish_runtime_phase(&mut self) {
         if let Some(after_begin) = self.after_begin.take() {
-            self.report.instantiate = after_begin.elapsed().saturating_sub(self.report.commands);
+            self.report.execution = after_begin.elapsed().saturating_sub(self.report.commands);
         } else if self.report.compile.is_zero() {
             self.report.compile = self.run_started.elapsed();
         }

@@ -7,7 +7,10 @@ use pcbcraft_engine::plugin_host::{INSPECT_COMMAND, RUN_COMMAND, approval_hash};
 use pcbcraft_mcp::{Backend, CallContext, live::Remote, timing::CallRecord};
 
 fn fixture_dir(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)
+    std::env::var_os("PCBCRAFT_RUST_PROOF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins"))
+        .join(name)
 }
 
 fn app_with_live(timing_sink: Option<TimingSink>) -> (PcbApp, egui::Context) {
@@ -134,7 +137,7 @@ fn live_editor_runs_read_and_two_edits_off_ui_thread_with_one_undo_and_timing() 
     assert_eq!(run_records.len(), 2);
     for record in run_records {
         assert_eq!(record.clamped_ns, 0, "{record:?}");
-        assert!(record.details.plugin_compile_ns + record.details.plugin_instantiate_ns + record.details.plugin_commands_ns > 0);
+        assert!(record.details.plugin_compile_ns + record.details.plugin_execution_ns + record.details.plugin_commands_ns > 0);
     }
 }
 
@@ -167,27 +170,26 @@ fn failed_plugin_compilation_records_worker_time_without_adoption() {
 
 #[test]
 fn live_editor_human_edit_during_plugin_run_returns_stale_revision_and_keeps_editor_responsive() {
-    let pkg_dir = fixture_dir("two-edits");
-    let approval = approval_hash(&std::fs::read(pkg_dir.join("manifest.json")).unwrap(), &std::fs::read(pkg_dir.join("plugin.wasm")).unwrap());
-    let (mut app, ctx) = app_with_live(None);
+    for (package, entry) in [("read-sheet", "inspect-sheet"), ("two-edits", "rename-and-place")] {
+        let pkg_dir = fixture_dir(package);
+        let approval = approval_hash(&std::fs::read(pkg_dir.join("manifest.json")).unwrap(), &std::fs::read(pkg_dir.join("plugin.wasm")).unwrap());
+        let (mut app, ctx) = app_with_live(None);
 
-    let mut client = admit_plugin_run(
-        &mut app,
-        &ctx,
-        json!({"path": pkg_dir.display().to_string(), "approval": approval, "entry": "rename-and-place", "params": {}}),
-    );
-    // Editor is NOT frozen: immediately execute a human edit on the UI thread while the plugin runs.
-    assert!(app.remote_plugin_run.busy());
-    app.session.apply("project.rename", &json!({"name": "Human Edit During Run"})).unwrap();
-    let human_rev = app.session.revision();
+        let mut client =
+            admit_plugin_run(&mut app, &ctx, json!({"path": pkg_dir.display().to_string(), "approval": approval, "entry": entry, "params": {}}));
+        // Editor is NOT frozen: immediately execute a human edit on the UI thread while the plugin runs.
+        assert!(app.remote_plugin_run.busy());
+        app.session.apply("project.rename", &json!({"name": "Human Edit During Run"})).unwrap();
+        let human_rev = app.session.revision();
 
-    pump_until_done(&mut app, &ctx);
-    let reply = client.receive(65536).unwrap().unwrap();
-    assert_eq!(reply["code"], "stale_revision", "{reply}");
-    assert_eq!(reply["details"]["kind"], "stale_revision", "{reply}");
-    assert_eq!(app.session.revision(), human_rev);
-    assert_eq!(app.session.project().unwrap().name, "Human Edit During Run");
-    assert_eq!(app.session.project().unwrap().symbols().len(), 0);
+        pump_until_done(&mut app, &ctx);
+        let reply = client.receive(65536).unwrap().unwrap();
+        assert_eq!(reply["code"], "stale_revision", "{reply}");
+        assert_eq!(reply["details"]["kind"], "stale_revision", "{reply}");
+        assert_eq!(app.session.revision(), human_rev);
+        assert_eq!(app.session.project().unwrap().name, "Human Edit During Run");
+        assert_eq!(app.session.project().unwrap().symbols().len(), 0);
+    }
 }
 
 #[test]

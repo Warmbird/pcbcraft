@@ -186,6 +186,7 @@ mod wasm_builder {
     pub enum GuestBehavior {
         /// Run `project.rename` then spin forever (exhausts fuel or deadline).
         EditThenSpin,
+        Spin,
         /// Run `project.rename` then `memory.grow 32` (exhausts 1 MiB memory budget).
         EditThenGrowMemory,
         /// Run `project.rename` then call `schematic.inspect_sheet` N times (exhausts host_calls).
@@ -353,6 +354,9 @@ mod wasm_builder {
 
         let mut locals = Vec::<(u64, u8)>::new();
         match behavior {
+            GuestBehavior::Spin => {
+                body.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00]);
+            }
             GuestBehavior::EditThenSpin => {
                 emit_cmd("project.rename", r#"{"name":"Should Rollback"}"#, &mut body, &mut add_str);
                 body.extend_from_slice(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x00]); // loop br 0 end; unreachable
@@ -866,6 +870,17 @@ fn fuel_memory_host_call_and_deadline_exhaustion_leave_project_unchanged() {
         json!({"fuel": 100_000_000_000u64, "memory_mib": 1, "deadline_ms": 25, "host_calls": 16}),
         wasm_builder::GuestBehavior::EditThenSpin,
     );
+    let spin = synthetic_package(
+        "guest-only",
+        &["project.rename"],
+        json!({"fuel": 100_000_000_000u64, "memory_mib": 1, "deadline_ms": 25, "host_calls": 16}),
+        wasm_builder::GuestBehavior::Spin,
+    );
+    let hash = approval_hash(&spin.manifest_bytes, &spin.component_bytes);
+    let (error, timing) = *run_package_on_session(&mut session, &spin, &hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
+    assert!(matches!(error, HostError::Exhausted { .. }), "{error:?}");
+    assert!(timing.commands.is_zero());
+    assert!(!timing.execution.is_zero());
     let deadline_hash = approval_hash(&deadline_pkg.manifest_bytes, &deadline_pkg.component_bytes);
     let (err, _) = *run_package_on_session(&mut session, &deadline_pkg, &deadline_hash, "run", &json!({}), Arc::default(), |_| {}).unwrap_err();
     assert!(matches!(err, HostError::Exhausted { ref limit, .. } if limit == "deadline_ms"), "got {err:?}");

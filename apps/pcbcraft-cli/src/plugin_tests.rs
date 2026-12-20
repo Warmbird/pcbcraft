@@ -2,7 +2,10 @@
 use super::*;
 
 fn fixture_dir(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins").join(name)
+    std::env::var_os("PCBCRAFT_RUST_PROOF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins"))
+        .join(name)
 }
 
 fn create_saved_project(dir: &Path) -> PathBuf {
