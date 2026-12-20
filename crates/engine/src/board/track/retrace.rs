@@ -599,8 +599,14 @@ async fn exact(overlay: &mut Overlay<'_>, outline: &Outline, rows: &mut [Row], t
         if rejected.is_empty() {
             return Ok(());
         }
+        // Both sides can report the same collision. Remove failed growth first and
+        // recheck the narrower neighbour against the copper that will actually remain.
+        let reject_growth = rejected.iter().any(|&(i, _)| rows[i].width_nm > rows[i].track.width_nm);
         for (i, stop) in rejected {
             let row = &mut rows[i];
+            if reject_growth && row.width_nm < row.track.width_nm {
+                continue;
+            }
             row.install(overlay, row.track.width_nm)?;
             row.stop = Some(stop);
         }

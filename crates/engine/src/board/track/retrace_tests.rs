@@ -108,6 +108,29 @@ fn retrace_reviewed_routes() {
     assert_eq!(ids.map(|id| track(&s, id).width_nm), [200_000, 200_000]);
 }
 
+/// A rejected exact growth must not disqualify its safe shrinking neighbour.
+#[test]
+fn retrace_exact_keeps_safe_shrink_beside_blocked_growth() {
+    for first_lower in [true, false] {
+        let (mut s, b, _, ids) = pair(300_000, [350_000, 200_000], 410_000, first_lower);
+        let mut p = basic(&s, b, &ids);
+        p["largest_fit"] = json!(false);
+        p["dry_run"] = json!(true);
+        let preview = run(&mut s, &p);
+        assert_eq!(preview["changes"].as_object().unwrap().len(), 1);
+        assert_eq!(preview["changes"][ids[0].to_string()]["new_width_nm"], 300_000);
+        let growth = &preview["segments"][usize::from(first_lower)];
+        assert_eq!(growth["track"], json!(ids[1]));
+        assert_eq!(growth["stop"]["reason"], "clearance");
+        assert_eq!(growth["stop"]["blocker"], json!(ids[0]));
+        p["dry_run"] = json!(false);
+        assert_eq!(run(&mut s, &p), preview);
+        assert_eq!(ids.map(|id| track(&s, id).width_nm), [300_000, 200_000]);
+        p["expected_revision"] = json!(s.revision());
+        assert_eq!(run(&mut s, &p)["changed"], false);
+    }
+}
+
 /// Excluding a shrink cannot silently change or invalidate the reviewed growth beside it.
 #[test]
 fn retrace_rechecks_joint_clearance() {
