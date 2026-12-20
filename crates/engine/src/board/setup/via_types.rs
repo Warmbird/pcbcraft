@@ -117,6 +117,21 @@ fn order(stack: &Stackup) -> Vec<Uuid> {
         .collect()
 }
 
+impl<L> Construction<L> {
+    fn with_endpoints<T>(&self, start: T, end: T) -> Construction<T> {
+        Construction {
+            id: self.id,
+            name: self.name.clone(),
+            kind: self.kind,
+            start,
+            end,
+            diameter_nm: self.diameter_nm,
+            drill_nm: self.drill_nm,
+            requirements: self.requirements.clone(),
+        }
+    }
+}
+
 impl ViaType {
     /// Start a disposable through construction on the live stack.
     pub fn draft(setup: &BoardSetup) -> Result<Self, CommandError> {
@@ -161,6 +176,16 @@ pub(super) fn validate(stack: &Stackup) -> Result<(), String> {
 }
 
 impl Selector {
+    // The validated board stack contains at most 64 copper layers. Inner indices
+    // are relative to the front, not supplier process indices or durable board keys.
+    fn physical(index: usize, count: usize) -> Self {
+        Self::Physical(match index {
+            0 => CopperSelector::Mounting,
+            i if i + 1 == count => CopperSelector::Opposite,
+            i => CopperSelector::Inner { index: i as u8 },
+        })
+    }
+
     fn candidates(self, setup: &BoardSetup, layers: &[Uuid]) -> Vec<Uuid> {
         match self {
             Self::Physical(s) => s.resolve(layers, false).into_iter().collect(),
@@ -193,16 +218,7 @@ impl Review {
                 }
             };
             if let (Some(start), Some(end)) = (map("start", t.start), map("end", t.end)) {
-                types.push(ViaType {
-                    id: t.id,
-                    name: t.name.clone(),
-                    kind: t.kind,
-                    start,
-                    end,
-                    diameter_nm: t.diameter_nm,
-                    drill_nm: t.drill_nm,
-                    requirements: t.requirements.clone(),
-                });
+                types.push(t.with_endpoints(start, end));
             }
         }
         types
@@ -239,9 +255,11 @@ impl Session {
         if source.is_none() {
             common(&types).map_err(invalid)?;
         }
+        let mut portable = Vec::new();
         for t in &types {
             match t.endpoints(&layers) {
                 Ok((start, end)) => {
+                    portable.push(t.with_endpoints(Selector::physical(start, layers.len()), Selector::physical(end, layers.len())));
                     for p in source.iter().chain(active.iter()) {
                         review.check(t, p, setup, start, end);
                     }
@@ -265,6 +283,9 @@ impl Session {
         }
         let removed: Vec<_> = before.iter().filter(|old| !types.iter().any(|t| t.id == old.id)).collect();
         let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types":types});
+        if review.errors.is_empty() {
+            result["portable_via_types"] = json!(portable);
+        }
         if allowed && before != &types {
             let mut next = project.clone();
             let mut updated = setup.clone();

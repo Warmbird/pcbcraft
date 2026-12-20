@@ -88,6 +88,36 @@ fn invalid_definitions_and_endpoint_removal_are_atomic() {
     assert_eq!(json!(setup(&s).stackup().via_types), types);
 }
 #[test]
+fn portable_copy_rebinds_to_a_different_stack_and_keeps_active_limits() {
+    let mut source = board();
+    let types = definitions(&source);
+    let review = run(&mut source, json!({"via_types":types,"dry_run":true})).unwrap();
+    let mut p = process();
+    p["via_types"] = review["portable_via_types"].clone();
+    let encoded = profile(&p).unwrap().encode().unwrap();
+    for layer in order(setup(&source).stackup()) {
+        assert!(!std::str::from_utf8(&encoded).unwrap().contains(&layer.to_string()));
+    }
+    let mut dest = board();
+    let six = setup(&dest).with_copper_count(6).unwrap();
+    dest.apply(SET_BOARD_SETUP, &json!({"setup":six,"expected_revision":dest.revision()})).unwrap();
+    let mut active = process();
+    active["id"] = json!(Uuid::from_u128(100));
+    active["constraints"] = json!({"holes":{"min_via_land_diameter_nm":700000}});
+    let before = encode_documents(dest.snapshot().unwrap()).unwrap();
+    let refusal = run(&mut dest, json!({"import_profile":p,"profile":active,"enforce":true})).unwrap_err();
+    assert!(refusal.to_string().contains("700000"));
+    assert_eq!(encode_documents(dest.snapshot().unwrap()).unwrap(), before);
+    let reply = run(&mut dest, json!({"import_profile":p,"profile":active})).unwrap();
+    assert_eq!(reply["review"]["conflicts"].as_array().unwrap().len(), 3);
+    let ids = order(setup(&dest).stackup());
+    assert_eq!(reply["via_types"][0]["end"], json!(ids[5]));
+    assert_eq!(reply["via_types"][2]["start"], json!(ids[1]));
+    assert_eq!(reply["via_types"][2]["end"], json!(ids[2]));
+    assert_eq!(reply["portable_via_types"], p["via_types"]);
+}
+
+#[test]
 fn portable_selectors_resolve_on_each_board_and_fail_closed() {
     let p = portable();
     let mut a = board();

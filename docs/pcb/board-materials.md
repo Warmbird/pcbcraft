@@ -43,8 +43,9 @@ record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`)
 `setup.stackup.via_types`; an empty list is omitted. Readers with the earlier
 closed stackup schema refuse the unknown field rather than dropping definitions.
 
-For reuse, put `via_types` in a fabrication profile, using selectors instead of
-board UUIDs. For example, a front blind construction might be:
+For reuse, copy the preview's `portable_via_types` array into `via_types` in a
+fabrication profile. This uses physical selectors instead of board layer UUIDs.
+For example, a front blind construction might be:
 
 ```json
 {"id":"3af4c192-4ac8-47cc-b4dc-f9364e26813d","name":"Front escape","kind":"blind",
