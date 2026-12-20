@@ -243,6 +243,12 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     }
     h.get_by_label("U1 pin: 1 ↔ 2");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    type_field(&mut h, "Second ID", "1");
+    assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
+    click(&mut h, "Discard swap proposal");
+    h.get_by_label("Swap pins or gates…");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = egui::Context::default();
@@ -293,16 +299,12 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         let editor = &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
         let accepted = pcbcraft_mcp::live::call_editor_with_package_commit(editor, &apply, || Ok(())).unwrap();
         assert_eq!(accepted["revision"], revision + 1);
-        editor.app.session.apply("edit.undo", &json!({"expected_revision":revision+1})).unwrap();
+        editor.app.session.apply("edit.undo", &json!({})).unwrap();
         assert!(std::sync::Arc::ptr_eq(&before, &editor.app.session.snapshot().unwrap()));
+        editor.app.views.sync(&editor.app.session);
+        h.run();
     }
     let revision = h.state().session.revision();
-    type_field(&mut h, "Second ID", "1");
-    assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
-    click(&mut h, "Discard swap proposal");
-    h.get_by_label("Swap pins or gates…");
-    assert_eq!(h.state().session.revision(), revision);
-    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     click(&mut h, "Swap pins or gates…");
     type_field(&mut h, "First ID", "1");
     type_field(&mut h, "Second ID", "2");
