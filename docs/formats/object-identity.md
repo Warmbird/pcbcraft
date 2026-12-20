@@ -76,6 +76,7 @@ reported.
 | Board drawing item | `board.json` `graphics.items[]` | UUID |
 | Layer | `board.json` `setup.layers[]` | UUID |
 | Rule set | `board.json` `rules` (one per board; its values have no id of their own) | UUID |
+| Review comment, reply | `comments/<uuid>.json` and its `replies[]` | UUID; the object a comment points at is a reference, not identity |
 | Library item | library definition documents | Name |
 | Arc track, pour, keepout, text, dimension | none yet | Not stored |
 
@@ -126,10 +127,10 @@ Opening a project that saved no schematic UUIDs allocates a fresh UUID for
 each existing object without changing the source files. Opening that same
 unsaved source again allocates independently. The next Save (desktop Save,
 browser Download, or headless `file.save`) upgrades the file to
-`pcbcraft-project/79` and persists the IDs even if no edit was made. Subsequent
+`pcbcraft-project/85` and persists the IDs even if no edit was made. Subsequent
 opens of that saved project retain them. Every component and sheet schematic
-object record in `pcbcraft-project/79` carries a required `uuid` field; sheet
-format numbers do not change for them. Older builds refuse `pcbcraft-project/79`
+object record in `pcbcraft-project/85` carries a required `uuid` field; sheet
+format numbers do not change for them. Older builds refuse `pcbcraft-project/85`
 cleanly with a newer-format message instead of failing on an unknown field.
 See [native project storage](native-project-storage.md#object-uuid-records).
 
