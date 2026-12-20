@@ -1948,7 +1948,22 @@ impl IslandContext<'_> {
             extend_set_async(&mut kept_locked, lost_local_net_tracks).await;
             let kept_narrower = std::mem::take(&mut outcome.initial_kept_narrower);
             let kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
-            return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
+            let mut canceled = IslandOutcome { exclusions: outcome.exclusions, kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() };
+            if let Some(review) = self.review {
+                scoped.describe_paths(review, &verts, &edges, &adj, &removed_sub_edges, &mut canceled).await;
+                // Before normalization tracks also include arcs. The veto cancels other
+                // blocks on this island too, even if they do not own the assignment.
+                for row in &outcome.loops {
+                    for &id in row.tracks.iter().chain(&row.vias) {
+                        finalize_steps = finalize_steps.saturating_add(1);
+                        if finalize_steps.is_multiple_of(WORK_CHUNK) {
+                            yield_unit().await;
+                        }
+                        canceled.exclusions.insert(id, "combined removals would erase a local net assignment");
+                    }
+                }
+            }
+            return Ok(canceled);
         }
 
         let kept_stubs = scoped.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;

@@ -503,6 +503,44 @@ fn all_arcs(session: &Session) -> BTreeSet<Uuid> {
     tests::view(session).arc_tracks().iter().map(|arc| arc.id).collect()
 }
 
+#[test]
+fn combined_span_removals_explain_the_local_net_veto_for_the_whole_island() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let (mut s, front) = blank_two_layer_board();
+    let (a, m, b, c) = (at(0, 0), at(10 * MM, 0), at(20 * MM, 0), at(30 * MM, 0));
+    add(&mut s, front, &[at(-2 * MM, 0), a]);
+    add(&mut s, front, &[c, at(32 * MM, 0)]);
+    let base = *add(&mut s, front, &[a, b]).first().unwrap();
+    let other = *add(&mut s, front, &[b, c]).first().unwrap();
+    let mut keep = add(&mut s, front, &detour(a, m, 5 * MM));
+    keep.extend(add(&mut s, front, &detour(m, b, -5 * MM)));
+    keep.extend(add(&mut s, front, &detour(b, c, 5 * MM)));
+
+    // Each half of A-B alone could be removed, but together they erase the only assignment.
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    board_data.local_nets = std::sync::Arc::new(
+        LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_ONLY".into() }, Row::Copper { object: base, net: 1 }], board_data).unwrap(),
+    );
+    s.open_snapshot(std::sync::Arc::new(project));
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = s.inspect();
+    let preview = s.execute(REMOVE_LOOPS, &json!({"expected_revision":revision,"keep_tracks":keep})).unwrap();
+    let report = &preview["loop_removal"];
+    assert_eq!(report["changed"], false, "{report}");
+    assert!(loops(report).is_empty(), "{report}");
+    assert!(ids(&report["kept_locked"]).contains(&base), "{report}");
+    for id in [base, other] {
+        assert_eq!(report["exclusions"][id.to_string()], "combined removals would erase a local net assignment", "{report}");
+    }
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect()["can_undo"], history["can_undo"]);
+    assert_eq!(s.inspect()["can_redo"], history["can_redo"]);
+}
+
 /// A padless branched loop whose only net ownership comes from an explicitly assigned via uses
 /// canonical explicit-address precedence for both `nets` filtering and the reported `net` name.
 #[test]
