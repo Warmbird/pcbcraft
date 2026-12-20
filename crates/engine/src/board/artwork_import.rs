@@ -630,7 +630,7 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                     points.push(placed);
                 }
             }
-            let mut closed = contour.closed;
+            let closed = contour.closed;
             if closed {
                 if placed_raw.len() > 1 && placed_raw.first() != placed_raw.last() {
                     surviving_edges.push(contour.edge_entities.get(placed_raw.len() - 1).copied());
@@ -640,13 +640,9 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                 }
             }
             if points.len() < 2 || (closed && points.len() < 3) {
-                if closed && points.len() == 2 {
-                    closed = false;
-                    surviving_edges.truncate(1);
-                } else {
-                    *notes.entry("contours smaller than 1 nm left out".into()).or_default() += 1;
-                    continue;
-                }
+                // A collapsed region is not a stroke: opening it would create a track.
+                *notes.entry("contours collapsed at board resolution left out".into()).or_default() += 1;
+                continue;
             }
             let mut entities = Vec::new();
             for entity in surviving_edges.into_iter().flatten() {

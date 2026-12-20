@@ -150,6 +150,39 @@ fn mask_gerber_and_floating_pour_keep_the_logo_hole() {
 }
 
 #[test]
+fn shallow_closed_bulges_stay_regions_even_with_loose_tolerance() {
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let mask = layer(&s, LayerPurpose::Mask);
+    let lens = &[(0, "LWPOLYLINE"), (70, "1"), (10, "0"), (20, "0"), (42, "0.01"), (10, "10"), (20, "0"), (42, "0.01")];
+    // The second closed path rounds to just two board points. It must not become a 1 mm track either.
+    let flat = &[(0, "LWPOLYLINE"), (70, "1"), (10, "0"), (20, "2"), (10, "10"), (20, "2"), (10, "10"), (20, "2.0000001")];
+    let text = dxf_text(&[lens, flat], Some("4"));
+    for dest in [mask, top] {
+        let params = json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000,20_000_000),"stroke_nm":1_000_000,"tolerance_nm":100_000});
+        let result = import(&mut s, params).unwrap();
+        let rows = result["artwork_import"]["entities"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "approximated");
+        assert_eq!(rows[0]["max_error_nm"], 12_503);
+        assert_eq!(rows[1]["status"], "dropped");
+        assert!(rows[1]["reason"].is_string() && rows[1].get("max_error_nm").is_none());
+        let board = view(&s);
+        assert!(board.tracks().is_empty());
+        if dest == top {
+            assert_eq!(board.zones().len(), 1);
+            assert_eq!(twice_area(&board.zones()[0].points).abs(), 1_000_000_000_000);
+        } else {
+            let drawings = drawings_on(&s, mask);
+            assert_eq!(drawings.len(), 1);
+            assert!(drawings[0].filled && drawings[0].closed);
+            assert_eq!(twice_area(&drawings[0].points).abs(), 1_000_000_000_000);
+        }
+    }
+}
+
+#[test]
 fn nested_positive_fills_keep_the_center_on_mask_and_assigned_copper() {
     let (mut s, top, net) = assigned_board();
     let mask = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask).unwrap().id;
