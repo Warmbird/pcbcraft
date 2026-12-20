@@ -4382,7 +4382,9 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /79 owns the folder implicitly; later formats use the flag.
-                    if p.owns_comments && COMMENT_FLAG_FORMATS.contains(&format) {
+                    let explicit_comments =
+                        !p.decoupling.is_empty() || !p.rating_rules.is_empty() || !p.erc_waivers.is_empty() || !p.insulation_requirements.is_empty();
+                    if p.owns_comments && explicit_comments {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();
