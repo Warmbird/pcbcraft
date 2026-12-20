@@ -4707,7 +4707,7 @@ fn set_symbols(s: &mut Session, symbols: Value) -> Result<u64, CommandError> {
     s.apply(crate::SET_DRILL_MAP_SYMBOLS, &json!({"board":board.board,"expected_revision":s.revision(),"symbols":symbols}))
 }
 
-/// A symbol survives save/reopen and supersedes automatic allocation; only format 98 can store a nonempty map.
+/// A symbol survives save/reopen and supersedes automatic allocation; only format 100 can store a nonempty map.
 #[test]
 fn drill_symbol_override_round_trips() -> Result<(), String> {
     use crate::persistence::{decode_documents, encode_documents};
@@ -4721,7 +4721,7 @@ fn drill_symbol_override_round_trips() -> Result<(), String> {
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
     let saved = encode_documents(s.snapshot().ok_or("No saved snapshot")?)?;
     let saved_board: Value = serde_json::from_slice(&saved[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_board["format"], "pcbcraft-board/98");
+    assert_eq!(saved_board["format"], "pcbcraft-board/100");
     assert_eq!(saved_board["drill_map_symbols"]["npth:3200000"], "H2");
     let reopened = decode_documents(&saved)?;
     assert_eq!(encode_documents(reopened.clone())?, saved);
@@ -4951,7 +4951,7 @@ fn drill_map_distinguishes_as_and_a5_tool_symbols_in_exported_artwork() -> Resul
     Ok(())
 }
 
-/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/98`
+/// Clearing drill-map symbols restores `/60` both immediately in memory and after saving/reopening `/100`
 /// when a board previously cleared its last pad override; plain `/59` boards still return to `/59`.
 #[test]
 fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<(), String> {
@@ -4959,17 +4959,17 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     let mut s = legend_fixture();
     let path = crate::persistence::test_board_path(&encode_documents(s.snapshot().ok_or("No snapshot")?)?);
 
-    // Control: a plain /59 board keeps /59 after saving/reopening /98 and clearing symbols.
+    // Control: a plain /59 board keeps /59 after saving/reopening /100 and clearing symbols.
     let plain_docs = encode_documents(s.snapshot().ok_or("No plain snapshot")?)?;
     let plain_board: Value = serde_json::from_slice(&plain_docs[&path]).map_err(|error| error.to_string())?;
     assert_eq!(plain_board["format"], "pcbcraft-board/59");
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let plain_98 = encode_documents(s.snapshot().ok_or("No /98 snapshot")?)?;
-    let plain_98_board: Value = serde_json::from_slice(&plain_98[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(plain_98_board["format"], "pcbcraft-board/98");
-    assert!(plain_98_board.get("pad_override_format").is_none());
+    let plain_100 = encode_documents(s.snapshot().ok_or("No /100 snapshot")?)?;
+    let plain_100_board: Value = serde_json::from_slice(&plain_100[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(plain_100_board["format"], "pcbcraft-board/100");
+    assert!(plain_100_board.get("pad_override_format").is_none());
     let mut plain_reopened = Session::default();
-    plain_reopened.open_snapshot(decode_documents(&plain_98)?);
+    plain_reopened.open_snapshot(decode_documents(&plain_100)?);
     set_symbols(&mut plain_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
     let plain_cleared = encode_documents(plain_reopened.snapshot().ok_or("No cleared snapshot")?)?;
     let plain_cleared_board: Value = serde_json::from_slice(&plain_cleared[&path]).map_err(|error| error.to_string())?;
@@ -5000,11 +5000,11 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert!(retained_60_board.get("pad_override_format").is_none());
 
     set_symbols(&mut s, json!({"npth:3200000":"H2"})).map_err(|error| format!("{error:?}"))?;
-    let saved_98 = encode_documents(s.snapshot().ok_or("No retained /98 snapshot")?)?;
-    let saved_98_board: Value = serde_json::from_slice(&saved_98[&path]).map_err(|error| error.to_string())?;
-    assert_eq!(saved_98_board["format"], "pcbcraft-board/98");
-    assert_eq!(saved_98_board["pad_override_format"], true);
-    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /98 size snapshot")?.as_ref())?;
+    let saved_100 = encode_documents(s.snapshot().ok_or("No retained /100 snapshot")?)?;
+    let saved_100_board: Value = serde_json::from_slice(&saved_100[&path]).map_err(|error| error.to_string())?;
+    assert_eq!(saved_100_board["format"], "pcbcraft-board/100");
+    assert_eq!(saved_100_board["pad_override_format"], true);
+    crate::persistence::check_board_document_size(s.snapshot().ok_or("No /100 size snapshot")?.as_ref())?;
 
     // Path 1: clear drill symbols immediately in memory before reopening.
     set_symbols(&mut s, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5013,9 +5013,9 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_in_memory_board["format"], "pcbcraft-board/60");
     assert!(cleared_in_memory_board.get("pad_override_format").is_none());
 
-    // Path 2: reopen /98, confirm byte-exact round trip, then clear drill symbols.
-    let reopened = decode_documents(&saved_98)?;
-    assert_eq!(encode_documents(reopened.clone())?, saved_98);
+    // Path 2: reopen /100, confirm byte-exact round trip, then clear drill symbols.
+    let reopened = decode_documents(&saved_100)?;
+    assert_eq!(encode_documents(reopened.clone())?, saved_100);
     let mut s_reopened = Session::default();
     s_reopened.open_snapshot(reopened);
     set_symbols(&mut s_reopened, json!({})).map_err(|error| format!("{error:?}"))?;
@@ -5023,18 +5023,18 @@ fn drill_symbol_round_trip_preserves_retained_pad_override_format() -> Result<()
     assert_eq!(cleared_after_reopen, cleared_in_memory, "clearing drill symbols after reopen must preserve /60 identically");
 
     // Reader refusals for invalid pad_override_format values and old headers.
-    let mut bad_false = saved_98_board.clone();
+    let mut bad_false = saved_100_board.clone();
     bad_false["pad_override_format"] = json!(false);
-    let mut bad_null = saved_98_board.clone();
+    let mut bad_null = saved_100_board.clone();
     bad_null["pad_override_format"] = Value::Null;
     let mut bad_old_format = retained_60_board;
     bad_old_format["pad_override_format"] = json!(true);
     for (label, invalid_board, expected_error) in [
-        ("false on /98", bad_false, "pad_override_format must be true when present"),
-        ("null on /98", bad_null, "invalid type: null, expected a boolean"),
+        ("false on /100", bad_false, "pad_override_format must be true when present"),
+        ("null on /100", bad_null, "invalid type: null, expected a boolean"),
         ("true on /60", bad_old_format, "pad_override_format is a board format"),
     ] {
-        let mut invalid = saved_98.clone();
+        let mut invalid = saved_100.clone();
         invalid.insert(path.clone(), serde_json::to_vec(&invalid_board).map_err(|error| error.to_string())?);
         let message = decode_documents(&invalid).err().ok_or_else(|| format!("expected refusal for {label}"))?;
         assert!(message.contains(expected_error), "unexpected refusal for {label}: {message}");
@@ -5452,9 +5452,10 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         finished_hole: None,
     }]);
     let board = view(&session);
+    let board_id = board.target.board;
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let recipe = Uuid::from_u128(0x123);
-    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+    let mut content = json!({"board":board_id,"name":"Drill test","units":"mm","file_stem":"captured",
         "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
     let run = |session: &mut Session, content: &serde_json::Value| {
         session
@@ -5480,6 +5481,18 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
         with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
     );
+
+    let generated = session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe})).unwrap();
+    assert_eq!(generated.record().recipe, recipe);
+    assert_eq!(generated.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id})),
+        Err(CommandError::InvalidParams(message)) if message.contains("non-nil UUID")
+    ));
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe, "configuration": content})),
+        Err(CommandError::InvalidParams(message)) if message.contains("not both")
+    ));
 }
 
 /// A named build changes only X3 population and the manifest, never physical outputs.

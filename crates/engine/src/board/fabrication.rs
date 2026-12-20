@@ -1229,6 +1229,8 @@ impl BoardView<'_> {
         self.plotted_fabrication_with_drill_hook(Selection::default(), FabricationOptions::default(), None, drill_hook)
     }
 
+    /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
+    /// with blind or buried vias, or with machining the files cannot describe, before writing any.
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
@@ -1238,6 +1240,8 @@ impl BoardView<'_> {
     ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
         self.require_post_machining_support()?;
+        // One plated drill file cannot say how deep a hole goes.
+        self.require_through_vias("Fabrication export")?;
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
@@ -1940,7 +1944,7 @@ impl Project {
         if requested_recipe(params)?.is_some() {
             return Err(CommandError::InvalidParams("Saved output recipes require a live session capture.".into()));
         }
-        let captured = self.fabrication_with_pour(params, |_, _| Ok(()))?;
+        let captured = self.fabrication_with_pour(params, |_, _, _| Ok(()))?;
         let archive = match captured.archive {
             Some(archive) => archive,
             None => zip_with_manifest(&captured.fabrication.files, &captured.manifest)
@@ -1956,7 +1960,7 @@ impl Project {
     fn fabrication_with_pour(
         &self,
         params: &Value,
-        pour: impl FnOnce(BoardView<'_>, Selection<'_>) -> Result<(), CommandError>,
+        pour: impl FnOnce(BoardView<'_>, Selection<'_>, bool) -> Result<(), CommandError>,
     ) -> Result<Captured, CommandError> {
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let options = parse_options(self, params)?;
@@ -1968,7 +1972,7 @@ impl Project {
         }
         let view = self.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let selection = Selection::output_setup(content.as_ref());
-        pour(view, selection)?;
+        pour(view, selection, options.drill_maps)?;
         let frozen = options.drill_maps.then(|| view.freeze_export_fill());
         let view = frozen.as_ref().and_then(|project| project.board_view(target)).unwrap_or(view);
         let mut fabrication = view.fabrication_selection(selection, options).map_err(CommandError::Unavailable)?;
@@ -2023,6 +2027,15 @@ impl Session {
         self.open_project()?.export_fabrication_archive(params)
     }
 
+    /// Capture and run one saved output recipe for the addressed board without editing or pouring
+    /// missing copper zones. Interactive hosts call this from the UI, so a pending zone fill is
+    /// refused and left to the host's Pour copper job.
+    pub fn export_fabrication_recipe(&self, params: &Value) -> Result<GeneratedRun, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe(params, recipe, false)
+    }
+
     /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
@@ -2033,7 +2046,7 @@ impl Session {
         if pour_missing {
             let saved = project.output_recipes().iter().find(|saved| saved.id == recipe && saved.content.board == target.board);
             if let (Some(saved), Some(view)) = (saved, project.board_view(target)) {
-                self.pour_missing_fill(view, Selection::output_setup(Some(&saved.content)))?;
+                self.pour_missing_fill(view, Selection::output_setup(Some(&saved.content)), options.drill_maps)?;
             }
         }
         let capture = self.capture_fabrication_run(recipe, self.revision(), None)?;
@@ -2065,8 +2078,12 @@ impl Session {
     /// in a read-only session, a board whose zone fill has not been calculated is poured in
     /// memory first; otherwise a pending fill is refused.
     fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
-        self.open_project()?
-            .fabrication_with_pour(params, |view, selection| if pour_missing { self.pour_missing_fill(view, selection) } else { Ok(()) })
+        self.open_project()?.fabrication_with_pour(
+            params,
+            |view, selection, drill_maps| {
+                if pour_missing { self.pour_missing_fill(view, selection, drill_maps) } else { Ok(()) }
+            },
+        )
     }
 
     /// Return file text, resolved origin, the drill chart, the drill census, the outline view and the same member
@@ -2112,7 +2129,7 @@ impl Session {
     /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
     /// failure is refused here with its reason only.
-    fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
+    fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>, require_fill: bool) -> Result<(), CommandError> {
         // Only a read-only session pours here. An edit session (headless or the live editor) can
         // run Pour copper, which the editor does off its thread; pouring synchronously here would
         // block a live editor until the fill finished.
@@ -2120,7 +2137,10 @@ impl Session {
             return Ok(());
         }
         let current = view.filled_zones();
-        let needed = selection.test_netlist() || view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        // The drill-map handoff checks the whole board, even for a drill-only selection.
+        let needed = require_fill
+            || selection.test_netlist()
+            || view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if matches!(current, Some(Ok(_))) || !needed {
             return Ok(());
         }
