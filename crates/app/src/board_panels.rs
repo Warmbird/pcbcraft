@@ -525,10 +525,8 @@ impl PcbApp {
                         // Keep editable constraints above the variable-length, read-only model report.
                         if let Some(model) = target.footprint_model(&footprint.id, Some(catalog)) {
                             let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
-                            egui::ScrollArea::vertical().id_salt(&handle).show(ui, |ui| {
-                                egui::Grid::new("footprint_model").num_columns(2).show(ui, |ui| {
-                                    properties::footprint_model_rows(ui, &model, model.world_pose.as_ref(), unit, &handle);
-                                });
+                            egui::Grid::new("footprint_model").num_columns(2).show(ui, |ui| {
+                                properties::footprint_model_rows(ui, &model, model.world_pose.as_ref(), unit, &handle);
                             });
                         }
                     }
