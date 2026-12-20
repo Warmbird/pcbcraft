@@ -31822,8 +31822,7 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area",
-                  "net_length"
+                  "rule_area"
                 ]
               },
               "measure": {
