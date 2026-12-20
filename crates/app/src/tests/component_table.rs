@@ -856,6 +856,67 @@ fn mixed_grouped_cell_preserves_staged_edit_on_tab_without_change() {
     assert_eq!(project.components().find(|p| p.reference() == "R3").unwrap().value(), original);
 }
 
+#[test]
+fn regrouping_commits_the_open_draft_against_the_previous_rows() {
+    let mut h = editor();
+    open(&mut h);
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("2.2k".into()));
+    h.run();
+    click(&mut h, "Group identical parts");
+    h.get_by_label("Preview 1 cell edit");
+    click(&mut h, "(varies)");
+    click(&mut h, "(varies)");
+    h.event(egui::Event::Text("3.3k".into()));
+    h.run();
+    click(&mut h, "Group identical parts");
+    click(&mut h, "Preview 2 cell edits");
+    click(&mut h, "Apply");
+    for reference in ["R2", "R3"] {
+        assert_eq!(h.state().session.project().unwrap().components().find(|p| p.reference() == reference).unwrap().value(), "3.3k");
+    }
+}
+
+#[test]
+fn sorted_paste_keeps_the_preview_until_membership_changes() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    h.query_all_by_label("Value").next().unwrap().click();
+    h.run();
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.event(egui::Event::Paste("9k\n1.1k".into()));
+    h.run();
+    h.run();
+    assert!(h.get_by_label("R3").rect().top() < h.get_by_label("R2").rect().top());
+    h.get_by_label("2 field changes on 2 components");
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    for (reference, value) in [("R2", "9k"), ("R3", "1.1k")] {
+        assert_eq!(h.state().session.project().unwrap().components().find(|p| p.reference() == reference).unwrap().value(), value);
+    }
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(bytes(&h), before);
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::ArrowRight);
+    h.run();
+    h.event(egui::Event::Paste("9k\n1.1k".into()));
+    h.run();
+    h.get_by_label("Apply");
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.get_by_label("Filter components").type_text("R2");
+    h.run();
+    assert!(h.query_by_label("Apply").is_none());
+}
+
 /// F3: If the active cell's row is hidden by a filter, pasting must be refused visibly rather
 /// than silently retargeting row 0.
 #[test]

@@ -190,6 +190,15 @@ enum PendingValue {
     },
 }
 
+impl PendingValue {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Footprint { key, label } => key.len().saturating_add(label.len()),
+        }
+    }
+}
+
 /// What a preview was made from so any change to targets, fields, or staged cell edits drops a
 /// stale preview before Apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -512,26 +521,62 @@ impl Table {
 
     /// The inputs a staged cell-edits preview is made from now.
     fn cell_inputs(&self, visible_components: &[&ComponentRow]) -> PreviewInputs {
-        PreviewInputs::Cells { pending: self.pending.clone(), visible_components: visible_components.iter().map(|r| r.component.clone()).collect() }
+        let mut visible_components: Vec<_> = visible_components.iter().map(|r| r.component.clone()).collect();
+        visible_components.sort_unstable();
+        PreviewInputs::Cells { pending: self.pending.clone(), visible_components }
     }
 
-    /// Stage one text or footprint edit onto every member of `row`, reverting the pending entry
-    /// if the value equals the member's snapshot value.
-    fn stage_cell(&mut self, row: &DisplayRow<'_>, column: &Column, value: PendingValue) {
-        let col_key = column.key();
-        for member in &row.members {
-            let matches_base = match &value {
-                PendingValue::Text(text) => text.trim() == column.cell(member),
-                PendingValue::Footprint { key, .. } => {
-                    member.footprint.as_ref().is_some_and(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision) == *key)
-                }
-            };
-            let entry_key = (member.component.clone(), col_key.clone());
-            if matches_base {
-                self.pending.remove(&entry_key);
-            } else {
-                self.pending.insert(entry_key, value.clone());
+    /// Budget the full physical range plus untouched drafts before cloning any member values.
+    /// A replacement consumes its slot only once, even at the limit.
+    fn stage_cells(&mut self, cells: &[(&DisplayRow<'_>, &Column, PendingValue)]) -> Result<(), String> {
+        let mut remaining_cells = MAX_PASTE_CELLS;
+        let mut remaining_bytes = MAX_PASTE_BYTES;
+        let mut reserve = |count: usize, value: &PendingValue| -> Result<(), String> {
+            remaining_cells = remaining_cells.checked_sub(count).ok_or_else(|| format!("Expanded edits exceed the {MAX_PASTE_CELLS}-cell limit."))?;
+            remaining_bytes = value
+                .bytes()
+                .checked_mul(count)
+                .and_then(|size| remaining_bytes.checked_sub(size))
+                .ok_or_else(|| format!("Expanded edits exceed the {} KiB limit.", MAX_PASTE_BYTES / 1024))?;
+            Ok(())
+        };
+        let mut replaced = BTreeSet::new();
+        for (row, column, value) in cells {
+            reserve(row.members.len(), value)?;
+            let key = column.key();
+            for member in &row.members {
+                replaced.insert((member.component.clone(), key.clone()));
             }
+        }
+        for (key, value) in &self.pending {
+            if !replaced.contains(key) {
+                reserve(1, value)?;
+            }
+        }
+        for (row, column, value) in cells {
+            let col_key = column.key();
+            for member in &row.members {
+                let matches_base = match value {
+                    PendingValue::Text(text) => text.trim() == column.cell(member),
+                    PendingValue::Footprint { key, .. } => {
+                        member.footprint.as_ref().is_some_and(|fp| footprint_key(&fp.library, &fp.definition, fp.definition_revision) == *key)
+                    }
+                };
+                let entry_key = (member.component.clone(), col_key.clone());
+                if matches_base {
+                    self.pending.remove(&entry_key);
+                } else {
+                    self.pending.insert(entry_key, value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_cell(&mut self, row: &DisplayRow<'_>, column: &Column, value: PendingValue) {
+        if let Err(error) = self.stage_cells(&[(row, column, value)]) {
+            self.preview = None;
+            self.error = Some(error);
         }
     }
 
@@ -723,7 +768,7 @@ impl Table {
             ));
         }
         let catalog = project.footprint_catalog();
-        let mut staged: Vec<(usize, usize, PendingValue)> = Vec::new();
+        let mut staged = Vec::new();
         for (r_off, row_cells) in grid.iter().enumerate() {
             let row = &displayed[start_row + r_off];
             for (c_off, raw_cell) in row_cells.iter().enumerate() {
@@ -750,14 +795,11 @@ impl Table {
                     }
                     _ => PendingValue::Text(raw_cell.clone()),
                 };
-                staged.push((start_row + r_off, start_col + c_off, value));
+                staged.push((row, col, value));
             }
         }
-        let count = staged.len();
-        for (r, c, value) in staged {
-            self.stage_cell(&displayed[r], &cols[c], value);
-        }
-        Ok(count)
+        self.stage_cells(&staged)?;
+        Ok(staged.len())
     }
 }
 
@@ -1113,7 +1155,7 @@ impl PcbApp {
         }
 
         // 2. Keyboard navigation for active inline edit or active cell cursor.
-        if let Some(active) = table.editing.clone() {
+        if let Some(active) = &table.editing {
             enum InlineKey {
                 Cancel,
                 CommitNextRow,
@@ -1428,6 +1470,7 @@ impl PcbApp {
 
         // Handle grouped mode toggle: remap selection cleanly between component keys and group keys.
         if table.grouped != prev_grouped {
+            table.commit_inline_edit(&displayed, &cols);
             let selected_components: BTreeSet<String> = if prev_grouped {
                 displayed
                     .iter()
@@ -1575,6 +1618,45 @@ mod unit_tests {
 
         let exact = resolve_footprint_paste(&catalog, "basic-components/resistor-0402/4", "R1").unwrap();
         assert_eq!(exact.revision, 4);
+    }
+
+    #[test]
+    fn grouped_paste_preflights_expanded_bytes_and_cells_atomically() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.execute("project.new", &json!({})).unwrap();
+        let project = session.project().unwrap();
+        let rows: Vec<_> = (0..=MAX_PASTE_ROWS)
+            .map(|i| ComponentRow {
+                component: format!("component-{}", i + 1),
+                identity: ComponentIdentity::default(),
+                reference: format!("R{}", i + 1),
+                value: if i == 0 { "1k" } else { "2k" }.into(),
+                tolerance: None,
+                units: 1,
+                fields: BTreeMap::new(),
+                alternates: Vec::new(),
+                footprint: None,
+            })
+            .collect();
+        let displayed = build_display_rows(&rows.iter().collect::<Vec<_>>(), true);
+        assert_eq!(displayed[1].members.len(), MAX_PASTE_ROWS);
+        let mut table = Table::default();
+        table.stage_cell(&displayed[0], &Column::Value, PendingValue::Text("3k".into()));
+        let before = table.pending.clone();
+        let grid = vec![vec!["4k".into()], vec!["x".repeat(MAX_PASTE_BYTES - 3)]];
+        let error = table.apply_paste_grid(project, &displayed, &[Column::Value], 0, 0, &grid).unwrap_err();
+        assert!(error.contains("KiB"), "{error}");
+        assert_eq!(table.pending, before);
+        let cols = [
+            Column::Value,
+            Column::Standard("manufacturer"),
+            Column::Standard("mpn"),
+            Column::Standard("datasheet"),
+            Column::Standard("description"),
+        ];
+        let error = table.apply_paste_grid(project, &displayed, &cols, 1, 0, &[vec!["x".into(); 5]]).unwrap_err();
+        assert!(error.contains("cell limit"), "{error}");
+        assert_eq!(table.pending, before);
     }
 
     /// F6: Grouping many components with disjoint custom field names stays sparse (each key holds
