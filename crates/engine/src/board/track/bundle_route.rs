@@ -459,6 +459,34 @@ fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bo
     Ok(tracks.into_iter().map(|(_, track)| track).collect())
 }
 
+/// Compare the request, not the wider pitch from rounding or retained starts. The offset
+/// lanes have one corresponding leg per centerline segment, before joining the fans.
+fn requested_gap_conflict(
+    tracks: &[Planned],
+    widths: &[i64],
+    spacing: &Spacing,
+    between: impl Fn(usize, usize) -> i64,
+    query: &ClearanceQuery,
+    layer: Uuid,
+) -> Option<Refusal> {
+    let mut order: Vec<usize> = (0..tracks.len()).collect();
+    order.sort_by_key(|&index| tracks[index].lane);
+    for pair in order.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let gap_nm = spacing.gaps.asked(a, b);
+        let base = between(a, b);
+        for (left, right) in tracks[a].run.windows(2).zip(tracks[b].run.windows(2)) {
+            let first = PadContour::capsule(left[0], left[1], widths[a] as f64 / 2.);
+            let second = PadContour::capsule(right[0], right[1], widths[b] as f64 / 2.);
+            let clearance_nm = query.scoped_spacing(base, (&first, &[layer]), (&second, &[layer]));
+            if gap_nm < clearance_nm {
+                return Some(Refusal::Close { members: [a, b], gap_nm: gap_nm as f64, at: first.gap_midpoint(&second), clearance_nm });
+            }
+        }
+    }
+    None
+}
+
 /// The first two tracks that come within the clearance `between` gives for them, if any.
 /// Bounding boxes settle most segment pairs without measuring them.
 fn conflict(members: &[Member], tracks: &[Planned], coupled_only: bool, between: impl Fn(usize, usize) -> i64) -> Option<Refusal> {
@@ -740,6 +768,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let checked = |shift, round_fans| {
         let tracks = plan_course(&members, &centerline, &course.numbers, (&spacing, widen_nm), floor, shift)
             .map_err(|refusal| explain(refusal, &spacing, &lanes))?;
+        if minimum.is_some()
+            && let Some(refusal) = requested_gap_conflict(&tracks, &widths, &spacing, between, &query, layer)
+        {
+            return Err(explain(refusal, &spacing, &lanes));
+        }
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
             Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, &spacing, round_fans), check)?,

@@ -438,6 +438,13 @@ fn a_start_joins_the_copper_on_its_own_layer() {
     assert!(view(&f.s).tracks().iter().any(|track| track.start == copper), "{copper:?}");
 }
 
+fn bundle_area(f: &mut Fixture, minimum: i64, y: i64) {
+    let board = view(&f.s).target.board;
+    let area = json!({"id":Uuid::from_u128(42),"name":"Bundle","layers":[f.layers[0]],"containment":"entire",
+        "outline":{"min":p(4*MM,y*MM),"max":p(28*MM,(y+4)*MM)},"clearance_nm":minimum});
+    apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+}
+
 #[test]
 fn board_rule_area_checks_bundle_lanes_on_the_routed_layer() {
     for rounded in [false, true] {
@@ -445,10 +452,7 @@ fn board_rule_area_checks_bundle_lanes_on_the_routed_layer() {
             [(300_000, 200_000, 4, false), (300_000, 200_000, 9, true), (100_000, 150_000, 9, false), (100_000, 150_000, 4, true)]
         {
             let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
-            let board = view(&f.s).target.board;
-            let area = json!({"id":Uuid::from_u128(42),"name":"Bundle","layers":[f.layers[0]],"containment":"entire",
-                "outline":{"min":p(4*MM,y*MM),"max":p(28*MM,(y+4)*MM)},"clearance_nm":minimum});
-            apply(&mut f.s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area]}));
+            bundle_area(&mut f, minimum, y);
             let mut params = request(&f, &[p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)]);
             params["gap_nm"] = json!(gap);
             if rounded {
@@ -474,8 +478,34 @@ fn a_radius_does_not_hide_a_gap_below_the_clearance() {
     let mut params = request(&f, &line);
     params["gap_nm"] = json!(199_999);
     params["corner_radius_nm"] = json!(MM);
-    let error = refused(&mut f, params);
+    let error = refused(&mut f, params.clone());
     assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance"), "{error}");
+    bundle_area(&mut f, 100_000, 9);
+    let error = refused(&mut f, params.clone());
+    assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance"), "{error}");
+    save_pair(&mut f, "USB_D", [0, 1]);
+    (params["gap_nm"], params["pair_gap_nm"]) = (json!(300_000), json!(199_999));
+    let error = refused(&mut f, params);
+    assert!(error.contains("pair_gap_nm 199999 is below the 200000 nm clearance"), "{error}");
+}
+
+#[test]
+fn retained_pitch_does_not_hide_an_under_requested_gap_outside_the_area() {
+    for key in ["gap_nm", "wide_gap_nm"] {
+        let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+        bundle_area(&mut f, 100_000, 9);
+        let mut params = request(&f, &[p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)]);
+        params["keep_start_spacing"] = json!(true);
+        if key == "wide_gap_nm" {
+            params["wide_starts"] = json!([0]);
+        }
+        params[key] = json!(150_000);
+        let error = refused(&mut f, params.clone());
+        assert!(error.contains(&format!("{key} 150000 is below the 200000 nm clearance")), "{error}");
+        bundle_area(&mut f, 100_000, 4);
+        route(&mut f.s, params).unwrap();
+        assert_clean(&f.s);
+    }
 }
 
 /// Collapsing a tiny join between fan arcs leaves the straight parallel section unchanged.
