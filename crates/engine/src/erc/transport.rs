@@ -53,8 +53,57 @@ pub(super) fn conflict_reason<'de, D: Deserializer<'de>>(de: D) -> Result<Option
         .ok_or_else(|| serde::de::Error::custom("unknown pin conflict reason"))
 }
 
-/// Reuse the browser download encoders, including split-sheet and bus formats.
+/// Build only the schematic input to the shared codecs. In particular, never follow a
+/// manufacturer/package selection into footprint definitions or embedded asset bytes.
+/// Keep net identities (used in finding keys), not board routing intent or pair constraints.
+fn schematic(source: &Project) -> Project {
+    Project {
+        id: source.id,
+        name: source.name.clone(),
+        numeric_id_high_water: source.numeric_id_high_water,
+        sheets: source.sheets.clone(),
+        sheet_index: 0,
+        components: Arc::default(),
+        pin_functions: source.pin_functions.clone(),
+        decoupling: Arc::default(),
+        units: source.units.clone(),
+        page_reference_settings: None,
+        page_references: Arc::default(),
+        schematic_packages: Arc::default(),
+        board: Arc::new(crate::Board::schematic_only()),
+        named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
+        model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
+        board_graphics: Arc::default(),
+        board_fill: Arc::default(),
+        via_contacts: Arc::default(),
+        upgraded_from: None,
+        layout: Some(Default::default()),
+        circuit_use: source.circuit_use,
+        net_registry: Arc::default(),
+        net_records_proof: Default::default(),
+        net_classes: Arc::default(),
+        design_rules: Arc::default(),
+        parameters: source.parameters.clone(),
+        assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
+        lifecycle: Arc::default(),
+        output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
+        owns_comments: false,
+        assembly_variants: Arc::default(),
+        part_groups: Arc::default(),
+        part_group_memberships: Arc::default(),
+        prefer_compact_part_groups: false,
+    }
+}
+
+/// Reuse split-sheet and bus formats without packaging the source project.
 pub(super) enum Capture {
+    Projecting { source: Arc<Project>, input: Arc<Project>, cursor: u64 },
     Documents(Box<DocumentsEncoder>),
     Packing(Box<PackedEncoder>),
     Encoding { id: Uuid, bytes: Vec<u8>, offset: usize, payload: String },
@@ -63,13 +112,32 @@ pub(super) enum Capture {
 
 impl Capture {
     pub(super) fn new(snapshot: Arc<Project>) -> Self {
-        Self::Documents(Box::new(DocumentsEncoder::new(snapshot)))
+        Self::Projecting { input: Arc::new(schematic(&snapshot)), source: snapshot, cursor: 0 }
     }
 
     pub(super) fn step(&mut self, revision: u64) -> Result<Option<String>, String> {
         match self {
+            Self::Projecting { source, input, cursor } => {
+                use std::ops::Bound::{Excluded, Unbounded};
+                let project = Arc::make_mut(input);
+                for _ in 0..64 {
+                    if let Some((&id, component)) = source.components.range((Excluded(*cursor), Unbounded)).next() {
+                        let part = crate::PartInstance { part: None, simulation_source: None, alternates: Vec::new(), ..component.clone() };
+                        Arc::make_mut(&mut project.components).insert(id, part);
+                        *cursor = id;
+                    } else {
+                        let records = Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records);
+                        let Some(record) = source.net_registry.records.get(records.len()) else {
+                            *self = Self::Documents(Box::new(DocumentsEncoder::new(input.clone())));
+                            break;
+                        };
+                        records.push(crate::nets::Record { class_bindings: Vec::new(), authored_intent: Default::default(), ..record.clone() });
+                    }
+                }
+                Ok(None)
+            }
             Self::Documents(encoder) => {
-                if let Some(docs) = encoder.step(64)? {
+                if let Some(docs) = encoder.step(1)? {
                     *self = Self::Packing(Box::new(PackedEncoder::new(docs)?));
                 }
                 Ok(None)

@@ -127,6 +127,39 @@ fn zip(entries: &Documents) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// Browser ERC must not copy, hash or send embedded geometry. Compare the entire archive
+/// and number of capture batches, excluding only the request UUID and source revision.
+#[test]
+fn erc_worker_ignores_embedded_assets_and_matches_direct_check() {
+    fn capture(session: &Session) -> (usize, String) {
+        let expected = crate::erc::run(session.project().unwrap(), session.revision());
+        let mut job = session.erc_job().unwrap();
+        let mut batches = 0;
+        let payload = loop {
+            batches += 1;
+            if let Some(payload) = job.worker_batch().unwrap() {
+                break payload;
+            }
+        };
+        let response = crate::erc::execute_worker(payload.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+        let done = job.worker_completed(&response).unwrap();
+        assert_eq!(done.report().total_errors(), expected.total_errors());
+        assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
+        (batches, payload.rsplit_once(':').unwrap().1.to_owned())
+    }
+
+    let bytes = format!("ISO-10303-21;\n/*{}*/\nEND-ISO-10303-21;\n", "x".repeat(1024 * 1024)).into_bytes();
+    let mut session = fixture(&[("resistor-body", &bytes, "allowed")], library(&[&bytes]));
+    let linked = capture(&session);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    assert_eq!(session.project().unwrap().asset_payload(&asset(&bytes)), Some(bytes.as_slice()));
+    assert_eq!(capture(&session), linked);
+    let mut snapshot = session.snapshot().unwrap();
+    crate::persistence::assets::store(Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads), vec![42; 1024 * 1024]).unwrap();
+    session.open_snapshot(snapshot);
+    assert_eq!(capture(&session), linked);
+}
+
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project
 /// reopens offline from a folder or an archive, and an unchanged save changes no byte.
 #[test]
