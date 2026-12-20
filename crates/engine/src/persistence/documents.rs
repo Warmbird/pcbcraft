@@ -4013,6 +4013,7 @@ struct ProjectHeaderFacts {
     has_variable_names: bool,
     has_alternates: bool,
     write_setup_flag: bool,
+    write_comments_flag: bool,
     marker_count: usize,
 }
 
@@ -4466,6 +4467,9 @@ impl DocumentsEncoder {
                         erc_waivers: !p.erc_waivers.is_empty(),
                         placement_columns: has_placement_columns(p),
                     });
+                    // Carry the selected envelope's ownership rules across the remaining writer phases.
+                    self.header.write_setup_flag = simulation_setup_flagged(format) && !p.simulation_setups.is_empty();
+                    self.header.write_comments_flag = p.owns_comments && COMMENT_FLAG_FORMATS.contains(&format);
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.documents.insert(comment_path(id), bytes);
                     }
@@ -4535,9 +4539,7 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // Use the selected envelope, not the presence of comments or other records.
-                    self.header.write_setup_flag = simulation_setup_flagged(format) && !p.simulation_setups.is_empty();
-                    if p.owns_comments && COMMENT_FLAG_FORMATS.contains(&format) {
+                    if self.header.write_comments_flag {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();
