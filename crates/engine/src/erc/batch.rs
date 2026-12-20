@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Meter {
+pub(super) struct Meter {
     left: AtomicUsize,
     stage: AtomicUsize,
     pins: AtomicUsize,
@@ -24,7 +24,7 @@ struct Meter {
     discard: AtomicBool,
 }
 impl Meter {
-    async fn visit(&self) {
+    pub(super) async fn visit(&self) {
         poll_fn(|_| {
             let left = self.left.load(Ordering::Relaxed);
             if left == 0 {
@@ -133,7 +133,7 @@ type Position = (usize, i64, i64);
 fn position(sheet: usize, point: Point) -> Position {
     (sheet, point.x_nm, point.y_nm)
 }
-fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Point {
+pub(super) fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Point {
     let (x, y) = crate::schematic::place(offset.x_nm, offset.y_nm, symbol.turns(), symbol.is_mirrored());
     Point { x_nm: symbol.position.x_nm + x, y_nm: symbol.position.y_nm + y }
 }
@@ -383,7 +383,8 @@ impl HierarchyPairingWork {
 }
 
 #[derive(Default)]
-struct Scratch<'a> {
+pub(super) struct Scratch<'a> {
+    local: net_names::NetNamesWork,
     index: no_connect::PinConnectivity,
     contacts: Contacts<'a>,
     bus_work: buses::BusWork,
@@ -392,6 +393,21 @@ struct Scratch<'a> {
     drivers: drivers::Drivers,
 }
 impl Scratch<'_> {
+    pub(super) fn net(&self, end: WireEndpoint) -> Option<usize> {
+        self.net_names_work.net_of(end)
+    }
+    pub(super) fn local_net(&self, end: WireEndpoint) -> Option<usize> {
+        self.local.net_of(end)
+    }
+    pub(super) fn name(&self, net: usize) -> &str {
+        self.net_names_work.display_names[net].as_deref().unwrap_or("Unconnected")
+    }
+    pub(super) fn anchors(&self, net: usize) -> &BTreeSet<crate::nets::Anchor> {
+        &self.net_names_work.networks[net].anchors
+    }
+    pub(super) fn sheet(&self, id: uuid::Uuid) -> Option<usize> {
+        self.contacts.sheets.get(&id).copied()
+    }
     fn retire_one(&mut self) -> bool {
         self.index.retire_one()
             || self.contacts.expressions.retire_one()
@@ -407,16 +423,45 @@ impl Scratch<'_> {
             || self.contacts.wire_ends.pop_first().is_some()
             || self.bus_work.retire_one()
             || self.hierarchy_pairing_work.retire_one()
+            || self.local.retire_one()
             || self.drivers.retire_one()
             || self.net_names_work.retire_one()
     }
 }
 
-async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch: &mut Scratch<'a>, rules: &mut Vec<RuleRun>) {
+async fn collect<'a>(
+    project: &'a Project,
+    revision: u64,
+    meter: &Meter,
+    scratch: &mut Scratch<'a>,
+    rules: &mut Vec<RuleRun>,
+    screen: &mut Screen<'_>,
+    conflicts: &mut pin_conflict::cooperative::Work,
+) {
     scratch.contacts.build(project, &mut scratch.index, meter).await;
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
+            // Use the registry's full circuit fingerprints for projects with authored waivers.
+            kind if !project.erc_waivers().is_empty() && !matches!(kind, RuleKind::ConnectedPin | RuleKind::NetNames) => {
+                rule.screened(project, revision, screen)
+            }
+            RuleKind::VoltageRating => rule.screened(project, revision, screen),
+            RuleKind::PinConflict => {
+                let mut hierarchy = false;
+                for sheet in project.sheets.iter() {
+                    meter.visit().await;
+                    hierarchy |= !sheet.labels.is_empty();
+                }
+                if hierarchy || !project.components.is_empty() {
+                    scratch.net_names_work.ensure_graph(project, &scratch.contacts, meter).await;
+                    scratch.net_names_work.assign_display_names(project, &scratch.contacts, meter).await;
+                }
+                if hierarchy {
+                    scratch.local.build_local(project, &scratch.contacts, meter).await;
+                }
+                RuleResult::PinConflictCheck(conflicts.evaluate(project, revision, scratch, meter).await)
+            }
             RuleKind::NoConnect => {
                 let mut report = project.empty_no_connect_report(revision);
                 for part in project.components.values() {
@@ -498,14 +543,16 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
     let mut scratch = Scratch::default();
     let mut rules = Vec::new();
+    let mut conflicts = pin_conflict::cooperative::Work::default();
+    let mut screen = Screen::new(project.erc_waivers());
     {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch, &mut rules));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch, &mut rules, &mut screen, &mut conflicts));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(()) } else { work.as_mut().poll(cx) }).await;
     }
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
-        if !scratch.retire_one() {
+        if !scratch.retire_one() && !conflicts.retire_one() {
             break;
         }
         observe(());
@@ -514,7 +561,10 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
         retire_rules(rules, meter.clone()).await
     } else {
         let total_findings = rules.iter().map(|r| r.total_findings).sum();
-        Some(Report { project: project.id(), revision, rules, total_findings })
+        let (waived, stale_waivers) = screen.finish();
+        let mut report = Report { project: project.id(), revision, rules, total_findings, waived, stale_waivers, waived_truncated: false };
+        budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+        Some(report)
     };
     meter.stage.store(3 + RULES.len(), Ordering::Relaxed);
     report

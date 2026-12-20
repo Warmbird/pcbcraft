@@ -1,12 +1,16 @@
 //! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
 use crate::board_drc::jobs;
-use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, schematic_canvas::Camera};
+use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_waivers, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell, units};
 use pcbcraft_engine::{
     CommandError, Project, Session, SheetTarget,
-    erc::{self, net_names},
-    no_connect::{Appearance, Attachment, Report, WireAppearance, WireTarget},
+    erc::{
+        self, net_names,
+        pin_conflict::Endpoint,
+        waivers::{Finding, FindingId, REMOVE, Stale, StaleWaiver, Waived},
+    },
+    no_connect::{self, Appearance, Attachment, WireAppearance, WireTarget},
     schematic::{PartInstance, Point, Shape, SymbolPlacement, Terminal},
 };
 use serde_json::json;
@@ -217,28 +221,7 @@ impl Rows {
         let sheets: HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
         #[cfg(test)]
         SHEET_WORK.set((SHEET_WORK.get().0 + sheets.len(), SHEET_WORK.get().1));
-        let mut pins = report.no_connect().map_or_else(Vec::new, |no_connect| no_connect_rows(project, report, no_connect));
-        if let Some(pairing) = report.hierarchy_pairing() {
-            pins.extend(hierarchy_pairing_rows(pairing));
-        }
-        if let Some(check) = report.undriven_input() {
-            pins.extend(check.findings.iter().map(|finding| Row {
-                target: None,
-                label: finding.net_name.clone(),
-                summary: Some(format!("No driver for {} input pin(s) (warning)", finding.total_receivers)),
-                positions: finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect(),
-                issue: Some(finding.rule),
-            }));
-        }
-        if let Some(check) = report.multiply_driven() {
-            pins.extend(check.findings.iter().map(|finding| Row {
-                target: None,
-                label: finding.net_name.clone(),
-                summary: Some(format!("{} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str())),
-                positions: finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect(),
-                issue: Some(finding.rule),
-            }));
-        }
+        let pins = RowBuilder { project }.of(report);
         Self { pins, names: report.net_names().map(NetNameIndex::new), sheets }
     }
 
@@ -259,22 +242,6 @@ pub(super) struct Inspection {
     rows: Option<(Arc<erc::Report>, Arc<Project>, Rows)>,
     #[cfg(test)]
     pub(super) row_builds: usize,
-}
-
-/// Bus findings shown in the ERC dialog before the no-connect rows.
-const BUS_ROWS: usize = 20;
-
-/// List the bus rule's findings as plain lines: severity, rule and the bus or entry. Their
-/// positions and names stay in the shared report and in `schematic.inspect_buses`.
-fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
-    ui.label(shell::dim(format!("{} · Findings: {}", erc::BUS.title, report.total_findings)));
-    for finding in report.findings.iter().take(BUS_ROWS) {
-        let names = if finding.names.is_empty() { String::new() } else { format!(" ({})", finding.names.join(", ")) };
-        ui.label(format!("{} · {} · {}{names}", finding.severity, finding.rule.replace('_', " "), finding.object));
-    }
-    if report.total_findings > BUS_ROWS {
-        ui.label(shell::dim(format!("{} more bus findings", report.total_findings - BUS_ROWS)));
-    }
 }
 
 impl Inspection {
@@ -348,14 +315,24 @@ impl From<&net_names::Placement> for Navigation {
     }
 }
 
+/// What a row offers for the project's waivers.
+#[derive(Debug)]
+enum Waiver {
+    /// Accept this finding with a reason.
+    Add(FindingId),
+    /// Drop the waiver of this finding, which has this reason.
+    Remove(FindingId, String),
+}
+
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 #[derive(Debug)]
 struct Row {
     target: Option<Attachment>,
     label: String,
-    summary: Option<String>,
+    summary: String,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
+    waiver: Option<Waiver>,
 }
 
 /// Net-name findings have a heading and one read-only navigation row per retained placement.
@@ -624,6 +601,19 @@ fn rule_label(rule: &str) -> &'static str {
         "no_connect_not_dangling" => "Marked wire end is connected",
         erc::hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL => "Hierarchical label has no parent sheet placement",
         net_names::MULTIPLE_NAMES => "Net has more than one name",
+        erc::undriven_input::RULE_ID => "Net with inputs has no driver",
+        erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
+        erc::pin_conflict::RULE_ID => "Connection types conflict",
+        erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
+        "bus_unnamed" => "Bus has no label",
+        "bus_label_conflict" => "Bus labels name different members",
+        "bus_entry_unlabeled" => "Wire at the bus entry has no name",
+        "bus_entry_not_member" => "Wire name is not a member of the bus",
+        "bus_entry_ambiguous" => "Net carries several members of the bus",
+        "bus_entry_unconnected" => "Nothing touches the wire end of the bus entry",
+        "bus_entry_off_bus" => "Bus entry is not on a bus",
+        "bus_entry_several_buses" => "Bus entry touches buses that are not joined",
+        "bus_entry_several_nets" => "Bus entry touches several nets",
         _ => "Unconnected pin",
     }
 }
@@ -650,51 +640,168 @@ fn component_reference<'a>(project: &'a Project, part_id: &str) -> Option<&'a st
     project.component_by_id(part_id).map(PartInstance::reference)
 }
 
-/// Merge pin, wire-end and other pin-rule report records without hiding any addressed finding.
-fn no_connect_rows(project: &Project, erc_report: &erc::Report, report: &Report) -> Vec<Row> {
-    let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue| {
-        let name = component_reference(project, &target.part).unwrap_or(target.part.as_str());
+struct RowBuilder<'a> {
+    project: &'a Project,
+}
+impl RowBuilder<'_> {
+    /// A pin finding, or a marker that agrees with the circuit when there is no `issue`.
+    fn pin(&self, target: &no_connect::Target, appearances: &[Appearance], issue: Option<&'static str>) -> Row {
+        let label = format!("{} pin {}", component_reference(self.project, &target.part).unwrap_or(&target.part), target.terminal);
         Row {
-            summary: None,
             target: Some(Attachment::Pin(target.clone())),
-            label: format!("{name} pin {}", target.terminal),
+            summary: format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label)),
+            label,
             positions: appearances.iter().map(Navigation::from).collect(),
             issue,
+            waiver: None,
         }
-    };
-    let mut rows = report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))).collect::<Vec<_>>();
-    rows.extend(erc_report.pin_findings().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
-    rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
-    rows.extend(report.wire_findings.iter().map(|finding| Row {
-        summary: None,
-        target: Some(Attachment::WireEnd(finding.target.clone())),
-        label: "wire end".into(),
-        positions: vec![Navigation::from(&finding.appearance)],
-        issue: Some(finding.rule),
-    }));
-    rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-        summary: None,
-        target: Some(Attachment::WireEnd(marker.target.clone())),
-        label: "wire end".into(),
-        positions: vec![Navigation::from(&marker.appearance)],
-        issue: None,
-    }));
-    rows
+    }
+
+    /// The same for a wire end.
+    fn wire_end(target: &WireTarget, appearance: &WireAppearance, issue: Option<&'static str>) -> Row {
+        Row {
+            target: Some(Attachment::WireEnd(target.clone())),
+            label: "wire end".into(),
+            summary: format!("wire end · {}", issue.map_or("Intentionally unconnected", rule_label)),
+            positions: vec![Navigation::from(appearance)],
+            issue,
+            waiver: None,
+        }
+    }
+
+    /// Describe one finding of any rule, without an action for waivers.
+    fn finding(&self, finding: &Finding) -> Row {
+        let row = |label: String, summary: String, positions, rule| Row { target: None, label, summary, positions, issue: Some(rule), waiver: None };
+        match finding {
+            Finding::Pin(finding) => self.pin(&finding.target, &finding.appearances, Some(finding.rule)),
+            Finding::WireEnd(finding) => Self::wire_end(&finding.target, &finding.appearance, Some(finding.rule)),
+            Finding::Bus(finding) => {
+                let label = if finding.rule.starts_with("bus_entry") { "bus entry" } else { "bus" };
+                // A label conflict lists the labels by identity, which says nothing here.
+                let named = !finding.names.is_empty() && finding.rule != "bus_label_conflict";
+                let names = if named { format!(" ({})", finding.names.join(", ")) } else { String::new() };
+                let position = Navigation { sheet: finding.sheet, selection: Selection::default(), at: finding.at };
+                row(label.into(), format!("{label} · {}{names}", rule_label(finding.rule)), vec![position], finding.rule)
+            }
+            Finding::HierarchyPairing(finding) => {
+                let label = format!("{} ({})", finding.name, finding.child.sheet.path);
+                let summary = format!("{label} · {}", rule_label(finding.rule));
+                row(label, summary, vec![Navigation::from(&finding.appearance)], finding.rule)
+            }
+            Finding::UndrivenInput(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
+                let positions = finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
+            Finding::MultiplyDriven(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
+            Finding::PinConflict(finding) => {
+                // Show jumps to the first located member, without copying a multi-unit pin's whole list of places.
+                let position = finding.members.iter().find_map(|member| match &member.endpoint {
+                    Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
+                    Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
+                        Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
+                    }
+                });
+                let reason = finding.reason.unwrap_or("Conflicting connection types");
+                let severity = finding.severity.as_str();
+                let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
+                row("pin conflict".into(), summary, position.into_iter().collect(), finding.rule)
+            }
+            Finding::VoltageRating(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
+        }
+    }
+
+    /// A finding that counts, which can be waived.
+    fn open(&self, key: &str, sheet: Option<uuid::Uuid>, finding: &Finding) -> Row {
+        Row { waiver: Some(Waiver::Add(FindingId { key: key.into(), sheet })), ..self.finding(finding) }
+    }
+
+    /// An accepted finding with its reason.
+    fn waived(&self, Waived { id, reason, finding }: &Waived) -> Row {
+        let row = self.finding(finding);
+        Row { target: None, summary: format!("Waived · {}", row.summary), waiver: Some(Waiver::Remove(id.clone(), reason.clone())), ..row }
+    }
+
+    /// A waiver that does not apply. Its finding may be gone, so the key alone says what it was.
+    fn stale(&self, StaleWaiver { status, waiver }: &StaleWaiver) -> Row {
+        let status = match status {
+            Stale::Changed => "Circuit changed since the waiver",
+            Stale::NotFound => "Waived finding no longer found",
+        };
+        let mut key = waiver.finding.key.splitn(3, '/');
+        let rule = rule_label(key.next().unwrap_or_default());
+        let part = key.next().and_then(|part| component_reference(self.project, part));
+        let subject = match (part, key.next()) {
+            (Some(part), Some(pin)) => format!("{part} pin {pin} · "),
+            (Some(part), None) => format!("{part} · "),
+            (None, _) => String::new(),
+        };
+        let summary = format!("{status} · {subject}{rule}");
+        let waiver = Some(Waiver::Remove(waiver.finding.clone(), waiver.reason.clone()));
+        Row { target: None, label: String::new(), summary, positions: Vec::new(), issue: None, waiver }
+    }
+
+    /// Every row of a report: the findings and markers of each rule, parts whose rating could not
+    /// be compared, then the waived findings and the waivers that do not apply.
+    fn of(&self, report: &erc::Report) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if let Some(conflicts) = report.pin_conflict() {
+            rows.extend(conflicts.findings.iter().enumerate().map(|(index, found)| Row {
+                label: format!("pin conflict {}", index + 1),
+                ..self.open(&found.key, None, &Finding::PinConflict(found.clone()))
+            }));
+        }
+        if let Some(buses) = report.bus() {
+            rows.extend(buses.findings.iter().map(|found| self.open(&found.key, Some(found.sheet.id()), &Finding::Bus(found.clone()))));
+        }
+        if let Some(check) = report.no_connect() {
+            let confirmed = check.markers.iter().filter(|marker| marker.issues.is_empty());
+            let confirmed_ends = check.wire_markers.iter().filter(|marker| marker.issues.is_empty());
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::Pin(found.clone()))));
+            rows.extend(confirmed.map(|marker| self.pin(&marker.target, &marker.appearances, None)));
+            rows.extend(check.wire_findings.iter().map(|found| self.open(&found.key, None, &Finding::WireEnd(found.clone()))));
+            rows.extend(confirmed_ends.map(|marker| Self::wire_end(&marker.target, &marker.appearance, None)));
+        }
+        rows.extend(report.pin_findings().map(|found| Row { target: None, ..self.pin(&found.target, &found.appearances, Some(found.rule)) }));
+        if let Some(pairing) = report.hierarchy_pairing() {
+            rows.extend(pairing.findings.iter().map(|found| self.open(&found.key, None, &Finding::HierarchyPairing(found.clone()))));
+        }
+        if let Some(check) = report.undriven_input() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::UndrivenInput(found.clone()))));
+        }
+        if let Some(check) = report.multiply_driven() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
+        }
+        if let Some(ratings) = report.voltage_rating() {
+            rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
+            rows.extend(ratings.not_checked.iter().map(|part| Row {
+                target: None,
+                label: part.reference.clone(),
+                summary: part.message.clone(),
+                positions: part.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
+        rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
+        rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
+        rows
+    }
 }
 
-/// Convert unmatched hierarchical label findings into navigable report rows naming the label and sheet path.
-fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
-    report
-        .findings
-        .iter()
-        .map(|finding| Row {
-            summary: None,
-            target: None,
-            label: format!("{} ({})", finding.name, finding.child.sheet.path),
-            positions: vec![Navigation::from(&finding.appearance)],
-            issue: Some(finding.rule),
-        })
-        .collect()
+/// The live target of a row's waiver button. A bus finding needs its sheet to be unique.
+fn waiver_target(action: &str, FindingId { key, sheet }: &FindingId) -> String {
+    let sheet = sheet.map(|sheet| format!("@{sheet}")).unwrap_or_default();
+    format!("{}:{action}:{key}{sheet}", crate::dialog_target!("no_connect_check"))
 }
 
 impl PcbApp {
@@ -812,6 +919,10 @@ impl PcbApp {
     /// project data, history or revision; once published, MCP's `schematic.erc_report` reads it.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
+        self.run_erc_from(source);
+    }
+
+    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
         if self.start_erc_run() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
@@ -821,8 +932,8 @@ impl PcbApp {
     /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
     /// sheet input, preferring the source, then the active view, then another open schematic.
-    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
-    /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
+    /// The report stays visible even with no sheet input. Navigation focuses the target host; edits require an explicit
+    /// marker, rating or waiver action.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
@@ -843,11 +954,19 @@ impl PcbApp {
         let current_report = current_arc.map(Arc::as_ref);
         let report = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        let conflicts = current_report.and_then(|report| report.pin_conflict());
+        // Without a part to compare, the dialog does not claim that ratings were checked.
+        let ratings = current_report
+            .and_then(|report| report.voltage_rating())
+            .filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
         let names = current_report.and_then(|report| report.net_names());
         let cached = inspection.rows(current_arc, self.session.snapshot());
         let name_index = cached.and_then(|rows| rows.names.as_ref());
         let rows: &[Row] = cached.map_or(&[][..], |rows| rows.pins.as_slice());
         let (mut navigate, mut remove, mut close, mut rerun, mut cancel) = (None::<Navigation>, None::<Attachment>, false, false, false);
+        let mut ratings_form = false;
+        let mut waive = None::<erc_waivers::Draft>;
+        let mut unwaive = None::<FindingId>;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             if busy {
                 if let Some(progress) = progress {
@@ -864,12 +983,26 @@ impl PcbApp {
                         if let Some(names) = names {
                             ui.label(format!("{}: {}", erc::NET_NAMES.title, names.total_findings));
                         }
-                        let buses = ran.bus().filter(|buses| buses.total_findings > 0);
-                        if ran.total_findings == 0 && report.total_markers == 0 && buses.is_none() {
-                            ui.label("No problems found.");
+                        let total_markers = report.total_markers;
+                        if let Some(conflicts) = conflicts {
+                            ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+                            if conflicts.findings.len() < conflicts.total_findings {
+                                ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+                            }
                         }
-                        if let Some(buses) = buses {
-                            bus_findings(ui, buses);
+                        let not_checked = ratings.map_or(0, |report| report.total_not_checked);
+                        if let Some(ratings) = ratings {
+                            let (within, over) = (ratings.total_within_limit, ratings.total_findings);
+                            ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
+                        }
+                        // Accepted findings and waivers that no longer apply are not "no problems".
+                        let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
+                        if waived + stale > 0 {
+                            let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
+                            ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
+                        }
+                        if ran.total_findings + total_markers + not_checked + waived + stale == 0 {
+                            ui.label("No problems found.");
                         }
                     }
                     (Some((ran, _)), None) => {
@@ -886,17 +1019,24 @@ impl PcbApp {
                 if input.is_none() {
                     ui.label(shell::dim("Open a schematic view to navigate."));
                 }
-                if let (Some(erc_report), Some(report)) = (current_report, report)
-                    && (report.truncated
-                        || erc_report.rules.iter().any(|rule| rule.rule != erc::NET_NAMES.id && rule.rule != erc::BUS.id && rule.truncated))
+                if let Some(ran) = current_report
+                    && ran.rules.iter().any(|rule| rule.truncated)
                 {
-                    let shown_findings = report.findings.len()
-                        + report.wire_findings.len()
-                        + erc_report.pin_findings().count()
+                    let shown_markers = report.map_or(0, |report| report.markers.len() + report.wire_markers.len());
+                    let shown_findings = report.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+                        + ran.pin_findings().count()
+                        + names.map_or(0, |n| n.findings.len())
+                        + ran.bus().map_or(0, |report| report.findings.len())
                         + pairing.map_or(0, |report| report.findings.len())
-                        + erc_report.undriven_input().map_or(0, |r| r.findings.len())
-                        + erc_report.multiply_driven().map_or(0, |r| r.findings.len());
-                    ui.label(format!("Showing {} marker records and {} findings.", report.markers.len() + report.wire_markers.len(), shown_findings));
+                        + conflicts.map_or(0, |report| report.findings.len())
+                        + ran.multiply_driven().map_or(0, |report| report.findings.len())
+                        + ran.undriven_input().map_or(0, |report| report.findings.len())
+                        + ratings.map_or(0, |report| report.findings.len());
+                    ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                    // Unchecked parts are not findings, so their own list says when it is cut short.
+                    if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
+                        ui.label(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
+                    }
                 }
                 if let Some(names) = names
                     && names.truncated
@@ -913,15 +1053,19 @@ impl PcbApp {
                     let revision = report_revision.unwrap_or_default();
                     let start = range.start.min(rows.len());
                     let end = range.end.min(rows.len());
-                    for (index, Row { target, label, summary, positions, issue }) in (start..end).zip(&rows[start..end]) {
+                    for (index, Row { target, label, summary, positions, issue, waiver }) in (start..end).zip(&rows[start..end]) {
                         ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);
-                            let text =
-                                format!("{label} · {}", summary.as_deref().unwrap_or_else(|| issue.map_or("Intentionally unconnected", rule_label)));
-                            ui.add(egui::Label::new(&text).truncate().show_tooltip_when_elided(false)).on_hover_text(text);
+                            ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                             ui.horizontal(|ui| {
                                 let show = input.is_some() && !positions.is_empty();
-                                if controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
+                                if !label.is_empty()
+                                    && controls::named_button(
+                                        ui,
+                                        show,
+                                        format!("Show {label}"),
+                                        format!("erc_report:report:{revision}:row:{index}:show"),
+                                    )
                                     .clicked()
                                 {
                                     navigate = positions.first().cloned();
@@ -959,6 +1103,9 @@ impl PcbApp {
                     cancel = controls::named_button(ui, true, "Cancel check", "erc_report:cancel").clicked();
                 } else {
                     rerun = controls::named_button(ui, input.is_some(), "Run again", "erc_report:run_again").clicked();
+                    ratings_form =
+                        controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
+                            .clicked();
                 }
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
@@ -979,6 +1126,23 @@ impl PcbApp {
                 ctx.request_repaint();
             }
             self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if let Some(draft) = waive {
+            self.message = None;
+            self.dialog = Dialog::WaiveErc(Box::new(draft));
+            return;
+        }
+        if let Some(finding) = unwaive {
+            self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
+            if self.message.is_none() {
+                self.start_erc_run();
+            }
+            self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if ratings_form && let Some(source) = input {
+            self.begin_rating_rules(source);
             return;
         }
         if !busy

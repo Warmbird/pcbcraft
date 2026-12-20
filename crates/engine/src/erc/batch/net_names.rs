@@ -1,6 +1,6 @@
 //! Cooperative net-name conflict evaluation for [`super::ErcJob`].
 //!
-//! Runs only when the project has at least two distinct authored names (local labels, global
+//! Conflict detail runs only for at least two distinct authored names (local labels, global
 //! labels or power symbol terminals). Every loop over project- and net-sized collections yields
 //! through `meter.visit().await`, and all working indexes and in-progress buffers live on
 //! [`NetNamesWork`] so an interrupted or completed job retires them one entry at a time without
@@ -137,7 +137,8 @@ pub(super) struct NetNamesWork {
     endpoint_names: BTreeMap<WireEndpoint, (u8, String)>,
     adjacency: BTreeMap<WireEndpoint, Vec<WireEndpoint>>,
     by_point: BTreeMap<(i64, i64), WireEndpoint>,
-    logical: BTreeMap<(u64, PinNumber), Vec<Terminal>>,
+    sheet_local: bool,
+    logical: BTreeMap<(Option<Uuid>, u64, PinNumber), Vec<Terminal>>,
     current_logical: Vec<Terminal>,
     dfs_pending: Vec<WireEndpoint>,
     dfs_group: BTreeSet<Terminal>,
@@ -264,7 +265,10 @@ impl NetNamesWork {
         if let Some(previous) = self.local_names.insert(name.to_owned(), end) {
             self.link(previous, end);
         }
-        if global && let Some(previous) = self.globals.insert(name.to_owned(), end) {
+        if global
+            && !self.sheet_local
+            && let Some(previous) = self.globals.insert(name.to_owned(), end)
+        {
             self.link(previous, end);
         }
         let key = (at.x_nm, at.y_nm);
@@ -325,6 +329,11 @@ impl NetNamesWork {
 
     pub(super) fn net_names(&self, index: usize) -> &[String] {
         self.net_names.get(index).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) async fn build_local(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
+        self.sheet_local = true;
+        self.ensure_graph(project, contacts, meter).await;
     }
 
     pub(super) async fn ensure_graph(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
@@ -406,7 +415,9 @@ impl NetNamesWork {
                     let end = WireEndpoint::SheetPin(pin.label.id);
                     self.endpoint_positions.insert(end, pin.at);
                     self.contacts.entry((pin.at.x_nm, pin.at.y_nm)).or_default().push(end);
-                    self.link(end, WireEndpoint::Label(pin.label.id));
+                    if !self.sheet_local {
+                        self.link(end, WireEndpoint::Label(pin.label.id));
+                    }
                 }
             }
             for (&id, &at) in sheet.junctions.iter() {
@@ -552,7 +563,10 @@ impl NetNamesWork {
                     for pin in symbol.unit_definition().pins() {
                         meter.visit().await;
                         let Some(number) = PinNumber::new(&observe(pin).number) else { continue };
-                        self.logical.entry((symbol.component, number)).or_default().push(Terminal::with_number(symbol.ordinal, number));
+                        self.logical
+                            .entry((self.sheet_local.then_some(sheet.sheet_id), symbol.component, number))
+                            .or_default()
+                            .push(Terminal::with_number(symbol.ordinal, number));
                     }
                 }
             }
