@@ -571,6 +571,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         clearance: None,
         nets: Vec::new(),
         length: None,
+        measure: None,
     };
     base.violations.push(sample.clone());
     base.counts.insert(Kind::CourtyardOverlap, 1);
@@ -589,6 +590,7 @@ fn comparator_fails_on_every_kind_of_difference() {
                 clearance: None,
                 nets: Vec::new(),
                 length: None,
+                measure: None,
             });
         }),
         ("shifted point", |r| r.violations[0].at.x_nm += 1),

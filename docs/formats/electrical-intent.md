@@ -1,6 +1,6 @@
 # Declare a working voltage and net length limits
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against, and optional minimum and maximum routed length limits on a persistent net. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence. No ERC, DRC or solver checks or uses the working voltage yet, while the design check measures authored net length limits on a board; `electrical_intent.inspect` itself reports `verification: "unverified"`. Requirements for current, temperature rise and isolation are outside this first slice.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. On a net you can also set either or both routed length limits for the board design check. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no DRC rule or solver uses it. The electrical rules check compares it with [part voltage ratings](../schematic/voltage-ratings.md), but nothing verifies the declared value itself. The intent report marks every declaration `unverified`; the voltage rating findings of ERC use the declared value as entered and carry no such mark. Requirements for current, temperature rise and isolation are outside this first slice.
 
 ## In Rules
 

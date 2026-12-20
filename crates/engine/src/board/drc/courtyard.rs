@@ -181,6 +181,7 @@ impl Courtyard {
                         clearance: None,
                         nets: Vec::new(),
                         length: None,
+                        measure: None,
                     }),
                     Err(message) => BoardView::rule_area_error(message, found),
                     _ => {}
@@ -240,6 +241,7 @@ impl Courtyard {
             clearance: None,
             nets: Vec::new(),
             length: None,
+            measure: None,
         })
     }
 }

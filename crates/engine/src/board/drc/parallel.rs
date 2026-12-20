@@ -184,6 +184,7 @@ impl ParallelCheck {
                     clearance: None,
                     nets: Vec::new(),
                     length: None,
+                    measure: None,
                 });
                 continue;
             }
@@ -296,6 +297,7 @@ impl ParallelCheck {
             clearance: None,
             nets: nets.into(),
             length: None,
+            measure: Some(super::Measure { gap_limit: Some(limit.gap.round() as i64), ..super::Measure::new(length, limit.length.round() as i64) }),
         })
     }
 }

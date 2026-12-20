@@ -699,6 +699,7 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
         clearance: None,
         nets,
         length: None,
+        measure: None,
     }
 }
 
@@ -711,5 +712,6 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         clearance: None,
         nets: Vec::new(),
         length: None,
+        measure: None,
     }
 }

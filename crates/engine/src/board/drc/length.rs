@@ -178,6 +178,7 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
             items,
             clearance: None,
             nets: Vec::new(),
+            measure: None,
             length: Some(LengthFinding { rule, limit_nm, length_nm: None, with_vias_nm: None, deviation_nm: None }),
         });
     };
@@ -202,6 +203,7 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
         items,
         clearance: None,
         nets: Vec::new(),
+        measure: Some(super::Measure::new(length_nm as f64, limit_nm)),
         length: Some(LengthFinding {
             rule,
             limit_nm,
