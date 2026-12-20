@@ -764,7 +764,8 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     let (mut session, base_content) = fixture();
     set(&mut session, ID, &base_content).unwrap();
     // Exercise the feature-selected pre-UUID formats below, including the downgrade cases.
-    let without_columns = crate::persistence::encode_without_object_ids(session.project().unwrap());
+    let legacy = |session: &Session| crate::persistence::encode_without_object_ids(session.project().unwrap());
+    let without_columns = legacy(&session);
     let entry: Value = serde_json::from_slice(&without_columns[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/68");
     assert!(entry["output_recipes"][0]["content"].get("placement_columns").is_none(), "omitted when default");
@@ -781,8 +782,9 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         {"field": "side", "title": "Layer"},
         {"field": "rotation_deg", "title": "Rotation"},
     ]);
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
     set(&mut session, ID, &with_columns).unwrap();
-    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let saved = legacy(&session);
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/83");
     assert!(entry.get("comments").is_none());
@@ -800,7 +802,8 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
 
     // Undo restores exact byte-for-byte recipe without placement_columns.
     session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), without_columns);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(legacy(&session), without_columns);
 
     // Reset the reopened layout by omitting it or explicitly spelling out the default CSV.
     let mut explicit = base_content.clone();
@@ -810,7 +813,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     for reset in [&base_content, &explicit, &titled] {
         session.open_snapshot(decode_documents(&saved).unwrap());
         set(&mut session, ID, reset).unwrap();
-        let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let restored = legacy(&session);
         assert_eq!(restored, without_columns);
         assert!(decode_documents(&restored).unwrap().output_recipes()[0].content.placement_columns.is_none());
     }
@@ -818,14 +821,14 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     // Decoupling remains optional in /83 and gets its own header back after reset.
     let combined = replace_entry(&saved, |entry| entry["decoupling"] = json!({"max_distance_nm":3_000_000}));
     session.open_snapshot(decode_documents(&combined).unwrap());
-    let both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let both = legacy(&session);
     let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/83");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
     let downgraded = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/80"));
     assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
     set(&mut session, ID, &base_content).unwrap();
-    let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+    let restored = legacy(&session);
     let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/80");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
@@ -834,7 +837,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     let combined = replace_entry(&saved, |entry| entry["page_references"] = json!({"limit":5}));
     session.open_snapshot(decode_documents(&combined).unwrap());
     set(&mut session, ID, &base_content).unwrap();
-    let restored = encode_documents(session.snapshot().unwrap()).unwrap();
+    let restored = legacy(&session);
     let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/78");
     assert_eq!(entry["page_references"], json!({"limit":5}));
@@ -853,7 +856,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         .as_str()
         .unwrap()
         .to_owned();
-    let with_comments = encode_documents(session.snapshot().unwrap()).unwrap();
+    let with_comments = legacy(&session);
     let entry: Value = serde_json::from_slice(&with_comments[ENTRY_POINT]).unwrap();
     assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/83"), &json!(true)));
     assert!(crate::persistence::project_owns_comments(&with_comments[ENTRY_POINT]));
@@ -870,7 +873,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     assert!(decode_documents(&unowned).err().unwrap().contains("review comments require"));
     // Resetting custom placement columns returns to /79 without the /83 flag while keeping the comment.
     set(&mut session, ID, &base_content).unwrap();
-    let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let comments_only = legacy(&session);
     let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/79");
     assert!(entry.get("comments").is_none());

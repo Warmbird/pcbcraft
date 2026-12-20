@@ -828,14 +828,14 @@ fn first_comment_and_custom_placement_columns_merge_in_either_order() {
     let commented = edited(&base, |session| {
         comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
     });
-    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/79");
+    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert!(parse(&layout).unwrap()[ENTRY_POINT].get("comments").is_none());
     let expected = decode_documents(&layout).unwrap();
     let comments = decode_documents(&commented).unwrap();
     for (ours, theirs) in [(&layout, &commented), (&commented, &layout)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/83");
+        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(entry["comments"], true);
         let project = decode_documents(&merged).unwrap();
         assert_eq!(project.review_comments(), comments.review_comments());
