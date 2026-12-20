@@ -336,7 +336,13 @@ fn child_only_join_scans_flattened_anchors_once() {
         if let Some(other) = previous.replace(WireEndpoint::Label(id)) {
             wire_endpoints(&mut session, child, other, WireEndpoint::Label(id));
         }
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet":parent.id(),"x_nm":0,"y_nm":y}));
+    }
+    for i in 0..N {
+        let project = session.project().unwrap();
+        let port = project.sheet_pins(&project.subsheets[0]).nth(i).unwrap();
+        let id = port.label.id;
+        let at = port.at;
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet":parent.id(),"x_nm":at.x_nm + 25_400_000,"y_nm":at.y_nm}));
         let pin = session.project().unwrap().for_sheet(parent).unwrap().symbols()[i].terminals()[0];
         wire_endpoints(&mut session, parent, WireEndpoint::Terminal(pin), WireEndpoint::SheetPin(id));
     }
