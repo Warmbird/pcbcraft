@@ -588,7 +588,8 @@ fn deleting_the_last_tracks_on_both_sides_omits_the_list() {
 
 /// One copy adds a Simulation setup, saved as project format 74, which claims it without a
 /// field; the other adds class thermal settings, saved as format 75 without a setup. The merged
-/// project needs format 75 with `simulation_setup` set, and keeps both edits.
+/// project needs format 75 with `simulation_setup` set, and keeps both edits. In project/81
+/// both copies already use the same envelope and only the first has the setup marker.
 #[test]
 fn a_simulation_setup_and_class_thermal_settings_are_merged() {
     use crate::{
@@ -607,13 +608,23 @@ fn a_simulation_setup_and_class_thermal_settings_are_merged() {
         apply(session, net_classes::CREATE, json!({"name":"Relief","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":400_000}}));
     });
     let entry = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT].clone();
+    let check = |base: &Documents, ours: &Documents, theirs: &Documents| {
+        let merged = merge(base, ours, theirs, None).unwrap();
+        assert_eq!(entry(&merged.documents)["simulation_setup"], json!(true));
+        let project = decode_documents(&merged.documents).unwrap();
+        assert_eq!(project.simulation_setup().map(|setup| setup.playback_speed), Some(2.0));
+        assert!(project.net_classes().has_thermal());
+    };
+    assert_eq!(entry(&ours)["simulation_setup"], true);
+    assert!(entry(&theirs).get("simulation_setup").is_none());
+    assert_eq!(entry(&ours)["format"], entry(&theirs)["format"]);
+    check(&base, &ours, &theirs);
+
+    let legacy = |documents: &Documents| crate::persistence::encode_without_object_ids(&decode_documents(documents).unwrap());
+    let (base, ours, theirs) = (legacy(&base), legacy(&ours), legacy(&theirs));
     assert!(entry(&ours).get("simulation_setup").is_none() && entry(&theirs).get("simulation_setup").is_none());
     assert_ne!(entry(&ours)["format"], entry(&theirs)["format"]);
-    let merged = merge(&base, &ours, &theirs, None).unwrap();
-    assert_eq!(entry(&merged.documents)["simulation_setup"], json!(true));
-    let project = decode_documents(&merged.documents).unwrap();
-    assert_eq!(project.simulation_setup().map(|setup| setup.playback_speed), Some(2.0));
-    assert!(project.net_classes().has_thermal());
+    check(&base, &ours, &theirs);
 }
 
 /// The merged net-class catalog takes the format its classes need, not the newer of the two

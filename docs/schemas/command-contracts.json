@@ -23377,8 +23377,19 @@
                 "additionalProperties": false,
                 "properties": {
                   "label": {
-                    "pattern": "^net-label-[1-9][0-9]*$",
-                    "type": "string"
+                    "anyOf": [
+                      {
+                        "pattern": "^net-label-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      {
+                        "format": "uuid",
+                        "maxLength": 36,
+                        "minLength": 36,
+                        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+                        "type": "string"
+                      }
+                    ]
                   },
                   "sheet": {
                     "format": "uuid",
