@@ -128,7 +128,9 @@ impl Ellipse {
     /// `scale` is the largest factor by which `map` stretches lengths, so the tolerance holds in
     /// the output frame.
     pub fn flatten(&self, scale: f64, detail: &mut Detail, map: &dyn Fn(P) -> P, out: &mut Vec<P>) {
-        let n = detail.pieces(arc_pieces(self.rx.abs().max(self.ry.abs()) * scale, self.sweep, detail.tolerance));
+        // A second arc or a line may close this arc later. Keep an interior point
+        // even when the entire arc fits within tolerance of its chord.
+        let n = detail.pieces(arc_pieces(self.rx.abs().max(self.ry.abs()) * scale, self.sweep, detail.tolerance).max(2));
         let sine = (self.sweep / (4. * n as f64)).sin();
         detail.error = detail.error.max(2. * self.rx.abs().max(self.ry.abs()) * scale * sine * sine);
         for i in 1..=n {
@@ -139,7 +141,7 @@ impl Ellipse {
 
 /// Flatten a DXF bulge segment from `p0` (already emitted) to `p1` in a Y-up frame. The bulge is
 /// the tangent of a quarter of the included angle, positive counterclockwise; zero is a line.
-pub(super) fn bulge(p0: P, p1: P, bulge: f64, closed: bool, detail: &mut Detail, out: &mut Vec<P>) {
+pub(super) fn bulge(p0: P, p1: P, bulge: f64, detail: &mut Detail, out: &mut Vec<P>) {
     let chord = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
     if bulge == 0. || !bulge.is_finite() || chord == 0. {
         out.push(p1);
@@ -158,7 +160,7 @@ pub(super) fn bulge(p0: P, p1: P, bulge: f64, closed: bool, detail: &mut Detail,
     let radius = radius.abs();
     // Opposite one-chord arcs would erase a closed lens. Keep the arc midpoint even
     // at loose tolerances, computing it directly to avoid subtracting a large radius.
-    if closed && arc_pieces(radius, sweep, detail.tolerance) == 1 {
+    if arc_pieces(radius, sweep, detail.tolerance) == 1 {
         if detail.take(2) {
             out.push([middle[0] - left[0] * sagitta, middle[1] - left[1] * sagitta]);
             let sine = (sweep / 8.).sin();
@@ -274,7 +276,11 @@ fn flatten_bezier(curve: &[[f64; 3]], detail: &mut Detail, depth: u32, out: &mut
     let start = out.last().copied().unwrap_or_else(|| project(curve[0]));
     let end = project(curve[last]);
     let error = curve[..last].iter().map(|&point| distance_to_chord(project(point), start, end)).fold(0., f64::max);
-    if error <= detail.tolerance {
+    // A span may form part of a closed region, even across entities. Sample a
+    // curved degree-d span at more than d parameters: otherwise every sample
+    // could lie on its chord (including the midpoint of an S-shaped cubic).
+    let sampled = MAX_DEPTH - depth >= last.next_power_of_two().ilog2();
+    if error <= detail.tolerance && (error == 0. || sampled) {
         detail.error = detail.error.max(error);
         out.push(end);
         return;

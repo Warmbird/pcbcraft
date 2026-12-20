@@ -234,6 +234,71 @@ fn shallow_closed_bulges_stay_regions_even_with_loose_tolerance() {
 }
 
 #[test]
+fn shallow_joined_arcs_and_spline_spans_keep_their_area_without_a_stroke() {
+    let forward = &[(0, "LWPOLYLINE"), (10, "0"), (20, "0"), (42, "0.01"), (10, "10"), (20, "0")];
+    let back = &[(0, "LWPOLYLINE"), (10, "10"), (20, "0"), (42, "0.01"), (10, "0"), (20, "0")];
+    let upper = &[(0, "ARC"), (10, "5"), (20, "-99.9847695156"), (40, "100"), (50, "89"), (51, "91")];
+    let lower = &[(0, "ARC"), (10, "5"), (20, "99.9847695156"), (40, "100"), (50, "269"), (51, "271")];
+    let spline = &[
+        (0, "SPLINE"),
+        (70, "1"),
+        (71, "2"),
+        (40, "0"),
+        (40, "0"),
+        (40, "0"),
+        (40, "0.5"),
+        (40, "0.5"),
+        (40, "1"),
+        (40, "1"),
+        (40, "1"),
+        (10, "0"),
+        (20, "0"),
+        (10, "5"),
+        (20, "0.09"),
+        (10, "10"),
+        (20, "0"),
+        (10, "5"),
+        (20, "-0.09"),
+        (10, "0"),
+        (20, "0"),
+    ];
+    for (text, count, height) in [
+        (dxf_text(&[forward, back], Some("4")), 2, 100_000),
+        (dxf_text(&[upper, lower], Some("4")), 2, 30_460),
+        (dxf_text(&[spline], Some("4")), 1, 90_000),
+    ] {
+        let mut s = session();
+        drc::tests::outline(&mut s);
+        let top = copper_layers(&s)[0];
+        let mask = layer(&s, LayerPurpose::Mask);
+        for dest in [mask, top] {
+            let params = json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000,20_000_000),"tolerance_nm":100_000});
+            let result = import(&mut s, params).unwrap();
+            let rows = result["artwork_import"]["entities"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            for row in rows {
+                assert_eq!(row["status"], "approximated");
+                assert!((1..=25_000).contains(&row["max_error_nm"].as_i64().unwrap()));
+            }
+            let board = view(&s);
+            assert!(board.tracks().is_empty());
+            let points = if dest == top {
+                assert_eq!(board.zones().len(), 1);
+                board.zones()[0].points.clone()
+            } else {
+                let drawings = drawings_on(&s, mask);
+                assert_eq!(drawings.len(), 1);
+                assert!(drawings[0].filled && drawings[0].closed);
+                drawings[0].points.clone()
+            };
+            assert!(contains(&points, pt(15_000_000, 20_000_000)));
+            let ys = points.iter().map(|p| p.y_nm);
+            assert_eq!(ys.clone().max().unwrap() - ys.min().unwrap(), height);
+        }
+    }
+}
+
+#[test]
 fn nested_positive_fills_keep_the_center_on_mask_and_assigned_copper() {
     let (mut s, top, net) = assigned_board();
     let mask = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask).unwrap().id;

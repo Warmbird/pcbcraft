@@ -363,7 +363,7 @@ fn curves_stop_at_the_point_allowance() {
     let (mut quadratics, mut bulges) = (Vec::new(), Vec::new());
     for _ in 0..1_000 {
         curves::quadratic([0., 0.], [450., 900.], [900., 0.], &mut detail, &mut quadratics);
-        curves::bulge([0., 0.], [900., 0.], 1., false, &mut detail, &mut bulges);
+        curves::bulge([0., 0.], [900., 0.], 1., &mut detail, &mut bulges);
     }
     assert_eq!((quadratics.len(), bulges.len()), (1_000, 1_000));
 }

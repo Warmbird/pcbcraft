@@ -515,11 +515,11 @@ fn bulged(vertices: &[P], bulges: &[f64], closed: bool, detail: &mut Detail) -> 
     }
     let mut points = vec![first];
     for (index, &next) in rest.iter().enumerate() {
-        curves::bulge(vertices[index], next, bulges.get(index).copied().unwrap_or(0.), closed, detail, &mut points);
+        curves::bulge(vertices[index], next, bulges.get(index).copied().unwrap_or(0.), detail, &mut points);
     }
     if closed {
         let last = vertices.len() - 1;
-        curves::bulge(vertices[last], first, bulges.get(last).copied().unwrap_or(0.), closed, detail, &mut points);
+        curves::bulge(vertices[last], first, bulges.get(last).copied().unwrap_or(0.), detail, &mut points);
         points.pop();
     }
     Some((points, closed))
