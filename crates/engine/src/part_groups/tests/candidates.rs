@@ -79,7 +79,7 @@ fn field_filter_preview_feeds_explicit_set_groups_and_saves_nothing() {
         for row in &rows {
             apply(&mut explicit, SET_GROUPS, row.clone());
         }
-        let saved = round_trip(&s);
+        let saved = round_trip_project(s.snapshot().unwrap());
         assert_eq!(saved, encode_documents(explicit.snapshot().unwrap()).unwrap());
         let mut expected = vec![(p[0].clone(), existing), (p[0].clone(), high), (p[1].clone(), high)];
         expected.sort();

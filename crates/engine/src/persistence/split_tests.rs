@@ -698,11 +698,7 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_82() {
             },
         }),
     );
-    let saved = super::historical_documents(s.snapshot().unwrap(), CURRENT_PROJECT_FORMAT);
-    assert_eq!(
-        refuse_newer_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT).unwrap_err(),
-        newer(ENTRY_POINT, CURRENT_PROJECT_FORMAT, PLACEMENT_COLUMNS_PROJECT_FORMAT)
-    );
+    let saved = super::encode_without_object_ids(s.project().unwrap());
     let format = document_format(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(format, PLACEMENT_COLUMNS_PROJECT_FORMAT);
     assert_eq!(format, "pcbcraft-project/83");

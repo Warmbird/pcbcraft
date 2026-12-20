@@ -469,7 +469,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/83`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76`, `/78` to `/83` and `/85`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -1410,31 +1410,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (
-            CLASS_THERMAL_PROJECT_FORMAT
-            | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT
-            | DECOUPLING_PROJECT_FORMAT
-            | RATING_PROJECT_FORMAT
-            | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT,
-            Some(true),
-        ) => true,
-        (
-            CLASS_THERMAL_PROJECT_FORMAT
-            | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT
-            | DECOUPLING_PROJECT_FORMAT
-            | RATING_PROJECT_FORMAT
-            | WAIVER_PROJECT_FORMAT
-            | PLACEMENT_COLUMNS_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT,
-            Some(false),
-        ) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) => true,
+        (format, Some(true)) if simulation_setup_flagged(format) => true,
+        (format, Some(false)) if simulation_setup_flagged(format) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1461,7 +1439,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} or later, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT} or {CURRENT_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -3737,11 +3715,15 @@ fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::
 /// The end of the error for a document that nothing in the project reads, after its path and `: `.
 pub(crate) const UNUSED_DOCUMENT: &str = "unexpected or unused project document";
 
-/// The newest format this version reads of the kind of `format`: `pcbcraft-board/92` for any
+/// The newest compatible merge candidate for `format`: `pcbcraft-board/92` for any
 /// `pcbcraft-board/N`, say. `None` for a tag without a number or of another kind than the project,
 /// instances, sheet and board documents.
 pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    // Merge may try alternate feature envelopes, but never change the UUID contract.
+    if format.starts_with("pcbcraft-project/") && format != CURRENT_PROJECT_FORMAT {
+        return Some(PLACEMENT_COLUMNS_PROJECT_FORMAT);
+    }
     let newest = [ProjectDocument::NEWEST, InstancesDocument::NEWEST, SheetDocument::NEWEST, BoardDocument::NEWEST];
     family(format).and_then(|wanted| newest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
@@ -3751,7 +3733,10 @@ pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
 /// it are only read, some with an older vocabulary. `None` as for [`newest_format`].
 pub(crate) fn oldest_written_format(format: &str) -> Option<&'static str> {
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
-    let oldest = [CURRENT_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
+    if format == CURRENT_PROJECT_FORMAT {
+        return Some(CURRENT_PROJECT_FORMAT);
+    }
+    let oldest = [PRE_OBJECT_ID_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
     family(format).and_then(|wanted| oldest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
 
@@ -4027,6 +4012,7 @@ struct ProjectHeaderFacts {
     has_source_settings: bool,
     has_variable_names: bool,
     has_alternates: bool,
+    write_setup_flag: bool,
     marker_count: usize,
 }
 
@@ -4265,18 +4251,7 @@ impl DocumentsEncoder {
         if !p.erc_waivers.is_empty() {
             write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
         }
-        // /75, /76 and /78 to /83 and /85 own the setup document only through this flag; /74 owns it implicitly.
-        if (self.identified
-            || p.net_classes.has_thermal()
-            || self.header.has_alternates
-            || p.page_reference_settings.is_some()
-            || p.owns_comments
-            || !p.decoupling.is_empty()
-            || !p.rating_rules.is_empty()
-            || !p.erc_waivers.is_empty()
-            || has_placement_columns(p))
-            && !p.simulation_setups.is_empty()
-        {
+        if self.header.write_setup_flag {
             self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
         }
         write_parameters(&mut self.bytes, &p.parameters)?;
@@ -4560,14 +4535,9 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /83 and /85 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments
-                        && (self.identified
-                            || !p.decoupling.is_empty()
-                            || !p.rating_rules.is_empty()
-                            || !p.erc_waivers.is_empty()
-                            || has_placement_columns(p))
-                    {
+                    // Use the selected envelope, not the presence of comments or other records.
+                    self.header.write_setup_flag = simulation_setup_flagged(format) && !p.simulation_setups.is_empty();
+                    if p.owns_comments && COMMENT_FLAG_FORMATS.contains(&format) {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
                     let ties = !p.decoupling.is_empty();

@@ -607,6 +607,11 @@ fn a_simulation_setup_and_class_thermal_settings_are_merged() {
         apply(session, net_classes::CREATE, json!({"name":"Relief","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":400_000}}));
     });
     let entry = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT].clone();
+    let current = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(entry(&current.documents)["simulation_setup"], true);
+    assert!(decode_documents(&current.documents).unwrap().net_classes().has_thermal());
+    // Recreate the feature-selected headers used by the released writers as well.
+    let [base, ours, theirs] = [base, ours, theirs].map(|docs| crate::persistence::encode_without_object_ids(&decode_documents(&docs).unwrap()));
     assert!(entry(&ours).get("simulation_setup").is_none() && entry(&theirs).get("simulation_setup").is_none());
     assert_ne!(entry(&ours)["format"], entry(&theirs)["format"]);
     let merged = merge(&base, &ours, &theirs, None).unwrap();

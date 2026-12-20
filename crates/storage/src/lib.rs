@@ -431,6 +431,51 @@ mod tests {
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
     }
 
+    /// A released /79 owns even an empty comments folder. Opening prepares IDs but does not
+    /// publish them. An experimental /79 with UUID fields is not a released project.
+    #[test]
+    fn implicit_comment_ownership_survives_the_first_uuid_save() {
+        use pcbcraft_engine::persistence::{CURRENT_PROJECT_FORMAT, document_format, project_owns_comments};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy");
+        let mut old = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut old {
+            if path != ENTRY_POINT && !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            let records = if path == ENTRY_POINT {
+                value["format"] = json!("pcbcraft-project/79");
+                "components"
+            } else {
+                "symbols"
+            };
+            for record in value[records].as_array_mut().unwrap() {
+                record.as_object_mut().unwrap().remove("uuid").unwrap();
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+        save(&root, None, &old, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("comments")).unwrap();
+        let before = tree(&root);
+        let first = encode_documents(open(&root).unwrap()).unwrap();
+        let second = encode_documents(open(&root).unwrap()).unwrap();
+        assert_ne!(first[ENTRY_POINT], second[ENTRY_POINT]);
+        assert_eq!(before, tree(&root));
+        assert_eq!(document_format(&first[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert!(project_owns_comments(&first[ENTRY_POINT]));
+        save(&root, Some(&old), &first, &mut |_| Ok(())).unwrap();
+        assert_eq!(encode_documents(open(&root).unwrap()).unwrap(), first);
+        let mut entry: Value = serde_json::from_slice(&first[ENTRY_POINT]).unwrap();
+        entry["format"] = json!("pcbcraft-project/79");
+        entry.as_object_mut().unwrap().remove("comments");
+        fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+        let malformed = tree(&root);
+        assert!(open(&root).unwrap_err().contains("component uuids require"));
+        assert_eq!(malformed, tree(&root));
+    }
+
     /// A folder save writes each review comment to its own file and removes that file, and the
     /// emptied folder, with the comment. A comment file merged in from another branch opens with
     /// the rest, also after this branch deleted its last comment. Before a project has comments, files in `comments/` are the user's: they stay

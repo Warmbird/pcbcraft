@@ -124,9 +124,8 @@ The placement file defaults to `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (
 fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`, `side`,
 `component_id`) in any order, each with an optional custom header `title` (1–64 trimmed,
 non-control characters; written CSV headers must be distinct). Saving a custom layout
-in a recipe requires `pcbcraft-project/83`. Older editors can open the project again
-once you reset the last custom layout and save, provided they support the other project
-features. Previewing or overriding columns for one export does not change the format.
+in a recipe was introduced in `pcbcraft-project/83`. Resetting the layout does not
+downgrade a project saved in `/85`. Previewing or overriding columns for one export does not change the format.
 For example, a JLC recipe
 can select `reference` (`Designator`), `x_mm` (`Mid X`), `y_mm` (`Mid Y`), `side`
 (`Layer`) and `rotation_deg` (`Rotation`). Coordinates use the

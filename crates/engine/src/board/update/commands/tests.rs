@@ -473,7 +473,8 @@ fn large_board(component_count: usize) -> Session {
         Arc::make_mut(&mut project.board).assignments.insert(id, assignment);
     }
     project.sheet_mut().connectivity = Arc::default();
-    session.open_snapshot(Arc::new(project));
+    // The bulk fixture bypasses the membership edits that normally assign schematic UUIDs.
+    session.open_snapshot(project.without_held_ids().holding_ids());
     edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
     session
 }

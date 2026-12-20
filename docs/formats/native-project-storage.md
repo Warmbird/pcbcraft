@@ -138,8 +138,7 @@ Sheets still use `pcbcraft-sheet/10` or the versions described under
 authored records require one of the [other current board write formats](#current-board-records).
 The instance document uses `pcbcraft-instances/12`.
 
-Earlier writers selected the following headers by feature:
-Previously, writers used `pcbcraft-project/68` for `project.json`
+Earlier writers selected headers by feature. They used `pcbcraft-project/68` for `project.json`
 (`pcbcraft-project/69` while the project has
 [assembly variants](#assembly-variants) without pinned 3D model records, and
 `pcbcraft-project/70` while any placed part pins a 3D model record, with
@@ -410,7 +409,7 @@ offline with them. The project default and a mode for single models are saved in
   when empty, and a model's mode is stored only when it differs from the default.
   Entries are sorted by exact identity (library, id, revision), each listed once,
   at most 4,096. An all-Link project omits the field and still writes project/85.
-  Project/72 requires the field. In /73–/76, /78 and /79 it is optional.
+  Project/72 requires the field. In /73–/76, /78–/83 and /85 it is optional.
   Packaged footprint bodies can use STEP files at
   the same content address without changing library storage preferences. In
   the absence of model storage, a matching packaged STEP asset referenced by
@@ -1009,10 +1008,10 @@ and positive `revision`. `placement_columns` may list 1–8 distinct placement
 fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`,
 `side`, `component_id`) in authored order, each with an optional trimmed
 non-control `title` of 1–64 characters and distinct written CSV headers; omitted
-for the standard order and headers. Only `pcbcraft-project/83` accepts this field,
-and it requires at least one recipe with a custom layout. Setting the standard layout
+for the standard order and headers. `pcbcraft-project/85` accepts this field optionally.
+The earlier `pcbcraft-project/83` requires at least one recipe with a custom layout. Setting the standard layout
 explicitly clears the field, just like omitting it from the recipe command. Resetting
-or removing the last custom layout restores the format required by the remaining data.
+or removing the last custom layout does not downgrade the project.
 A one-off export override never changes the project format.
 Layer and profile references record intent, not a
 resolved snapshot; changes to those records do not invalidate a native save.
@@ -1728,7 +1727,7 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. Earlier headers refuse the field. Project/78 and
+component with alternates. Earlier headers refuse the field. Project/78 through /83 and
 project/85 allow alternates but do not require them. Clearing the last list in
 project/85 leaves the header unchanged. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
@@ -1780,7 +1779,7 @@ single-file encoding refuses parameters.
 
 Components, placed symbols, wires, junctions, net labels, hierarchical labels and
 sheet symbols have persistent UUIDs (see [object identity](object-identity.md#schematic-object-uuids)).
-Opening a project without saved schematic UUIDs (`pcbcraft-project/78` or earlier)
+Opening a project without saved schematic UUIDs (`pcbcraft-project/83` or earlier)
 allocates new random IDs in memory. The first Save (desktop Save, browser Download
 or headless `file.save`) upgrades the file to `pcbcraft-project/85` and persists
 them, even if no edit was made. New objects also get random UUIDs.
@@ -1800,11 +1799,20 @@ schematic object record of `project.json` and all its sheets must carry a non-ni
 `uuid` in lower-case hyphenated form; missing values, `null`, other text forms and
 other types are refused. Saved schematic UUIDs are unique across these seven kinds
 in all the project's documents and differ from its project and sheet ids. A `uuid`
-under `pcbcraft-project/78` or any earlier project format is refused. Older builds
+under `pcbcraft-project/83` or any earlier project format is refused. Older builds
 that read up to `pcbcraft-project/83` refuse `pcbcraft-project/85` with a
 newer-format error instead of failing on an unknown field. Saving an empty project
 or deleting the last schematic object keeps `pcbcraft-project/85`. The diagnostic
 single-file encoding refuses projects with a schematic UUID table.
+
+The project header alone selects the contract, even for an empty schematic.
+`/79` always means review comments and implicitly owns `comments/` even after
+the last deletion. `/80`–`/83` and `/85` own it only with `"comments": true`;
+opening or upgrading an unowned project leaves an unrelated directory alone.
+An experimental `/79` containing schematic UUIDs is invalid, not an alternative
+encoding. An empty experimental file with no distinguishing fields cannot be
+distinguished from released `/79`; do not use it as a UUID project. `/84` is
+reserved for the separate boardless matching-group proposal and is not read here.
 
 ### Part-group records
 
@@ -3091,7 +3099,6 @@ sheet UUIDs to their authored analysis settings, playback speed and probe
 placements. Each setup is limited to 64 KiB and omitted when all settings and
 probes are at their defaults. Solver samples and transient UI state are discarded
 on reopen. Project format 74 retains the source settings and accepts optional
-model storage settings and assets from format 72. Projects with no sheet setup use the earlier applicable
-format. Project formats 75, 76 and 78–83 and 85 accept the same document and set `"simulation_setup": true` in
+model storage settings and assets from format 72. Project formats 75, 76, 78–83 and 85 accept the same document and set `"simulation_setup": true` in
 `project.json` when it exists; otherwise the field is omitted and a `simulation.json` in the
 folder does not belong to the project. Standalone `.pcsim` files remain supported for setup import and export.

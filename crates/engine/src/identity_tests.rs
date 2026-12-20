@@ -620,6 +620,8 @@ fn review_comments_upgrade_even_without_objects_or_comment_files() {
     for populated in [false, true] {
         let mut session = Session::default();
         apply(&mut session, "project.new", json!({"create_board":true}));
+        let reserved = persistence::historical_documents(session.snapshot().unwrap(), "pcbcraft-project/84");
+        assert!(decode_documents(&reserved).is_err(), "the boardless matching-group proposal is not a UUID envelope");
         if populated {
             apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
         }

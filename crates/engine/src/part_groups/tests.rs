@@ -92,8 +92,10 @@ fn edited(docs: &crate::persistence::Documents, path: &str, edit: impl FnOnce(&m
 
 /// Save and reopen through folders and the packed archive, returning the folder documents.
 fn round_trip(session: &Session) -> crate::persistence::Documents {
-    // Compare without the optional object UUIDs, which the first edit initializes.
-    let project = session.project().unwrap().without_held_ids();
+    round_trip_project(session.project().unwrap().without_held_ids())
+}
+
+fn round_trip_project(project: Arc<crate::Project>) -> crate::persistence::Documents {
     let docs = encode_documents(project.clone()).unwrap();
     let reopened = decode_documents(&docs).unwrap();
     assert_eq!(reopened.part_groups(), project.part_groups());
@@ -1064,7 +1066,7 @@ fn removal_rebinds_memberships_and_undo_restores_the_exact_catalog_and_sets() {
         }
         // Reopen the actual production encoding BEFORE testing removal, not merely a preference
         // bit on an in-memory snapshot. The decoder must restore the membership representation.
-        let authored = round_trip(&s);
+        let authored = round_trip_project(s.snapshot().unwrap());
         s.open_snapshot(decode_documents(&authored).unwrap());
         let before = s.snapshot().unwrap();
         let bytes = encode_documents(before.clone()).unwrap();
@@ -1175,7 +1177,7 @@ fn removal_rebinds_memberships_and_undo_restores_the_exact_catalog_and_sets() {
             before.part_group_memberships.shared_set(untouched).unwrap(),
             after.part_group_memberships.shared_set(untouched).unwrap()
         ));
-        let rebound = round_trip(&s);
+        let rebound = round_trip_project(s.snapshot().unwrap());
         check_storage(&rebound);
         let reopened = decode_documents(&rebound).unwrap();
         assert_eq!(memberships(&reopened), expected_rows);

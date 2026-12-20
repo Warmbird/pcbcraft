@@ -850,7 +850,7 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// a sheet without any or permanent schematic object IDs. Keeping both the raw on-disk snapshot
 /// and the opening-upgraded one lets an unedited `file.save` write nothing on already-current
 /// files (for example, sheet paper adoption alone), while any older-format project (including
-/// pre-UUID `pcbcraft-project/68`–`/76` or `/78` upgrading to `pcbcraft-project/85`) is upgraded with its
+/// pre-UUID `pcbcraft-project/68`–`/76` or `/78`–`/83` upgrading to `pcbcraft-project/85`) is upgraded with its
 /// adopted object IDs on the first `file.save` even without edits, and any later edit publishes
 /// all opening upgrades atomically against the true on-disk baseline.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {

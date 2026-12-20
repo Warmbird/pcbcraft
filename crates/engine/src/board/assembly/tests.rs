@@ -669,7 +669,7 @@ fn placement_columns_preview_edge_counts_overrides_and_escaping() {
     let mut s = placed_resistors_fixture(6);
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&before["project.json"]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/68");
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     for dry_run in [true, false] {
         let params = json!({"placement_columns":[{"field":"reference","title":"Ref"}],"dry_run":dry_run});
         s.execute(super::EXPORT_ASSEMBLY, &params).unwrap();
