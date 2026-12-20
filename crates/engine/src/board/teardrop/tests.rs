@@ -659,6 +659,7 @@ pub(crate) mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -811,6 +812,7 @@ pub(crate) mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1109,6 +1111,7 @@ pub(crate) mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1329,6 +1332,7 @@ pub(crate) mod regeneration {
                     diameter_nm: 500_000,
                     drill_nm: 300_000,
                     protection: None,
+                    span: None,
                     test_points: Default::default(),
                     stitch_group: None,
                 });
@@ -1607,6 +1611,7 @@ pub(crate) mod regeneration {
                 diameter_nm: 500_000,
                 drill_nm: 300_000,
                 protection: None,
+                span: None,
                 test_points: Default::default(),
                 stitch_group: None,
             });
