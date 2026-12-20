@@ -894,7 +894,9 @@ fn sorted_paste_keeps_the_preview_until_membership_changes() {
     h.event(egui::Event::Paste("9k\n1.1k".into()));
     h.run();
     h.run();
-    assert!(h.get_by_label("R3").rect().top() < h.get_by_label("R2").rect().top());
+    // The preview below the grid also lists each changed reference.
+    let grid_top = |reference: &str| h.query_all_by_label(reference).next().unwrap().rect().top();
+    assert!(grid_top("R3") < grid_top("R2"));
     h.get_by_label("2 field changes on 2 components");
     assert_eq!(bytes(&h), before);
     click(&mut h, "Apply");
