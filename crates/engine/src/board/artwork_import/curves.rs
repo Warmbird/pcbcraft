@@ -260,7 +260,8 @@ fn project([x, y, w]: [f64; 3]) -> P {
 fn flatten_bezier(curve: &[[f64; 3]], detail: &mut Detail, depth: u32, out: &mut Vec<P>) {
     let last = curve.len() - 1;
     // Bound the hull against the chord we actually emit, including a snapped span start.
-    let (start, end) = (*out.last().expect("spline start emitted"), project(curve[last]));
+    let start = out.last().copied().unwrap_or_else(|| project(curve[0]));
+    let end = project(curve[last]);
     let error = curve[..last].iter().map(|&point| distance_to_chord(project(point), start, end)).fold(0., f64::max);
     if error <= detail.tolerance {
         detail.error = detail.error.max(error);
