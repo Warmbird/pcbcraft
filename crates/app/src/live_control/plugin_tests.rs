@@ -13,7 +13,10 @@ fn fixture_dir(name: &str) -> PathBuf {
 fn app_with_live(timing_sink: Option<TimingSink>) -> (PcbApp, egui::Context) {
     let mut app = PcbApp::default();
     let ctx = egui::Context::default();
-    app.session.apply("project.new", &json!({})).unwrap();
+    // Start with an opened project, not an undoable project.new action.
+    let mut builder = Session::default();
+    builder.apply("project.new", &json!({})).unwrap();
+    app.session.open_snapshot(builder.snapshot().unwrap());
     app.live_control = Some(LiveControl::start_with_timing(&ctx, timing_sink).unwrap());
     (app, ctx)
 }
@@ -236,12 +239,17 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
         )
     });
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.remote_plugin_run.busy() {
-        app.poll_live_control(&ctx);
+    let request = loop {
+        if let Some(request) = app.next_live_request() {
+            break request;
+        }
         assert!(Instant::now() < deadline, "Remote plugin.run did not reach editor");
         thread::yield_now();
-    }
+    };
+    // Cancel while queued, before the UI has registered the worker's flag.
     cancel_trigger.store(true, Ordering::Release);
+    app.run_live_request(&ctx, request);
+    assert!(app.remote_plugin_run.busy());
     // Wait for `Remote`'s out-of-band `plugin.cancel` RPC to reach `LiveControl::serve_peer` and
     // flip the active run's cancellation flag before adopting on the UI thread.
     let cancel_deadline = Instant::now() + Duration::from_secs(5);

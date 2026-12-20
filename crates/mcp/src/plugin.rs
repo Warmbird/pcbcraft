@@ -16,7 +16,9 @@ use std::{
 #[cfg(target_arch = "wasm32")]
 use pcbcraft_engine::plugin_host::NO_EXECUTION_HOST;
 #[cfg(not(target_arch = "wasm32"))]
-use pcbcraft_engine::plugin_host::{Event, MAX_MANIFEST_BYTES, PackageBytes, inspect_package_bytes, parse_manifest, run_package_on_session};
+use pcbcraft_engine::plugin_host::{
+    Event, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES, PackageBytes, inspect_package_bytes, parse_manifest, run_package_on_session,
+};
 use pcbcraft_engine::{
     Session,
     error_codes::ErrorCode,
@@ -150,7 +152,7 @@ pub fn read_package_dir(path: &Path) -> Result<PackageBytes, HostError> {
     let manifest = parse_manifest(&manifest_bytes, &folder)?;
     let component_bytes = if let Some(runtime) = &manifest.runtime {
         let module_path: PathBuf = path.join(&runtime.module);
-        read_bounded_regular_file(&module_path, &runtime.module, runtime.max_component_bytes())?
+        read_bounded_regular_file(&module_path, &runtime.module, runtime.max_component_bytes().min(MAX_COMPONENT_BYTES))?
     } else {
         Vec::new()
     };

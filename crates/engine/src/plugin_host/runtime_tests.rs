@@ -976,6 +976,23 @@ fn detached_adoption_refuses_stale_revision_after_concurrent_edit() {
 }
 
 #[test]
+fn inline_manifest_objects_obey_the_same_byte_limit_as_text() {
+    let pkg = load_fixture_package("read-sheet");
+    let manifest: Value = serde_json::from_slice(&pkg.manifest_bytes).unwrap();
+    let mut params = json!({
+        "folder": pkg.folder,
+        "manifest": manifest,
+        "component_base64": base64::engine::general_purpose::STANDARD.encode(&pkg.component_bytes),
+    });
+    let inspected = inspect_from_inline_params(&params).unwrap();
+    assert_eq!(inspected.approval, approval_hash(&serde_json::to_vec(&manifest).unwrap(), &pkg.component_bytes));
+    params["manifest"]["description"] = Value::String("x".repeat(MAX_MANIFEST_BYTES));
+    assert!(matches!(inspect_from_inline_params(&params), Err(HostError::LimitExceeded { .. })));
+    params["manifest"] = Value::String("x".repeat(MAX_MANIFEST_BYTES + 1));
+    assert!(matches!(inspect_from_inline_params(&params), Err(HostError::LimitExceeded { .. })));
+}
+
+#[test]
 fn reopen_project_without_package_preserves_edits_and_inline_inspect_works() {
     let mut session = open_session(SessionScope::Edit);
     let pkg = load_fixture_package("two-edits");
