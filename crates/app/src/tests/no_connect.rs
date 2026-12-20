@@ -953,6 +953,12 @@ fn open_erc(h: &mut Harness<'_, PcbApp>) {
     click(h, "Run electrical rules check");
 }
 
+fn erc_header(revision: u64) -> String {
+    format!(
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Differential pairs"
+    )
+}
+
 /// The ERC button runs the shared read-only check and lists the session's report: findings
 /// first, then intentional markers, under the rule title and the revision it ran on. Running it
 /// changes no project data or revision. Close keeps the report; the button always reruns.
@@ -969,9 +975,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Differential pairs"
-    ));
+    h.get_by_label(&erc_header(revision));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
     for pin in ["2", "3", "4", "1"] {
@@ -1002,16 +1006,14 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     let project = app.session.project().unwrap();
     let output = |index: usize| project.symbols()[index].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap().inspect();
     app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":output(0),"to":output(1),"expected_revision":app.session.revision()}));
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
     let (ran, _) = h.state().session.erc_report().unwrap();
     let conflicts = ran.pin_conflict().unwrap();
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
-    h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts"
-    ));
+    h.get_by_label(&erc_header(revision));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
     h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
@@ -1489,7 +1491,7 @@ fn erc_dialog_and_live_mcp_show_missing_differential_pair_member() {
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
+    h.get_by_label(&erc_header(revision));
     h.get_by_label("No-connect markers: 0 · Findings: 1");
     assert!(h.query_by_label("No problems found.").is_none());
     h.get_by_label("Differential pair USB · Error");
