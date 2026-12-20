@@ -150,6 +150,57 @@ fn mask_gerber_and_floating_pour_keep_the_logo_hole() {
 }
 
 #[test]
+fn two_vertex_hatch_hole_needs_bulges_on_copper_and_mask() {
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let mask = layer(&s, LayerPurpose::Mask);
+    let mut logo = LOGO.iter().copied().take_while(|pair| *pair != (92, "2")).collect::<Vec<_>>();
+    logo.extend([
+        (92, "2"),
+        (72, "1"),
+        (73, "1"),
+        (93, "2"),
+        (10, "11"),
+        (20, "2.5"),
+        (42, "1"),
+        (10, "14"),
+        (20, "2.5"),
+        (42, "1"),
+        (97, "0"),
+        (75, "0"),
+    ]);
+    let mut flat = logo.clone();
+    flat.retain(|pair| pair.0 != 42);
+    let text = dxf_text(&[&logo, &flat], Some("4"));
+    for dest in [mask, top] {
+        let mut params = json!({"format":"dxf","layer":dest,"text":text,"origin":pt(0,20_000_000)});
+        let refused = message(import(&mut s, params.clone()).unwrap_err());
+        assert!(refused.contains("hatch requires closed polyline boundaries"), "{refused}");
+        params["skip_unsupported"] = json!(true);
+        let result = import(&mut s, params).unwrap();
+        let rows = result["artwork_import"]["entities"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["kind"], "HATCH");
+        assert_eq!(rows[0]["status"], "approximated");
+        assert!((1..=1000).contains(&rows[0]["max_error_nm"].as_i64().unwrap()));
+        assert_eq!(rows[1]["status"], "dropped");
+        assert!(rows[1]["reason"].as_str().unwrap().contains("closed polyline boundaries"));
+        let center = pt(12_500_000, 17_500_000);
+        if dest == top {
+            let board = view(&s);
+            assert_eq!(board.zones().len(), 1);
+            assert_eq!(board.zones()[0].holes.len(), 1);
+            assert!(contains(&board.zones()[0].holes[0], center));
+        } else {
+            let drawings = drawings_on(&s, mask);
+            assert!(drawings.iter().any(|d| d.filled && contains(&d.points, pt(10_500_000, 17_500_000))));
+            assert!(!drawings.iter().any(|d| contains(&d.points, center)));
+        }
+    }
+}
+
+#[test]
 fn shallow_closed_bulges_stay_regions_even_with_loose_tolerance() {
     let mut s = session();
     drc::tests::outline(&mut s);

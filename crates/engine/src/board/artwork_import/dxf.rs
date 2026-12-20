@@ -2,8 +2,9 @@
 //! `LINE`, `ARC`, `CIRCLE`, `ELLIPSE`, `LWPOLYLINE` and `POLYLINE` (with bulges) and `SPLINE`
 //! (evaluated from its control points, knots and weights) in the ENTITIES section. Drawing units
 //! come from `$INSUNITS`. Coordinates come out in millimetres with Y flipped to point down, as on
-//! the board. Other entities, such as text, hatches and block references, are reported as
-//! unsupported; paper-space entities and other drawing layers are left out with a note.
+//! the board. Filled geometry includes SOLID, TRACE and solid HATCH with closed polyline loops.
+//! Text, patterned hatches and block references are reported as unsupported; paper-space entities
+//! and other drawing layers are left out with a note.
 
 use super::{
     Contour, FillRule, Finding, Parsed, ReadOptions, Shape,
@@ -447,18 +448,21 @@ impl Reader<'_> {
                 for path in entity.pairs.split(|pair| pair.code == 92).skip(1) {
                     let end = path.iter().position(|p| matches!(p.code, 97 | 75 | 98)).unwrap_or(path.len());
                     let boundary = Entity { kind: "LWPOLYLINE", pairs: &path[..end], line: entity.line };
-                    if boundary.integer(73) != 1
-                        || boundary.integer(93) < 3
-                        || boundary.integer(93) as usize != boundary.points(10).map_err(malformed)?.len()
-                    {
+                    if boundary.integer(73) != 1 || boundary.integer(93) as usize != boundary.points(10).map_err(malformed)?.len() {
                         return Err("hatch requires closed polyline boundaries".into());
                     }
                     let mut pairs = boundary.pairs.to_vec();
                     pairs.push(Pair { code: 70, value: "1", line: entity.line });
                     let path = Entity { pairs: &pairs, ..boundary };
-                    if let Some((paths, _)) = self.trace(&path, &[])? {
-                        loops.extend(paths.into_iter().map(|(points, closed)| (ocs(points), closed)));
+                    // Two bulges can describe a circle. Validate the traced ring, not the
+                    // vertex count, and reject the entire hatch rather than losing a hole.
+                    let Some((points, true)) = self.trace(&path, &[])?.and_then(|(mut paths, _)| paths.pop()) else {
+                        return Err("hatch requires closed polyline boundaries".into());
+                    };
+                    if points.len() < 3 {
+                        return Err("hatch requires closed polyline boundaries".into());
                     }
+                    loops.push((ocs(points), true));
                 }
                 if loops.is_empty()
                     || loops.len() as i64 != entity.integer(91)
@@ -466,7 +470,7 @@ impl Reader<'_> {
                 {
                     return Err("hatch requires closed polyline boundaries".into());
                 }
-                return Ok(Some((loops.into_iter().filter(|(points, _)| points.len() > 1).collect(), Some(fill_rule))));
+                return Ok(Some((loops, Some(fill_rule))));
             }
             "HATCH" => return Err("patterned hatch fill".into()),
             "DIMENSION" | "LEADER" | "MLEADER" | "TOLERANCE" => return Err("dimension or annotation".into()),
