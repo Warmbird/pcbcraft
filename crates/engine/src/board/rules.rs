@@ -572,7 +572,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_runs")]
     pub parallel_runs: Vec<ParallelRun>,
     /// Optional scoped copper clearance minimums.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_rule_areas")]
     pub rule_areas: Vec<super::rule_area::RuleArea>,
 }
 
@@ -597,6 +597,12 @@ pub(crate) fn saved_values<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
         return Err(serde::de::Error::custom("Omit drill and slot limits when all are at their defaults."));
     }
     Ok(values)
+}
+
+/// The command accepts an empty list to clear areas, but saved boards omit it.
+fn present_rule_areas<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<super::rule_area::RuleArea>, D::Error> {
+    let areas = Vec::deserialize(deserializer)?;
+    if areas.is_empty() { Err(serde::de::Error::custom("saved rule_areas must list at least one area; omit it otherwise")) } else { Ok(areas) }
 }
 
 /// A saved `parallel_runs` is either omitted or a nonempty list.
@@ -694,6 +700,13 @@ pub struct Effective {
     /// One explicit source for each typed property, keyed by its stable schema field name. An
     /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
+}
+
+impl Effective {
+    /// An explicit diagnostic minimum applies even when it equals the board default.
+    pub(super) fn requested_clearance(&self) -> Option<i64> {
+        matches!(self.sources.get("clearance_nm"), Some(Source::Request)).then_some(self.values.clearance_nm)
+    }
 }
 
 impl<'a> BoardView<'a> {

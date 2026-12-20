@@ -1024,7 +1024,7 @@ impl BoardView<'_> {
             Ok(geometry) => geometry,
             Err(message) => return (self.unsupported_geometry(&effective, page, message), None),
         };
-        geometry.apply_diagnostic_spacing(&effective);
+        geometry.apply_diagnostic_spacing(effective.requested_clearance());
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
         let items = &geometry.items;

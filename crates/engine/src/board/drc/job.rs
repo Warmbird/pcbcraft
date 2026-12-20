@@ -152,7 +152,7 @@ impl CheckJob {
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
-        self.zone_worker.as_mut().map(|job| job.worker_request_with_diagnostics(Some(self.source.effective.values)))
+        self.zone_worker.as_mut().map(|job| job.worker_request_with_diagnostics(Some(&self.source.effective)))
     }
 
     /// Retain validated same-source material and diagnostics before resuming checking. A
@@ -320,7 +320,7 @@ impl CheckJob {
             }
             3 => {
                 if let Some(g) = &mut self.geometry {
-                    g.apply_diagnostic_spacing(&self.source.effective);
+                    g.apply_diagnostic_spacing(self.source.effective.requested_clearance());
                     self.class_rules = capture_class_rules(view, g, &self.source.effective, &mut self.found);
                     self.clearance_walk = Some(g.clearance_walk(rules.clearance_nm, self.class_rules.as_ref()));
                 }

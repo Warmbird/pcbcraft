@@ -68,6 +68,27 @@ fn rules_format_round_trips_and_reset_restores_previous_bytes() {
     assert_eq!(original, encode_documents(session.snapshot().unwrap()).unwrap());
 }
 
+#[test]
+fn saved_rule_areas_must_be_omitted_when_empty() {
+    let mut session = routed_fixture();
+    for (format, values) in
+        [("pcbcraft-rules/1", Values::default()), ("pcbcraft-rules/2", Values { min_non_plated_drill_nm: 300_000, ..Values::default() })]
+    {
+        set(&mut session, json!(values)).unwrap();
+        let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let path = crate::persistence::test_board_path(&docs);
+        let mut board: Value = serde_json::from_slice(&docs[&path]).unwrap();
+        assert_eq!(board["rules"]["format"], format);
+        assert!(board["rules"].get("rule_areas").is_none());
+        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+        for invalid in [json!([]), Value::Null] {
+            board["rules"]["rule_areas"] = invalid;
+            docs.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+            assert!(decode_documents(&docs).is_err());
+        }
+    }
+}
+
 /// Malformed saved intent is refused before adoption rather than repaired by defaults.
 #[test]
 fn malformed_rules_never_adopt_and_old_boards_keep_their_encoding() {

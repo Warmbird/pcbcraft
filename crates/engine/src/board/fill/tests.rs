@@ -995,6 +995,41 @@ fn stricter_diagnostics_detect_foreign_zone_island_clearance() {
 }
 
 #[test]
+fn browser_zone_diagnostics_respect_requested_clearance_inside_a_relaxing_rule_area() {
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let zone = &view(&s).zones()[0];
+    let zone_id = json!(zone.id);
+    let p = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let area = json!({"id":Uuid::from_u128(42),"name":"BGA","layers":[zone.layers[0]],"containment":"entire",
+        "outline":{"min":p(-6,-6),"max":p(26,36)},"clearance_nm":100_000});
+    let rules = super::super::rules::Values::default();
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"rule_areas":[area],"expected_revision":s.revision()})).unwrap();
+
+    let mut normal = s.design_check_job(&json!({})).unwrap();
+    let request = normal.browser_zone_request().unwrap().unwrap();
+    let mut explicit = s.design_check_job(&json!({"clearance_nm":rules.clearance_nm})).unwrap();
+    explicit.browser_zone_request().unwrap().unwrap();
+    // Equal resolved values do not make the two diagnostic requests interchangeable.
+    assert!(explicit.accept_browser_zones(&super::worker::execute(&request)).is_err());
+
+    let params = json!({"clearance_nm":500_000});
+    let mut job = s.design_check_job(&params).unwrap();
+    let request = job.browser_zone_request().unwrap().unwrap();
+    job.accept_browser_zones(&super::worker::execute(&request)).unwrap();
+    while !job.step(7) {}
+    let native = s.check_design(&params).unwrap();
+    assert!(
+        native["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["kind"] == "clearance" && finding["items"].as_array().unwrap().contains(&zone_id))
+    );
+    assert_eq!(json!(job.take_report().unwrap()), native);
+}
+
+#[test]
 fn board_rule_area_checks_and_repours_foreign_islands_and_tracks() {
     let mut s = fixture(Connection::Solid, 0);
     let (front, back) = (copper_layers(&s)[0], copper_layers(&s)[1]);

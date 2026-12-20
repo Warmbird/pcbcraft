@@ -811,6 +811,30 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
 }
 
 #[test]
+fn disjoint_rule_area_removals_omit_the_list_and_restore_the_core_format() {
+    let mut session = open(&base());
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let layer = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
+    let area = |id| {
+        json!({"id":uuid::Uuid::from_u128(id),"name":"Local","layers":[layer],"containment":"center","clearance_nm":300_000,
+            "outline":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":1_000_000,"y_nm":1_000_000}}})
+    };
+    let set = |s: &mut Session, areas: Value| {
+        apply(s, crate::SET_RULES, json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":areas}));
+    };
+    set(&mut session, json!([area(1), area(2)]));
+    let original = save(&session);
+    let ours = edited(&original, |s| set(s, json!([area(1)])));
+    let theirs = edited(&original, |s| set(s, json!([area(2)])));
+    let merged = merge(&original, &ours, &theirs, None).unwrap().documents;
+    let path = crate::persistence::test_board_path(&merged);
+    let rules = &parse(&merged).unwrap()[&path]["rules"];
+    assert!(rules.get("rule_areas").is_none());
+    assert_eq!(rules["format"], "pcbcraft-rules/1");
+    assert_eq!(save(&open(&merged)), merged);
+}
+
+#[test]
 fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     check_drill_resets(false);
     check_drill_resets(true);

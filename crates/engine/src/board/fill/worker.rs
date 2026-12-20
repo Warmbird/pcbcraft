@@ -12,7 +12,14 @@ struct Request {
     target: BoardTarget,
     documents: BTreeMap<String, String>,
     source: String,
-    diagnostics: Option<super::super::rules::Values>,
+    diagnostics: Option<Diagnostics>,
+}
+/// Bind the explicit clearance floor to the request as well as the resolved values.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Diagnostics {
+    values: super::super::rules::Values,
+    requested_clearance: Option<i64>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +62,7 @@ struct WireIsland {
 }
 
 /// Bind a request to the full canonical native source bundle and explicit physical board.
-fn digest(target: BoardTarget, documents: &BTreeMap<String, String>, diagnostics: Option<super::super::rules::Values>) -> Result<String, String> {
+fn digest(target: BoardTarget, documents: &BTreeMap<String, String>, diagnostics: Option<Diagnostics>) -> Result<String, String> {
     let encoded = serde_json::to_vec(&(target, documents, diagnostics)).map_err(|e| e.to_string())?;
     Ok(format!("{:x}", Sha256::digest(encoded)))
 }
@@ -96,7 +103,8 @@ impl FillJob {
     }
 
     /// Checkers request zone diagnostics in the same isolated execution as fill geometry.
-    pub(crate) fn worker_request_with_diagnostics(&mut self, diagnostics: Option<super::super::rules::Values>) -> Result<String, String> {
+    pub(crate) fn worker_request_with_diagnostics(&mut self, rules: Option<&super::super::rules::Effective>) -> Result<String, String> {
+        let diagnostics = rules.map(|rules| Diagnostics { values: rules.values, requested_clearance: rules.requested_clearance() });
         if !self.source.fill_current() {
             return Err("Obsolete pour request.".into());
         }
@@ -209,7 +217,9 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
-                diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
+                let mut geometry = BoardGeometry::try_with_arcs(view)?;
+                geometry.apply_diagnostic_spacing(rules.requested_clearance);
+                diagnostics = Some(super::diagnostics(view, &geometry, rules.values));
             }
             encode_fill(filled.as_ref())
         });
