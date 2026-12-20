@@ -275,6 +275,7 @@ impl PcbApp {
             Dialog::BoardColor(edit) => Some(edit.source()),
             Dialog::ImpedanceProfiles(edit) => Some(edit.source()),
             Dialog::Pairs(edit) => Some(edit.source()),
+            Dialog::MatchingGroups(edit) => Some(edit.source()),
             _ => None,
         }
     }
