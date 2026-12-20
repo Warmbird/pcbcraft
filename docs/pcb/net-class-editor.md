@@ -61,6 +61,16 @@ reconciliation. These are the same
 sources available through `nets.inspect_classes`, `net_classes.resolve` and the
 PCB contact query `pcb.route_rules`.
 
+**Net lengths** edits the same saved net in the schematic and PCB Layout. Choose a net,
+enter a **Minimum length**, a **Maximum length** or both (for example `25 mm`),
+then choose **Save length limits**. A blank field clears that bound. Equal limits require
+an exact length. **Clear both limits** also works for a former net. After a split, review
+both bounds before saving. This is one Undo step using `electrical_intent.set` with
+`only: "length_limits"`; it leaves working voltage and its review state alone.
+Run [design check](board-rules.md#net-length-limits) to compare the two-pad path,
+including swept arc centerlines but excluding via barrels. Matching groups compare
+members against one another instead and do not change this net's limits.
+
 **Working voltage** declares one [working-voltage requirement](../formats/electrical-intent.md)
 on a saved net or class. Choose the owner under **Declared on**; a selected net
 with a saved identity is chosen already. Check **Declare working voltage**, then

@@ -951,6 +951,40 @@ fn authored_electrical_intent_uses_the_shared_mcp_session() {
     assert_eq!(undone["intent"]["working_voltage"], Value::Null);
 }
 
+/// Each bound is an independent edit on the same net in both MCP hosts.
+#[test]
+fn length_limits_share_live_and_headless_intent_and_check() {
+    use pcbcraft_engine::nets::intent;
+    let mut setup = circuit_with_board(2, true);
+    apply(&mut setup, nets::PROMOTE, json!({"anchor":{"symbol":"symbol-2","terminal":"1"}}));
+    let project = setup.snapshot().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
+    let target = json!({"kind":"net","address":{"project":project.id(),"scope":registry["scope"],"net":registry["records"][0]["id"]}});
+    let mut headless = Headless::with_project(project.clone());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    for (patch, min, max) in [
+        (json!({"max_length_nm":25}), None, Some(25)),
+        (json!({"min_length_nm":25}), Some(25), Some(25)),
+        (json!({"max_length_nm":null}), Some(25), None),
+        (json!({"min_length_nm":null}), None, None),
+    ] {
+        let edit = json!({"command":intent::SET,"inspect":false,"params":{"version":1,"expected_revision":live.session.revision(),"target":target,"only":"length_limits","intent":patch}});
+        let saved = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+        assert_eq!(headless.call("engine.execute", edit).unwrap(), saved);
+        let query = json!({"command":intent::INSPECT,"inspect":false,"params":{"version":1,"target":target}});
+        let read = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+        assert_eq!(headless.call("engine.execute", query).unwrap(), read);
+        assert_eq!(read["intent"]["min_length_nm"], json!(min));
+        assert_eq!(read["intent"]["max_length_nm"], json!(max));
+        let check = json!({"command":"pcb.check_design","inspect":false,"params":{}});
+        let report = call_editor(&mut live, &json!({"method":"engine.execute","params":check})).unwrap();
+        assert_eq!(headless.call("engine.execute", check).unwrap(), report);
+        assert_eq!(report["counts"]["net_length_unchecked"].as_u64().unwrap_or_default(), u64::from(min.is_some()) + u64::from(max.is_some()));
+    }
+}
+
 /// Wire appearance uses the same catalog, scoped targets, revision checks and blocked-editor
 /// refusal as other net edits; both hosts see the same read payload and one undoable change.
 #[test]

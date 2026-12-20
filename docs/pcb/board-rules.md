@@ -131,15 +131,15 @@ This is a limit on geometry. It does not estimate crosstalk, and routing does no
 
 ## Net length limits
 
-A net can carry a minimum and a maximum routed length, authored with
-[`electrical_intent.set`](../formats/electrical-intent.md#net-length-limits) rather than
-on this form. DRC and `pcb.check_design` measure each limited active net between its two pads,
-along the same path `pcb.measure_routes` reports: tracks and arcs count; via barrels are
+A net can carry either or both routed length limits. Use **Net lengths** in the shared Rules editor or
+[`electrical_intent.set`](../formats/electrical-intent.md#net-length-limits).
+DRC and `pcb.check_design` measure each limited active net between its two pads,
+along the same path `pcb.measure_routes` reports: tracks and swept arc centerlines count, not arc chords; via barrels are
 reported beside the length but not compared. A length equal to a limit passes.
 
 A broken limit gives a `net_length` finding at the net's first pad. It names both end pads and
 the measured tracks, arcs and vias, and its `length` object gives `limit_nm`, the measured
-`length_nm`, `with_vias_nm` and `deviation_nm`, the measured length minus the limit: positive
+`length_nm`, measurement `basis`, separate `barrel_length_nm` and `with_vias_nm` (null if the stackup lacks a crossed height), and `deviation_nm`, the measured length minus the limit: positive
 over a maximum and negative under a minimum. `length.rule` identifies the limit with its
 `owner` (`electrical_intent`), `kind` (`min_length_nm` or `max_length_nm`) and `target`,
 the net selector that `electrical_intent.inspect` and `electrical_intent.set` take.

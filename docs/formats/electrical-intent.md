@@ -1,6 +1,6 @@
 # Declare a working voltage and net length limits
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. On a net you can also set either or both routed length limits for the board design check. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no DRC rule or solver uses it. The electrical rules check compares it with [part voltage ratings](../schematic/voltage-ratings.md), but nothing verifies the declared value itself. The intent report marks every declaration `unverified`; the voltage rating findings of ERC use the declared value as entered and carry no such mark. Requirements for current, temperature rise and isolation are outside this first slice.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. On a net you can also set either or both routed length limits for the board design check. The working voltage describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no DRC rule or solver uses the voltage. The electrical rules check compares it with [part voltage ratings](../schematic/voltage-ratings.md), but nothing verifies the declared value itself. The intent report marks every declaration `unverified`; the voltage rating findings of ERC use the declared value as entered and carry no such mark. Requirements for current, temperature rise and isolation are outside this first slice.
 
 ## In Rules
 
@@ -51,12 +51,12 @@ Set returns the session revision. A successful change is one Undo step, and Undo
 
 ## Net length limits
 
-`min_length_nm` and `max_length_nm` set the shortest and longest routed length allowed on one net, in whole nanometres from 1 to 10000000000 (10 m). Either can be set alone. A minimum longer than the maximum is refused, and equal limits ask for one exact length. Limits belong to a net: a class target that carries one is refused. Set them in the same request as the working voltage, or alone, since an omitted voltage is cleared too:
+`min_length_nm` and `max_length_nm` set the shortest and longest routed length allowed on one net, in whole nanometres from 1 to 10000000000 (10 m). Either can be set alone. A minimum longer than the maximum is refused, and equal limits ask for one exact length. Limits belong to a net: a class target that carries one is refused. Use `only: "length_limits"` to preserve voltage. In that mode, omit a bound to keep it, pass `null` to clear it, or pass an empty `intent` to clear both. For example, to change just the maximum, include these fields alongside `version`, `expected_revision` and `target`:
 
 ```json
-{"working_voltage": null, "max_length_nm": 25000000}
+{"only": "length_limits", "intent": {"max_length_nm": 25000000}}
 ```
 
 Inspect lists a limit only while it is set, beside the `working_voltage` field. Length limits share the same split and merge review rules as working voltage: `requirement` reports `source: "authored_on_net"`, `verification: "unverified"`, and `review` (`current` or `needs_review` with `net_split`, `net_ambiguous`, `net_merged`, `net_resolved` or `net_retired`) whenever a net carries a working voltage, a length limit, or both. Re-saving the limit after a split that kept the net's identity records the review in one Undo step. [`rules.kinds`](../pcb/design-rules.md#find-the-owner-of-a-rule-kind) lists both kinds with their range and this command.
 
-The [design check](../pcb/board-rules.md#net-length-limits) measures each limited active net between its two pads with the same path measurement as `pcb.measure_routes`, and reports a broken limit as a `net_length` finding with the measured length, the limit, the deviation and the rule that names the net and kind. A limit it cannot measure (including on a net with other than two pads, unrouted or ambiguous copper, or an ambiguous net identity) is reported as `net_length_unchecked`, never passed.
+The [design check](../pcb/board-rules.md#net-length-limits) measures each limited active net between its two pads with the same path measurement as `pcb.measure_routes` (track and swept arc centerlines, excluding via barrels), and reports a broken limit as a `net_length` finding with the measured length, the limit, the deviation and the rule that names the net and kind. A limit it cannot measure (including on a net with other than two pads, unrouted or ambiguous copper, or an ambiguous net identity) is reported as `net_length_unchecked`, never passed.

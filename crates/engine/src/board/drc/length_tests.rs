@@ -170,6 +170,68 @@ fn routed_net_over_its_maximum_reports_the_deviation_and_rule() {
     assert_eq!(command["counts"]["net_length"], 1);
 }
 
+fn check_both(session: &Session) -> Report {
+    let direct = check(session);
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(job.take_report().unwrap(), direct);
+    direct
+}
+
+/// A semicircle exceeds its chord. Comparing the chord would miss this finding.
+#[test]
+fn length_limits_use_the_swept_arc_centerline() {
+    let (mut session, nets) = two_nets();
+    let [a, b] = nets[0].ends;
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let center = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+    let arc = json!({"id":uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000001),"layer":layer,"width_nm":200_000,"center":center,"start":a,"end":b,"direction":"clockwise"});
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let chord = b.x_nm - a.x_nm;
+    let swept = (std::f64::consts::PI * chord as f64 / 2.).round() as i64;
+    limit(&mut session, &nets[0], json!({"max_length_nm":chord}));
+    let report = check_both(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(detail.length_nm, Some(swept));
+    assert_eq!(detail.deviation_nm, Some(swept - chord));
+    assert!(detail.basis.contains("swept arc"));
+}
+
+/// A route changing layers twice reports both barrels separately. They cannot break an exact bound.
+#[test]
+fn length_limits_exclude_via_barrels() {
+    let (mut session, nets) = two_nets();
+    let board = view(&session).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut session, board);
+    let layers = copper_layers(&session);
+    let [a, b] = nets[0].ends;
+    let left = Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 };
+    let right = Point { x_nm: b.x_nm, y_nm: left.y_nm };
+    for at in [left, right] {
+        session
+            .apply(
+                crate::ADD_VIA,
+                &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for (layer, points) in [(layers[0], [a, left]), (layers[1], [left, right]), (layers[0], [right, b])] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    let length = b.x_nm - a.x_nm + 6_000_000;
+    limit(&mut session, &nets[0], json!({"max_length_nm":length-1}));
+    let report = check_both(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!((detail.length_nm, detail.barrel_length_nm, detail.deviation_nm), (Some(length), Some(3_100_000), Some(1)));
+    limit(&mut session, &nets[0], json!({"min_length_nm":length,"max_length_nm":length}));
+    assert!(length_findings(&check_both(&session)).is_empty());
+}
+
 /// A net shorter than its minimum is reported with a negative deviation; a net within both
 /// limits, including one exactly at a limit, is not reported.
 #[test]

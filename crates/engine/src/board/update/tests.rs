@@ -504,6 +504,13 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
             &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()}),
         )
         .unwrap();
+    // One schematic constraint, inspected again after Update PCB and a native reopen.
+    let project = session.project().unwrap();
+    let net = project.net_registry.records.iter().find(|r| matches!(r.state, crate::nets::State::Active {})).unwrap().id;
+    let address = crate::nets::NetAddress { project: project.id(), scope: project.net_scope(), net };
+    let target = json!({"kind":"net","address":address});
+    session.apply(crate::nets::intent::SET, &json!({"version":1,"target":target,"only":"length_limits","intent":{"min_length_nm":1,"max_length_nm":25_000_000},"expected_revision":session.revision()})).unwrap();
+    let intent = session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     // A track, so the comparisons below would notice Apply or Undo losing routing.
     session
         .apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
@@ -549,10 +556,16 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
     session.apply(APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":revision})).unwrap();
     assert_eq!(session.revision(), revision + 1);
     assert_eq!(state(&session), before);
+    assert_eq!(session.project().unwrap().inspect_electrical_intent(&target).unwrap(), intent);
+    let effective = crate::board::track::tests::view(&session).effective_rules();
+    assert_eq!(effective.net_lengths.len(), 1);
+    assert_eq!(effective.net_lengths[0].address, address);
+    assert_eq!(effective.net_lengths[0].limits[1].1, 25_000_000);
     let baseline = session.project().unwrap().board.baseline.clone().unwrap();
     assert_eq!(baseline.nets[0].terminals, accepted.nets[0].terminals);
     assert_eq!(baseline.nets[0].display_name.as_deref(), report["changes"]["promoted_nets"][0]["to"].as_str());
     let reopened = crate::persistence::decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert_eq!(reopened.inspect_electrical_intent(&target).unwrap(), intent);
     assert!(preview(reopened.board.baseline.as_ref().unwrap(), &capture(&reopened, 3)).unwrap().is_noop());
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
