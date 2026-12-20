@@ -137,9 +137,11 @@ impl Kind {
             | Self::MaskSliver
             | Self::ParallelRun
             | Self::DecouplingDistance
-            | Self::NetLength
             | Self::RuleArea => true,
-            Self::ZoneNetUnavailable
+            // Waivers do not store the qualified length rule. Equal limits on the same
+            // objects could otherwise let a waived maximum suppress a minimum violation.
+            Self::NetLength
+            | Self::ZoneNetUnavailable
             | Self::ZoneFillUnavailable
             | Self::ZoneFabrication
             | Self::NetClassConflict

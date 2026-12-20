@@ -8,7 +8,7 @@
 //! (a net with other than two pads, unrouted or ambiguous copper, an ambiguous net identity or a
 //! net missing from the board) is reported as unchecked with the reason, never passed.
 
-use super::{Findings, Kind, Point, Violation, mm};
+use super::{Findings, Kind, Point, Violation};
 use crate::{
     board::{
         clearance::BoardGeometry,
@@ -71,6 +71,14 @@ pub enum LengthTarget {
         /// The net's project-qualified address.
         address: NetAddress,
     },
+}
+
+impl LengthRule {
+    /// The editor shows only the message, not the structured finding.
+    fn selector(self) -> String {
+        let LengthTarget::Net { address } = self.target;
+        format!("{}.{} on {}/{:?}:{}/{}", self.owner, self.kind.as_str(), address.project, address.scope.kind, address.scope.id, address.net)
+    }
 }
 
 /// Shared per-board inputs built once when at least one net carries a length limit.
@@ -155,7 +163,7 @@ pub(super) fn unsupported(effective: &crate::board::rules::Effective, reason: &s
     for entry in &effective.net_lengths {
         for &(kind, limit_nm) in &entry.limits {
             let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: entry.address } };
-            let message = format!("{} on net {} was not checked (unsupported): {reason}. {BASIS}.", kind.as_str(), entry.address.net);
+            let message = format!("Rule {} ({limit_nm} nm) was not checked (unsupported): {reason}. {BASIS}.", rule.selector());
             found.push(unchecked(rule, limit_nm, message, Point { x_nm: 0, y_nm: 0 }, Vec::new()));
         }
     }
@@ -192,7 +200,11 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
     };
     let Some(length_nm) = measured.length_nm.filter(|_| measured.status == "measured") else {
         let reason = if measured.reasons.is_empty() { measured.status.to_owned() } else { measured.reasons.join("; ") };
-        let message = format!("The {role} length {} of net {name} was not checked ({}): {reason}. {BASIS}.", mm(limit_nm as f64), measured.status);
+        let message = format!(
+            "The {role} length {limit_nm} nm of net {name} was not checked ({}): {reason}. {BASIS}. Rule: {}.",
+            measured.status,
+            rule.selector()
+        );
         return Some(unchecked(rule, limit_nm, message, at, items));
     };
     let deviation_nm = length_nm - limit_nm;
@@ -207,10 +219,9 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
     Some(Violation {
         kind: Kind::NetLength,
         message: format!(
-            "Net {name} is {} long, {} {side} its {role} of {}. {BASIS}.",
-            mm(length_nm as f64),
-            mm(deviation_nm.abs() as f64),
-            mm(limit_nm as f64)
+            "Net {name} is {length_nm} nm long, {} nm {side} its {role} of {limit_nm} nm. {BASIS}. Rule: {}.",
+            deviation_nm.abs(),
+            rule.selector()
         ),
         at,
         items,

@@ -143,6 +143,9 @@ the measured tracks, arcs and vias, and its `length` object gives `limit_nm`, th
 over a maximum and negative under a minimum. `length.rule` identifies the limit with its
 `owner` (`electrical_intent`), `kind` (`min_length_nm` or `max_length_nm`) and `target`,
 the net selector that `electrical_intent.inspect` and `electrical_intent.set` take.
+The editor shows the rule and exact nanometre values, including a 1 nm miss.
+Length findings cannot be waived: object-based waivers do not distinguish a minimum
+from a maximum on the same route.
 
 A limit that cannot be measured, for example on a net with other than two pads,
 with unrouted, branched or ambiguous copper, or on an ambiguous net identity, gives a

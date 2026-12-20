@@ -152,7 +152,7 @@ fn routed_net_over_its_maximum_reports_the_deviation_and_rule() {
     assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Maximum));
     assert_eq!((detail.limit_nm, detail.length_nm, detail.deviation_nm), (25_000_000, Some(length), Some(5_000_000)));
     assert_eq!(detail.with_vias_nm, Some(length), "the route crosses no via");
-    assert!(finding.message.contains("30.000 mm") && finding.message.contains("5.000 mm over its maximum of 25.000 mm"), "{}", finding.message);
+    assert!(finding.message.contains("30000000 nm long, 5000000 nm over its maximum of 25000000 nm"), "{}", finding.message);
     assert!(nets[0].ends.contains(&finding.at), "the finding sits on an end pad: {:?}", finding.at);
     let tracks: Vec<String> = view(&session).tracks().iter().map(|track| track.id.to_string()).collect();
     let (pads, path) = finding.items.split_at(2);
@@ -228,6 +228,27 @@ fn length_limits_exclude_via_barrels() {
     assert_eq!(found.len(), 1);
     let detail = found[0].length.as_ref().unwrap();
     assert_eq!((detail.length_nm, detail.barrel_length_nm, detail.deviation_nm), (Some(length), Some(3_100_000), Some(1)));
+    let message = &found[0].message;
+    assert!(message.contains(&format!("{length} nm long, 1 nm over its maximum of {} nm", length - 1)), "{message}");
+    assert!(message.contains("electrical_intent.max_length_nm"));
+    let address = nets[0].address;
+    assert!(message.contains(&format!("{}/{:?}:{}/{}", address.project, address.scope.kind, address.scope.id, address.net)));
+
+    // A waiver keyed only by route objects cannot distinguish the two bounds.
+    assert!(!found[0].can_be_waived());
+    let revision = session.revision();
+    let args = json!({"board":view(&session).target.board,"finding":found[0],"reason":"Allow excess","expected_revision":revision});
+    assert!(session.apply(super::waivers::WAIVE_FINDING, &args).is_err());
+    assert_eq!(session.revision(), revision);
+    limit(&mut session, &nets[0], json!({"min_length_nm":length+1,"max_length_nm":length+1}));
+    let shorter = check_both(&session);
+    let minimum = length_findings(&shorter);
+    assert_eq!(minimum.len(), 1);
+    assert_eq!(minimum[0].items, found[0].items);
+    assert!(!minimum[0].can_be_waived());
+    let message = &minimum[0].message;
+    assert!(message.contains(&format!("{length} nm long, 1 nm under its minimum of {} nm", length + 1)), "{message}");
+    assert!(message.contains("electrical_intent.min_length_nm"));
     limit(&mut session, &nets[0], json!({"min_length_nm":length,"max_length_nm":length}));
     assert!(length_findings(&check_both(&session)).is_empty());
 }
@@ -246,7 +267,7 @@ fn minimum_is_checked_and_lengths_within_limits_pass() {
     assert_eq!(found[0].kind, Kind::NetLength);
     assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Minimum));
     assert_eq!((detail.length_nm, detail.deviation_nm), (Some(length), Some(-5_000_000)));
-    assert!(found[0].message.contains("5.000 mm under its minimum of 35.000 mm"), "{}", found[0].message);
+    assert!(found[0].message.contains("5000000 nm under its minimum of 35000000 nm"), "{}", found[0].message);
 
     for limits in [
         json!({"min_length_nm":25_000_000,"max_length_nm":35_000_000}),
