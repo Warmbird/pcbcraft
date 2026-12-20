@@ -154,6 +154,13 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
         let removed: BTreeSet<_> =
             before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect();
         if let Some(stackup) = value.get_mut("stackup").and_then(Value::as_object_mut) {
+            if let Some(types) = stackup.get("via_types") {
+                if types != &json!(before.stackup.via_types) {
+                    return Err(crate::CommandError::InvalidParams("Use pcb.set_via_types to change named constructions".into()));
+                }
+            } else if !before.stackup.via_types.is_empty() {
+                stackup.insert("via_types".into(), json!(before.stackup.via_types));
+            }
             if !stackup.contains_key("layer_groups") && !before.stackup.layer_groups.is_empty() {
                 stackup.insert("layer_groups".into(), json!(before.stackup.layer_groups));
             }

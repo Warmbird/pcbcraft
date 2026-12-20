@@ -43,6 +43,7 @@ pub enum Page {
     Materials,
     Silkscreen,
     Profiles,
+    ViaTypes,
     BoardDefaults,
     NetClasses,
     #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +59,7 @@ impl Page {
         #[cfg(not(target_arch = "wasm32"))]
         Self::ReferencePlanes,
         Self::Profiles,
+        Self::ViaTypes,
         Self::BoardDefaults,
         Self::NetClasses,
     ];
@@ -71,6 +73,7 @@ impl Page {
             Self::Materials => "board_setup:page:materials",
             Self::Silkscreen => "board_setup:page:silkscreen",
             Self::Profiles => "board_setup:page:profiles",
+            Self::ViaTypes => "board_setup:page:via_types",
             Self::BoardDefaults => "board_setup:page:board_defaults",
             Self::NetClasses => "board_setup:page:net_classes",
         }
@@ -86,6 +89,7 @@ impl Page {
             Self::Materials => "Materials",
             Self::Silkscreen => "Silkscreen",
             Self::Profiles => "Profiles",
+            Self::ViaTypes => "Via types",
             Self::BoardDefaults => "Board defaults",
             Self::NetClasses => "Net classes",
         }

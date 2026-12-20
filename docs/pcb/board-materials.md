@@ -5,7 +5,7 @@ rigid stackup. `pcb.set_board_setup` validates and adopts the complete candidate
 with the caller's `expected_revision`, so construction, material references and
 dimensions change in one undo step. The command is shared by GUI and MCP.
 **Layout → Board → Setup** or **Layers → Board setup…** opens the Craft settings
-form with Board editor layers, Physical stackup, Materials, Silkscreen and Profiles pages.
+form with Board editor layers, Physical stackup, Materials, Silkscreen, Profiles and Via types pages.
 
 Copper count accepts every even number from 2 through 64, including initial setup
 and later count changes. Surface and surviving inner-layer identities remain stable.
@@ -24,6 +24,46 @@ values. The nominal 1 oz/35 µm convention is also used in Rogers' published
 this preset is original PCBcraft configuration, without a supplier qualification.
 The two-layer chooser also offers 2 oz/70 µm FR-4 and a generic high-Tg FR-4 family.
 Changing copper count retains existing dimensions; newly added gaps remain unknown.
+
+### Named via constructions
+
+After applying the physical stack, open **Board setup → Via types**. Add, edit or
+remove definitions, then **Preview via types** and **Apply via types**. This is a
+separate undo step, using the saved stack rather than pending layer changes.
+Definitions do not resize or rebind placed vias. They do not enable blind routing
+or span-aware drill output. Remove or revise affected types before deleting an
+endpoint. A physical setup profile does not carry the board's via definitions.
+
+`pcb.set_via_types` takes `expected_revision` and the complete `via_types` array
+(`[]` clears it). Use `dry_run: true` to inspect `added`, `edited`, `removed` and
+`review` before repeating with the same revision and `dry_run: false`. Each
+record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`),
+`start` and `end` copper UUIDs in physical order, `diameter_nm`, `drill_nm`
+(finished hole), and optional `requirements` text. The board stores these under
+`setup.stackup.via_types`; an empty list is omitted. Readers with the earlier
+closed stackup schema refuse the unknown field rather than dropping definitions.
+
+For reuse, copy the preview's `portable_via_types` array into `via_types` in a
+fabrication profile. This uses physical selectors instead of board layer UUIDs.
+For example, a front blind construction might be:
+
+```json
+{"id":"3af4c192-4ac8-47cc-b4dc-f9364e26813d","name":"Front escape","kind":"blind",
+ "start":{"side":"mounting"},"end":{"side":"inner","index":1},
+ "diameter_nm":450000,"drill_nm":200000,"requirements":"Confirm fill"}
+```
+
+`mounting` means front, `opposite` back, and inner layers count from one at the
+front. A role selector such as `{"role":"plane"}` needs exactly one match.
+Paste this complete profile in **Import JSON** or pass it as `import_profile`
+instead of `via_types`. Review candidate IDs and missing, ambiguous or incompatible
+mappings. A failed mapping blocks the entire replacement. **Process JSON**
+(`profile`) checks an independent process. Supplied profiles are compared by
+default; `enforce: true` blocks explicit conflicts for this operation. Unknown
+capabilities and requirements needing confirmation are unverified. No profile
+is attached or changed, and no board rule is imported.
+
+### Physical stackup view
 
 The Physical stackup page shows an illustrative laminate cross-section aligned with
 the table rows, finished copper/dielectric thicknesses,
@@ -45,8 +85,11 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline).
-Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline)
+and [edge-coupled stripline](#edge-coupled-stripline).
+`edge_coupled_microstrip` remains unsupported until follow-up work builds on the
+single-ended microstrip model (#1235); other impedance calculations and
+manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
@@ -73,6 +116,34 @@ width missing the target by more than 0.1% also returns no estimate, but is in r
 This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
 bound offset error. Neither geometry has a guaranteed numeric error limit; the result
 is an unverified estimate, not a field solution or proof of plane continuity.
+
+## Edge-coupled stripline
+
+`pcb.calculate_impedance` estimates `estimate.even_ohms`, `estimate.odd_ohms` and
+`estimate.zdiff_ohms = 2 × estimate.odd_ohms` for two identical centred inner traces
+(`edge_coupled_stripline`) from `width_nm` and edge-to-edge `gap_nm` (`forward`), or
+solves `estimate.gap_nm` at fixed `width_nm` for `target_zdiff_milliohm` (`inverse_gap`).
+Any `gap_nm` supplied in `inverse_gap` mode is ignored as a search bound, and
+`inverse_width` is refused as `unsupported`. Buried pairs omit `inputs.cover` and
+`cross_section.cover`; `method.cover_rule` is `not applicable: buried`.
+
+The lossless TEM model uses [Cohn's coupled-strip conformal solution](https://doi.org/10.1109/TMTT.1955.1124973),
+pp. 29–38, eqs. (2)–(6), (18) and (20), anchored to [Cohn's centred single-strip wide-strip impedance](https://doi.org/10.1109/TMTT.1954.1124875)
+for finite copper thickness. Adjacent dielectric heights on both sides must be equal
+and positive (`h`), finished signal copper thickness (`t`) must be positive, and
+`1 ≤ Dk ≤ 18`. With `B = 2h + t`, the envelope requires `0.35 ≤ W/B ≤ 1.5`,
+`0.05 ≤ S/B ≤ 2`, `t/B ≤ 0.15` and `S ≥ 5t`. Offset coupled stripline (unequal
+heights) and sections outside this envelope return `status: "unsupported"` with
+`method.validity.in_range: false` and no `estimate`. In `inverse_gap` mode, the
+achievable interval is defined by the forward differential impedances at the minimum
+and maximum valid gaps rounded to integer milliohms; targets outside that interval
+return `unsupported` with `in_range: false`, while a whole-nanometer gap missing an
+in-bracket target by more than 0.1% returns `unsupported` with `in_range: true`.
+No uniform physical error bound is asserted; every result remains an unverified
+estimate, not a field solution or proof of plane continuity.
+
+`edge_coupled_microstrip` is unsupported until follow-up work builds on `#1235`'s
+single-ended microstrip model.
 
 ## Review a setup edit
 
