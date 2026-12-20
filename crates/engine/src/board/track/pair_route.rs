@@ -840,7 +840,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let minimum = query.scoped_spacing(between, (&first, &layers), (&second, &layers));
                 if gap_nm < minimum {
                     return Err(CommandError::InvalidParams(format!(
-                        "gap_nm {gap_nm} is below the {minimum} nm clearance between {} and {} on layer {}; widen the gap or relax the rule",
+                        "for {} and {} on layer {}, gap_nm {gap_nm} is below the {minimum} nm clearance between them; widen the gap or relax the rule",
                         members[0].name, members[1].name, section.layer
                     )));
                 }
