@@ -67,13 +67,6 @@ pub(super) fn visit(
         if let Some(mask) = mask {
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
             let mut openings = drills.iter().map(|&(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?;
-            // The substrate has no hole for a blind via, so `drills` does not open the mask over it.
-            let bottom = side == Side::Back;
-            for via in board.vias().iter().filter(|via| via.span.is_some() && board.via_on_face(via, bottom)) {
-                if board.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom)) {
-                    openings.push(Regions::circle(board1_xy(via.at), via.diameter_nm)?);
-                }
-            }
             for footprint in &footprints {
                 if let Some(message) = footprint.pads.iter().find_map(PadView::aperture_error) {
                     return Err(pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::OperationFailed, message));

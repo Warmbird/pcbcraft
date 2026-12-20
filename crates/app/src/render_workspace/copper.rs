@@ -709,4 +709,104 @@ mod tests {
         assert!(covers(&restored, inner1, 10.25, -10.0), "undo must restore In1 via land in 3D render");
         assert!(!restored.contains_key(&inner2), "In2 must remain unconnected after undo");
     }
+    #[test]
+    fn six_layer_land_preview_matches_rendered_rings_barrel_and_gerbers_through_undo() {
+        use super::super::scene::{self, Material, Selection};
+        use serde_json::json;
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        session
+            .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers": 6, "expected_revision": session.revision()}))
+            .unwrap();
+        let outline_layer = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &serde_json::json!({
+                    "layer": outline_layer,
+                    "closed": true,
+                    "points": [
+                        {"x_nm": 0, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 0},
+                        {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                        {"x_nm": 0, "y_nm": 20_000_000}
+                    ],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let order = session.project().unwrap().boards().next().unwrap().copper_order();
+
+        let at = json!({"x_nm": 10_000_000,"y_nm":10_000_000});
+        session
+            .apply("pcb.add_via", &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+            .unwrap();
+        for layer in [order[0], order[2]] {
+            session.apply("pcb.add_tracks",&json!({"layer":layer,"points":[{"x_nm":6_000_000,"y_nm":10_000_000},at],"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+        }
+        let via = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+        let check = |s: &pcbcraft_engine::Session, removed: bool| {
+            let board = s.project().unwrap().boards().next().unwrap();
+            let (mesh, thickness) = pcbcraft_board_solid::display_board(board, CHORD_NM).unwrap();
+            let mut rings = std::collections::BTreeSet::new();
+            let mut barrel = (f64::INFINITY, f64::NEG_INFINITY);
+            scene::visit(
+                &mesh,
+                board,
+                thickness,
+                RASTER_OFFSET_MM,
+                Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, artwork_only: false },
+                |material, layer, points, _| {
+                    if material != Material::Copper {
+                        return;
+                    }
+                    for point in points {
+                        if let Some(layer) = layer {
+                            // Only the annulus extends right of the drill: both tracks enter from the left.
+                            if point.x > 0.2 {
+                                rings.insert(layer);
+                            }
+                        } else {
+                            barrel.0 = barrel.0.min(point.z);
+                            barrel.1 = barrel.1.max(point.z);
+                        }
+                    }
+                },
+            )
+            .unwrap();
+            assert!(barrel.1 - barrel.0 >= thickness as f64 * 1e-6);
+            let plots = board.fabrication_outputs().unwrap();
+            for (idx, layer) in order.iter().enumerate() {
+                let expected = !removed || matches!(idx, 0 | 2 | 5);
+                assert_eq!(rings.contains(layer), expected, "rendered layer {}", idx + 1);
+                let marker = format!("Copper,L{},", idx + 1);
+                assert_eq!(plots.iter().find(|file| file.contents.contains(&marker)).unwrap().contents.contains("ViaPad"), expected);
+            }
+        };
+        check(&session, false);
+        let rev = session.revision();
+        let mut params = json!({"vias":[via],"unconnected_lands":"remove","dry_run":true,"expected_revision":rev});
+        let preview = session.execute("pcb.set_via_pad_stack", &params).unwrap();
+        assert_eq!(session.revision(), rev);
+        for (row, index) in preview["land_changes"].as_array().unwrap().iter().zip(1..5) {
+            assert_eq!(row["layer"], json!(order[index]));
+            assert_eq!(row["removed"], json!(usize::from(index != 2)));
+        }
+        assert_eq!(preview["land_changes"].as_array().unwrap().len(), 4);
+        params["dry_run"] = json!(false);
+        session.execute("pcb.set_via_pad_stack", &params).unwrap();
+        check(&session, true);
+        session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+        check(&session, false);
+    }
 }

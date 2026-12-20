@@ -90,6 +90,7 @@ mod arrays;
 pub(crate) mod chains;
 pub mod fanout;
 mod host_fill;
+mod land_selection;
 pub use fanout::{ESCAPE_PADS, FANOUT_PADS};
 mod locks;
 mod loops;
@@ -2864,6 +2865,23 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         added.extend(changed);
     } else if command == SET_VIA_PAD_STACK {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
+        if params.get("unconnected_lands").is_some() {
+            let (next, changes) = land_selection::edit(project, params, &changed)?;
+            return Ok(CandidateEdit {
+                candidate: (next.board != project.board).then_some(next),
+                added: changed,
+                displaced,
+                route: route_index,
+                replacements: None,
+                report: Some(changes),
+                first_segment_width_nm,
+                contact_check,
+                created: None,
+            });
+        }
+        if params.get("pads").is_some() {
+            return Err(CommandError::InvalidParams("pads requires unconnected_lands".into()));
+        }
         if changed.is_empty() {
             return Err(CommandError::InvalidParams("name at least one via".into()));
         }

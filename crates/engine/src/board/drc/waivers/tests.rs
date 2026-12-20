@@ -55,6 +55,29 @@ fn rings(report: &Value) -> u64 {
     report["counts"]["annular_ring"].as_u64().unwrap_or(0)
 }
 
+#[test]
+fn unconnected_lands_coexist_with_waivers_and_via_spans() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    crate::board::drc::tests::outline(&mut s);
+    let layers = view(&s).copper_order();
+    s.apply(ADD_VIA, &json!({"at":Point{x_nm:10*MM,y_nm:10*MM},"via_diameter_nm":600_000,"via_drill_nm":450_000,"expected_revision":s.revision()}))
+        .unwrap();
+    let id = view(&s).vias()[0].id;
+    let ring = finding(&report(&s), "annular_ring", &id.to_string());
+    waive(&mut s, &ring, "Approved ring").unwrap();
+    s.apply(crate::SET_VIA_SPAN, &json!({"vias":[id],"span":{"start":layers[0],"end":layers[2]},"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::SET_VIA_PAD_STACK, &json!({"vias":[id],"unconnected_lands":"remove","expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.waivers, s.project().unwrap().board.waivers);
+    assert_eq!(reopened.board.vias, s.project().unwrap().board.vias);
+    assert_eq!(reopened.board.vias[0].span_layers().unwrap(), layers[..3]);
+    assert!(reopened.board.vias[0].has_dynamic_unconnected_inner());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+}
+
 /// One waived finding leaves the counts and is listed with its reason, also after save and
 /// reopen; undo and removal bring it back, and a board without waivers saves as before.
 #[test]

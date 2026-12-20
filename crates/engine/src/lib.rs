@@ -722,6 +722,7 @@ enum ParamKind {
     ViaDrill,
     /// Per-layer copper and solder-mask override stack for a through via, or null to clear.
     ViaPadStack,
+    LandPolicy,
     ViaArrayCount,
     ViaArrayRadius,
     Closed,
@@ -1207,6 +1208,7 @@ impl ParamKind {
             Self::FindingCursor => json!({"type":"string","pattern":"^[A-Za-z0-9_-]+$","maxLength":board::drc::MAX_CURSOR_LEN}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
+            Self::LandPolicy => json!({"type":"string","enum":["keep","remove"]}),
             Self::ViaPadStack => board::padstack::via_pad_stack_schema(true),
             Self::ViaArrayCount => json!({"type":"integer","minimum":2,"maximum":board::track::MAX_VIAS}),
             Self::ViaArrayRadius => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
@@ -1836,6 +1838,8 @@ impl ParamKind {
             Self::ViaDrill if value.as_i64().is_some_and(|n| (board::track::MIN_VIA_DRILL_NM..board::track::MAX_VIA_DIAMETER_NM).contains(&n)) => {
                 Ok(())
             }
+            Self::LandPolicy if matches!(value.as_str(), Some("keep" | "remove")) => Ok(()),
+            Self::LandPolicy => Err("must be keep or remove"),
             Self::ViaPadStack if board::padstack::valid_via_pad_stack_param(value) => Ok(()),
             Self::ZonePoints => {
                 serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
@@ -6409,14 +6413,22 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_VIA_PAD_STACK,
         title: "Set Via Pad Stack",
-        summary: "Set or clear per-layer pad stacks on vias. Overrides copper lands and solder-mask openings on addressed vias, in one undo step. Refused if changed copper would join two different nets or violate the board stackup or via rules.",
+        summary: "Set or clear per-layer pad stacks on vias. Supply pad_stack to replace via geometry or unconnected_lands to change only the policy on selected vias, plated pads or both. Preview per-layer land_changes with dry_run before applying in one undo step. Refused if changed copper would join two different nets or violate the board stackup or via rules.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param { name: "pads", required: false, summary: "Distinct plated pad addresses for a policy change", kind: ParamKind::EscapePads },
+            Param {
+                name: "unconnected_lands",
+                required: false,
+                summary: "Keep or remove unused inner lands without replacing geometry",
+                kind: ParamKind::LandPolicy,
+            },
+            Param { name: "dry_run", required: false, summary: "Preview without changing revision or history", kind: ParamKind::Flag },
+            Param { name: "vias", required: false, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
             Param {
                 name: "pad_stack",
-                required: true,
+                required: false,
                 summary: "Per-layer copper and solder-mask override stack, or null to restore uniform lands and tented masks",
                 kind: ParamKind::ViaPadStack,
             },
@@ -10701,6 +10713,12 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(report);
+        }
+        if id == SET_VIA_PAD_STACK && params.get("unconnected_lands").is_some() {
+            let mut job = self.prepare_copper_edit(id, params)?;
+            while !job.step(1024) {}
+            let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Missing land preparation".into()))?;
+            return self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Missing land report".into()));
         }
         if id == MERGE_TRACKS {
             return self.merge_tracks(params);

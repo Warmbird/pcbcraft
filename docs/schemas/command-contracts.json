@@ -31194,6 +31194,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -31428,6 +31431,37 @@
               }
             ]
           },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "unconnected_lands": {
+            "enum": [
+              "keep",
+              "remove"
+            ],
+            "type": "string"
+          },
           "vias": {
             "items": {
               "format": "uuid",
@@ -31440,9 +31474,7 @@
           }
         },
         "required": [
-          "expected_revision",
-          "vias",
-          "pad_stack"
+          "expected_revision"
         ],
         "type": "object"
       }
