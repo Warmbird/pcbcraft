@@ -1978,7 +1978,13 @@ impl IslandContext<'_> {
                 let initial_kept_locked = std::mem::take(&mut outcome.initial_kept_locked);
                 let initial_kept_narrower = std::mem::take(&mut outcome.initial_kept_narrower);
                 let initial_kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
+                for row in &outcome.loops {
+                    for &id in row.tracks.iter().chain(&row.vias) {
+                        outcome.exclusions.insert(id, "would break surviving connectivity or split-tail isolation");
+                    }
+                }
                 outcome = IslandOutcome {
+                    exclusions: outcome.exclusions,
                     kept_locked: initial_kept_locked,
                     kept_narrower: initial_kept_narrower,
                     kept_vias: initial_kept_vias,

@@ -1184,12 +1184,14 @@ impl CopperEditJob {
         let view = snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let nets = super::straighten::loop_nets(&snapshot, view, &self.params)?;
         let ids = |key: &str| -> Result<BTreeSet<Uuid>, CommandError> {
-            self.params
-                .get(key)
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()
-                .map(Option::unwrap_or_default)
-                .map_err(|_| CommandError::InvalidParams(format!("Invalid {key}.")))
+            let Some(value) = self.params.get(key) else {
+                return Ok(BTreeSet::new());
+            };
+            let ids: BTreeSet<Uuid> = serde_json::from_value(value.clone()).map_err(|_| CommandError::InvalidParams(format!("Invalid {key}.")))?;
+            if ids.is_empty() || value.as_array().is_none_or(|items| ids.len() != items.len()) {
+                return Err(CommandError::InvalidParams(format!("{key} must contain distinct IDs.")));
+            }
+            Ok(ids)
         };
         let keep = ids("keep_tracks")?;
         let selected = ids("selected")?;

@@ -154,10 +154,13 @@ fn parallel_current_paths_require_a_reviewed_choice() {
 
 #[test]
 fn reviewed_subset_preserves_an_unselected_parallel_path() {
-    let (mut s, upper, lower) = parallel_routes();
-    let front = tests::copper_layers(&s)[0];
-    let pads = accepted_pads(&s);
-    let middle = add(&mut s, front, &[pads[0], pads[1]]);
+    let (mut s, front) = blank_two_layer_board();
+    let (a, b) = (at(0, 0), at(10 * MM, 0));
+    let left = add(&mut s, front, &[at(-5 * MM, 0), a]);
+    let right = add(&mut s, front, &[b, at(15 * MM, 0)]);
+    let upper = add(&mut s, front, &detour(a, b, 10 * MM));
+    let lower = add(&mut s, front, &detour(a, b, -4 * MM));
+    let middle = add(&mut s, front, &[a, b]);
     let revision = s.revision();
     let mut params = json!({"expected_revision":revision,"keep_tracks":middle});
     let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
@@ -167,10 +170,33 @@ fn reviewed_subset_preserves_an_unselected_parallel_path() {
     params["selected"] = json!([chosen["selection"]]);
     let applied = s.execute(REMOVE_LOOPS, &params).unwrap();
     assert_eq!(loops(&applied["loop_removal"]).len(), 1);
-    assert_eq!(all_tracks(&s), &middle | &lower);
+    assert_eq!(all_tracks(&s), &(&middle | &lower) | &(&left | &right));
     assert_eq!(s.revision(), revision + 1);
     let again = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":middle})).unwrap();
     assert_eq!(ids(&loops(&again["loop_removal"])[0]["tracks"]), lower);
+}
+
+#[test]
+fn keeping_the_front_path_cannot_remove_a_back_pour_connection() {
+    let (mut s, front, a, b, _, _) = super::loop_tests::pour_fed_remote_pad_board(None);
+    let back = tests::view(&s).tracks().iter().find(|track| track.layer != front).unwrap().id;
+    let keep = add(&mut s, front, &detour(a, b, -4 * MM));
+    let before = s.snapshot().unwrap();
+    let preview = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":keep})).unwrap();
+    assert_eq!(preview["loop_removal"]["exclusions"][back.to_string()], "pour connection", "{preview}");
+    assert!(loops(&preview["loop_removal"]).is_empty());
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
+#[test]
+fn isolated_ring_has_no_selectable_side() {
+    let (mut s, front) = blank_two_layer_board();
+    let (a, b) = (at(0, 0), at(10 * MM, 0));
+    let upper = add(&mut s, front, &detour(a, b, 10 * MM));
+    let lower = add(&mut s, front, &detour(a, b, -4 * MM));
+    let preview = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":lower})).unwrap();
+    assert!(loops(&preview["loop_removal"]).is_empty(), "{preview}");
+    assert_eq!(all_tracks(&s), &upper | &lower);
 }
 
 #[test]
@@ -276,6 +302,14 @@ fn a_loop_through_vias_removes_its_vias() {
     assert_eq!((upper.len(), vias.len()), (3, 2));
     let lower = add(&mut s, front, &detour(a, b, -4 * MM));
     let groups = pad_groups(&s);
+    let mut marked = Session::default();
+    marked.open_snapshot(s.snapshot().unwrap());
+    let via = *vias.first().unwrap();
+    marked.apply(crate::SET_TEST_POINT,&json!({"board":board(&marked),"target":{"kind":"via","via":via},"purpose":"assembly","sides":"top","expected_revision":marked.revision()})).unwrap();
+    let protected = marked.execute(REMOVE_LOOPS, &json!({"expected_revision":marked.revision(),"keep_tracks":lower})).unwrap();
+    assert_eq!(protected["loop_removal"]["exclusions"][via.to_string()], "test point", "{protected}");
+    assert!(loops(&protected["loop_removal"]).is_empty());
+    assert_eq!(all_vias(&marked), vias);
 
     let report = remove_loops(&mut s, json!({}));
     let found = loops(&report);

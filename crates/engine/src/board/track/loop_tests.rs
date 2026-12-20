@@ -434,7 +434,7 @@ fn multi_layer_loop_removes_redundant_old_vias_and_respects_via_locks() {
 /// ACCEPTED pad's footprint to Back, and draw a Back pour of the net named by `pour_net` (the
 /// route's own net when `None`) that touches the old Back leg and the remote Back pad.
 /// Returns the session, front layer, the two route pads, and the old track and via IDs.
-fn pour_fed_remote_pad_board(pour_net: Option<&str>) -> (Session, Uuid, Point, Point, Vec<Uuid>, Vec<Uuid>) {
+pub(super) fn pour_fed_remote_pad_board(pour_net: Option<&str>) -> (Session, Uuid, Point, Point, Vec<Uuid>, Vec<Uuid>) {
     let mut s = tests::routed_fixture();
     let layers = tests::copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
