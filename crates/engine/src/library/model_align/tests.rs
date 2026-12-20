@@ -118,6 +118,18 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
     assert_eq!(landed, [5_000_000, -3_000_000, 250_000]);
 }
 
+#[test]
+fn align_face_preserves_direction_for_large_finite_normals() {
+    let mut session = Session::default();
+    let mut params = json!({"point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [1.0, 0.0, 0.0], "dry_run": true});
+    let unit = session.execute(ALIGN_FACE, &params).unwrap();
+    params["normal"] = json!([1e200, 0.0, 0.0]);
+    let large = session.execute(ALIGN_FACE, &params).unwrap();
+    assert_eq!(large["alignment"], unit["alignment"]);
+    assert_eq!(large["normal_error_mdeg"], 0);
+    assert_eq!(parse_alignment(&large).unwrap().to_transform().apply_point_nm([1000, 0, 0]), [0, 0, -1000]);
+}
+
 /// Acceptance test 3: `model.align_two_points` registers two model pins onto two target pads
 /// within 1 nm for quarter turns, arbitrary angles, and Y-up + origin_offset SourceFrame models.
 #[test]
@@ -1030,6 +1042,21 @@ fn align_face_and_align_auto_apply_pinned_source_frame_for_explicit_inputs() {
     assert_eq!(face_apply["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["offset"]["z_nm"], -1_000_000);
     assert_eq!(session.revision(), rev);
     assert!(session.inspect()["project"]["board"]["footprints"][0]["model"].get("alignment").is_none());
+
+    // Spinning in the YZ plane must preserve +X in both the preview and the editor draft.
+    let mut spin = json!({
+        "footprint": fp_id, "point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0},
+        "normal": [1.0, 0.0, 0.0], "target_normal": [1.0, 0.0, 0.0],
+        "in_plane_rotation_mdeg": 90_000, "expected_revision": rev, "dry_run": true
+    });
+    let preview = session.execute(ALIGN_FACE, &spin).unwrap();
+    assert_eq!(preview["normal_error_mdeg"], 0);
+    assert_eq!(parse_alignment(&preview).unwrap().rotation_mdeg, Some(RotationMdeg { x: 270_000, y: 0, z: 0 }));
+    spin["dry_run"] = json!(false);
+    let applied = session.execute(ALIGN_FACE, &spin).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["normal_error_mdeg"], 0);
+    assert_eq!(applied["draft"]["record"]["packages"]["0603"]["model"]["alignment"], preview["alignment"]);
 
     // 2. align_face with pick + explicit point_nm also applies the pinned source_frame.
     let pick_preview = session

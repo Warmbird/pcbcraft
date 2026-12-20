@@ -106,7 +106,7 @@ pub(crate) const COMMANDS: [Command; 3] = [
             Param {
                 name: "in_plane_rotation_mdeg",
                 required: false,
-                summary: "Optional Z rotation in whole millidegrees (0..359999) applied after seating",
+                summary: "Spin about the inward target axis (+Z by default) in whole millidegrees (0..359999)",
                 kind: ParamKind::ModelAngleMdeg,
             },
             Param { name: "dry_run", required: false, summary: "When true, compute and return the alignment without editing", kind: ParamKind::Flag },
@@ -774,7 +774,8 @@ fn align_face(params: &Value, project: Option<&Project>, libraries: &Catalog) ->
 
     let mut axes = rotation_between_normals(n_src, n_dst);
     if in_plane_mdeg != 0 {
-        let spin = RotationMdeg { x: 0, y: 0, z: in_plane_mdeg }.to_axes();
+        // Spin around the inward axis so the default outward -Z keeps positive board Z rotation.
+        let spin = axis_angle_axes(n_dst.map(|x| -x), (f64::from(in_plane_mdeg) / 1000.0).to_radians());
         axes = mat_mul(spin, axes);
     }
     let rotation_mdeg = rotation_axes_to_mdeg(axes);
@@ -1396,11 +1397,17 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
     if !v.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let len = vec_len(v);
-    if len < 1e-9 {
+    // Scale before squaring: even a finite component can overflow when squared.
+    let scale = v.into_iter().map(f64::abs).fold(0.0, f64::max);
+    if scale == 0.0 {
         return None;
     }
-    Some([v[0] / len, v[1] / len, v[2] / len])
+    let scaled = v.map(|x| x / scale);
+    let len = vec_len(scaled);
+    if scale < 1e-9 / len {
+        return None;
+    }
+    Some(scaled.map(|x| x / len))
 }
 
 /// If unit vector `n` aligns with a cardinal axis (`±X`, `±Y`, `±Z`), return `(axis, positive)`.
