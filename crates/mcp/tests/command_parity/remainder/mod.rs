@@ -117,11 +117,7 @@ fn execute(pair: &mut Pair, command: &str, [headless, live]: [&Value; 2]) -> [Va
 /// Require an observable one-revision edit, identical inspected state, and one-step Undo.
 fn check_edit(pair: &mut Pair, before: &Value, command: &str, [mut a, mut b]: [Value; 2], normalize: impl Fn(&Value, &Value) -> Value) -> Value {
     let normalize = |before: &Value, after: &Value| {
-        if command.starts_with("schematic.") {
-            normalize(before, &canonical_schematic(before, after))
-        } else {
-            normalize(before, after)
-        }
+        if command.starts_with("schematic.") { normalize(before, &canonical_schematic(before, after)) } else { normalize(before, after) }
     };
     let (headless, live) = pair.call("project.inspect", json!({}));
     let report = match command {

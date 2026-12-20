@@ -104,9 +104,7 @@ fn nets(cases: &mut Cases) {
     }
     let inspected = s.inspect();
     let pins = &inspected["project"]["schematic"]["symbols"];
-    let connection = |a: usize, b: usize| {
-        json!({"from":{"symbol":pins[a]["uuid"],"terminal":"1"},"to":{"symbol":pins[b]["uuid"],"terminal":"1"},"expected_revision":null})
-    };
+    let connection = |a: usize, b: usize| json!({"from":{"symbol":pins[a]["uuid"],"terminal":"1"},"to":{"symbol":pins[b]["uuid"],"terminal":"1"},"expected_revision":null});
     let normalize_single_net = |before: &Value, after: &Value| {
         let mut ids = FreshIds::new(before);
         ids.bind(&after["project"]["net_registry"]["records"][0]["id"]);
@@ -120,12 +118,7 @@ fn nets(cases: &mut Cases) {
     let legacy = std::sync::Arc::new(legacy.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
     legacy_session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(legacy).unwrap());
     let first = &legacy_session.inspect()["project"]["schematic"]["symbols"][0]["uuid"];
-    cases.edit(
-        &legacy_session,
-        "nets.promote",
-        json!({"anchor":{"symbol":first,"terminal":"2"},"expected_revision":null}),
-        normalize_single_net,
-    );
+    cases.edit(&legacy_session, "nets.promote", json!({"anchor":{"symbol":first,"terminal":"2"},"expected_revision":null}), normalize_single_net);
 
     let state = seed(&mut s, "schematic.connect_pins", connection(0, 1));
     let source = &state["project"]["net_registry"]["records"][0]["id"];
