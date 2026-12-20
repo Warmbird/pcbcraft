@@ -522,26 +522,26 @@ inner copper override. Otherwise restoring the normal land could break a
 neighboring connection, so the stack is refused. Connected
 inner layers (where same-net copper such as a track, arc, or filled zone meets
 the pad or via) always resolve to the normal inner land, and outer layers are
-unaffected. Format 97 also accepts every format 96 record. A board without
+unaffected. Format 101 also accepts the optional records of format 100. A board without
 `unconnected_lands` keeps its earlier format, an older board header carrying
-`unconnected_lands` is refused, and format 97 without one is refused. Clipboard
+`unconnected_lands` is refused, and format 101 without one is refused. Clipboard
 snippets carrying `unconnected_lands` use `pcbcraft-clipboard/19` with the same
 lazy-upgrade and strict-gating rule. Pinned library footprints carrying
 `unconnected_lands` use `pcbcraft-footprint/27` without changing the board
 format.
 
 Boards with at least one via carrying a per-layer `pad_stack` use
-`pcbcraft-board/100`. Each via may optionally attach a `pad_stack` holding
+`pcbcraft-board/100` unless format 101 applies. Each via may optionally attach a `pad_stack` holding
 per-layer `copper` overrides (`front`, `back`, or 1-based `inner` index, each
 either `circle` with `diameter_nm > drill_nm` or `omitted`, keeping at least one
 copper land on the board's copper stackup) and optional `front_mask` /
 `back_mask` solder-mask features (`circle` for an explicit mask opening or
 `omitted` to keep the face tented, overriding via protection; when absent,
 effective via protection applies and opens at the face's resolved outer copper
-land diameter if present, or leaves the via tented by default). Format 96 also accepts every format 95 record,
-including hatched zones and via protection. A board whose vias carry no `pad_stack` keeps its
+land diameter if present, or leaves the via tented by default). Formats 100 and 101 accept the optional records of format 99,
+including waivers, drill limits and via spans. A board whose vias carry no `pad_stack` keeps its
 earlier format, an older board header that carries a via `pad_stack` is
-refused, and format 96 without one is refused. Clipboard snippets carrying a
+refused, and format 100 without one is refused. Clipboard snippets carrying a
 via `pad_stack` use `pcbcraft-clipboard/18` with the same lazy-upgrade and
 strict-gating rule.
 

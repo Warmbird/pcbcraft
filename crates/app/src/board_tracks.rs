@@ -1228,7 +1228,7 @@ pub(super) fn copper_choices(
         .rev()
         .filter(move |via| {
             let diameter = via_diameters.get(&via.id).copied().unwrap_or(via.diameter_nm);
-            kinds.via(via) && hit_via_diameter(pointer, camera, rect, via, diameter)
+            active.is_none_or(|layer| via.reaches(layer)) && kinds.via(via) && hit_via_diameter(pointer, camera, rect, via, diameter)
         })
         .map(|via| via.id)
         .chain(track_hits(true))
@@ -3024,7 +3024,7 @@ pub(super) fn paint(
     let via_diameters = view.resolve_all_via_display_diameters(active_layer);
     let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     let centers = shove_ink(visible_moves, immediate_vias, draft.map_or(&[], |d| d.via_moves.as_slice()), |m| m.via, hatch_unconfirmed_previews);
-    for item in view.vias() {
+    for item in view.vias().iter().filter(|item| active_layer.is_none_or(|layer| item.reaches(layer))) {
         let selected = state.selected.contains(&item.id);
         let variants = centers.get(&item.id);
         let displaced = variants.and_then(|moves| moves.last());
@@ -3036,6 +3036,10 @@ pub(super) fn paint(
         let radius = width_px(camera, rect, diameter) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
+        if diameter == item.drill_nm {
+            painter.circle_filled(screen, drill.max(0.5), pcbcraft_chrome::canvas_scheme::active().plated_hole);
+            continue;
+        }
         if let Some(moves) = variants {
             for &(movement, ink) in moves.iter().take(moves.len() - 1) {
                 let at = camera.screen(movement.at, rect);

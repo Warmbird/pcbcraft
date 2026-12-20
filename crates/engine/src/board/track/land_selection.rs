@@ -30,6 +30,14 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
         if pad.drill_nm.is_none() {
             return Err(invalid("Only plated through-hole pads support unused lands"));
         }
+        if let Some(geometry) = pad.opposite_copper.take() {
+            use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand};
+            let land = OffsetLand { geometry: *geometry, offset: Point { x_nm: 0, y_nm: 0 } };
+            pad.pad_stack
+                .get_or_insert_with(Default::default)
+                .copper
+                .push(CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } });
+        }
         pad.process = None;
         pad.finished_hole = None;
         pad.pad_stack.get_or_insert_with(Default::default).unconnected_inner =

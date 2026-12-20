@@ -118,6 +118,35 @@ fn six_layer_via_restores_only_routed_inner_land_until_keep() {
     check(&session, true);
 }
 
+#[test]
+fn mixed_land_selection_preserves_overrides_and_undo_is_atomic() {
+    let mut s = super::tests::route_edit_fixture();
+    let fp = view(&s).footprints().next().unwrap().id;
+    let layers = view(&s).copper_order();
+    let stack = json!({"copper":[{"layer":{"side":"inner","index":1},"feature":{"kind":"circle","diameter_nm":740_000}}]});
+    add_via(&mut s, pt(30_000_000, 30_000_000), Some(stack));
+    let via = view(&s).vias()[0].id;
+    let original = save_board(&s).0;
+    let mut params =
+        json!({"vias":[via],"pads":[{"footprint":fp,"pad":"1"}],"unconnected_lands":"remove","dry_run":true,"expected_revision":s.revision()});
+    let preview = s.execute(SET_VIA_PAD_STACK, &params).unwrap();
+    assert_eq!(preview["land_changes"], json!([{"layer":layers[1],"removed":2,"restored":0},{"layer":layers[2],"removed":2,"restored":0}]));
+    assert_eq!(original, save_board(&s).0);
+    params["dry_run"] = json!(false);
+    s.execute(SET_VIA_PAD_STACK, &params).unwrap();
+    let saved = save_board(&s).0;
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    assert!(s.execute(SET_VIA_PAD_STACK, &params).is_err());
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(original, save_board(&s).0);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    params["unconnected_lands"] = json!("keep");
+    params["expected_revision"] = json!(s.revision());
+    let restored = s.execute(SET_VIA_PAD_STACK, &params).unwrap();
+    assert_eq!(restored["land_changes"][0]["restored"], 2);
+    assert_eq!(view(&s).resolve_all_via_copper_diameters_on(layers[1])[&via], Some(740_000));
+}
+
 /// Done test: 4-layer board with a via whose `unconnected_inner` is `none`.
 /// Same-net track on In1 -> full land in inspection, Gerber, 2D display and 3D copper groups.
 /// Nothing on In2 -> no land on In2 (barrel only in 2D display, omitted in Gerber and 3D groups).

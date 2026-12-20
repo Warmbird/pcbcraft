@@ -758,6 +758,7 @@ mod tests {
         let check = |s: &pcbcraft_engine::Session, removed: bool| {
             let board = s.project().unwrap().boards().next().unwrap();
             let (mesh, thickness) = pcbcraft_board_solid::display_board(board, CHORD_NM).unwrap();
+            let thickness = thickness.nm();
             let mut rings = std::collections::BTreeSet::new();
             let mut barrel = (f64::INFINITY, f64::NEG_INFINITY);
             scene::visit(

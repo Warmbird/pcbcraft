@@ -437,9 +437,7 @@ nothing changes. The reply is the same with
 track edits.
 
 `pcb.add_via` places one standalone via from `at`, with optional `via_diameter_nm`,
-`via_drill_nm` and `pad_stack` (per-layer copper land overrides, optional `unconnected_lands: "keep" | "remove"` policy for unconnected inner layers, and front/back solder-mask openings), in one undo step, refusing a second via at the same position, a pad
-
-The optional [`span`](#blind-and-buried-vias) limits the layers reached by the via.
+`via_drill_nm`, [`span`](#blind-and-buried-vias) and `pad_stack` (per-layer copper land overrides, optional `unconnected_lands: "keep" | "remove"` policy for unconnected inner layers, and front/back solder-mask openings), in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
 via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
@@ -449,10 +447,12 @@ copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or w
 `preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`, `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`,
-and `pcb.set_via_pad_stack` sets or clears (`pad_stack: null`) per-layer copper land overrides, `unconnected_lands`, and solder-mask overrides on `vias`. Board inspection reports per-copper-layer `resolved_lands` (`layer`, `connected`, `reason`, `state` (`land` or `none`), and `land` geometry or `"none"`) on vias and pads. Each is one
-
-`tracks` one `width_nm`,
-`pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
+and `pcb.set_via_pad_stack` replaces or clears (`pad_stack: null`) copper and mask overrides on `vias`.
+To preserve those shapes, pass `unconnected_lands: "remove"` or `"keep"` instead of `pad_stack`.
+Select `vias`, `pads` (objects with `footprint` and `pad`), or both. Use `dry_run: true` to preview
+`land_changes` in stack order: each inner `layer` reports counts `removed` and `restored`.
+Apply with the same revision and `dry_run: false`. Board inspection lists `resolved_lands`
+with `layer`, `connected`, `reason`, `state` (`land` or `none`) and `land` geometry.
 `pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
