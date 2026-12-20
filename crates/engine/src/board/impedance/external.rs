@@ -426,6 +426,8 @@ fn format_result(
     let estimate = ImpedanceEstimate {
         z0_ohms: (record.mode == CouplingMode::SingleEnded).then_some(ohms),
         zdiff_ohms: (record.mode == CouplingMode::Differential).then_some(ohms),
+        even_ohms: None,
+        odd_ohms: None,
         effective_dk: record.effective_dk_millionths.map(|dk| f64::from(dk) / 1e6),
         delay_ps_per_mm: record.delay_fs_per_mm.map(|delay| delay as f64 / 1e3),
         width_nm: Some(record.width_nm),
