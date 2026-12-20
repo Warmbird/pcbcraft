@@ -455,10 +455,6 @@ impl PcbApp {
                                 if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
                                 &footprint.pads.len().to_string(),
                             );
-                            if let Some(resolved_model) = target.footprint_model(&footprint.id, Some(catalog)) {
-                                let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
-                                properties::footprint_model_rows(ui, &resolved_model, resolved_model.world_pose.as_ref(), unit, &handle);
-                            }
                         }
                         [] if !state.tracks.selected.is_empty() => {
                             if state.tracks.committing() {
@@ -526,6 +522,15 @@ impl PcbApp {
                         let enabled = settings_enabled && !state.editing_footprint();
                         decoupling_edit =
                             crate::decoupling_ties::placement_constraints(ui, &project, target, footprint, (unit, view_id, revision), enabled);
+                        // Keep editable constraints above the variable-length, read-only model report.
+                        if let Some(model) = target.footprint_model(&footprint.id, Some(catalog)) {
+                            let handle = format!("footprint_transform:{}:{}", view_id.0, footprint.id);
+                            egui::ScrollArea::vertical().id_salt(&handle).show(ui, |ui| {
+                                egui::Grid::new("footprint_model").num_columns(2).show(ui, |ui| {
+                                    properties::footprint_model_rows(ui, &model, model.world_pose.as_ref(), unit, &handle);
+                                });
+                            });
+                        }
                     }
                     if selected.is_empty()
                         && let Some(via) = properties::sole_via(target, &state.tracks.selected)
