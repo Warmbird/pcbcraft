@@ -789,6 +789,48 @@ fn assembly_variants_of_both_copies_are_kept() {
 }
 
 #[test]
+fn pair_classes_merge_with_comments_and_disjoint_removals_restore_the_previous_format() {
+    use crate::net_classes::{CREATE, REMOVE_PAIR_CLASS, SET_PAIR_CLASS};
+    let first = uuid::Uuid::from_u128(1);
+    let second = uuid::Uuid::from_u128(2);
+    for drill_limit in [false, true] {
+        let base = edited(&base(), |session| {
+            if drill_limit {
+                apply(session, CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":400_000}}));
+            }
+        });
+        let comments = edited(&base, |session| {
+            comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+        });
+        let classes = edited(&base, |session| {
+            for (class, name) in [(first, "Clock"), (second, "Data")] {
+                apply(session, SET_PAIR_CLASS, json!({"class":class,"name":name,"priority":0,"pairs":[]}));
+            }
+        });
+        for (ours, theirs) in [(&comments, &classes), (&classes, &comments)] {
+            let merged = merge(&base, ours, theirs, None).unwrap().documents;
+            let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+            assert_eq!(entry["format"], "pcbcraft-project/86");
+            assert_eq!(entry["comments"], true);
+            assert_eq!(entry["net_classes"], parse(&classes).unwrap()[ENTRY_POINT]["net_classes"]);
+            let session = open(&merged);
+            assert_eq!(session.project().unwrap().review_comments().len(), 1);
+            assert_eq!(save(&session), merged);
+
+            let remove = |class| edited(&merged, |session| apply(session, REMOVE_PAIR_CLASS, json!({"class":class})));
+            let cleared = merge(&merged, &remove(first), &remove(second), None).unwrap().documents;
+            let entry = &parse(&cleared).unwrap()[ENTRY_POINT];
+            let expected = &parse(&comments).unwrap()[ENTRY_POINT];
+            assert_eq!(entry["format"], if drill_limit { "pcbcraft-project/84" } else { "pcbcraft-project/79" });
+            assert_eq!(entry.get("comments"), expected.get("comments"));
+            assert_eq!(entry.get("net_classes"), expected.get("net_classes"));
+            assert_eq!(open(&cleared).project().unwrap().review_comments().len(), 1);
+            assert_eq!(save(&open(&cleared)), cleared);
+        }
+    }
+}
+
+#[test]
 fn a_first_comment_merges_with_a_first_class_drill_limit() {
     let base = base();
     let comments = edited(&base, |session| {

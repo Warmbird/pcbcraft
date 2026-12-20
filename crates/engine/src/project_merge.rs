@@ -411,7 +411,14 @@ fn project_markers(entry: &mut Value, has_setup: bool, owns_comments: bool) {
 fn class_catalog_format(entry: &mut Value) {
     let Some(catalog) = entry.get_mut("net_classes") else { return };
     let Ok(parsed) = serde_json::from_value::<crate::net_classes::Catalog>(catalog.clone()) else { return };
-    catalog["format"] = json!(parsed.content_format());
+    if parsed.definitions.is_empty() && parsed.pair_classes.is_empty() {
+        // Disjoint deletions can exhaust both lists even though each copy still had a catalog.
+        if let Some(fields) = entry.as_object_mut() {
+            fields.remove("net_classes");
+        }
+    } else {
+        catalog["format"] = json!(parsed.content_format());
+    }
 }
 
 /// Whether `error` is about the document at `path`, whose bytes are `bytes`: it names the
