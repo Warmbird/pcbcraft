@@ -541,6 +541,54 @@ fn combined_span_removals_explain_the_local_net_veto_for_the_whole_island() {
     assert_eq!(s.inspect()["can_redo"], history["can_redo"]);
 }
 
+#[test]
+fn conflicting_island_is_excluded_even_when_one_net_matches() {
+    use crate::board::local_nets::{LocalNets, Row};
+
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let (_, _, accepted) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let y = 40 * MM;
+    let (left, a, b, right) = (at(-2 * MM, y), at(0, y), at(10 * MM, y), at(12 * MM, y));
+    add(&mut s, front, &[left, a]);
+    add(&mut s, front, &[b, right]);
+    let lower = add(&mut s, front, &detour(a, b, y - 4 * MM));
+    let upper = add(&mut s, front, &detour(a, b, y + 6 * MM));
+    s.apply(ADD_VIA, &json!({"board":board(&s),"at":left,"expected_revision":s.revision()})).unwrap();
+    let via_a = *all_vias(&s).first().unwrap();
+    s.apply(ADD_VIA, &json!({"board":board(&s),"at":right,"expected_revision":s.revision()})).unwrap();
+    let via_b = *all_vias(&s).iter().find(|&&id| id != via_a).unwrap();
+    s.apply(crate::SET_VIA_NET, &json!({"vias":[via_a],"target":accepted,"expected_revision":s.revision()})).unwrap();
+
+    // Simulate a loaded short: local B would still survive on the right via after deleting the upper path.
+    let mut project = s.project().unwrap().clone();
+    let board_data = std::sync::Arc::make_mut(&mut project.board);
+    let mut rows = vec![Row::Net { id: 1, name: "LOCAL_B".into() }, Row::Copper { object: via_b, net: 1 }];
+    rows.extend(upper.iter().map(|&object| Row::Copper { object, net: 1 }));
+    board_data.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, board_data).unwrap());
+    s.open_snapshot(std::sync::Arc::new(project));
+    let revision = s.revision();
+    let history = s.inspect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    for mut params in [json!({"nets":[accepted]}), json!({})] {
+        params["expected_revision"] = json!(revision);
+        params["keep_tracks"] = json!(lower);
+        let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+        let report = &preview["loop_removal"];
+        assert_eq!(report["changed"], false, "{report}");
+        assert!(loops(report).is_empty(), "{report}");
+        for id in upper.iter().chain(&lower).chain([&via_a, &via_b]) {
+            assert_eq!(report["exclusions"][id.to_string()], "conflicting net assignments on island", "{report}");
+        }
+        params["selected"] = json!([Uuid::from_u128(1)]);
+        assert!(s.execute(REMOVE_LOOPS, &params).is_err());
+        assert_eq!(s.revision(), revision);
+        assert_eq!(s.inspect()["can_undo"], history["can_undo"]);
+        assert_eq!(s.inspect()["can_redo"], history["can_redo"]);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A padless branched loop whose only net ownership comes from an explicitly assigned via uses
 /// canonical explicit-address precedence for both `nets` filtering and the reported `net` name.
 #[test]
@@ -622,7 +670,7 @@ fn via_only_explicit_net_ownership_controls_scope_and_reported_net() {
     assert!(all_vias(&s).contains(&via));
     assert_eq!(remove_loops(&mut s, json!({}))["changed"], false);
 
-    // An inactive explicit via address shadows any local row: unrestricted sweep reports null net.
+    // An inactive explicit via address shadows any local row and blocks even unrestricted review.
     let (mut s_unresolved, front) = blank_two_layer_board();
     add(&mut s_unresolved, front, &[at(-2 * MM, 0), at(0, 0)]);
     add(&mut s_unresolved, front, &[at(10 * MM, 0), at(12 * MM, 0)]);
@@ -642,10 +690,10 @@ fn via_only_explicit_net_ownership_controls_scope_and_reported_net() {
         s_unresolved.open_snapshot(std::sync::Arc::new(project));
     }
     let report = remove_loops(&mut s_unresolved, json!({}));
-    let found = loops(&report);
-    assert_eq!(found.len(), 1, "{report}");
-    assert_eq!(found[0]["net"], Value::Null, "inactive explicit address must shadow local net: {report}");
-    assert_eq!(ids(&found[0]["tracks"]), upper);
+    assert!(loops(&report).is_empty(), "{report}");
+    for id in upper {
+        assert_eq!(report["exclusions"][id.to_string()], "unresolved via net on island", "{report}");
+    }
 }
 
 /// Removing a collapsed straight or circular corner stub includes its centerline length once in

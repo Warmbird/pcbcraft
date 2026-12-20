@@ -401,6 +401,22 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
+        // A match on one side of a short cannot authorize editing the other side.
+        // Unlike genuinely unassigned copper, unresolved via intent is ambiguous too.
+        if sweep.is_some() && (island_nets.len() > 1 || has_unresolved_via) {
+            let reason = if island_nets.len() > 1 { "conflicting net assignments on island" } else { "unresolved via net on island" };
+            let tracks = island_tracks.iter().filter_map(|&i| strands.get(i).map(|strand| strand.id()));
+            let vias = island_vias.iter().filter_map(|&i| candidate.board.vias.get(i).map(|via| via.id));
+            for id in tracks.chain(vias) {
+                member_steps = member_steps.saturating_add(1);
+                if member_steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                report.exclusions.insert(id, reason);
+            }
+            continue;
+        }
+
         let mut strands_here = Vec::with_capacity(island_tracks.len());
         for &ti in &island_tracks {
             member_steps = member_steps.saturating_add(1);
@@ -441,7 +457,7 @@ async fn remove_redundant_loops_async(
         let island_net = sweep_nets
             .as_ref()
             .filter(|_| !outcome.loops.is_empty())
-            .and_then(|(intent, _)| sweep_island_net_name(&lands, &island_lands, &island_nets, has_unresolved_via, intent));
+            .and_then(|(intent, _)| sweep_island_net_name(&lands, &island_lands, &island_nets, intent));
         // Reserve the entire island before publishing any tails or dependent removals. Whole
         // deletions free slots; each split reuses its original slot for the first tail.
         let mut freed = 0usize;
@@ -715,18 +731,13 @@ async fn push_accepted_split_tails_async(planned_splits: &[PlannedSplit], accept
     }
 }
 
-/// The resolved net name of an island when every canonical net source on it agrees on one net
-/// and no via on it carries an unresolved explicit net assignment.
+/// Resolve the name after conflicting and unresolved assignments have been excluded.
 fn sweep_island_net_name(
     lands: &[Land],
     island_lands: &[usize],
     island_nets: &BTreeSet<usize>,
-    has_unresolved_via: bool,
     intent: &crate::board::via_nets::Memberships,
 ) -> Option<String> {
-    if has_unresolved_via || island_nets.len() != 1 {
-        return None;
-    }
     let member = *island_nets.first()?;
     intent.names.get(&member).cloned().or_else(|| island_net_name(lands, island_lands))
 }

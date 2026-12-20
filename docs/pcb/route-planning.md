@@ -863,6 +863,8 @@ paths may both carry current, so compare `tracks`, `arcs`, `vias` and `length_nm
   `remove_loops`. So is a track with a pad sitting on it away from its ends: it stays and is
   listed in `kept_locked` (keeping the loop if no other side is removable).
 - A ring with no pad, via or branch on it is left as it is.
+- Conflicting net assignments or an unresolved via net exclude the entire connected island,
+  even when one net matches the search. Resolve the assignments before reviewing it again.
 
 Preview again with `keep_tracks` naming every segment of the intended retained path.
 A wider alternative stays protected. Ambiguous rows have no selectable ID. To cancel,
