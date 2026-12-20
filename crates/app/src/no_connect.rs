@@ -93,7 +93,6 @@ enum Waiver {
 }
 
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
-#[derive(Debug)]
 struct Row {
     target: Option<Attachment>,
     label: String,
