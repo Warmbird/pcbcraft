@@ -351,8 +351,16 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         expected.push((target, inspected));
         click(&mut h, "Cancel");
     }
-    // Update actual component metadata while preserving the previously accepted board.
     let app = h.state_mut();
+    let a: Uuid = serde_json::from_value(expected[0].1["resolution"]["classes"][0].clone()).unwrap();
+    let b: Uuid = serde_json::from_value(expected[1].1["resolution"]["classes"][0].clone()).unwrap();
+    app.run(
+        pcbcraft_engine::creepage::SET_REQUIREMENT,
+        &json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"},"expected_revision":app.session.revision()}),
+    );
+    let intent = app.session.project().unwrap().inspect_insulation_requirement(a, b).unwrap();
+    assert_eq!(intent["requirement"]["insulation"], "basic");
+    // Update actual component metadata while preserving the previously accepted board.
     app.run(
         pcbcraft_engine::SET_SYMBOL_FIELDS,
         &json!({"symbol":symbols[0],"reference":"R1","value":"2k","expected_revision":app.session.revision()}),
@@ -368,6 +376,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
     click(&mut h, "Split editor views");
     let project = h.state().session.project().unwrap();
     let board = project.board_view(project.board_target().unwrap()).unwrap();
+    assert_eq!(project.inspect_insulation_requirement(a, b).unwrap(), intent);
     for (target, inspected) in &expected {
         assert_eq!(&project.inspect_net_classes(target).unwrap(), inspected);
         let class: Uuid = serde_json::from_value(inspected["resolution"]["classes"][0].clone()).unwrap();

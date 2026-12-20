@@ -321,7 +321,7 @@ fn net_class_lifecycle_guards_referenced_insulation_requirements() {
 }
 
 /// Lazy versioned persistence: projects without insulation requirements stay at project/68 with
-/// identical bytes; adding a requirement writes project/80; folder and packed archive round-trip
+/// identical bytes; adding a requirement writes project/83; folder and packed archive round-trip
 /// identically; corrupted/mismatched headers and unknown/non-canonical fields are rejected.
 #[test]
 fn lazy_native_storage_round_trip_and_strict_validation() {
@@ -451,6 +451,25 @@ fn lazy_native_storage_round_trip_and_strict_validation() {
 }
 
 #[test]
+fn insulation_preserves_decoupling_format_when_cleared() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    let a = create_class(&mut session, "Primary");
+    let b = create_class(&mut session, "Secondary");
+    apply(&mut session, crate::decoupling::EDIT, json!({"default_max_distance_nm":3_000_000}));
+    let baseline = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&baseline, ENTRY_POINT)["format"], "pcbcraft-project/80");
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"}}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(parse_doc(&saved, ENTRY_POINT)["format"], "pcbcraft-project/83");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let collision = edit_doc(&saved, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/80"));
+    assert!(decode_documents(&collision).unwrap_err().contains("insulation_requirements"));
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":null}));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), baseline);
+}
+
+#[test]
 fn insulation_retains_optional_page_references_and_simulation_setup() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": false})).unwrap();
@@ -514,7 +533,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     assert!(parse_doc(&comment_baseline, ENTRY_POINT).get("comments").is_none());
     assert!(crate::persistence::project_owns_comments(&comment_baseline[ENTRY_POINT]));
 
-    // Adding an insulation requirement upgrades to /80 with explicit comments: true ownership.
+    // Adding an insulation requirement upgrades to /83 with explicit comments: true ownership.
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": {"insulation": "reinforced"}}));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry = parse_doc(&saved, ENTRY_POINT);
@@ -534,7 +553,7 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     assert_eq!(unpacked.project.design_rules().len(), 1);
     assert_eq!(unpacked.project.insulation_requirements().len(), 1);
 
-    // Explicit `comments: false` in /80 and `comments: true` in /79 are rejected.
+    // Explicit `comments: false` in /83 and `comments: true` in /79 are rejected.
     let false_flag = edit_doc(&saved, ENTRY_POINT, |v| v["comments"] = json!(false));
     assert!(!crate::persistence::project_owns_comments(&false_flag[ENTRY_POINT]));
     assert!(decode_documents(&false_flag).is_err());
@@ -542,13 +561,13 @@ fn insulation_composes_with_review_comments_and_design_rules() {
     let comment_flag_in_79 = edit_doc(&comment_baseline, ENTRY_POINT, |v| v["comments"] = json!(true));
     assert!(decode_documents(&comment_flag_in_79).is_err());
 
-    // A /80 entry without `comments: true` does not own comments/ and refuses comment files.
+    // A /83 entry without `comments: true` does not own comments/ and refuses comment files.
     let comment_path = format!("comments/{comment_id}.json");
-    let unowned_80 = edit_doc(&saved, ENTRY_POINT, |v| {
+    let unowned_83 = edit_doc(&saved, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("comments");
     });
-    assert!(!crate::persistence::project_owns_comments(&unowned_80[ENTRY_POINT]));
-    assert!(decode_documents(&unowned_80).unwrap_err().contains(&comment_path));
+    assert!(!crate::persistence::project_owns_comments(&unowned_83[ENTRY_POINT]));
+    assert!(decode_documents(&unowned_83).unwrap_err().contains(&comment_path));
 
     // Clearing the insulation requirement drops back cleanly to /79 while preserving comments and rules.
     apply(&mut session, SET_REQUIREMENT, json!({"class_a": a, "class_b": b, "requirement": null}));
