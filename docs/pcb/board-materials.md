@@ -5,7 +5,7 @@ rigid stackup. `pcb.set_board_setup` validates and adopts the complete candidate
 with the caller's `expected_revision`, so construction, material references and
 dimensions change in one undo step. The command is shared by GUI and MCP.
 **Layout → Board → Setup** or **Layers → Board setup…** opens the Craft settings
-form with Board editor layers, Physical stackup, Materials, Silkscreen and Profiles pages.
+form with Board editor layers, Physical stackup, Materials, Silkscreen, Profiles and Via types pages.
 
 Copper count accepts every even number from 2 through 64, including initial setup
 and later count changes. Surface and surviving inner-layer identities remain stable.
@@ -24,6 +24,45 @@ values. The nominal 1 oz/35 µm convention is also used in Rogers' published
 this preset is original PCBcraft configuration, without a supplier qualification.
 The two-layer chooser also offers 2 oz/70 µm FR-4 and a generic high-Tg FR-4 family.
 Changing copper count retains existing dimensions; newly added gaps remain unknown.
+
+### Named via constructions
+
+After applying the physical stack, open **Board setup → Via types**. Add, edit or
+remove definitions, then **Preview via types** and **Apply via types**. This is a
+separate undo step, using the saved stack rather than pending layer changes.
+Definitions do not resize or rebind placed vias. They do not enable blind routing
+or span-aware drill output. Remove or revise affected types before deleting an
+endpoint. A physical setup profile does not carry the board's via definitions.
+
+`pcb.set_via_types` takes `expected_revision` and the complete `via_types` array
+(`[]` clears it). Use `dry_run: true` to inspect `added`, `edited`, `removed` and
+`review` before repeating with the same revision and `dry_run: false`. Each
+record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`),
+`start` and `end` copper UUIDs in physical order, `diameter_nm`, `drill_nm`
+(finished hole), and optional `requirements` text. The board stores these under
+`setup.stackup.via_types`; an empty list is omitted. Readers with the earlier
+closed stackup schema refuse the unknown field rather than dropping definitions.
+
+For reuse, put `via_types` in a fabrication profile, using selectors instead of
+board UUIDs. For example, a front blind construction might be:
+
+```json
+{"id":"3af4c192-4ac8-47cc-b4dc-f9364e26813d","name":"Front escape","kind":"blind",
+ "start":{"side":"mounting"},"end":{"side":"inner","index":1},
+ "diameter_nm":450000,"drill_nm":200000,"requirements":"Confirm fill"}
+```
+
+`mounting` means front, `opposite` back, and inner layers count from one at the
+front. A role selector such as `{"role":"plane"}` needs exactly one match.
+Paste this complete profile in **Import JSON** or pass it as `import_profile`
+instead of `via_types`. Review candidate IDs and missing, ambiguous or incompatible
+mappings. A failed mapping blocks the entire replacement. **Process JSON**
+(`profile`) checks an independent process. Supplied profiles are compared by
+default; `enforce: true` blocks explicit conflicts for this operation. Unknown
+capabilities and requirements needing confirmation are unverified. No profile
+is attached or changed, and no board rule is imported.
+
+### Physical stackup view
 
 The Physical stackup page shows an illustrative laminate cross-section aligned with
 the table rows, finished copper/dielectric thicknesses,
