@@ -127,8 +127,9 @@ pub(super) struct NetNamesWork {
     sheet_parents: BTreeMap<Uuid, Uuid>,
     endpoint_positions: BTreeMap<WireEndpoint, Point>,
     contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>>,
-    point_rep: BTreeMap<(i64, i64), WireEndpoint>,
-    point_rep_yx: BTreeMap<(i64, i64), WireEndpoint>,
+    joined_contacts: BTreeSet<(i64, i64)>,
+    route_xy: BTreeSet<(i64, i64, WireEndpoint)>,
+    route_yx: BTreeSet<(i64, i64, WireEndpoint)>,
     vert_markers: RailMarkers,
     horiz_markers: RailMarkers,
     wire_path_buf: Vec<Point>,
@@ -202,8 +203,9 @@ impl NetNamesWork {
             || self.sheet_parents.pop_first().is_some()
             || self.endpoint_positions.pop_first().is_some()
             || pop_vec_map(&mut self.contacts)
-            || self.point_rep.pop_first().is_some()
-            || self.point_rep_yx.pop_first().is_some()
+            || self.joined_contacts.pop_first().is_some()
+            || self.route_xy.pop_first().is_some()
+            || self.route_yx.pop_first().is_some()
             || pop_vec_map(&mut self.vert_markers)
             || pop_vec_map(&mut self.horiz_markers)
             || self.wire_path_buf.pop().is_some()
@@ -272,16 +274,10 @@ impl NetNamesWork {
             self.link(previous, end);
         }
         let key = (at.x_nm, at.y_nm);
-        if let Some(prev) = self.point_rep.get_mut(&key) {
-            let previous = *prev;
-            if previous != end {
-                *prev = end;
-                self.link(end, previous);
-            }
+        if !self.joined_contacts.insert(key) {
             return;
         }
-        self.point_rep.insert(key, end);
-        self.point_rep_yx.insert((at.y_nm, at.x_nm), end);
+        self.route_marker(at, end);
         let contact_len = self.contacts.get(&key).map_or(0, Vec::len);
         let mut prev = end;
         for i in 0..contact_len {
@@ -292,6 +288,13 @@ impl NetNamesWork {
                 prev = other;
             }
         }
+    }
+
+    // Keep coincident ports separate until a wire covers their coordinate. The rail
+    // sweep then links the whole covered range, including equal-coordinate entries.
+    fn route_marker(&mut self, at: Point, end: WireEndpoint) {
+        self.route_xy.insert((at.x_nm, at.y_nm, end));
+        self.route_yx.insert((at.y_nm, at.x_nm, end));
     }
 
     fn link_rail_leg(rail_map: &mut RailMarkers, rail: i64, lo: i64, hi: i64) -> Option<WireEndpoint> {
@@ -388,6 +391,7 @@ impl NetNamesWork {
                 meter.visit().await;
                 let label = observe(label);
                 let end = WireEndpoint::Label(label.id);
+                self.route_marker(label.at, end);
                 self.endpoint_positions.insert(end, label.at);
                 self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
                 self.ensure_node(end);
@@ -453,11 +457,14 @@ impl NetNamesWork {
                 );
                 self.link_marker(end, &resolved, at, true, meter).await;
             }
-            while let Some(((x, y), rep)) = self.point_rep.pop_first() {
+            while self.joined_contacts.pop_first().is_some() {
+                meter.visit().await;
+            }
+            while let Some((x, y, rep)) = self.route_xy.pop_first() {
                 meter.visit().await;
                 self.vert_markers.entry(x).or_default().push((y, observe(rep), 0));
             }
-            while let Some(((y, x), rep)) = self.point_rep_yx.pop_first() {
+            while let Some((y, x, rep)) = self.route_yx.pop_first() {
                 meter.visit().await;
                 self.horiz_markers.entry(y).or_default().push((x, observe(rep), 0));
             }
@@ -471,10 +478,9 @@ impl NetNamesWork {
                     self.wire_path_buf = crate::wire::wire_path(wire, from, to);
                     let target = wire.endpoints()[0];
                     if let Some(&first) = self.wire_path_buf.first()
-                        && let Some(markers) = self.vert_markers.get(&first.x_nm)
-                        && let Ok(idx) = markers.binary_search_by_key(&first.y_nm, |&(y, _, _)| y)
+                        && let Some(rep) = Self::link_rail_leg(&mut self.vert_markers, first.x_nm, first.y_nm, first.y_nm)
                     {
-                        self.link(target, markers[idx].1);
+                        self.link(target, rep);
                     }
                     let leg_count = self.wire_path_buf.len().saturating_sub(1);
                     for i in 0..leg_count {

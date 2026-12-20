@@ -4,6 +4,11 @@ use crate::erc::batch::{Meter, Scratch};
 use crate::nets::{Anchor, State};
 use crate::schematic::{Terminal, wiring::PinNumber};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ANCHOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub(in crate::erc) struct Work {
     indices: BTreeMap<(u64, PinNumber), usize>,
@@ -13,7 +18,7 @@ pub(in crate::erc) struct Work {
     interfaces: BTreeMap<(usize, InterfaceOrder), Member>,
     first_pin: BTreeMap<usize, PinKey>,
     first_interface: BTreeMap<usize, (Uuid, InterfaceOrder)>,
-    checked: BTreeSet<usize>,
+    checked: BTreeMap<usize, Option<Uuid>>,
     ordered: BTreeMap<Group, usize>,
 }
 
@@ -174,17 +179,25 @@ impl Work {
             if count < 2 {
                 continue;
             }
-            self.checked.insert(net);
-            let mut earliest = None;
-            for anchor in graph.anchors(net) {
-                meter.visit().await;
-                if let Some(&entry) = self.ids.get(anchor)
-                    && earliest.is_none_or(|old| entry < old)
-                {
-                    earliest = Some(entry);
+            // Many local groups can share one flattened net, including an unregistered one.
+            let net_id = if let Some(&cached) = self.checked.get(&net) {
+                cached
+            } else {
+                let mut earliest = None;
+                for anchor in graph.anchors(net) {
+                    meter.visit().await;
+                    #[cfg(test)]
+                    ANCHOR_VISITS.set(ANCHOR_VISITS.get() + 1);
+                    if let Some(&entry) = self.ids.get(anchor)
+                        && earliest.is_none_or(|old| entry < old)
+                    {
+                        earliest = Some(entry);
+                    }
                 }
-            }
-            let net_id = earliest.map(|(_, id)| id);
+                let id = earliest.map(|(_, id)| id);
+                self.checked.insert(net, id);
+                id
+            };
             let (scope_key, first, second) = match group {
                 Group::Pins((part, pin)) => {
                     let scope = net_id.map_or_else(
