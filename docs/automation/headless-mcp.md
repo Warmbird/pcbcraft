@@ -404,24 +404,27 @@ Circular tracks participate in cleanup but can only be removed whole;
 `removed_arcs` lists their UUIDs.
 Do not combine `remove_loops: true` with `corner_radius_nm` on the new route.
 
-`pcb.remove_loops` runs the same cleanup over copper already on the board, without
-routing anything. It takes optional `board`, the required `expected_revision`,
-optional `nets` (1 to 64 distinct net class targets; omit it for every net) and
-optional `dry_run`. On each island of those nets, every closed path loses its
-longest removable chain, with the chain's internal vias and teardrops, until none
-remains, all in one undo step. No pad, via or zone loses its connection, no net is
-split and no dangling end is left. Copper protected as for `pcb.add_tracks` loop
-removal (locked copper, vias with an explicit or board-local net assignment or a
-test-point mark, copper touching a pour that may carry the net) is kept and listed
-in `kept_locked`, as is a track with a pad sitting on it away from its ends,
-because removing it would cut that pad off. The response is `revision` plus
-`loop_removal`: `board`, `loops` (one entry per removed chain, ordered by net and
-first UUID, each with `net` (the island's resolved net name, or null), `tracks`,
-`arcs`, `vias` and the centreline `length_nm`), `removed_tracks`, `removed_arcs`,
-`removed_vias`, `removed_teardrops`, `split_tracks`, `kept_locked`, `kept_vias`,
-`changed` and `dry_run`. A dry run, or a board without loops, changes neither
-revision nor history, so a second run reports no loops. A ring with no pad, via or
-branch on it is left as it is.
+`pcb.remove_loops` reviews existing copper without routing. Supply `expected_revision`,
+optionally `board` and `nets` (1–64 distinct net targets; omit for all nets).
+Without `selected` this is always a preview, even with `dry_run: false`.
+
+1. Inspect `loop_removal.loops`. Each row gives the `net` (null if unresolved),
+   proposed `tracks`, `arcs`, `vias` and centreline `length_nm`, and a `retained`
+   path with those same four fields. A proposed direction is not permission to
+   remove copper. See `exclusion` on each blocked row and `exclusions` by item ID.
+2. Preview again with `keep_tracks` listing the straight and circular segment UUIDs
+   of the complete paths to keep. A resolved row has a `selection` UUID. Review
+   the proposed splits, vias and teardrops as well as the retained path. In a
+   preview, `changed` and `removed_*` describe the simulation, not a saved edit.
+3. Repeat the same scope, `keep_tracks` and revision with `selected` containing
+   the nonempty subset of selection UUIDs to apply. Omit `dry_run` (`true` is
+   incompatible with applying). The command checks the choices again, including
+   interactions between paths. Stale, conflicting or unsafe choices fail as a
+   unit. Successful removals form one Undo step. Cancel by discarding the preview.
+
+Locked copper, test points, assigned vias, pour connections, interior pad
+connections, wider paths and isolated rings are protected. Never infer intent
+from connectivity: leave intentional parallel current paths unselected.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

@@ -190,11 +190,9 @@
   (including board-local net assignments) or a test-point mark, and (when `remove_vias` is false)
   paths containing an internal old via; teardrops on removed copper are reported in
   `removed_teardrops`.
-- `pcb.remove_loops` removes redundant closed paths of copper already on the board, on every net
-  or the listed ones, in one undo step: each loop loses its longest removable chain and its vias,
-  and every pad keeps its connection. Protected copper and tracks a pad sits on are kept and
-  listed; each removed loop is reported with its net, segment IDs and length. `dry_run` changes
-  nothing, and a second run finds no loops.
+- `pcb.remove_loops` previews existing loops across the board or selected nets. Compare paths,
+  lengths and exclusions, specify the paths to preserve with `keep_tracks`, and apply only
+  `selected` preview IDs at the same revision in one undo step. Search never edits copper.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional

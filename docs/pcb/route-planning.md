@@ -853,9 +853,10 @@ are already on the board, left by earlier routing or an import, run `pcb.remove_
 {"command": "pcb.remove_loops", "params": {"expected_revision": 42, "dry_run": true}}
 ```
 
-Without `nets` it cleans every net; `nets` lists 1 to 64 net targets to clean only those. On each
-island, every closed path loses its longest removable chain, with the vias inside it, until none
-remains, in one undo step:
+Without `nets` it searches every net; `nets` lists 1 to 64 net targets to search only those.
+Use the editor command list, CLI or MCP. A search never edits the board. Two connected
+paths may both carry current, so compare `tracks`, `arcs`, `vias` and `length_nm` with the
+`retained` path for each `net`. Check each row's `exclusion` and the item `exclusions`:
 
 - No pad, via or zone loses its connection, no net is split and no dangling end is left.
 - Locked copper, protected vias and copper touching a pour that may carry the net are kept, as with
@@ -863,9 +864,12 @@ remains, in one undo step:
   listed in `kept_locked` (keeping the loop if no other side is removable).
 - A ring with no pad, via or branch on it is left as it is.
 
-The reply's `loop_removal.loops` lists each removed chain with its `net`, the `tracks`, `arcs` and
-`vias` it removed and its `length_nm`. Start with `dry_run: true`: it reports the same loops and
-changes nothing. Running the command again on the result finds no loops and changes nothing.
+Preview again with `keep_tracks` naming every segment of the intended retained path.
+A wider alternative stays protected. Ambiguous rows have no selectable ID. To cancel,
+discard the preview. To apply, repeat the same board, nets, `keep_tracks` and
+`expected_revision`, omit `dry_run`, and pass `selected` with just the `selection` UUIDs
+you reviewed in `loop_removal.loops`. A stale or conflicting selection changes nothing;
+a successful selection takes one Undo step. Search again to review remaining paths.
 
 ## Several nets side by side
 
