@@ -254,7 +254,8 @@ dimension-connected group as one rigid body:
 For boards with dimensions, the first applicable feature in this list selects
 the board format:
 
-- A pinned fabrication profile (97).
+- A pinned fabrication profile (100), a blind or buried via (99), drill or slot
+  limits or their waivers (98), or other waived findings (97).
 - A hatched copper zone (95), non-default readable reference text (94), pair
   members or pair skew limits in matching groups (93), parallel run rules (92),
   or code drawings (91).

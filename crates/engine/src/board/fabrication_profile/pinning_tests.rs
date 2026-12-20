@@ -135,7 +135,7 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
         json!({"profile": profile_id, "revision": 2, "digest": expected_digest})
     );
 
-    // Save split documents and confirm formats /81 and /97, then reload.
+    // Save split documents and confirm formats /86 and /100, then reload.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
     let board_doc: Value = serde_json::from_slice(&saved[&board_path(&saved)]).unwrap();
@@ -382,7 +382,7 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
     assert_eq!(session.project().unwrap().board.pour_keepouts, keepouts_before);
     assert_eq!(session.project().unwrap().output_recipes(), recipes_before.as_slice());
 
-    // Round-trip save/reload with /81 + /97 carrying keepouts, rules, setup, assembly profile and recipes.
+    // Round-trip save/reload with /86 + /100 carrying keepouts, rules, setup, assembly profile and recipes.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
@@ -411,7 +411,7 @@ fn profile_pin_preserves_readability_and_unpin_restores_format_94() {
     assert_eq!(serde_json::from_slice::<Value>(&before[&path]).unwrap()["format"], "pcbcraft-board/94");
     pin_profile(&mut session, board, json!({"profile": id, "revision": 1})).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/97");
+    assert_eq!(serde_json::from_slice::<Value>(&saved[&path]).unwrap()["format"], "pcbcraft-board/100");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.silkscreen, Some(readable));
     assert_eq!(reopened.board.fabrication_profile, session.project().unwrap().board.fabrication_profile);
@@ -439,7 +439,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&bad).unwrap_err().contains("fabrication_profiles"));
 
-    // 2. project/81 without fabrication_profiles or with empty catalog is refused.
+    // 2. project/86 without fabrication_profiles or with empty catalog is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profiles");
@@ -459,16 +459,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/97 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/100 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 97"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 100"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 97"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 100"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);

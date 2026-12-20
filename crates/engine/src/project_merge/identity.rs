@@ -110,6 +110,11 @@ impl Renumber {
     /// object field. Map keys move only in [`OBJECT_MAPS`]. An error is the path of an unknown
     /// field.
     fn value(&self, key: &str, value: &mut Value) -> Result<(), String> {
+        // Portable profile contents and their board adoption carry UUIDs, never project
+        // object numbers. Rewriting even lookalike text would invalidate the pinned digest.
+        if matches!(key, "fabrication_profiles" | "fabrication_profile") {
+            return Ok(());
+        }
         // The `pin` or `pad` a review comment follows is an object that names its symbol or
         // footprint beside the pin's or pad's own name; elsewhere these fields are plain names.
         let address = matches!(key, "pin" | "pad") && (value.get("symbol").is_some() || value.get("footprint").is_some());
@@ -118,6 +123,21 @@ impl Renumber {
         }
         match value {
             Value::Object(fields) if key == "local_nets" => self.fields(fields),
+            // Waivers store sorted object names. Only the footprint number moves; pad names
+            // and indexed mechanical openings belong to that footprint's definition.
+            Value::Object(fields) if key == "waivers" => {
+                if let Some(Value::Array(items)) = fields.get_mut("items") {
+                    for item in items.iter_mut() {
+                        let Some(text) = item.as_str() else { continue };
+                        let (object, suffix) = text.split_at(text.find(':').unwrap_or(text.len()));
+                        if let Some(moved) = self.token(object) {
+                            *item = json!(format!("{moved}{suffix}"));
+                        }
+                    }
+                    items.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                }
+                Ok(())
+            }
             // A `{library, id, revision}` reference pins a library item, whose `id` is a library
             // name even when it reads like `symbol-12`.
             Value::Object(fields) if is_library_reference(fields) => Ok(()),

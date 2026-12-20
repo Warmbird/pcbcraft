@@ -16,6 +16,7 @@ const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 /// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
 const OMITTED_WHEN_EMPTY: &[&str] = &[
     "zones",
+    "waivers",
     "arcs",
     "teardrops",
     "tracks",
@@ -41,6 +42,7 @@ const POSE: &[&str] = &["x_nm", "y_nm", "rotation", "bottom", "mirrored"];
 /// Collects conflicts and settles them for a preferred side.
 pub(super) struct Merger {
     prefer: Option<Side>,
+    profile_conflict: bool,
     references: BTreeMap<u64, String>,
     conflicts: Vec<Conflict>,
 }
@@ -50,7 +52,22 @@ impl Merger {
     pub fn new(prefer: Option<Side>, documents: [&Parsed; 3]) -> Self {
         let parts = documents.into_iter().filter_map(|documents| documents.get(super::ENTRY_POINT)?.get("components")?.as_array()).flatten();
         let references = parts.filter_map(|part| Some((part["id"].as_u64()?, part["reference"].as_str()?.to_owned()))).collect();
-        Self { prefer, references, conflicts: Vec::new() }
+        // A pin can be the only reason a superseded payload was retained. Take the project
+        // catalog and board pin together, even when just one side changed the pin itself.
+        let [base, ours, theirs] = documents.map(|copy| {
+            let catalog = copy.get(super::ENTRY_POINT)?.get("fabrication_profiles")?;
+            let pin = copy
+                .iter()
+                .find(|(path, _)| *path == "board.json" || path.ends_with("/board.json"))
+                .and_then(|(_, board)| board.get("fabrication_profile"));
+            Some((catalog, pin))
+        });
+        let profile_conflict = ours != theirs && ours != base && theirs != base;
+        let mut merger = Self { prefer, profile_conflict, references, conflicts: Vec::new() };
+        if profile_conflict {
+            merger.report(Conflict { object: "`fabrication_profiles` and its board pin".into(), cause: Cause::Changed(Vec::new()) });
+        }
+        merger
     }
 
     pub fn report(&mut self, conflict: Conflict) {
@@ -107,7 +124,13 @@ impl Merger {
     /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or a decoupling record that the merge
     /// emptied.
     fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
-        if let Some(value) = one_side(base, ours, theirs) {
+        if self.profile_conflict && matches!(key, "fabrication_profiles" | "fabrication_profile") {
+            return self.settled(ours, theirs).cloned();
+        }
+        // Even an otherwise unchanged board may have to keep its side's pin.
+        let choose_profile =
+            self.profile_conflict && key.is_empty() && (path == super::ENTRY_POINT || path == "board.json" || path.ends_with("/board.json"));
+        if !choose_profile && let Some(value) = one_side(base, ours, theirs) {
             return value.cloned();
         }
         let object = if key.is_empty() { format!("The file {path}") } else { format!("`{key}` in {path}") };
