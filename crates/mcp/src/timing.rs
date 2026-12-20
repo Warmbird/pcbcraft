@@ -706,7 +706,7 @@ pub fn format_summary(summary: &Summary) -> String {
         let _ = writeln!(&mut out, "| `{name}` | {} | {} |", format_ms(ns), format_pct(ns, summary.total_ns));
     }
 
-    let detail_rows: [(&str, u64); 17] = [
+    let detail_rows = [
         ("transport.stdio_read", summary.details.stdio_read_ns),
         ("transport.stdio_write", summary.details.stdio_write_ns),
         ("transport.connect", summary.details.connect_ns),
