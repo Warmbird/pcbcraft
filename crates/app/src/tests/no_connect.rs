@@ -1482,7 +1482,8 @@ fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
 
     open_erc(&mut h);
     h.get_by_label(&format!("Checked revision {}", h.state().session.revision()));
-    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
     h.get_by_label("U1 pin 2 · No-connect pin is connected");
     assert!(h.query_by_label("Remove marker").is_none(), "library no_connect pin error has no marker to remove");
     click(&mut h, "Show U1 pin 2");
