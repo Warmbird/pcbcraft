@@ -459,8 +459,7 @@ pub(super) fn paint(
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
     let tokens = Tokens::drawing();
-    let preview =
-        moved.map(|(symbol, point)| (symbol.terminals(), symbol.unit_definition().pin_positions(point, symbol.turns(), symbol.is_mirrored())));
+    let preview = moved.map(|(symbol, point)| (symbol.terminals(), symbol.pin_positions_at(point, symbol.turns(), symbol.is_mirrored())));
     let position = |endpoint| {
         if let WireEndpoint::Terminal(pin) = endpoint {
             preview

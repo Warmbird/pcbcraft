@@ -518,6 +518,7 @@ pub(crate) fn same_placement(before: &Project, after: &Project, ordinal: u64) ->
                 && a.position == b.position
                 && a.rotation == b.rotation
                 && a.mirrored == b.mirrored
+                && a.pin_slots == b.pin_slots
         }
         (None, None) => true,
         _ => false,

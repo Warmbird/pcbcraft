@@ -118,7 +118,9 @@ pub(super) fn pin_at(project: &Project, camera: &Camera, rect: Rect, pointer: Po
             let unselected = !selected.symbols.contains(&symbol.id());
             symbol.terminals().into_iter().zip(symbol.pins()).enumerate().filter_map(move |(index, (terminal, at))| {
                 let distance = camera.screen(at, rect).distance(pointer);
-                let pin = &symbol.unit_definition().pins()[index];
+                let unit = symbol.unit_definition();
+                let logical = &unit.pins()[index];
+                let pin = unit.pin_index(symbol.slot_pin(&logical.number)).map(|slot| &unit.pins()[slot]).unwrap_or(logical);
                 let screen = |point: Point| {
                     let (x, y) = pcbcraft_engine::schematic::place(point.x_nm, point.y_nm, symbol.turns(), symbol.is_mirrored());
                     camera.screen(Point { x_nm: symbol.position.x_nm + x, y_nm: symbol.position.y_nm + y }, rect)

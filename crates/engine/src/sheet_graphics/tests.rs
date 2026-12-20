@@ -404,7 +404,7 @@ fn drawings_beside_buses_save_as_sheet_format_19() {
     assert!(refused.contains("as do formats 17 and 19"), "sheet/19 requires a bus record: {refused}");
     let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/20")).unwrap_err();
     assert!(refused.contains("wire locks require"), "sheet/20 requires a locked wire: {refused}");
-    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err();
+    let refused = edit(&|v| v["format"] = json!("pcbcraft-sheet/22")).unwrap_err();
     assert!(refused.contains("saved by a newer PCBCraft"), "{refused}");
 
     let bus = s.project().unwrap().for_sheet(sheet).unwrap().buses()[0].object_id();
@@ -563,7 +563,7 @@ fn drawings_locks_buses_and_notes_reopen_byte_exact_as_sheet_format_20() {
         v.as_object_mut().unwrap().remove("graphics");
     };
     assert!(edit(&without_drawings).unwrap_err().contains("as do formats 19 and 20"), "sheet/20 requires a drawing");
-    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/21")).unwrap_err().contains("saved by a newer PCBCraft"));
+    assert!(edit(&|v| v["format"] = json!("pcbcraft-sheet/22")).unwrap_err().contains("saved by a newer PCBCraft"));
 
     set_locked(&mut s, &wire, false);
     assert_eq!(saved(&s), unlocked, "unlocking writes sheet/19 and its earlier bytes");

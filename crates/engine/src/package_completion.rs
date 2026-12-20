@@ -319,6 +319,9 @@ fn offer(slots: &mut Slots, id: u64, owner: &Owner<'_>) {
 /// Match the selected drawing only when pins have uniquely corresponding roles, positions and
 /// alternate functions. Same-token matches take precedence for shared pins.
 fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Terminal)>> {
+    if !symbol.pin_slots.is_empty() {
+        return None;
+    }
     let from = symbol.unit_definition();
     let to = &symbol.definition.units[slot];
     if slot == symbol.unit_index {

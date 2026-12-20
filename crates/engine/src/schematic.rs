@@ -543,6 +543,8 @@ pub struct SymbolPlacement {
     pub(crate) rotation: u8,
     /// Reflect the unit left-to-right about its center before rotation.
     pub(crate) mirrored: bool,
+    /// Logical pin number -> drawing slot pin number for pin-swapped terminals (identity entries omitted).
+    pub(crate) pin_slots: std::collections::BTreeMap<String, String>,
 }
 
 impl SymbolPlacement {
@@ -559,7 +561,18 @@ impl SymbolPlacement {
             field_layout,
             rotation: turns % 4,
             mirrored: false,
+            pin_slots: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Sparse logical-to-drawing pin slot overrides authored by pin swaps.
+    pub fn pin_slots(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.pin_slots
+    }
+
+    /// Resolve the drawing slot pin number currently occupied by logical terminal `number`.
+    pub fn slot_pin<'a>(&'a self, number: &'a str) -> &'a str {
+        self.pin_slots.get(number).map(String::as_str).unwrap_or(number)
     }
 
     /// Preview an explicitly selected unit, refusing an identity absent from the definition.
@@ -580,10 +593,22 @@ impl SymbolPlacement {
         &self.definition.units[self.unit_index]
     }
 
-    /// Draw this unit with the owning part's effective names; previews have no selections.
+    /// Draw this unit with the owning part's effective names and any swapped pin-slot assignments;
+    /// previews have no selections.
     pub(crate) fn graphics(&self, choices: Option<&std::collections::BTreeMap<String, String>>) -> Vec<Shape> {
         let unit = self.unit_definition();
-        if choices.is_some() { unit.graphics_with(|pin| crate::pin_functions::effective(choices, pin).0) } else { unit.graphics() }
+        if self.pin_slots.is_empty() {
+            return if choices.is_some() { unit.graphics_with(|pin| crate::pin_functions::effective(choices, pin).0) } else { unit.graphics() };
+        }
+        unit.drawing
+            .iter()
+            .cloned()
+            .chain(unit.pins.iter().flat_map(|pin| {
+                let slot = unit.pin_index(self.slot_pin(&pin.number)).map(|index| &unit.pins[index]).unwrap_or(pin);
+                let name = if choices.is_some() { crate::pin_functions::effective(choices, pin).0 } else { pin.name.as_deref() };
+                slot.appearance.as_ref().map(|a| a.graphics(slot.offset, &pin.number, name)).unwrap_or_default().into_iter().map(Shape::Graphic)
+            }))
+            .collect()
     }
 
     /// Quarter turns counterclockwise, 0 to 3, applied after the optional horizontal mirror.
@@ -630,17 +655,34 @@ impl SymbolPlacement {
             || self.pins().iter().all(|pin| pin.x_nm.unsigned_abs().max(pin.y_nm.unsigned_abs()) <= SHEET_EDGE_NM as u64)
     }
 
+    /// Return every pin in absolute schematic coordinates at an arbitrary pose, in the
+    /// definition's logical pin order, honoring any swapped pin-slot assignments.
+    pub fn pin_positions_at(&self, Point { x_nm, y_nm }: Point, turns: u8, mirrored: bool) -> Vec<Point> {
+        let unit = self.unit_definition();
+        if self.pin_slots.is_empty() {
+            return unit.pin_positions(Point { x_nm, y_nm }, turns, mirrored);
+        }
+        unit.pins
+            .iter()
+            .map(|pin| {
+                let slot = unit.pin_index(self.slot_pin(&pin.number)).map(|index| &unit.pins[index]).unwrap_or(pin);
+                let (x, y) = place(slot.offset.x_nm, slot.offset.y_nm, turns, mirrored);
+                Point { x_nm: x_nm + x, y_nm: y_nm + y }
+            })
+            .collect()
+    }
+
     /// Return every pin in absolute schematic coordinates, turned with the symbol, in the
     /// definition's pin order.
     pub fn pins(&self) -> Vec<Point> {
-        self.unit_definition().pin_positions(self.position, self.rotation, self.mirrored)
+        self.pin_positions_at(self.position, self.rotation, self.mirrored)
     }
 
     /// Return the counterclockwise angle in degrees that points away from the body along this pin's lead.
     /// Legacy drawings supply a direction only when straight lead strokes at the pin agree.
     pub fn pin_outward_rotation(&self, number: &str) -> Option<u16> {
         let unit = self.unit_definition();
-        let pin = &unit.pins()[unit.pin_index(number)?];
+        let pin = &unit.pins()[unit.pin_index(self.slot_pin(number))?];
         let (x, y) = if let Some(appearance) = &pin.appearance {
             let end = appearance.end(pin.offset);
             (pin.offset.x_nm - end.x_nm, pin.offset.y_nm - end.y_nm)

@@ -410,10 +410,12 @@ pending work. **Discard swap proposal** leaves both documents alone.
 or `gate`), `from`, `to`, and `expected_revision`. The exact pinned
 [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups) must declare both
 members in the same group. The report identifies the part instance and the
-terminal and pad exchanges, with old and new net labels. A gate swap exchanges
+terminal and pad exchanges, with old and new net labels and any before/after
+no-connect marker state. A gate swap exchanges
 the two placed unit identities at their existing locations and keeps shared
-terminals fixed. A pin swap exchanges schematic attachments without moving a
-symbol. The terminal-to-pad map and footprint geometry don't change. Existing
+terminals fixed. A pin swap exchanges logical pin roles at fixed drawing slots
+so existing schematic wire paths and symbol geometry stay unchanged. The
+terminal-to-pad map and footprint geometry don't change. Existing
 net IDs and their class assignments follow the exchanged connections.
 
 `pcb.apply_terminal_swap` takes the same explicit board, the report's

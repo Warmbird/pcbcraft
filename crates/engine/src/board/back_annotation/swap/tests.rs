@@ -656,22 +656,91 @@ fn swapped_gate_can_be_deleted_and_replaced_without_reopening() {
     }
 }
 
-/// A pin swap exchanges connections on the same drawing without changing the pinned package map.
+/// A pin swap exchanges logical pin roles at fixed drawing slots, preserving every wire path by ID
+/// before, after, and across save/reopen without changing the pinned package map or footprint geometry.
 #[test]
 fn pin_swap_exchanges_pad_peers_without_moving_the_gate() {
     let (mut s, params) = fixture(true, true);
     let params = pin_swap_params(params);
     let before = s.snapshot().unwrap();
+    let before_docs = encode_documents(before.clone()).unwrap();
+    let wire_paths = |project: &Project| -> BTreeMap<String, Vec<crate::schematic::Point>> {
+        project.wires().iter().map(|wire| (wire.id(), project.wire_path(wire))).collect()
+    };
+    let before_paths = wire_paths(&before);
     let report = run(&mut s, PREVIEW_SWAP, params.clone());
     s.apply(APPLY_SWAP, &approval(&report)).unwrap();
     let after = s.snapshot().unwrap();
-    assert_eq!(after.symbols(), before.symbols());
+    assert_eq!(after.symbols().len(), before.symbols().len());
+    for (a, b) in after.symbols().iter().zip(before.symbols()) {
+        assert_eq!((a.id(), a.component_id(), a.unit_id(), a.position, a.turns(), a.is_mirrored(), &a.field_layout), (b.id(), b.component_id(), b.unit_id(), b.position, b.turns(), b.is_mirrored(), &b.field_layout));
+    }
+    assert_eq!(after.symbols()[0].pin_slots(), &BTreeMap::from([("2".into(), "3".into()), ("3".into(), "2".into())]));
+    assert_eq!(wire_paths(&after), before_paths, "pin swap must preserve every drawn wire path by ID");
     assert_eq!(after.board.footprints(), before.board.footprints());
     assert_eq!(pad_peer(&after, "2"), pad_peer(&before, "3"));
     assert_eq!(pad_peer(&after, "3"), pad_peer(&before, "2"));
     assert_eq!(pad_peer(&after, "1"), pad_peer(&before, "1"));
     run(&mut s, PREVIEW_UPDATE, json!({"board":params["board"]}));
     assert!(s.cached_board_update().unwrap().changes.is_noop());
+
+    // Save/reopen preserves swapped pin slots, exact wire paths, and deterministic bytes.
+    let after_docs = encode_documents(after.clone()).unwrap();
+    let sheet_path = format!("sheets/{}.json", after.sheet_target().id());
+    assert!(String::from_utf8(after_docs[&sheet_path].clone()).unwrap().contains("\"format\": \"pcbcraft-sheet/21\""));
+    let reopened = decode_documents(&after_docs).unwrap();
+    assert_eq!(wire_paths(&reopened), before_paths, "reopened pin swap must preserve every drawn wire path by ID");
+    assert_eq!(pad_peer(&reopened, "2"), pad_peer(&before, "3"));
+    assert_eq!(pad_peer(&reopened, "3"), pad_peer(&before, "2"));
+    assert_eq!(encode_documents(reopened).unwrap(), after_docs);
+
+    // Swapping back restores identity slots and returns the sheet to its original format.
+    let back = run(&mut s, PREVIEW_SWAP, params.clone());
+    s.apply(APPLY_SWAP, &approval(&back)).unwrap();
+    assert!(s.snapshot().unwrap().symbols()[0].pin_slots().is_empty());
+    assert_eq!(wire_paths(s.project().unwrap()), before_paths);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&sheet_path], before_docs[&sheet_path]);
+}
+
+/// Previewing a swap between one marked and one unmarked unwired member reports before/after
+/// no-connect intent; cancellation leaves intent unchanged, Apply moves it, and Undo restores it.
+#[test]
+fn pin_swap_preview_reports_no_connect_changes_and_undo_restores_them() {
+    let (mut s, params) = fixture(true, false);
+    remove_pin_pair_wires(&mut s);
+    let part = s.project().unwrap().symbols()[0].component_id();
+    run(&mut s, crate::no_connect::SET, json!({"target":{"part":part,"terminal":"2"},"marked":true}));
+    run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
+
+    let before = s.snapshot().unwrap();
+    let swap_params = pin_swap_params(params);
+    let report = run(&mut s, PREVIEW_SWAP, swap_params.clone());
+    let pads = report["back_annotation_preview"]["changes"][0]["pads"].as_array().unwrap();
+    assert_eq!(pads.len(), 2);
+    assert_eq!(pads[0]["terminal"], "2");
+    assert_eq!(pads[0]["before_no_connect"], true);
+    assert_eq!(pads[0]["after_no_connect"], false);
+    assert_eq!(pads[1]["terminal"], "3");
+    assert_eq!(pads[1]["before_no_connect"], false);
+    assert_eq!(pads[1]["after_no_connect"], true);
+
+    // Cancellation leaves authored no-connect intent untouched.
+    run(&mut s, CANCEL_SWAP, json!({"plan_token":report["back_annotation_preview"]["plan_token"]}));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert!(s.project().unwrap().components[&s.project().unwrap().symbols()[0].component].no_connects.contains_key("2"));
+    assert!(!s.project().unwrap().components[&s.project().unwrap().symbols()[0].component].no_connects.contains_key("3"));
+
+    // Apply moves the marker from terminal 2 to terminal 3; Undo restores it.
+    let report = run(&mut s, PREVIEW_SWAP, swap_params);
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    let owner = s.project().unwrap().symbols()[0].component;
+    assert!(!s.project().unwrap().components[&owner].no_connects.contains_key("2"));
+    assert!(s.project().unwrap().components[&owner].no_connects.contains_key("3"));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_same_content(&before, &s.snapshot().unwrap());
+    assert!(s.project().unwrap().components[&owner].no_connects.contains_key("2"));
+    assert!(!s.project().unwrap().components[&owner].no_connects.contains_key("3"));
 }
 
 /// Malformed, ungrouped, unplaced, unaccepted and pending requests refuse without altering state.
@@ -747,9 +816,9 @@ fn swap_refuses_to_retarget_a_generated_leg() {
     assert_preview_refused(&mut s, pin_swap_params(params), "remove generated wire attachments before exchanging their terminals");
 }
 
-/// A label at a terminal's drawn position cannot follow a logical pin-only exchange.
+/// A label at a fixed drawing slot stays in place while the swapped logical pin takes its net.
 #[test]
-fn swap_refuses_to_move_a_coincident_named_attachment() {
+fn pin_swap_keeps_coincident_named_label_in_place_and_moves_net() {
     let (mut s, params) = fixture(true, false);
     remove_pin_pair_wires(&mut s);
     assert_pin_preview_without_attachment(&s, &params);
@@ -758,15 +827,18 @@ fn swap_refuses_to_move_a_coincident_named_attachment() {
     let pin = Terminal::from_number(gate.ordinal, gate.unit_definition(), "2").unwrap();
     let at = project.terminal_position(pin).unwrap();
     run(&mut s, crate::net_labels::ADD, json!({"name":"FIXED","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
-    let project = s.project().unwrap();
-    let graph = project.electrical_connectivity();
-    let index = graph.net_index_for(pin).unwrap();
-    assert!(graph.net_names(index).iter().any(|name| name == "FIXED"));
-    let gate = &project.symbols()[0];
-    let other = Terminal::from_number(gate.ordinal, gate.unit_definition(), "3").unwrap();
-    assert_ne!(graph.net_index_for(other), Some(index));
     run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":params["board"]}));
-    assert_preview_refused(&mut s, pin_swap_params(params), "the swap would alter other schematic wire or label attachments");
+    let before = s.snapshot().unwrap();
+    let report = run(&mut s, PREVIEW_SWAP, pin_swap_params(params));
+    s.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    let after = s.snapshot().unwrap();
+    assert_eq!(after.net_labels(), before.net_labels());
+    let gate = &after.symbols()[0];
+    let pin2 = Terminal::from_number(gate.ordinal, gate.unit_definition(), "2").unwrap();
+    let pin3 = Terminal::from_number(gate.ordinal, gate.unit_definition(), "3").unwrap();
+    let graph = after.electrical_connectivity();
+    assert!(graph.net_index_for(pin3).is_some_and(|index| graph.net_names(index).iter().any(|name| name == "FIXED")));
+    assert!(graph.net_index_for(pin2).is_none_or(|index| !graph.net_names(index).iter().any(|name| name == "FIXED")));
 }
 
 /// A valid, accepted two-pad mapping is not eligible for the single-pad exchange.

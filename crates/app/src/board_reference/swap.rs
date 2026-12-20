@@ -73,7 +73,15 @@ pub(super) fn show(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, body_heigh
                         let pad = row.get("pad").and_then(Value::as_str).unwrap_or("?");
                         let before = row.get("before_net").and_then(Value::as_str).unwrap_or("Unconnected");
                         let after = row.get("after_net").and_then(Value::as_str).unwrap_or("Unconnected");
-                        let details = format!("Pad {pad}: {before} → {after}");
+                        let before_nc = row.get("before_no_connect").and_then(Value::as_bool).unwrap_or(false);
+                        let after_nc = row.get("after_no_connect").and_then(Value::as_bool).unwrap_or(false);
+                        let nc = match (before_nc, after_nc) {
+                            (true, false) => " (no-connect: marked → unmarked)",
+                            (false, true) => " (no-connect: unmarked → marked)",
+                            (true, true) => " (no-connect: marked)",
+                            (false, false) => "",
+                        };
+                        let details = format!("Pad {pad}: {before} → {after}{nc}");
                         ui.label(&details).on_hover_text(details);
                     }
                 }

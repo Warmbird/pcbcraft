@@ -11333,6 +11333,7 @@ impl Session {
             field_layout: defaults.field_layout,
             rotation: (params["rotation"].as_u64().unwrap_or_default() / 90) as u8,
             mirrored: false,
+            pin_slots: BTreeMap::new(),
         });
         project.sheet_mut().connectivity = Arc::default();
         let project = project.healed(self.open_project()?, self.revision(), wire::auto_heal(params))?;

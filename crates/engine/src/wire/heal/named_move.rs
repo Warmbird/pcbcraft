@@ -33,7 +33,7 @@ impl Edit {
                 return None;
             }
             let index = symbol.unit_definition().pin_index(pin.number())?;
-            let target = symbol.unit_definition().pin_positions(to, rotation, mirrored)[index];
+            let target = symbol.pin_positions_at(to, rotation, mirrored)[index];
             (target != from).then_some((end, from, target))
         });
         let Some((end, from, target)) = contact else { return Ok(None) };

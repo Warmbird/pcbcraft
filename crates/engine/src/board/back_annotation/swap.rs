@@ -305,8 +305,11 @@ impl TerminalSwapJob {
             .iter()
             .map(|(&a, &b)| {
                 let pad = package.mapping.get(a).and_then(|pads| pads.pads().first());
+                let before_no_connect = part.no_connects.contains_key(a);
+                let after_no_connect = next.components.get(&component).is_some_and(|after_part| after_part.no_connects.contains_key(a));
                 json!({"terminal":a,"pad":pad,"from_terminal":b,
-                "before_net":old_names.get(a),"after_net":new_names.get(a)})
+                "before_net":old_names.get(a),"after_net":new_names.get(a),
+                "before_no_connect":before_no_connect,"after_no_connect":after_no_connect})
             })
             .collect::<Vec<_>>();
         yield_unit().await;
@@ -407,6 +410,36 @@ impl SchematicSwap<'_> {
                             return Err(CommandError::Unavailable("gate roles must have matching attachment positions".into()));
                         }
                     }
+                    if !placement.pin_slots.is_empty() {
+                        let mut translated = BTreeMap::new();
+                        for (logical, slot) in &placement.pin_slots {
+                            let new_logical = self.exchange.get(logical.as_str()).copied().unwrap_or(logical.as_str());
+                            let new_slot = self.exchange.get(slot.as_str()).copied().unwrap_or(slot.as_str());
+                            placement
+                                .definition
+                                .check_pin_swap(new_logical, new_slot)
+                                .map_err(|_| CommandError::Unavailable("pin-swapped gate roles must share pin swap groups".into()))?;
+                            translated.insert(new_logical.to_owned(), new_slot.to_owned());
+                        }
+                        replacement.pin_slots = translated;
+                    }
+                } else {
+                    let mut updated = placement.pin_slots.clone();
+                    let mut swapped_here = false;
+                    for (&logical, &target) in &self.exchange {
+                        if placement.unit_definition().pin_index(logical).is_some() {
+                            swapped_here = true;
+                            let new_slot = placement.slot_pin(target).to_owned();
+                            if new_slot == logical {
+                                updated.remove(logical);
+                            } else {
+                                updated.insert(logical.to_owned(), new_slot);
+                            }
+                        }
+                    }
+                    if swapped_here {
+                        replacement.pin_slots = updated;
+                    }
                 }
                 let target_terminals = replacement.terminals();
                 let targets: BTreeMap<_, _> = target_terminals.iter().map(|pin| (pin.number(), *pin)).collect();
@@ -419,7 +452,7 @@ impl SchematicSwap<'_> {
                         remap.insert(terminal, target);
                     }
                 }
-                if self.units.is_some() {
+                if self.units.is_some() || replacement.pin_slots != placement.pin_slots {
                     let slot = Arc::make_mut(&mut sheet.symbols)
                         .get_mut(index)
                         .ok_or_else(|| CommandError::InvalidParams("swap symbol drawing is out of range".into()))?;

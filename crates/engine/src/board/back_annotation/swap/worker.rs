@@ -64,6 +64,7 @@ struct Patch {
 struct SheetPatch {
     sheet: Uuid,
     units: Vec<(u64, String)>,
+    pin_slots: Vec<(u64, BTreeMap<String, String>)>,
     wires: Vec<(u64, [Value; 2])>,
 }
 
@@ -481,6 +482,13 @@ impl Patch {
                 .filter(|(a, b)| a.unit != b.unit)
                 .map(|(_, placement)| (placement.ordinal, placement.unit.clone()))
                 .collect::<Vec<_>>();
+            let pin_slots = before
+                .symbols
+                .iter()
+                .zip(after.symbols.iter())
+                .filter(|(a, b)| a.pin_slots != b.pin_slots)
+                .map(|(_, placement)| (placement.ordinal, placement.pin_slots.clone()))
+                .collect::<Vec<_>>();
             let wires = before
                 .wires
                 .iter()
@@ -488,8 +496,8 @@ impl Patch {
                 .filter(|(a, b)| a.endpoints != b.endpoints)
                 .map(|(_, wire)| (wire.ordinal(), wire.endpoints.map(WireEndpoint::inspect)))
                 .collect::<Vec<_>>();
-            if !units.is_empty() || !wires.is_empty() {
-                sheets.push(SheetPatch { sheet: after.sheet_id, units, wires });
+            if !units.is_empty() || !pin_slots.is_empty() || !wires.is_empty() {
+                sheets.push(SheetPatch { sheet: after.sheet_id, units, pin_slots, wires });
             }
         }
         let before_baseline = source.board.baseline.as_deref().ok_or("Missing source baseline")?;
@@ -524,6 +532,14 @@ impl Patch {
                 let unit_index = placement.definition.units.iter().position(|role| role.unit_id() == unit).ok_or("Missing swap unit")?;
                 units.push((std::mem::replace(&mut placement.unit, unit), placement.unit.clone(), ordinal));
                 placement.unit_index = unit_index;
+            }
+            for (ordinal, slots) in patch.pin_slots {
+                let index = sheet.symbols.binary_search_by_key(&ordinal, |placement| placement.ordinal).map_err(|_| "Missing swap symbol")?;
+                let placement = Arc::make_mut(&mut sheet.symbols).get_mut(index).ok_or("Missing swap symbol")?;
+                if placement.component != self.component {
+                    return Err("Foreign swap symbol".into());
+                }
+                placement.pin_slots = slots;
             }
             for (ordinal, [a, b]) in patch.wires {
                 let index = sheet.wires.binary_search_by_key(&ordinal, |wire| wire.ordinal()).map_err(|_| "Missing swap wire")?;

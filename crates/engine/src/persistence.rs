@@ -274,6 +274,9 @@ struct Placement<'a> {
     mirrored: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     field_layout: Option<crate::schematic::fields::Layouts>,
+    /// Sheet/21 extension: logical pin number -> drawing slot pin number for pin-swapped terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pin_slots: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -361,6 +364,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
             rotation: 0,
             mirrored: None,
             field_layout: None,
+            pin_slots: None,
         });
     }
     let board = legacy.board.map(|board| BoardRecords {
@@ -614,9 +618,9 @@ impl Encoder {
             return Err("Simulation source settings require split documents or a packed archive.".into());
         }
         if project.components.values().any(|c| !c.metadata.is_empty())
-            || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored))
+            || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored || !s.pin_slots.is_empty()))
         {
-            return Err("component fields, text appearance and mirrored symbols require the split project format".into());
+            return Err("component fields, text appearance, mirrored symbols and pin swaps require the split project format".into());
         }
         if project.sheets.len() != 1 || project.sheet_name() != "Main" {
             return Err("legacy single-file encoding cannot represent multiple or renamed sheets; use split documents or a packed archive".to_owned());
@@ -775,6 +779,7 @@ impl Encoder {
                     rotation: u16::from(symbol.rotation) * 90,
                     mirrored: None,
                     field_layout: None,
+                    pin_slots: None,
                 };
                 write_record(&mut self.bytes, &record, self.symbols + 1 < self.project.symbols.len())?;
                 self.symbols += 1;
@@ -890,6 +895,9 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
     }
     if document.sheet.symbols.iter().any(|s| s.mirrored.is_some()) {
         return Err("mirrored symbol placements require split sheet format 6".into());
+    }
+    if document.sheet.symbols.iter().any(|s| s.pin_slots.is_some()) {
+        return Err("swapped pin slots require split sheet format 21".into());
     }
     if document.sheet.wires.iter().any(|wire| wire.locked) {
         return Err("wire locks require split sheet format 12, 16, 17 or 20".into());
@@ -1048,6 +1056,31 @@ fn validate_with_hierarchy(
         };
         let field_layout = record.field_layout.unwrap_or_default();
         crate::schematic::fields::validate_layouts(&field_layout, &component.metadata)?;
+        let pin_slots = if let Some(slots) = record.pin_slots {
+            if slots.is_empty() {
+                return Err("pin_slots must be nonempty when present".into());
+            }
+            let unit_def = &component.definition.units[unit_index];
+            let mut values = BTreeSet::new();
+            for (logical, slot) in &slots {
+                if logical == slot {
+                    return Err(format!("pin_slots entry for pin {logical} must not map to itself"));
+                }
+                if unit_def.pin_index(logical).is_none() || unit_def.pin_index(slot).is_none() {
+                    return Err(format!("pin_slots entry {logical} -> {slot} names an unknown pin on unit {unit}"));
+                }
+                if !values.insert(slot.as_str()) {
+                    return Err(format!("pin_slots maps multiple pins to slot {slot}"));
+                }
+                component.definition.check_pin_swap(logical, slot)?;
+            }
+            if slots.keys().any(|logical| !values.contains(logical.as_str())) {
+                return Err("pin_slots must be a bijection of swapped pins".into());
+            }
+            slots
+        } else {
+            BTreeMap::new()
+        };
         let placement = SymbolPlacement {
             definition: component.definition.clone(),
             ordinal: record.id,
@@ -1058,6 +1091,7 @@ fn validate_with_hierarchy(
             field_layout,
             rotation,
             mirrored: record.mirrored.unwrap_or(false),
+            pin_slots,
         };
         if !placement.pins_fit_sheet() {
             return Err(format!("symbol {} has a pin outside the schematic bounds", record.id));
