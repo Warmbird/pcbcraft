@@ -759,11 +759,15 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
+    let next_format = |current: &str| {
+        let (kind, version) = current.split_once('/').unwrap();
+        format!("{kind}/{}", version.parse::<u32>().unwrap() + 1)
+    };
     // Collect every refusal before comparing, so one run reports each document kind.
     let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
     for path in saved.keys() {
         let current = newest(path);
-        let found = format!("{}/99", current.split_once('/').unwrap().0);
+        let found = next_format(current);
         let mut raised = saved.clone();
         edit(&mut raised, path, |value| value["format"] = json!(found));
         actual.push(decode_documents(&raised).unwrap_err());
@@ -784,11 +788,12 @@ fn newer_document_formats_are_refused_as_newer() {
     // A newer release that also adds fields is still named as newer, not as malformed.
     let board = board_path(&saved);
     let mut extended = saved.clone();
+    let future_board = next_format(newest(&board));
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/100");
+        value["format"] = json!(future_board);
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/100", super::documents::PLANE_RULE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, &future_board, newest(&board)));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
