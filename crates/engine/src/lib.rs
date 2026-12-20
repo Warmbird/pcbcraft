@@ -4861,7 +4861,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_VIA_TYPES,
         title: "Set Via Types",
-        summary: "Preview or replace named constructions without editing placed vias. Supply via_types or import_profile, not both.",
+        summary: "Preview or replace named via types. Supply via_types or import_profile, not both. Placed vias are unchanged.",
         params: &[
             BOARD,
             Param { required: false, name: "via_types", summary: "Complete replacement list with board copper IDs", kind: ParamKind::ViaTypes },
@@ -11341,6 +11341,7 @@ impl Session {
                 id,
                 board::reference_check::CHECK
                     | INITIALIZE_BOARD_SETUP
+                    | SET_VIA_TYPES
                     | SET_BOARD_SETUP
                     | PREVIEW_BOARD_SETUP
                     | CANCEL_BOARD_SETUP_PREVIEW
@@ -11510,6 +11511,7 @@ impl Session {
                 | schematic::align::DISTRIBUTE_SYMBOLS
                 | DELETE_ITEMS
                 | INITIALIZE_BOARD_SETUP
+                | SET_VIA_TYPES
                 | SET_BOARD_SETUP
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW => "no project is open".to_owned(),

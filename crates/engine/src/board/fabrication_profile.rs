@@ -1085,6 +1085,7 @@ impl JsonShape {
             | "materials"
             | "strata"
             | "layer_groups"
+            | "via_types"
             | "plies"
             | "tg"
             | "dielectric"

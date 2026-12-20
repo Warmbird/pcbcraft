@@ -845,7 +845,14 @@ making the last hatched zone solid returns the board to the format its other rec
 
 ### Waivers
 
-Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` and a `waivers` array in
+Boards with named via constructions use `pcbcraft-board/100`. This header requires a nonempty
+`setup.stackup.via_types` list and takes precedence over the other board headers. Earlier formats
+omit the field. Clearing the last definition restores the header selected by the remaining records.
+Each row stores a stable `id`, `name`, `kind` (`through`, `blind` or `buried`), ordered copper layer
+UUIDs `start` and `end`, `diameter_nm`, `drill_nm` (finished hole) and optional `requirements` text.
+These definitions do not change placed via geometry. Earlier readers report a newer board format.
+
+Boards without these constructions but with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` and a `waivers` array in
 UUID order. Each record has its `id`, the finding's `kind`, the sorted `items` it names, the
 accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`;
 `parallel_run` adds the `gap_limit` in nanometres, `thermal_spokes` the zone `layer` UUID and

@@ -378,6 +378,8 @@ pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 /// one, so a release that reads formats up to 96 reports the board as newer instead of refusing an
 /// unknown field.
 pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/97";
+/// Named via constructions require this header; earlier optional records may coexist.
+pub(crate) const VIA_TYPE_BOARD_FORMAT: &str = "pcbcraft-board/100";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -2209,9 +2211,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
-    let waiver_format = board.format == WAIVER_BOARD_FORMAT;
-    // Only the waiver format has the field at all, and there it holds at least one waiver.
-    if waiver_format != board.waivers.is_some() || board.waivers.as_ref().is_some_and(Vec::is_empty) {
+    let type_format = board.format == VIA_TYPE_BOARD_FORMAT;
+    let waiver_format = type_format || board.format == WAIVER_BOARD_FORMAT;
+    if (!type_format && waiver_format != board.waivers.is_some()) || board.waivers.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!("board.json: waivers require board format {WAIVER_BOARD_FORMAT}, and that format requires one."));
     }
     let silkscreen = board
@@ -2762,7 +2764,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            VIA_TYPE_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | WAIVER_BOARD_FORMAT
             | RELATIONS_BOARD_FORMAT
@@ -2902,6 +2905,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    if type_format != setup.as_ref().is_some_and(|s| !s.stackup().via_types.is_empty()) {
+        return Err(format!("board.json: via_types require {VIA_TYPE_BOARD_FORMAT}, and that format requires at least one via type."));
+    }
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
     // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
     // minimum width, 73 or 81 with a zone island area limit, 82 with both a minimum width and an
@@ -3668,7 +3674,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = WAIVER_BOARD_FORMAT;
+    const NEWEST: &'static str = VIA_TYPE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -6059,7 +6065,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if !board.waivers.is_empty() {
+    if board.setup.as_ref().is_some_and(|setup| !setup.stackup().via_types.is_empty()) {
+        VIA_TYPE_BOARD_FORMAT
+    } else if !board.waivers.is_empty() {
         WAIVER_BOARD_FORMAT
     } else if board.zones.iter().any(|zone| zone.options.hatch.is_some()) {
         HATCHED_ZONE_BOARD_FORMAT

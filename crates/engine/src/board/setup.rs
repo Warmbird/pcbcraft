@@ -203,7 +203,7 @@ pub struct Stackup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_groups: Vec<groups::UserLayerGroup>,
     /// Named construction presets; placed vias keep their own geometry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "via_types::stored", skip_serializing_if = "Vec::is_empty")]
     pub via_types: Vec<via_types::ViaType>,
     /// Nominal finished board thickness.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
