@@ -21,10 +21,12 @@ fn pin_swap_params(mut params: Value) -> Value {
 fn assert_preview_refused(s: &mut Session, mut params: Value, reason: &str) {
     let before = s.snapshot().unwrap();
     let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
     params["expected_revision"] = json!(revision);
     let error = s.execute(PREVIEW_SWAP, &params).unwrap_err();
     assert!(matches!(&error, CommandError::Unavailable(message) if message == reason), "{error}");
     assert_eq!(s.revision(), revision);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert!(s.swap_plan.is_none());
 }
@@ -67,12 +69,17 @@ fn fixture(place_second_gate: bool, initialize: bool) -> (Session, Value) {
 
 /// Optionally route the first interchangeable input to two accepted physical pads.
 fn fixture_with_mapping(place_second_gate: bool, initialize: bool, multipad: bool) -> (Session, Value) {
+    fixture_with_symbol(&quad_symbol(), place_second_gate, initialize, multipad)
+}
+
+/// Exercise changes to the pinned symbol through the same native library loader.
+fn fixture_with_symbol(symbol: &Value, place_second_gate: bool, initialize: bool, multipad: bool) -> (Session, Value) {
     let mut s = Session::default();
     run(&mut s, "project.new", json!({"create_board":true}));
     if multipad {
-        place_with_package(&mut s, &quad_symbol(), &package_with_pad_count(15));
+        place_with_package(&mut s, symbol, &package_with_pad_count(15));
     } else {
-        place(&mut s, &quad_symbol());
+        place(&mut s, symbol);
     }
     let first = s.project().unwrap().symbols()[0].id();
     let part = s.project().unwrap().symbols()[0].component_id();
@@ -110,6 +117,51 @@ fn fixture_with_mapping(place_second_gate: bool, initialize: bool, multipad: boo
         run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
     }
     (s, json!({"board":board,"footprint":footprint,"kind":"gate","from":"a","to":"b"}))
+}
+
+/// Add integrated input leads without moving the wire attachment points.
+fn input_lead() -> Value {
+    json!({"orientation":"right","length_nm":GRID_NM,"style":"line","show_name":true,"show_number":true,
+        "name_height_nm":1_000_000,"number_height_nm":1_000_000})
+}
+
+/// Matching terminal positions alone do not preserve the placed artwork.
+#[test]
+fn gate_swap_refuses_changed_body_or_lead_at_identical_offsets() {
+    let mut symbol = quad_symbol();
+    symbol["units"][1]["drawing"] = json!([{"type":"line","from_nm":[0,0],"to_nm":[0,GRID_NM]}]);
+    let (mut s, params) = fixture_with_symbol(&symbol, true, true, false);
+    assert_preview_refused(&mut s, params, "gate roles must have matching body drawings");
+
+    let mut symbol = quad_symbol();
+    symbol["units"][1]["pins"][1]["appearance"] = input_lead();
+    let (mut s, params) = fixture_with_symbol(&symbol, true, true, false);
+    assert_preview_refused(&mut s, params, "gate roles must have matching pin leads");
+}
+
+/// A declared input pair can become incompatible on just one placed part.
+#[test]
+fn pin_and_gate_swaps_check_selected_electrical_types() {
+    let mut symbol = quad_symbol();
+    symbol["terminals"][1]["name"] = json!("INPUT");
+    symbol["terminals"][1]["alternates"] = json!([{"name":"TX","electrical_type":"output"},{"name":"RX","electrical_type":"input"}]);
+    for unit in [0, 1] {
+        symbol["units"][unit]["pins"][1]["appearance"] = input_lead();
+    }
+    for function in ["TX", "RX"] {
+        let (mut s, gate) = fixture_with_symbol(&symbol, true, false, false);
+        let part = s.project().unwrap().symbols()[0].component_id();
+        run(&mut s, crate::pin_functions::SET, json!({"target":{"part":part,"terminal":"2"},"function":function}));
+        run(&mut s, INITIALIZE_UPDATE_BASELINE, json!({"board":gate["board"]}));
+        for params in [pin_swap_params(gate.clone()), gate] {
+            if function == "TX" {
+                assert_preview_refused(&mut s, params, "exchanged terminals must have matching active electrical types");
+            } else {
+                let report = run(&mut s, PREVIEW_SWAP, params);
+                assert!(report["back_annotation_preview"]["plan_token"].is_string());
+            }
+        }
+    }
 }
 
 /// Convert an explicit review result to an Apply request without inventing its authority.

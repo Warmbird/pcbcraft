@@ -432,8 +432,10 @@ without consuming the reviewed token.
 Resolve duplicate part references before previewing a swap. This workflow
 requires a synchronized accepted board without tracks, vias,
 arcs, teardrops or copper zones. It does not reroute copper or run DRC. Each exchanged terminal
-must map to one physical pad. Both gate drawings must be placed, with matching
-attachment positions for equivalent roles. The engine refuses exchanges that
+must map to one physical pad. Paired terminals must have matching electrical types
+after applying the part's selected alternate functions. Both gates must be placed
+and have identical body drawings, with matching attachment positions and pin
+lead appearances for equivalent roles. The engine refuses exchanges that
 would move generated wire attachments or cause unrelated connectivity changes.
 Gate swaps need no new saved records or format versions. Pin swaps persist sparse
 `pin_slots` overrides on the affected symbol placement using sheet format

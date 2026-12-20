@@ -264,6 +264,17 @@ impl TerminalSwapJob {
         let board = source.target();
         let SwapPreconditions { id, component, part, accepted, package, kind, from, to, swap } = check_swap_preconditions(snapshot, board, &params)?;
         yield_unit().await;
+        // Group declarations compare primary types, but the placed part can select alternates.
+        let active: BTreeMap<_, _> = part
+            .definition
+            .pins()
+            .iter()
+            .filter(|pin| swap.exchange.contains_key(pin.number.as_str()))
+            .map(|pin| (pin.number.as_str(), snapshot.effective_pin(part, pin).1))
+            .collect();
+        if active.len() != swap.exchange.len() || swap.exchange.iter().any(|(a, b)| active.get(a) != active.get(b)) {
+            return Err(CommandError::Unavailable("exchanged terminals must have matching active electrical types".into()));
+        }
         // Imported projects can contain duplicate displayed references. They are not
         // correspondence keys, but must be unambiguous in the review before acceptance.
         let mut references = BTreeSet::new();
@@ -402,12 +413,17 @@ impl SchematicSwap<'_> {
                         .position(|unit| unit.unit_id() == target)
                         .ok_or_else(|| CommandError::InvalidParams("swap group names an unknown symbol unit".into()))?;
                     target.clone_into(&mut replacement.unit);
-                    let target_offsets: BTreeMap<_, _> =
-                        replacement.unit_definition().pins().iter().map(|pin| (pin.number.as_str(), pin.offset)).collect();
+                    if placement.unit_definition().drawing != replacement.unit_definition().drawing {
+                        return Err(CommandError::Unavailable("gate roles must have matching body drawings".into()));
+                    }
+                    let targets: BTreeMap<_, _> = replacement.unit_definition().pins().iter().map(|pin| (pin.number.as_str(), pin)).collect();
                     for pin in placement.unit_definition().pins() {
                         let target_pin = self.exchange.get(pin.number.as_str()).copied().unwrap_or(&pin.number);
-                        if target_offsets.get(target_pin) != Some(&pin.offset) {
+                        let Some(target) = targets.get(target_pin).filter(|target| target.offset == pin.offset) else {
                             return Err(CommandError::Unavailable("gate roles must have matching attachment positions".into()));
+                        };
+                        if target.appearance != pin.appearance {
+                            return Err(CommandError::Unavailable("gate roles must have matching pin leads".into()));
                         }
                     }
                     if !placement.pin_slots.is_empty() {
