@@ -673,7 +673,10 @@ fn pin_swap_exchanges_pad_peers_without_moving_the_gate() {
     let after = s.snapshot().unwrap();
     assert_eq!(after.symbols().len(), before.symbols().len());
     for (a, b) in after.symbols().iter().zip(before.symbols()) {
-        assert_eq!((a.id(), a.component_id(), a.unit_id(), a.position, a.turns(), a.is_mirrored(), &a.field_layout), (b.id(), b.component_id(), b.unit_id(), b.position, b.turns(), b.is_mirrored(), &b.field_layout));
+        assert_eq!(
+            (a.id(), a.component_id(), a.unit_id(), a.position, a.turns(), a.is_mirrored(), &a.field_layout),
+            (b.id(), b.component_id(), b.unit_id(), b.position, b.turns(), b.is_mirrored(), &b.field_layout)
+        );
     }
     assert_eq!(after.symbols()[0].pin_slots(), &BTreeMap::from([("2".into(), "3".into()), ("3".into(), "2".into())]));
     assert_eq!(wire_paths(&after), before_paths, "pin swap must preserve every drawn wire path by ID");

@@ -216,11 +216,8 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         let peer = s.project().unwrap().symbols()[0].id();
         s.apply(CONNECT_PINS, &json!({"from":{"symbol":link,"terminal":"1"},"to":{"symbol":peer,"terminal":"2"},"expected_revision":s.revision()}))
             .unwrap();
-        s.apply(
-            pcbcraft_engine::no_connect::SET,
-            &json!({"target":{"part":part,"terminal":"2"},"marked":true,"expected_revision":s.revision()}),
-        )
-        .unwrap();
+        s.apply(pcbcraft_engine::no_connect::SET, &json!({"target":{"part":part,"terminal":"2"},"marked":true,"expected_revision":s.revision()}))
+            .unwrap();
         s.apply(
             ASSIGN_FOOTPRINT,
             &json!({"board":board,"component":part,"library":"swap-demo","definition":"link-package","definition_revision":1,

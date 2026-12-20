@@ -1664,7 +1664,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
         let has_pin_slots = sheet.symbols.iter().any(|symbol| symbol.pin_slots.is_some());
         if pin_swap_format != has_pin_slots {
-            return Err(format!("{}: swapped pin slots require sheet format 21, and format 21 requires at least one swapped pin slot", reference.file));
+            return Err(format!(
+                "{}: swapped pin slots require sheet format 21, and format 21 requires at least one swapped pin slot",
+                reference.file
+            ));
         }
         // Drawings, buses, bus entries and wire locks have their own formats so older builds
         // refuse them by version, not by an unknown field. Format 18 requires a drawing, formats
