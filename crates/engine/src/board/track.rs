@@ -10,6 +10,7 @@
 use super::geometry::{inside, segment_distance};
 use super::{
     arc::{ArcTrack, geometry::ArcGeometry},
+    clearance::BoundsIndex,
     definition::PadShape,
     geometry::Contour as PadContour,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
@@ -26,9 +27,11 @@ use uuid::Uuid;
 
 /// Add a routed path of straight track segments, with any vias where it changes layer, in one undo step.
 pub const ADD_TRACKS: &str = "pcb.add_tracks";
-/// Place one standalone through via, for stitching or to start a route, in one undo step.
+/// Place one standalone via, for stitching or to start a route, in one undo step. It goes through the
+/// whole board unless `span` names the layers of a blind or buried via.
 pub const ADD_VIA: &str = "pcb.add_via";
-/// Place a linear or circular array of standalone through vias in one undo step.
+/// Place a linear or circular array of standalone vias in one undo step, all with the same optional
+/// `span`.
 pub const ADD_VIA_ARRAY: &str = "pcb.add_via_array";
 /// Move addressed tracks and vias by one displacement, keeping their sizes and layers.
 pub const MOVE_TRACKS: &str = "pcb.move_tracks";
@@ -40,11 +43,15 @@ pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Set or clear per-layer copper overrides and solder-mask openings on addressed vias.
 pub const SET_VIA_PAD_STACK: &str = "pcb.set_via_pad_stack";
+/// Set the copper layers that addressed vias run between.
+pub const SET_VIA_SPAN: &str = "pcb.set_via_span";
 /// Remove addressed track segments and vias without changing footprints or other copper.
 pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
 pub use unroute::UNROUTE_CONNECTION;
 pub(crate) use unroute::{pad_address, pad_address_schema};
+mod land;
+pub(crate) use land::{land_address, land_address_schema, land_on};
 /// Lock or unlock explicitly addressed tracks and vias without changing geometry.
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
@@ -82,6 +89,7 @@ impl DraggedTracks {
 mod arrays;
 pub(crate) mod chains;
 pub mod fanout;
+mod host_fill;
 pub use fanout::{ESCAPE_PADS, FANOUT_PADS};
 mod locks;
 mod loops;
@@ -103,7 +111,10 @@ pub use tune::TUNE_TRACK_LENGTH;
 mod tune_pair;
 pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;
-pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub use pair_route::{
+    BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SavedPair, SidewaysStep, pair_centerline, pair_for_membership, run_direction, saved_pairs,
+    step_ahead, step_ahead_exact,
+};
 pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
 pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
@@ -258,6 +269,9 @@ pub struct Via {
     /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
     pub protection: Option<super::via_protection::ViaProtection>,
+    /// The copper layers a blind or buried via runs between; omission is a via through the whole board.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_span::stored")]
+    pub span: Option<super::via_span::ViaSpan>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
@@ -298,7 +312,7 @@ impl Via {
     /// Resolve the copper land diameter on `layer` against front-to-back copper `order`.
     /// Returns `None` when `layer` is outside `order` or explicitly omitted on that layer.
     pub fn copper_diameter_on(&self, order: &[Uuid], layer: Uuid) -> Option<i64> {
-        if !order.contains(&layer) {
+        if !self.reaches(layer) || !order.contains(&layer) {
             return None;
         }
         match self.pad_stack.as_deref().and_then(|stack| stack.copper_override_on(order, layer)) {
@@ -311,7 +325,7 @@ impl Via {
     /// Resolve the physical conductive diameter on `layer`: the copper land when present,
     /// or the plated barrel (`drill_nm`) when the land is omitted on that layer.
     pub fn conductive_diameter_on(&self, order: &[Uuid], layer: Uuid) -> Option<i64> {
-        if !order.contains(&layer) {
+        if !self.reaches(layer) || !order.contains(&layer) {
             return None;
         }
         Some(self.copper_diameter_on(order, layer).unwrap_or(self.drill_nm))
@@ -339,7 +353,7 @@ impl Via {
     /// plated barrel `drill_nm` when the land is omitted). Uniform vias yield one group.
     pub fn conductive_layer_groups(&self, order: &[Uuid]) -> Vec<(i64, Vec<Uuid>)> {
         let mut groups: Vec<(i64, Vec<Uuid>)> = Vec::new();
-        for &layer in order {
+        for &layer in order.iter().filter(|&&layer| self.reaches(layer)) {
             let diameter = self.copper_diameter_on(order, layer).unwrap_or(self.drill_nm);
             if let Some((_, layers)) = groups.iter_mut().find(|(d, _)| *d == diameter) {
                 layers.push(layer);
@@ -409,8 +423,14 @@ fn copper_layer_ids(project: &Project) -> BTreeSet<Uuid> {
     project.board.setup.iter().flat_map(|setup| setup.layers()).filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect()
 }
 
+/// The board's copper layers from the top; empty on an unconfigured board.
+pub(crate) fn copper_stack(project: &Project) -> Vec<Uuid> {
+    project.board.setup.iter().flat_map(|setup| setup.copper_stack()).map(|copper| copper.layer).collect()
+}
+
 /// Validate every segment and via of a candidate board, then sort each by ID for diff-stable
-/// saves and bulk command lookups. Vias need at least two copper layers to pass between.
+/// saves and bulk command lookups. Vias need at least two copper layers to pass between, and
+/// their spans are resolved against the board setup.
 pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]) -> Result<(), String> {
     validate_counts(tracks.len(), vias.len())?;
     let copper = copper_layer_ids(project);
@@ -420,6 +440,7 @@ pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]
         check_track(track, &copper, &mut ids)?;
     }
     check_via_layers(!vias.is_empty(), &copper)?;
+    super::via_span::resolve(&copper_stack(project), vias)?;
     for via in vias.iter() {
         check_via(via, &order, &mut ids)?;
     }
@@ -1154,8 +1175,8 @@ thread_local! {
     pub(in crate::board) static WHOLE_BOARD_ISLANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a through via touches any pad, straight or arc track, or other via, by the island
-/// builder's own contact tests. One pass over the board's copper without resolving islands; a
+/// Whether a via touches any pad, straight or arc track, or other via on a layer it reaches, by the
+/// island builder's own contact tests. One pass over the board's copper without resolving islands; a
 /// bounding-box test rejects distant items before any contour is built.
 /// Invalid arc geometry is an error, as it is for island building.
 pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool, String> {
@@ -1317,6 +1338,31 @@ impl CopperShape {
     }
 }
 
+/// Build linear revision-comparison islands, including direct pad contact, using
+/// the same exact contact predicate as routed islands. The count measures unordered
+/// bounds overlaps before the contact test; dense envelopes can still be expensive.
+pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via], ties: &DirectPadTies) -> (Vec<Vec<usize>>, usize) {
+    // This traversal supplies its own candidates; skip building the pair index.
+    let mut builder = IslandBuilder::new(lands, tracks, vias);
+    let index = BoundsIndex::new(builder.bounds.clone());
+    let mut candidates = 0;
+    for (i, envelope) in builder.bounds.iter().copied().enumerate() {
+        for j in index.candidates(envelope, 0.).into_iter().take_while(|&j| j < i) {
+            candidates += 1;
+            // Only direct pad contacts can be intentional ties, never a routed bridge.
+            if let (Some(a), Some(b)) = (lands.get(i), lands.get(j))
+                && allows_direct_pad_tie(ties.member(&a.key), ties.member(&b.key))
+            {
+                continue;
+            }
+            if builder.routed_contact(i, j) {
+                join(&mut builder.parent, i, j);
+            }
+        }
+    }
+    (builder.finish(lands, tracks, vias).1, candidates)
+}
+
 /// Copper items (pads, tracks, vias and arcs together) below which island contact phases enumerate
 /// neighbors directly instead of building a bounds index. Retains the original small-board
 /// threshold for contact preparation.
@@ -1389,7 +1435,7 @@ impl IslandBuilder {
             .iter()
             .map(|l| Some(l.layers.clone()))
             .chain(tracks.iter().map(|t| Some(vec![t.layer])))
-            .chain(std::iter::repeat_n(None, vias.len()))
+            .chain(vias.iter().map(Via::span_layers))
             .collect();
         let pairwise = compares_every_pair(shapes.len());
         Self::with_path(lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(lands)
@@ -1427,7 +1473,7 @@ impl IslandBuilder {
             .iter()
             .map(|l| Some(l.layers.clone()))
             .chain(items.tracks.iter().map(|t| Some(vec![t.layer])))
-            .chain(std::iter::repeat_n(None, items.vias.len()))
+            .chain(items.vias.iter().map(Via::span_layers))
             .chain(items.arcs.iter().map(|a| Some(vec![a.layer])))
             .collect();
         let pairwise = compares_every_pair(shapes.len());
@@ -1640,7 +1686,7 @@ impl IslandBuilder {
         Ok(self.node >= end)
     }
 
-    /// Test one pair in node order (`i > j`). Through vias span all copper layers. The
+    /// Test one pair in node order (`i > j`). A via without a span has copper on every layer. The
     /// caller selects whether to enumerate pad-only pairs apart from the routed walk.
     fn routed_contact(&self, i: usize, j: usize) -> bool {
         let (a, b) = (self.bounds[i], self.bounds[j]);
@@ -1737,7 +1783,7 @@ impl IslandBuilder {
 }
 
 /// Whether two objects can touch on some copper layer: layered objects need a common layer,
-/// and a through via (`None`) reaches any object that has a layer.
+/// and a via through the whole board (`None`) reaches any object that has a layer.
 fn shares_layer(a: Option<&Vec<Uuid>>, b: Option<&Vec<Uuid>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.iter().any(|layer| b.contains(layer)),
@@ -2582,7 +2628,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             if !view.teardrops().is_empty() {
                 return Err(CommandError::Unavailable(super::teardrop::EXPLICIT_DIMENSIONS.into()));
             }
-            view.route_rules_at(at, layer)?.filter(|policy| policy.has_dimensions())
+            let found = if command == ADD_VIA {
+                view.via_rules_at(at, super::via_span::param(project, params)?.as_ref())?
+            } else {
+                view.route_rules_at(at, layer)?
+            };
+            found.filter(|policy| policy.has_dimensions())
         }
     } else {
         None
@@ -2644,6 +2695,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     locked: false,
                     stitch_group: None,
                     protection: None,
+                    span: None,
                     at: pair[0],
                     diameter_nm,
                     drill_nm,
@@ -2669,6 +2721,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 locked: false,
                 stitch_group: None,
                 protection: None,
+                span: None,
                 at: points[change.at],
                 diameter_nm,
                 drill_nm,
@@ -2693,6 +2746,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             locked: false,
             stitch_group: None,
             protection: None,
+            span: super::via_span::param(project, params)?,
             at,
             diameter_nm,
             drill_nm,
@@ -2700,7 +2754,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             test_points: Default::default(),
         });
     } else if command == ADD_VIA_ARRAY {
-        arrays::add(params, &mut vias, &mut added)?;
+        arrays::add(params, super::via_span::param(project, params)?, &mut vias, &mut added)?;
     } else if command == super::via_nets::SET_VIA_NET {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |v| v.id).is_ok())?;
         if changed.is_empty()
@@ -2817,6 +2871,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let boxed = pad_stack.map(Box::new);
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             via.pad_stack = boxed.clone();
+        }
+        added.extend(changed);
+    } else if command == SET_VIA_SPAN {
+        let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
+        if changed.is_empty() {
+            return Err(CommandError::InvalidParams("name at least one via".into()));
+        }
+        let span = super::via_span::param(project, params)?;
+        for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
+            via.span = span.clone();
         }
         added.extend(changed);
     } else {

@@ -21,7 +21,7 @@ use crate::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/96";
+const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/100";
 const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
@@ -107,9 +107,9 @@ fn uniform_via_keeps_legacy_format_and_tented_masks() {
 }
 
 /// Format 96 activates lazily for via pad stacks, round-trips byte-for-byte, rejects older headers
-/// with a via pad stack and format 96 without one, and reverts when cleared back to uniform.
+/// with a via pad stack and format 100 without one, and reverts when cleared back to uniform.
 #[test]
-fn per_layer_via_pad_stack_format_96_round_trip_and_strict_gating() {
+fn per_layer_via_pad_stack_format_100_round_trip_and_strict_gating() {
     let mut session = four_layer_fixture();
     let [front, inner1, inner2, back] = four_copper(&session);
     let at = pt(20_000_000, 20_000_000);
@@ -154,10 +154,10 @@ fn per_layer_via_pad_stack_format_96_round_trip_and_strict_gating() {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replacen(VIA_PADSTACK_BOARD_FORMAT, older, 1).into_bytes());
         let error = decode_documents(&downgraded).unwrap_err();
-        assert!(error.contains("require board format 96"), "unexpected error for {older}: {error}");
+        assert!(error.contains("require board format 100"), "unexpected error for {older}: {error}");
     }
 
-    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 96 alone is refused.
+    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 100 alone is refused.
     let via_id = view(&session).vias()[0].id;
     session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
     let (plain, path, board) = save_board(&session);
@@ -165,7 +165,7 @@ fn per_layer_via_pad_stack_format_96_round_trip_and_strict_gating() {
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let mut raised = plain.clone();
     raised.insert(path, plain_text.replacen(CURRENT_BOARD_FORMAT, VIA_PADSTACK_BOARD_FORMAT, 1).into_bytes());
-    assert!(decode_documents(&raised).unwrap_err().contains("format 96 requires one"));
+    assert!(decode_documents(&raised).unwrap_err().contains("format 100 requires one"));
 }
 
 /// Gerber export flashes each layer's resolved copper diameter, omits suppressed inner lands,
@@ -535,7 +535,7 @@ fn per_layer_via_drc_annular_ring_diameter_and_dirty_tracking() {
 }
 
 /// Command validation, undo/redo, dry_run, no-op stability, lock/short/topology refusals,
-/// clipboard format 16 round-trip & stackup rejection, and teardrop resolution on per-layer vias.
+/// clipboard format 18 round-trip & stackup rejection, and teardrop resolution on per-layer vias.
 #[test]
 fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
     let mut session = four_layer_fixture();
@@ -613,10 +613,10 @@ fn via_pad_stack_commands_topology_clipboard_and_teardrop() {
         "removing copper layers referenced by a via pad_stack must be refused"
     );
 
-    // Clipboard format 16: copy preserves via pad_stack and pastes on 4-layer, refused on 2-layer.
+    // Clipboard format 18: copy preserves via pad_stack and pastes on 4-layer, refused on 2-layer.
     let copied = session.execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()})).unwrap();
     let text = copied["clipboard"].as_str().unwrap().to_owned();
-    assert!(text.contains("\"pcbcraft-clipboard/16\""), "clipboard with via pad_stack must use format 16: {text}");
+    assert!(text.contains("\"pcbcraft-clipboard/18\""), "clipboard with via pad_stack must use format 18: {text}");
     session.apply(PASTE, &json!({"text": text, "x_nm": 25_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()})).unwrap();
     assert_eq!(view(&session).vias().len(), 2);
     assert_eq!(view(&session).vias()[0].pad_stack, view(&session).vias()[1].pad_stack);

@@ -81,7 +81,7 @@ fn count_stitching_vias(
     }
     let island_bounds: Vec<Option<[f64; 4]>> = zone.islands.iter().map(|island| island.region.bounds_nm()).collect();
     let mut count = 0_usize;
-    for via in view.vias() {
+    for via in view.vias().iter().filter(|via| via.reaches(zone.layer)) {
         if let Some(assignment) = via.net_assignment
             && (view.via_net_state(assignment) != "active" || assignment.net != zone.net)
         {

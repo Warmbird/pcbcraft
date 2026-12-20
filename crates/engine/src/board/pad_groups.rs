@@ -344,16 +344,16 @@ fn check_placed_tie(
         return Err(format!("Net tie {:?} on {} touches another footprint.", group.id, placed.reference));
     }
 
-    let touches = |layer: Option<uuid::Uuid>, route: &Contour| {
+    let touches = |layers: Option<&[uuid::Uuid]>, route: &Contour| {
         conductors
             .iter()
             .flatten()
-            .any(|(copper_layer, contour)| layer.is_none_or(|layer| *copper_layer == layer) && connectivity::touching(contour, route))
+            .any(|(copper_layer, contour)| layers.is_none_or(|layers| layers.contains(copper_layer)) && connectivity::touching(contour, route))
     };
     let track_contacts = view
         .tracks()
         .iter()
-        .filter(|track| touches(Some(track.layer), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
+        .filter(|track| touches(Some(&[track.layer]), &Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.0)))
         .map(|track| track.id);
     let order = view.copper_order();
     let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(view);
@@ -361,7 +361,7 @@ fn check_placed_tie(
         .vias()
         .iter()
         .filter(|via| {
-            if via.has_pad_stack() && !order.is_empty() {
+            if (via.has_pad_stack() || via.span.is_some()) && !order.is_empty() {
                 resolved.via_conductive_layer_groups(via, &order).into_iter().any(|(diameter, layers)| {
                     let contour = Contour::capsule(via.at, via.at, diameter as f64 / 2.0);
                     layers.into_iter().any(|layer| touches(Some(layer), &contour))
@@ -373,7 +373,7 @@ fn check_placed_tie(
         .map(|via| via.id);
     let mut contacts: Vec<_> = track_contacts.chain(via_contacts).collect();
     for arc in view.arc_tracks() {
-        if touches(Some(arc.layer), &Contour::circular(arc).map_err(|error| error.to_string())?) {
+        if touches(Some(&[arc.layer]), &Contour::circular(arc).map_err(|error| error.to_string())?) {
             contacts.push(arc.id);
         }
     }
@@ -599,6 +599,9 @@ mod tests {
             logical.sort_unstable();
             resumable.sort_unstable();
             assert_eq!(resumable, logical);
+            let (mut compared, _) = super::super::track::comparison_islands(&lands, tracks, &[], &ties);
+            compared.sort_unstable();
+            assert_eq!(compared, logical);
         }
     }
 

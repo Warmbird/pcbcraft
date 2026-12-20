@@ -1,6 +1,6 @@
 //! Dynamic per-inner-layer land resolution for unconnected inner layers on vias and through-hole
 //! pads: Done test, custom shapes, opposite-net clearance/DRC, arcs, filled zones, storage format
-//! gating (board/97, clipboard/17, footprint/27), and command/validation boundaries.
+//! gating (board/101, clipboard/19, footprint/27), and command/validation boundaries.
 
 use super::*;
 use crate::{
@@ -23,8 +23,8 @@ use crate::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const UNCONNECTED_INNER_BOARD_FORMAT: &str = "pcbcraft-board/97";
-const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/96";
+const UNCONNECTED_INNER_BOARD_FORMAT: &str = "pcbcraft-board/101";
+const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/100";
 const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 
 fn pt(x_nm: i64, y_nm: i64) -> Point {
@@ -721,10 +721,10 @@ fn through_hole_pad_unconnected_inner_and_footprint_format_26() {
     assert!(def.validate().unwrap_err().contains("pcbcraft-footprint/27"));
 }
 
-/// Board format 97 and clipboard format 17 lazy activation, byte-for-byte round-trip, downgrade
+/// Board format 101 and clipboard format 19 lazy activation, byte-for-byte round-trip, downgrade
 /// refusal, empty-upgrade refusal, and format revert when cleared.
 #[test]
-fn board_format_97_and_clipboard_format_17_round_trip_and_strict_gating() {
+fn board_format_101_and_clipboard_format_19_round_trip_and_strict_gating() {
     let mut session = four_layer_fixture();
     let at = pt(20_000_000, 20_000_000);
     session
@@ -746,19 +746,19 @@ fn board_format_97_and_clipboard_format_17_round_trip_and_strict_gating() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
-    // Downgrading format 97 -> 96, 68 or current with unconnected_inner must be refused.
+    // Downgrading format 101 -> 96, 68 or current with unconnected_inner must be refused.
     let text = String::from_utf8(saved[&path].clone()).unwrap();
     for older in [VIA_PADSTACK_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, CURRENT_BOARD_FORMAT] {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replacen(UNCONNECTED_INNER_BOARD_FORMAT, older, 1).into_bytes());
-        assert!(decode_documents(&downgraded).unwrap_err().contains("format 97"), "expected format 97 refusal for {older}");
+        assert!(decode_documents(&downgraded).unwrap_err().contains("format 101"), "expected format 101 refusal for {older}");
     }
 
-    // Clipboard format 17 round-trip and strict gating.
+    // Clipboard format 19 round-trip and strict gating.
     let copied = session.execute(COPY, &json!({"items": {"vias": [via_id]}, "expected_revision": session.revision()})).unwrap();
     let clip_text = copied["clipboard"].as_str().unwrap().to_owned();
-    assert!(clip_text.contains("\"pcbcraft-clipboard/17\""), "clipboard with unconnected_inner must use format 17: {clip_text}");
-    let downgraded_clip = clip_text.replacen("pcbcraft-clipboard/17", "pcbcraft-clipboard/16", 1);
+    assert!(clip_text.contains("\"pcbcraft-clipboard/19\""), "clipboard with unconnected_inner must use format 19: {clip_text}");
+    let downgraded_clip = clip_text.replacen("pcbcraft-clipboard/19", "pcbcraft-clipboard/18", 1);
     assert!(
         session
             .apply(PASTE, &json!({"text": downgraded_clip, "x_nm": 24_000_000, "y_nm": 20_000_000, "expected_revision": session.revision()}))
@@ -769,7 +769,7 @@ fn board_format_97_and_clipboard_format_17_round_trip_and_strict_gating() {
     assert_eq!(view(&session).vias().len(), 2);
     assert!(view(&session).vias().iter().all(crate::board::track::Via::has_unconnected_inner));
 
-    // Clearing unconnected_inner reverts board format to CURRENT_BOARD_FORMAT; format 97 without
+    // Clearing unconnected_inner reverts board format to CURRENT_BOARD_FORMAT; format 101 without
     // unconnected_inner is refused.
     let all_vias: Vec<_> = view(&session).vias().iter().map(|v| v.id).collect();
     session.apply(SET_VIA_PAD_STACK, &json!({"vias": all_vias, "pad_stack": null, "expected_revision": session.revision()})).unwrap();
@@ -778,7 +778,7 @@ fn board_format_97_and_clipboard_format_17_round_trip_and_strict_gating() {
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let mut raised = plain.clone();
     raised.insert(path, plain_text.replacen(CURRENT_BOARD_FORMAT, UNCONNECTED_INNER_BOARD_FORMAT, 1).into_bytes());
-    assert!(decode_documents(&raised).unwrap_err().contains("format 97"));
+    assert!(decode_documents(&raised).unwrap_err().contains("format 101"));
 }
 
 /// Validation boundaries, refusals, dry-run, and single-step undo on `unconnected_inner`.

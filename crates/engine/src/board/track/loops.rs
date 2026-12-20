@@ -3928,7 +3928,7 @@ fn via_conductive_groups_for(
             };
         }
     }
-    vec![(via.diameter_nm, None)]
+    vec![(via.diameter_nm, via.span_layers())]
 }
 
 /// Conductive shape(s) of one island item (pad, via, or track), retaining one logical node per

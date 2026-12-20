@@ -137,6 +137,14 @@ impl BoardView<'_> {
         via.protection.or(self.project().board.via_protection)
     }
 
+    /// Whether `via` reaches the board's front face, or its back face with `bottom`. Without a
+    /// board setup every via goes through.
+    pub fn via_on_face(self, via: &Via, bottom: bool) -> bool {
+        let Some(setup) = self.setup() else { return true };
+        let layer = if bottom { setup.copper_stack().last() } else { setup.copper_stack().next() };
+        layer.is_none_or(|layer| via.reaches(layer.layer))
+    }
+
     /// Resolved solder-mask opening diameter for a via on `surface` (`Front` or `Back`),
     /// returning `None` when the face is tented or covered.
     ///
@@ -147,6 +155,9 @@ impl BoardView<'_> {
     /// copper land diameter on `surface`, or stays covered (`None`) when that outer land is
     /// omitted.
     pub fn via_solder_mask_diameter_nm(self, via: &Via, surface: super::setup::Side) -> Option<i64> {
+        if !self.via_on_face(via, surface == super::setup::Side::Back) {
+            return None;
+        }
         if let Some(feature) = via.pad_stack.as_deref().and_then(|stack| stack.mask_for(surface)) {
             return match feature {
                 super::padstack::ViaLayerFeature::Circle { diameter_nm } => Some(diameter_nm),

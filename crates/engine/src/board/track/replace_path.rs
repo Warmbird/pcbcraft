@@ -392,7 +392,7 @@ impl ContactCheck {
     /// one per run segment the box lookup returns, since collecting and ordering those matches
     /// grows with their number; the caller's step then yields once that spends its budget.
     fn consider(&mut self, subject: Subject) -> usize {
-        let (Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape)) = &subject else { return 1 };
+        let (Subject::Track(_, shape) | Subject::Via(_, shape, _) | Subject::Land(_, shape)) = &subject else { return 1 };
         let bounds = shape.bounds();
         if !boxes_meet(bounds, self.reach) {
             return 1;
@@ -419,7 +419,7 @@ impl ContactCheck {
     ) -> usize {
         let Some(probe) = self.probe.as_mut() else { return 0 };
         let (segments, shape) = match &probe.subject {
-            Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape) => (&self.old, shape),
+            Subject::Track(_, shape) | Subject::Via(_, shape, _) | Subject::Land(_, shape) => (&self.old, shape),
             Subject::Kept(index) => (&self.new, &self.contacts[*index].shape),
         };
         let (mut spent, mut hit) = (0, None);

@@ -241,7 +241,7 @@ fn shape(items: CopperItems<'_>, node: usize) -> Option<(CopperShape, Option<Vec
     } else if let Some(via) = items.vias.get(node - items.lands.len() - items.tracks.len()) {
         let index = node - items.lands.len() - items.tracks.len();
         let groups = items.via_groups.and_then(|groups| groups.get(index)).map(Vec::as_slice);
-        (CopperShape::via_with_groups(via, items.copper_order, groups), None)
+        (CopperShape::via_with_groups(via, items.copper_order, groups), via.span_layers())
     } else {
         let arc = items.arcs.get(node - items.lands.len() - items.tracks.len() - items.vias.len())?;
         (CopperShape::Arc(ArcGeometry::from_track(arc).ok()?), Some(vec![arc.layer]))

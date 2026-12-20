@@ -185,6 +185,7 @@ impl InnerLandResolution {
         order
             .iter()
             .copied()
+            .filter(|&layer| via.reaches(layer))
             .map(|layer| ResolvedViaLayer { layer, connected: false, land_diameter_nm: via.copper_diameter_on(order, layer) })
             .collect()
     }
@@ -670,7 +671,7 @@ impl Work {
             .map(|via| {
                 let mut groups: BTreeMap<i64, Vec<Uuid>> = BTreeMap::new();
                 let policy = via.pad_stack.as_deref().and_then(|s| s.unconnected_inner);
-                for &layer in order {
+                for &layer in order.iter().filter(|&&layer| via.reaches(layer)) {
                     let static_diam = via.copper_diameter_on(order, layer);
                     let diam = match (self.inner.contains(&layer), static_diam) {
                         (true, Some(base_diam)) => match policy {
@@ -849,6 +850,7 @@ impl Work {
                 .order
                 .iter()
                 .copied()
+                .filter(|&layer| via.reaches(layer))
                 .map(|layer| {
                     let static_diam = via.copper_diameter_on(&self.order, layer);
                     let test_diam = static_diam.unwrap_or(via.drill_nm);

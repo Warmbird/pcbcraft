@@ -300,7 +300,7 @@ impl BoardView<'_> {
             let resolved = super::padstack::inner_lands::InnerLandResolution::for_board(self);
             for via in self.vias() {
                 if let Some(&node) = copper.island_for(&via.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
-                    if via.has_pad_stack() && !order.is_empty() {
+                    if (via.has_pad_stack() || via.span.is_some()) && !order.is_empty() {
                         if resolved.via_conductive_layer_groups(via, &order).into_iter().any(|(diameter_nm, layers)| {
                             let contour = PadContour::capsule(via.at, via.at, diameter_nm.max(0) as f64 / 2.0);
                             touches_any(&layers, &contour)

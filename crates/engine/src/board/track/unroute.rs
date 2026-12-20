@@ -207,6 +207,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         setup: source.setup.clone(),
         silkscreen: source.silkscreen,
         rules: source.rules.clone(),
+        waivers: source.waivers.clone(),
         placement_origin: source.placement_origin.clone(),
         assembly_profiles: copy_items(&source.assembly_profiles).await,
         tracks: kept_tracks,
@@ -577,7 +578,8 @@ struct Contacts {
     pad_contours: Vec<PadContour>,
     shapes: Vec<CopperShape>,
     bounds: Vec<[f64; 4]>,
-    layers: Vec<Vec<Uuid>>,
+    /// The layers of each node; `None` for a via through the whole board.
+    layers: Vec<Option<Vec<Uuid>>>,
     index: Index,
     pads: usize,
     pad_group: Vec<Option<usize>>,

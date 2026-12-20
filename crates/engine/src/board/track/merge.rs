@@ -48,15 +48,16 @@ impl Planner {
 
     /// Plan [`super::STRAIGHTEN_TRACKS`] over the prepared board query with the same budget,
     /// cancellation and result. `canceled` is the job's flag, which a zone fill samples while it
-    /// keeps one planning unit busy.
+    /// keeps one planning unit busy. `host` calculates those fills in the browser instead.
     pub(super) fn straighten(
         snapshot: Arc<Project>,
         target: BoardTarget,
         query: Arc<clearance::ClearanceQuery>,
         params: Arc<Value>,
         canceled: Arc<AtomicBool>,
+        host: super::host_fill::HostFill,
     ) -> Self {
-        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
+        Self { work: Box::pin(async move { super::straighten::prepare(&snapshot, target, &query, &params, &canceled, &host).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining planning state between polls.
@@ -140,7 +141,8 @@ impl Span {
     }
 }
 
-/// Copper that is not a track: vias on every layer and pads on their own layers. Each list is
+/// Copper that is not a track: vias on the layers they reach, `None` for all of them, and pads on
+/// their own layers. Each list is
 /// sorted by left edge and keeps its widest item, so a point query visits only nearby copper.
 struct Obstacles {
     vias: Vec<([f64; 4], PadContour, Option<Vec<Uuid>>)>,
@@ -157,7 +159,7 @@ impl Obstacles {
         let mut vias = Vec::with_capacity(view.vias().len());
         for via in view.vias() {
             yield_unit().await;
-            if via.has_pad_stack() && !order.is_empty() {
+            if (via.has_pad_stack() || via.span.is_some()) && !order.is_empty() {
                 for (diameter, layers) in resolved.via_conductive_layer_groups(via, &order) {
                     let contour = PadContour::capsule(via.at, via.at, diameter as f64 / 2.);
                     vias.push((contour.bounds(), contour, Some(layers)));
@@ -186,7 +188,7 @@ impl Obstacles {
         Self { vias, via_width, pads, pad_width }
     }
 
-    /// Whether a via, or a pad on `layer`, touches the round end of a `width_nm` track at `at`.
+    /// Whether a via or pad with copper on `layer` touches the round end of a `width_nm` track at `at`.
     fn touch(&self, at: Point, layer: Uuid, width_nm: i64) -> bool {
         let radius = width_nm as f64 / 2.;
         let (x, y) = (at.x_nm as f64, at.y_nm as f64);

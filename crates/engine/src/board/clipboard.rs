@@ -34,10 +34,11 @@ const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 /// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
 const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
-const VIA_PADSTACK_FORMAT: &str = "pcbcraft-clipboard/16";
-const UNCONNECTED_INNER_FORMAT: &str = "pcbcraft-clipboard/17";
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
+const VIA_PADSTACK_FORMAT: &str = "pcbcraft-clipboard/18";
+const UNCONNECTED_INNER_FORMAT: &str = "pcbcraft-clipboard/19";
 
-/// Select the board format for the ratings and hole definitions carried by its circuits.
+/// Select the board format for ratings and hole definitions when no copied symbol has swap groups.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
     use crate::clipboard::HoleContent;
     let rated = circuits.iter().any(|circuit| circuit.fragment.has_rated_parts());
@@ -437,7 +438,8 @@ fn circuit_selection(project: &Project, components: &BTreeSet<u64>) -> Selection
 impl BoardFragment {
     /// Capture selected physical objects plus their exact placed packages and closed logical
     /// component scope. Circuit fragments retain source sheet identities; no flattening is implicit.
-    /// Selections containing zones and boards with unsupported copper are refused in full.
+    /// Selections containing zones or a blind or buried via, and boards with unsupported copper, are
+    /// refused in full.
     /// Cut also refuses marked test points and vias with their own protection, which no board
     /// clipboard format carries; Copy drops via protection instead. Likewise Cut refuses vias in a
     /// stitch group, whose membership no clipboard format carries; Copy leaves the group behind.
@@ -463,6 +465,7 @@ impl BoardFragment {
         {
             return Err(invalid("copy needs existing selected board objects"));
         }
+        super::via_span::require_through(&vias, "Board copy").map_err(CommandError::Unavailable)?;
         if cut && (footprints.iter().any(|footprint| !footprint.test_points.is_empty()) || vias.iter().any(|via| !via.test_points.is_empty())) {
             return Err(invalid("Cut would discard test-point marks. Use Move to relocate marked objects."));
         }
@@ -556,7 +559,8 @@ impl BoardFragment {
 
     /// Decode untrusted bounded text, using native schematic codecs and the existing physical
     /// geometry validators before any destination is addressed or any identity is allocated.
-    /// Refuse footprint lock intent and via stitch groups, which are not part of the clipboard format.
+    /// Refuse footprint lock intent, via stitch groups and via spans, which are not part of the
+    /// clipboard format.
     pub fn from_text(text: &str) -> Result<Self, CommandError> {
         if text.len() > crate::clipboard::MAX_BYTES {
             return Err(invalid("clipboard exceeds the 8 MiB limit"));
@@ -577,9 +581,10 @@ impl BoardFragment {
         let has_arcs = !envelope.arcs.is_empty();
         let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
         let code_format = envelope.format == CODE_DRAWING_FORMAT;
+        let grouped_format = envelope.format == SWAP_GROUP_FORMAT;
         // Both carry arcs, text and fills without requiring them.
         let stack_format = matches!(envelope.format.as_str(), VIA_PADSTACK_FORMAT | UNCONNECTED_INNER_FORMAT);
-        let arc_format = envelope.format == ARC_FORMAT || code_format || stack_format;
+        let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format || stack_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
         let unconnected_inner = envelope.vias.iter().any(Via::has_unconnected_inner)
@@ -587,7 +592,7 @@ impl BoardFragment {
         let via_padstack = envelope.vias.iter().any(Via::has_pad_stack);
         if unconnected_inner != (envelope.format == UNCONNECTED_INNER_FORMAT)
             || (!unconnected_inner && via_padstack != (envelope.format == VIA_PADSTACK_FORMAT))
-            || (!stack_format && code != code_format)
+            || (!grouped_format && !stack_format && code != code_format)
             || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
             || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
@@ -603,6 +608,7 @@ impl BoardFragment {
                     | SLOT_FORMAT
                     | RATED_CIRCUIT_FORMAT
                     | RATED_SLOT_FORMAT
+                    | SWAP_GROUP_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -648,12 +654,16 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
+        let has_swap = circuits.iter().any(|circuit| circuit.fragment.has_swap_groups());
+        if !stack_format && grouped_format != has_swap {
+            return Err(invalid("board clipboard swap-group format must match its copied circuits"));
+        }
         let pinned_format = circuit_format(&circuits);
         refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if !stack_format && !code_format && arc_format != curved {
+        if !grouped_format && !stack_format && !code_format && arc_format != curved {
             return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
@@ -732,6 +742,9 @@ impl BoardFragment {
             if via.protection.is_some() {
                 return Err(invalid("via protection is not supported by the board clipboard format"));
             }
+            if via.span.is_some() {
+                return Err(invalid("blind and buried vias are not supported by the board clipboard format"));
+            }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
             }
@@ -789,6 +802,8 @@ impl BoardFragment {
                 UNCONNECTED_INNER_FORMAT
             } else if self.vias.iter().any(Via::has_pad_stack) {
                 VIA_PADSTACK_FORMAT
+            } else if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
+                SWAP_GROUP_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
                 CODE_DRAWING_FORMAT
             } else if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
