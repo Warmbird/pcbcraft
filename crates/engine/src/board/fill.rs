@@ -877,7 +877,7 @@ pub(in crate::board) fn compute_cancellable(
     let pairs = super::class_rules::PairRules::new(project);
     let mut zone_rules = BTreeMap::new();
     for zone in view.zones() {
-        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
+        if zone_rules.contains_key(&zone.net) || !zone.fillable(project) {
             continue;
         }
         let rules = super::class_rules::zone_clearance_rules(view, zone.net).map_err(|error| error.to_string())?;
