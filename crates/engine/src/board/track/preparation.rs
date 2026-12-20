@@ -1183,12 +1183,34 @@ impl CopperEditJob {
         let snapshot = source.snapshot.clone();
         let view = snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let nets = super::straighten::loop_nets(&snapshot, view, &self.params)?;
+        let ids = |key: &str| -> Result<BTreeSet<Uuid>, CommandError> {
+            self.params
+                .get(key)
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map(Option::unwrap_or_default)
+                .map_err(|_| CommandError::InvalidParams(format!("Invalid {key}.")))
+        };
+        let keep = ids("keep_tracks")?;
+        let selected = ids("selected")?;
+        if !selected.is_empty() && (keep.is_empty() || self.params["dry_run"] == true) {
+            return Err(CommandError::InvalidParams("Applying selected loops requires keep_tracks and cannot use dry_run.".into()));
+        }
+        if keep
+            .iter()
+            .any(|id| view.tracks().binary_search_by_key(id, |t| t.id).is_err() && view.arc_tracks().binary_search_by_key(id, |t| t.id).is_err())
+        {
+            return Err(CommandError::InvalidParams("Unknown keep_tracks segment.".into()));
+        }
         if view.tracks().is_empty() && view.arc_tracks().is_empty() {
+            if !selected.is_empty() {
+                return Err(CommandError::InvalidParams("No loops to select.".into()));
+            }
             self.loop_removal = Some(LoopRemovalReport { loops: Some(Vec::new()), ..LoopRemovalReport::default() });
             self.finish_prepared()?;
             return Ok(true);
         }
-        self.loop_scope = Some(loops::Sweep { nets });
+        self.loop_scope = Some(loops::Sweep { nets, board: source.target.board, revision: source.revision(), keep, selected, allowed: None });
         self.candidate = Some(snapshot.clone());
         self.phase = 1;
         self.work = 0;
@@ -2287,10 +2309,10 @@ impl CopperEditJob {
 /// Read the loop-removal flags (`remove_loops`, `dry_run`, `remove_vias`) for `pcb.add_tracks`
 /// edits. `remove_vias` defaults to `true` when omitted so loop removal removes redundant
 /// internal vias unless the caller opts out with `remove_vias: false`. `pcb.remove_loops`
-/// always removes loops, with their vias, and reads only `dry_run`.
+/// previews unless the caller supplies a reviewed selection.
 fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
     if command == REMOVE_LOOPS {
-        return (true, params.get("dry_run").and_then(Value::as_bool) == Some(true), true);
+        return (true, params.get("selected").is_none() || params["dry_run"] == true, true);
     }
     if command != ADD_TRACKS {
         return (false, false, true);

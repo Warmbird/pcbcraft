@@ -5602,7 +5602,7 @@ fn standalone_remove_loops_over_mcp_and_live_editor() {
     let upper = add_route(
         json!([{"x_nm": 0, "y_nm": 0}, {"x_nm": 0, "y_nm": 10_000_000}, {"x_nm": 10_000_000, "y_nm": 10_000_000}, {"x_nm": 10_000_000, "y_nm": 0}]),
     );
-    let _lower = add_route(
+    let lower = add_route(
         json!([{"x_nm": 0, "y_nm": 0}, {"x_nm": 0, "y_nm": -4_000_000}, {"x_nm": 10_000_000, "y_nm": -4_000_000}, {"x_nm": 10_000_000, "y_nm": 0}]),
     );
     let snapshot = setup.snapshot().unwrap();
@@ -5626,7 +5626,7 @@ fn standalone_remove_loops_over_mcp_and_live_editor() {
     let preview = call(
         &mut server,
         "execute",
-        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "dry_run": true, "expected_revision": rev}}),
+        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "keep_tracks": lower, "dry_run": true, "expected_revision": rev}}),
     );
     assert_ne!(preview["isError"], true, "{preview}");
     let preview = body(&preview);
@@ -5638,11 +5638,10 @@ fn standalone_remove_loops_over_mcp_and_live_editor() {
     assert_eq!(preview["loop_removal"]["loops"][0]["length_nm"], 30_000_000);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 
-    let applied = call(
-        &mut server,
-        "execute",
-        json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev}}),
-    );
+    let row = &preview["loop_removal"]["loops"][0];
+    assert_eq!(row["retained"]["tracks"], json!(lower));
+    let reviewed = json!({"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev, "keep_tracks":lower, "selected":[row["selection"]]}});
+    let applied = call(&mut server, "execute", reviewed.clone());
     assert_ne!(applied["isError"], true, "{applied}");
     let applied = body(&applied);
     assert_eq!(applied["revision"], rev + 1);
@@ -5650,11 +5649,7 @@ fn standalone_remove_loops_over_mcp_and_live_editor() {
     assert_eq!(applied["loop_removal"]["changed"], true);
     assert_eq!(applied["loop_removal"]["loops"], preview["loop_removal"]["loops"]);
 
-    let live_applied = call_editor(
-        &mut editor,
-        &json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::REMOVE_LOOPS, "inspect": false, "params": {"board": board.board, "expected_revision": rev}}}),
-    )
-    .unwrap();
+    let live_applied = call_editor(&mut editor, &json!({"method": "engine.execute", "params": reviewed})).unwrap();
     assert_eq!(live_applied, applied);
 
     let again = call(

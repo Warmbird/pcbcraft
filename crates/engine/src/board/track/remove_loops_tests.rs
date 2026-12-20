@@ -62,7 +62,26 @@ fn remove_loops(session: &mut Session, extra: Value) -> Value {
     if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
         params.extend(extra.clone());
     }
-    let result = session.execute(REMOVE_LOOPS, &params).unwrap_or_else(|error| panic!("{REMOVE_LOOPS}: {error}"));
+    // These regression fixtures deliberately choose the surviving paths from discovery.
+    let search = session.execute(REMOVE_LOOPS, &params).unwrap();
+    let rows = loops(&search["loop_removal"]);
+    if rows.is_empty() {
+        return search["loop_removal"].clone();
+    }
+    let mut keep = BTreeSet::new();
+    for row in rows {
+        keep.extend(ids(&row["retained"]["tracks"]));
+        keep.extend(ids(&row["retained"]["arcs"]));
+    }
+    params["keep_tracks"] = json!(keep);
+    let preview = session.execute(REMOVE_LOOPS, &params).unwrap();
+    if params["dry_run"] == true {
+        return preview["loop_removal"].clone();
+    }
+    let selections: Vec<_> = loops(&preview["loop_removal"]).iter().map(|row| &row["selection"]).collect();
+    assert!(selections.iter().all(|id| id.is_string()), "{preview}");
+    params["selected"] = json!(selections);
+    let result = session.execute(REMOVE_LOOPS, &params).unwrap_or_else(|error| panic!("{REMOVE_LOOPS}: {error}: {preview}"));
     assert_eq!(result["revision"], session.revision());
     result["loop_removal"].clone()
 }
@@ -92,6 +111,83 @@ fn parallel_routes() -> (Session, BTreeSet<Uuid>, BTreeSet<Uuid>) {
     let lower = add(&mut s, front, &detour(a, b, -4 * MM));
     assert_eq!((upper.len(), lower.len()), (3, 3));
     (s, upper, lower)
+}
+
+#[test]
+fn parallel_current_paths_require_a_reviewed_choice() {
+    let (mut s, upper, lower) = parallel_routes();
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let mut params = json!({"expected_revision":revision,"dry_run":false});
+    let search = s.execute(REMOVE_LOOPS, &params).unwrap();
+    let row = &search["loop_removal"]["loops"][0];
+    assert!(row["selection"].is_null());
+    assert!(row["exclusion"].as_str().unwrap().contains("ambiguous"));
+    assert_eq!(ids(&row["retained"]["tracks"]), lower);
+    assert_length(&row["retained"], 20 * MM);
+    params["keep_tracks"] = json!(upper);
+    let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+    let row = &preview["loop_removal"]["loops"][0];
+    assert_eq!(ids(&row["tracks"]), lower);
+    assert_eq!(ids(&row["retained"]["tracks"]), upper);
+    let id = &row["selection"];
+    for invalid in [
+        json!({"keep_tracks":lower,"selected":[id]}),
+        json!({"keep_tracks":upper,"selected":[id,Uuid::from_u128(1)]}),
+        json!({"keep_tracks":upper,"selected":[id],"dry_run":true}),
+        json!({"selected":[id]}),
+    ] {
+        let mut bad = invalid;
+        bad["expected_revision"] = json!(revision);
+        assert!(s.execute(REMOVE_LOOPS, &bad).is_err());
+    }
+    let mut canceled = s.prepare_copper_edit(REMOVE_LOOPS, &json!({"expected_revision":revision,"keep_tracks":upper,"selected":[id]})).unwrap();
+    canceled.step(1);
+    drop(canceled);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(s.revision(), revision);
+    params["selected"] = json!([id]);
+    s.execute(REMOVE_LOOPS, &params).unwrap();
+    assert_eq!(all_tracks(&s), upper);
+    assert!(s.execute(REMOVE_LOOPS, &params).is_err());
+}
+
+#[test]
+fn reviewed_subset_preserves_an_unselected_parallel_path() {
+    let (mut s, upper, lower) = parallel_routes();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let middle = add(&mut s, front, &[pads[0], pads[1]]);
+    let revision = s.revision();
+    let mut params = json!({"expected_revision":revision,"keep_tracks":middle});
+    let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+    let rows = loops(&preview["loop_removal"]);
+    assert_eq!(rows.len(), 2, "{preview}");
+    let chosen = rows.iter().find(|row| ids(&row["tracks"]) == upper).unwrap();
+    params["selected"] = json!([chosen["selection"]]);
+    let applied = s.execute(REMOVE_LOOPS, &params).unwrap();
+    assert_eq!(loops(&applied["loop_removal"]).len(), 1);
+    assert_eq!(all_tracks(&s), &middle | &lower);
+    assert_eq!(s.revision(), revision + 1);
+    let again = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":middle})).unwrap();
+    assert_eq!(ids(&loops(&again["loop_removal"])[0]["tracks"]), lower);
+}
+
+#[test]
+fn wider_path_is_not_selectable() {
+    let (mut s, upper, lower) = parallel_routes();
+    let mut project = s.project().unwrap().clone();
+    for track in &mut std::sync::Arc::make_mut(&mut project.board).tracks {
+        if upper.contains(&track.id) {
+            track.width_nm *= 2;
+        }
+    }
+    s.open_snapshot(std::sync::Arc::new(project));
+    let preview = s.execute(REMOVE_LOOPS, &json!({"expected_revision":s.revision(),"keep_tracks":lower})).unwrap();
+    let row = &loops(&preview["loop_removal"])[0];
+    assert_eq!(row["exclusion"], "wider than retained path");
+    assert!(row["selection"].is_null());
+    assert_eq!(all_tracks(&s), &upper | &lower);
 }
 
 /// A simple loop loses its longer side in one edit; every pad keeps its connection, and a

@@ -6223,17 +6223,29 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: REMOVE_LOOPS,
         title: "Remove Loops",
-        summary: "Remove redundant closed track loops in one undo step. Cleans every net or the listed ones, peeling each loop's longest removable chain while keeping every pad, via and zone connected, splitting no net and leaving no dangling end. Protected copper and tracks a pad sits on stay and are reported. Returns each removed loop with its net, segment IDs and length; dry_run changes nothing, and a second run finds no loops.",
+        summary: "Review track loops and apply selected removals. Search is read-only. Identify the retained paths with keep_tracks, then submit selected preview IDs at the same revision for one undo step.",
         params: &[
             BOARD,
             Param { required: true, ..EXPECTED_REVISION },
             Param {
                 name: "nets",
                 required: false,
-                summary: "Distinct scoped nets whose loops are removed; omit for every net",
+                summary: "Distinct scoped nets to review; omit for every net",
                 kind: ParamKind::NetPropertyTargets,
             },
-            Param { name: "dry_run", required: false, summary: "Report the loops without changing revision or history", kind: ParamKind::Flag },
+            Param {
+                name: "keep_tracks",
+                required: false,
+                summary: "Track and arc UUIDs of the complete paths to preserve",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "selected",
+                required: false,
+                summary: "Selection UUIDs from the matching preview; omit to search",
+                kind: ParamKind::TrackIds,
+            },
+            Param { name: "dry_run", required: false, summary: "Preview only; incompatible with selected", kind: ParamKind::Flag },
         ],
     },
     Command {

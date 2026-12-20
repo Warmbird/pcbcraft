@@ -1,0 +1,241 @@
+//! Review is a projection of the same island solver used for routing. Neither a
+//! successful connectivity check nor a ranking by length grants permission.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Path {
+    tracks: BTreeSet<Uuid>,
+    arcs: BTreeSet<Uuid>,
+    vias: BTreeSet<Uuid>,
+    length_nm: u64,
+}
+
+impl Sweep {
+    pub(super) fn permits(&self, id: Uuid) -> bool {
+        !self.keep.contains(&id) && self.allowed.as_ref().is_none_or(|allowed| allowed.contains(&id))
+    }
+
+    fn bind(&self, report: &mut LoopRemovalReport) -> Result<BTreeSet<Uuid>, CommandError> {
+        let encode_error = |e: serde_json::Error| CommandError::Unavailable(e.to_string());
+        let scope = serde_json::to_vec(&(self.board, self.revision, &self.nets, &self.keep)).map_err(encode_error)?;
+        let base = Sha256::new_with_prefix(scope);
+        let mut ids = BTreeSet::new();
+        for row in report.loops.iter_mut().flatten() {
+            if row.exclusion.is_some() {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&(&row, &row.spans, row.width_nm)).map_err(encode_error)?;
+            let digest = base.clone().chain_update(bytes).finalize();
+            let mut key = [0; 16];
+            key.copy_from_slice(&digest[..16]);
+            let id = Uuid::from_bytes(key);
+            if !ids.insert(id) {
+                return Err(invalid());
+            }
+            row.selection = Some(id);
+        }
+        Ok(ids)
+    }
+}
+
+fn invalid() -> CommandError {
+    CommandError::InvalidParams("Loop selection is stale, conflicting or unsafe. Preview again with keep_tracks.".into())
+}
+
+pub(super) async fn plan(
+    source: Arc<Project>,
+    candidate: Arc<Project>,
+    lands: Arc<Vec<Land>>,
+    members: Vec<Vec<usize>>,
+    mut sweep: Sweep,
+) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
+    let apply = !sweep.selected.is_empty();
+    let replay = apply.then(|| members.clone());
+    let (project, mut report) =
+        remove_redundant_loops_async(source.clone(), candidate.clone(), lands.clone(), members, BTreeSet::new(), None, true, Some(sweep.clone()))
+            .await?;
+    let eligible = sweep.bind(&mut report)?;
+    let Some(members) = replay else {
+        return Ok((project, report));
+    };
+    if !sweep.selected.is_subset(&eligible) {
+        return Err(invalid());
+    }
+    let mut allowed = BTreeSet::new();
+    let mut untouched = BTreeSet::new();
+    for row in report.loops.iter().flatten() {
+        let target = if row.selection.is_some_and(|id| sweep.selected.contains(&id)) { &mut allowed } else { &mut untouched };
+        target.extend(row.tracks.iter().chain(&row.arcs).chain(&row.vias).copied());
+    }
+    // Never split an original out from under an unselected candidate.
+    if !allowed.is_disjoint(&untouched) {
+        return Err(invalid());
+    }
+    if untouched.is_empty() {
+        return Ok((project, report));
+    }
+    // A subset may change contractions, stub ownership, split capacity or even
+    // the surviving route. Re-plan it from the original and compare every row.
+    sweep.allowed = Some(allowed);
+    let (project, mut checked) =
+        remove_redundant_loops_async(source, candidate, lands, members, BTreeSet::new(), None, true, Some(sweep.clone())).await?;
+    if sweep.bind(&mut checked)? != sweep.selected || checked.loops.as_ref().map_or(0, Vec::len) != sweep.selected.len() {
+        return Err(invalid());
+    }
+    Ok((project, checked))
+}
+
+type Removed = BTreeMap<usize, BTreeMap<usize, Option<usize>>>;
+
+impl IslandContext<'_> {
+    fn strand(&self, local: usize) -> Option<&Strand<'_>> {
+        self.island_tracks.get(local).and_then(|&index| self.tracks.get(index))
+    }
+
+    pub(super) async fn permitted(&self, review: &Sweep, chain: &CompEdge) -> bool {
+        for (n, &local) in chain.track_sub_edges.keys().enumerate() {
+            if n > 0 && n.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if self.strand(local).is_none_or(|track| !review.permits(track.id())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) async fn explain_block(&self, block: &[usize], edges: &[Edge], outcome: &mut IslandOutcome) {
+        for (n, &index) in block.iter().enumerate() {
+            if n > 0 && n.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(track) = edges.get(index).and_then(|e| self.strand(e.track_local)) {
+                outcome.exclusions.insert(track.id(), "ring or protected cycle without a removable path");
+            }
+        }
+    }
+
+    pub(super) async fn describe_paths(
+        &self,
+        review: &Sweep,
+        verts: &[Vertex],
+        edges: &[Edge],
+        adj: &[Vec<(usize, usize)>],
+        removed: &Removed,
+        outcome: &mut IslandOutcome,
+    ) {
+        for &id in &outcome.kept_locked {
+            let reason = if self.pour_items.contains(&id) {
+                "pour connection"
+            } else if self.pad_tracks.contains(&id) {
+                "interior pad connection"
+            } else if self.local_nets.copper(id).is_some() {
+                "local net assignment"
+            } else if let Ok(i) = self.vias.binary_search_by_key(&id, |via| via.id) {
+                let via = &self.vias[i];
+                if !via.test_points.is_empty() {
+                    "test point"
+                } else if via.net_assignment.is_some() {
+                    "assigned via"
+                } else {
+                    "locked via"
+                }
+            } else {
+                "locked track"
+            };
+            outcome.exclusions.insert(id, reason);
+        }
+        for row in &mut outcome.loops {
+            yield_unit().await;
+            let graph = Surviving { context: self, verts, edges, adj, removed };
+            let resolved = if review.keep.is_empty() { None } else { graph.path(row.ends, Some(&review.keep)).await };
+            let path = match resolved {
+                Some(path) => Some(path),
+                None => {
+                    row.exclusion = Some("ambiguous: identify the complete retained path with keep_tracks");
+                    graph.path(row.ends, None).await
+                }
+            };
+            if let Some((path, width)) = path {
+                if row.width_nm > width {
+                    row.exclusion = Some("wider than retained path");
+                }
+                row.retained = path;
+            } else {
+                row.exclusion = Some("no independent surviving path");
+            }
+        }
+    }
+}
+
+/// Trace actual surviving sub-edges, not the entire island or an intermediate
+/// route that another proposed removal will peel away.
+struct Surviving<'a, 'b> {
+    context: &'a IslandContext<'b>,
+    verts: &'a [Vertex],
+    edges: &'a [Edge],
+    adj: &'a [Vec<(usize, usize)>],
+    removed: &'a Removed,
+}
+impl Surviving<'_, '_> {
+    async fn path(&self, (start, end): (usize, usize), keep: Option<&BTreeSet<Uuid>>) -> Option<(Path, i64)> {
+        if start == end {
+            return None;
+        }
+        let mut queue = VecDeque::from([start]);
+        let mut parent = BTreeMap::new();
+        let mut steps = 0usize;
+        while let Some(v) = queue.pop_front() {
+            if v == end {
+                break;
+            }
+            for &(i, next) in self.adj.get(v)? {
+                steps += 1;
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let edge = self.edges.get(i)?;
+                if next == start
+                    || parent.contains_key(&next)
+                    || self.removed.get(&edge.track_local).is_some_and(|subs| subs.contains_key(&edge.sub_index))
+                {
+                    continue;
+                }
+                let track = self.context.strand(edge.track_local)?;
+                if keep.is_some_and(|ids| !ids.contains(&track.id())) {
+                    continue;
+                }
+                parent.insert(next, (v, i));
+                queue.push_back(next);
+            }
+        }
+        let mut path = Path::default();
+        let mut width = i64::MAX;
+        let mut v = end;
+        loop {
+            steps += 1;
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            for &local in &self.verts.get(v)?.old_vias {
+                path.vias.insert(self.context.vias.get(*self.context.island_vias.get(local)?)?.id);
+            }
+            if v == start {
+                break;
+            }
+            let &(prev, i) = parent.get(&v)?;
+            let edge = self.edges.get(i)?;
+            let track = self.context.strand(edge.track_local)?;
+            width = width.min(track.width_nm());
+            match track {
+                Strand::Straight(_) => path.tracks.insert(track.id()),
+                Strand::Circular(..) => path.arcs.insert(track.id()),
+            };
+            path.length_nm = path.length_nm.saturating_add(u64::try_from(edge.length_nm).unwrap_or(u64::MAX));
+            v = prev;
+        }
+        Some((path, width))
+    }
+}

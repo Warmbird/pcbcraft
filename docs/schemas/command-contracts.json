@@ -22554,6 +22554,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "keep_tracks": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
           "nets": {
             "items": {
               "oneOf": [
@@ -22676,6 +22686,16 @@
               ]
             },
             "maxItems": 64,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "selected": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
