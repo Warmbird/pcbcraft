@@ -635,3 +635,98 @@ fn single_bound_step_placement_colliding_with_enclosure_reports_reference_violat
     assert!(matches!(&report.findings[1].subject, ReferenceSubjectIdentity::Component(c) if c.footprint == fp_id));
     assert!(matches!(report.findings[1].outcome, PairOutcome::ApproximateViolation { distance_nm: 0, .. }));
 }
+
+/// Two library-linked placements referencing different libraries that share identical STEP
+/// `(sha256, size_bytes)` must not alias in component clearance asset caching: in either board
+/// order, the available library's placement resolves its geometry while the unavailable library's
+/// placement reports `missing`, agreeing with `pcb.inspect_model_states`.
+#[test]
+fn component_clearance_isolates_library_assets_by_model_record_reference() {
+    use crate::board::component_clearance::CHECK_COMPONENT_CLEARANCE;
+    if !pcbcraft_geometry::HAS_STEP_KERNEL {
+        return;
+    }
+
+    let make_source = |lib_id: &str, part_id: &str, supply_bytes: bool| -> Arc<NativeSource> {
+        let mut docs = documents();
+        for doc in docs.values_mut() {
+            *doc = doc.replace("\"parts-demo\"", &format!("\"{lib_id}\""));
+        }
+
+        let mut part_doc: Json = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part_doc["id"] = json!(part_id);
+        part_doc["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+        part_doc["packages"]["0603"]["model"] = json!({
+            "kind": "library",
+            "definition": {"library": lib_id, "id": "shared-step", "revision": 1}
+        });
+        docs.insert(format!("parts/{part_id}.json"), part_doc.to_string());
+
+        let mut model_rec = record("shared-step", BOX, "allowed");
+        model_rec.library = lib_id.into();
+        docs.insert("models/shared-step.json".into(), model_rec.encode().unwrap());
+
+        let source = NativeSource::load(&docs).unwrap();
+        if supply_bytes {
+            let expected_lib = lib_id.to_owned();
+            Arc::new(source.with_model_reader(move |rec: &ModelRecord| {
+                if rec.library == expected_lib && rec.geometry.sha256 == model_rec.geometry.sha256 {
+                    Ok(BOX.to_vec())
+                } else {
+                    Err("Model is not bundled with this library.".into())
+                }
+            }))
+        } else {
+            Arc::new(source)
+        }
+    };
+
+    for available_first in [true, false] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        session.install_library_source("src-avail", make_source("lib-avail", "part-avail", true)).unwrap();
+        session.install_library_source("src-unavail", make_source("lib-unavail", "part-unavail", false)).unwrap();
+
+        let order = if available_first {
+            [("lib-avail", "part-avail"), ("lib-unavail", "part-unavail")]
+        } else {
+            [("lib-unavail", "part-unavail"), ("lib-avail", "part-avail")]
+        };
+        for (index, (lib_id, part_id)) in order.into_iter().enumerate() {
+            let reference = Reference { library: lib_id.into(), id: part_id.into(), revision: 1 };
+            let resolved = session.libraries.resolve_part(&reference).unwrap();
+            let x_nm = 20_000_000 * index as i64;
+            let params = json!({
+                "library": lib_id,
+                "definition": part_id,
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": sources::part_digest(resolved),
+                "x_nm": x_nm,
+                "y_nm": 0
+            });
+            apply(&mut session, PLACE_PART, params);
+            let component = session.project().unwrap().components.values().last().unwrap().id();
+            apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component": component, "x_nm": x_nm, "y_nm": 0}));
+        }
+
+        let ms = states(&mut session);
+        assert_eq!(ms.len(), 2);
+        let (avail_idx, unavail_idx) = if available_first { (0, 1) } else { (1, 0) };
+        assert_eq!(ms[avail_idx].1, "bound", "available_first={available_first}, states={ms:?}");
+        assert_eq!(ms[unavail_idx].1, "geometry_unavailable", "available_first={available_first}, states={ms:?}");
+
+        let reply = session.execute(CHECK_COMPONENT_CLEARANCE, &json!({"min_clearance_nm": 500_000, "max_height_nm": 100_000_000})).unwrap();
+        let cc = &reply["component_clearance"];
+        assert_eq!(cc["checked_pairs"], 1, "available_first={available_first}: {cc}");
+        assert_eq!(cc["counts"]["missing"], 1, "available_first={available_first}: {cc}");
+        assert!(cc["counts"].get("approximate_clear").is_none(), "available_first={available_first}: {cc}");
+        assert!(cc["counts"].get("verified_clear").is_none(), "available_first={available_first}: {cc}");
+        assert_eq!(cc["findings"][0]["outcome"], "missing", "available_first={available_first}: {cc}");
+
+        let heights = cc["height_checks"].as_array().unwrap();
+        assert_eq!(heights.len(), 2);
+        assert_eq!(heights[avail_idx]["outcome"], "within_limit", "available_first={available_first}: {cc}");
+        assert_eq!(heights[unavail_idx]["outcome"], "missing", "available_first={available_first}: {cc}");
+    }
+}

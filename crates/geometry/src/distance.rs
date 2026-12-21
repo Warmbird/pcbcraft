@@ -100,6 +100,42 @@ pub fn horizontal_minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Res
     }
 }
 
+/// Compare two placed bodies horizontally (in the board XY plane), considering only feature pairs
+/// whose vertical (Z) separation is less than `vertical_gap_nm` (or touching/overlapping in Z when
+/// `vertical_gap_nm == 0`).
+///
+/// Returns `Ok(None)` when both bodies are present and every pair of features is vertically
+/// separated by at least `vertical_gap_nm` (strictly separated when `vertical_gap_nm == 0`).
+/// Missing takes precedence over unsupported.
+///
+/// # Errors
+/// Returns [`ErrorCode::InvalidParams`] if `vertical_gap_nm` is negative, the kernel error for
+/// unavailable tessellation, or an operation failure for empty/degenerate meshes or exceeding the
+/// 2,000,000 triangle-pair budget.
+pub fn horizontal_minimum_within_vertical_gap(subject: Geometry<'_>, reference: Geometry<'_>, vertical_gap_nm: i64) -> Result<Option<Distance>> {
+    use Geometry::*;
+    if vertical_gap_nm < 0 {
+        return Err(GeometryError::new(ErrorCode::InvalidParams, "vertical_gap_nm must be non-negative"));
+    }
+    match (subject, reference) {
+        (Missing, _) | (_, Missing) => Ok(Some(Distance::Missing)),
+        (Unsupported, _) | (_, Unsupported) => Ok(Some(Distance::Unsupported)),
+        (Placed(a), Placed(b)) => match (a.block, b.block) {
+            (Some(a), Some(b)) => {
+                let v_gap = self::vertical_gap_nm(&a, &b);
+                let vertically_clear =
+                    if vertical_gap_nm > 0 { v_gap >= vertical_gap_nm } else { a.max_nm[2] < b.min_nm[2] || b.max_nm[2] < a.min_nm[2] };
+                if vertically_clear { Ok(None) } else { Ok(Some(blocks_horizontal(a, b))) }
+            }
+            _ => {
+                let a = substrate::tessellate(a, 10_000)?;
+                let b = substrate::tessellate(b, 10_000)?;
+                mesh::estimate_horizontal_within_vertical_gap(&a, &b, vertical_gap_nm).map(|m| m.map(Distance::Approximate))
+            }
+        },
+    }
+}
+
 /// Exact vertical (Z) separation between two axis-aligned boxes in board nanometres.
 /// Returns `0` when the Z intervals touch or overlap.
 pub fn vertical_gap_nm(a: &BoundingBox, b: &BoundingBox) -> i64 {

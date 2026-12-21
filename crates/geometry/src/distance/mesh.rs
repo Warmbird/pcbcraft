@@ -244,6 +244,171 @@ impl BestHorizontal {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SlabSample {
+    diff: [f64; 2],
+    a: Point,
+    b: Point,
+}
+
+fn z_bounds(tri: Triangle) -> (f64, f64) {
+    let min = tri[0][2].min(tri[1][2]).min(tri[2][2]);
+    let max = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+    (min, max)
+}
+
+fn lerp_point(p: Point, q: Point, t: f64) -> Point {
+    [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2])]
+}
+
+fn convex_hull_2d(samples: &mut [SlabSample]) -> Vec<SlabSample> {
+    if samples.len() <= 1 {
+        return samples.to_vec();
+    }
+    samples.sort_by(|u, v| u.diff[0].total_cmp(&v.diff[0]).then_with(|| u.diff[1].total_cmp(&v.diff[1])));
+    let mut unique: Vec<SlabSample> = Vec::with_capacity(samples.len());
+    for &p in samples.iter() {
+        if unique.last().is_some_and(|prev| prev.diff == p.diff) {
+            continue;
+        }
+        unique.push(p);
+    }
+    if unique.len() <= 2 {
+        return unique;
+    }
+    let mut lower: Vec<SlabSample> = Vec::with_capacity(unique.len());
+    for &p in &unique {
+        while lower.len() >= 2 {
+            let o = lower[lower.len() - 2].diff;
+            let a = lower[lower.len() - 1].diff;
+            if cross2([a[0] - o[0], a[1] - o[1]], [p.diff[0] - o[0], p.diff[1] - o[1]]) <= 0. {
+                lower.pop();
+            } else {
+                break;
+            }
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<SlabSample> = Vec::with_capacity(unique.len());
+    for &p in unique.iter().rev() {
+        while upper.len() >= 2 {
+            let o = upper[upper.len() - 2].diff;
+            let a = upper[upper.len() - 1].diff;
+            if cross2([a[0] - o[0], a[1] - o[1]], [p.diff[0] - o[0], p.diff[1] - o[1]]) <= 0. {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+impl BestHorizontal {
+    /// Exact minimum XY distance between `first` and `second` restricted to point pairs with
+    /// `|p.z - q.z| <= v`, computed via the 2D XY projection of `(first - second) ∩ {|z| <= v}`.
+    fn scan_within_vertical_gap(&mut self, first: Triangle, second: Triangle, v: f64) {
+        let mut verts = [(0.0_f64, [0.0_f64; 2], [0.0_f64; 3], [0.0_f64; 3]); 9];
+        let mut idx = 0;
+        for a in first {
+            for b in second {
+                verts[idx] = (a[2] - b[2], [a[0] - b[0], a[1] - b[1]], a, b);
+                idx += 1;
+            }
+        }
+        let mut samples = Vec::with_capacity(45);
+        for &(dz, diff, a, b) in &verts {
+            if (-v..=v).contains(&dz) {
+                samples.push(SlabSample { diff, a, b });
+            }
+        }
+        for &(dz_u, _, a_u, b_u) in &verts {
+            if dz_u < -v {
+                for &(dz_w, _, a_w, b_w) in &verts {
+                    if dz_w >= -v {
+                        let t = (-v - dz_u) / (dz_w - dz_u);
+                        let a = lerp_point(a_u, a_w, t);
+                        let b = lerp_point(b_u, b_w, t);
+                        samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
+                    }
+                }
+            }
+            if dz_u <= v {
+                for &(dz_w, _, a_w, b_w) in &verts {
+                    if dz_w > v {
+                        let t = (v - dz_u) / (dz_w - dz_u);
+                        let a = lerp_point(a_u, a_w, t);
+                        let b = lerp_point(b_u, b_w, t);
+                        samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
+                    }
+                }
+            }
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let hull = convex_hull_2d(&mut samples);
+        match hull.as_slice() {
+            [] => {}
+            [p] => self.consider(p.a, p.b),
+            [p, q] => {
+                let dx = q.diff[0] - p.diff[0];
+                let dy = q.diff[1] - p.diff[1];
+                let len2 = dx * dx + dy * dy;
+                let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
+                self.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
+            }
+            poly => {
+                let origin_inside = (0..poly.len()).all(|i| {
+                    let u = poly[i].diff;
+                    let w = poly[(i + 1) % poly.len()].diff;
+                    cross2([w[0] - u[0], w[1] - u[1]], [-u[0], -u[1]]) >= 0.
+                });
+                if origin_inside {
+                    let h0 = poly[0];
+                    for k in 1..(poly.len() - 1) {
+                        let h1 = poly[k];
+                        let h2 = poly[k + 1];
+                        let area2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [h2.diff[0] - h0.diff[0], h2.diff[1] - h0.diff[1]]);
+                        if area2 <= 0. {
+                            continue;
+                        }
+                        let w0 = cross2([h2.diff[0] - h1.diff[0], h2.diff[1] - h1.diff[1]], [-h1.diff[0], -h1.diff[1]]);
+                        let w1 = cross2([h0.diff[0] - h2.diff[0], h0.diff[1] - h2.diff[1]], [-h2.diff[0], -h2.diff[1]]);
+                        let w2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [-h0.diff[0], -h0.diff[1]]);
+                        if w0 >= -1e-9 * area2 && w1 >= -1e-9 * area2 && w2 >= -1e-9 * area2 {
+                            let l0 = (w0 / area2).clamp(0., 1.);
+                            let l1 = (w1 / area2).clamp(0., 1.);
+                            let l2 = (w2 / area2).clamp(0., 1.);
+                            let sum = l0 + l1 + l2;
+                            if sum > 0. {
+                                let (l0, l1, l2) = (l0 / sum, l1 / sum, l2 / sum);
+                                let a = std::array::from_fn(|i| l0 * h0.a[i] + l1 * h1.a[i] + l2 * h2.a[i]);
+                                let b = std::array::from_fn(|i| l0 * h0.b[i] + l1 * h1.b[i] + l2 * h2.b[i]);
+                                self.consider(a, b);
+                                return;
+                            }
+                        }
+                    }
+                }
+                for i in 0..poly.len() {
+                    let p = poly[i];
+                    let q = poly[(i + 1) % poly.len()];
+                    let dx = q.diff[0] - p.diff[0];
+                    let dy = q.diff[1] - p.diff[1];
+                    let len2 = dx * dx + dy * dy;
+                    let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
+                    self.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn estimate_horizontal(subject: &BoardMesh, reference: &BoardMesh) -> Result<Measurement> {
     let pairs = subject.triangles.len().saturating_mul(reference.triangles.len());
     if pairs == 0 {
@@ -264,4 +429,50 @@ pub(super) fn estimate_horizontal(subject: &BoardMesh, reference: &BoardMesh) ->
     }
     let [on_subject_nm, on_reference_nm] = best.pair.map(|p| p.map(|v| v.round() as i64));
     Ok(Measurement { distance_nm: best.squared.sqrt().round() as i64, on_subject_nm, on_reference_nm })
+}
+
+pub(super) fn estimate_horizontal_within_vertical_gap(
+    subject: &BoardMesh,
+    reference: &BoardMesh,
+    vertical_gap_nm: i64,
+) -> Result<Option<Measurement>> {
+    let pairs = subject.triangles.len().saturating_mul(reference.triangles.len());
+    if pairs == 0 {
+        return Err(GeometryError::new(ErrorCode::OperationFailed, "empty distance mesh"));
+    }
+    if pairs > 2_000_000 {
+        return Err(GeometryError::size_limit(ErrorCode::OperationFailed, "distance triangle pair limit exceeded"));
+    }
+    let (a, b) = (triangles(subject)?, triangles(reference)?);
+    let a_z: Vec<(f64, f64)> = a.iter().map(|&t| z_bounds(t)).collect();
+    let b_z: Vec<(f64, f64)> = b.iter().map(|&t| z_bounds(t)).collect();
+    let v = vertical_gap_nm as f64;
+    let mut best = BestHorizontal { squared: f64::INFINITY, pair: [[0.; 3]; 2] };
+    'pairs: for (&first, &(z1_min, z1_max)) in a.iter().zip(&a_z) {
+        for (&second, &(z2_min, z2_max)) in b.iter().zip(&b_z) {
+            let z_gap = (z1_min.max(z2_min) - z1_max.min(z2_max)).max(0.);
+            if vertical_gap_nm > 0 {
+                if z_gap >= v {
+                    continue;
+                }
+            } else if z_gap > 0. {
+                continue;
+            }
+            if (vertical_gap_nm > 0 && (z1_max - z2_min) < v && (z2_max - z1_min) < v)
+                || (vertical_gap_nm == 0 && z1_min == z1_max && z2_min == z2_max && z1_min == z2_min)
+            {
+                best.scan(first, second);
+            } else {
+                best.scan_within_vertical_gap(first, second, v);
+            }
+            if best.squared == 0. {
+                break 'pairs;
+            }
+        }
+    }
+    if !best.squared.is_finite() {
+        return Ok(None);
+    }
+    let [on_subject_nm, on_reference_nm] = best.pair.map(|p| p.map(|v| v.round() as i64));
+    Ok(Some(Measurement { distance_nm: best.squared.sqrt().round() as i64, on_subject_nm, on_reference_nm }))
 }
