@@ -59,6 +59,7 @@ fn resolved_copper_keeps_the_ring_hole_when_filling_and_checking_island_contacts
         net: None,
         mechanical: false,
         local_clearance_nm: 0,
+        piece: Default::default(),
     };
     assert_eq!(region(&object.contour, 0).unwrap(), *material);
     let keepout = Keepout::physical(&object.contour, 200_000, &Memo::default()).unwrap();

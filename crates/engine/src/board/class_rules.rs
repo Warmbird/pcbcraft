@@ -576,7 +576,10 @@ impl NetRules {
                 Some(index)
             };
             context.by_object.push(index);
-            if let Some(index) = index {
+            // A pad's own name keeps the pad's policy, not that of copper cut off its barrel.
+            if let Some(index) = index
+                && !(item.piece.detached && name == item.name)
+            {
                 context.objects.insert(name, index);
             }
         }

@@ -470,7 +470,9 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> Resu
     }
     let (copper, members) = track::islands(&lands, view.tracks(), view.vias());
     let via_start = lands.len() + view.tracks().len();
-    let nets: Vec<_> = lands.iter().map(|land| Pad::parse(&land.key.0, &land.key.1).and_then(&pad_net)).collect();
+    // Copper that profiling cut off the barrel no longer carries the pad's net.
+    let nets: Vec<_> =
+        lands.iter().map(|land| land.barrel_connected.then(|| Pad::parse(&land.key.0, &land.key.1)).flatten().and_then(&pad_net)).collect();
     let mut result = BTreeMap::new();
     for island in track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(view)) {
         let mut assigned = island.iter().filter_map(|&node| nets.get(node).copied().flatten());

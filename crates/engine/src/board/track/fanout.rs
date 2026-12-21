@@ -362,6 +362,8 @@ impl<'q> Planner<'q> {
         let mut transitions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, object) in query.objects().iter().enumerate() {
             match object.kind {
+                // Copper cut off a castellated pad's barrel is not the pad.
+                ObjectKind::Pad if object.piece.detached => {}
                 ObjectKind::Pad => {
                     pads.entry(object.name.clone()).or_default().push(index);
                     if object.layers.len() > 1 {

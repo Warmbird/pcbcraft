@@ -154,7 +154,7 @@ impl RoutingProposal {
             unassigned_pads: query
                 .objects()
                 .iter()
-                .filter(|item| item.kind == ObjectKind::Pad && item.intended_nets.is_empty())
+                .filter(|item| item.kind == ObjectKind::Pad && !item.piece.detached && item.intended_nets.is_empty())
                 .map(|item| (item.name.clone(), item.island))
                 .collect(),
             existing_tracks,
@@ -424,6 +424,7 @@ impl RoutingProposal {
         let mut origins = BTreeMap::new();
         for item in &geometry.items {
             if item.kind == ObjectKind::Pad
+                && !item.piece.detached
                 && let Some(&origin) = self.unassigned_pads.get(&item.name)
             {
                 if !item.intended_nets.is_empty() {

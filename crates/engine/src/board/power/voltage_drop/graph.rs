@@ -15,7 +15,7 @@ use crate::{
     board::{
         arc::geometry::ArcGeometry,
         arc::{ArcTrack, Direction},
-        clearance::{BoardGeometry, ObjectKind},
+        clearance::{BoardGeometry, Object, ObjectKind},
         fill::{self, ZoneFill},
         track::{Track, Via},
         view::BoardView,
@@ -78,6 +78,8 @@ pub(crate) struct RoutedGraph {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum NodeKey {
     Pad(String),
+    /// Copper that profiling cut off a castellated pad's barrel, by the pad's name and piece.
+    DetachedPad(String, usize),
     ViaLayer {
         via: Uuid,
         layer: Uuid,
@@ -94,6 +96,13 @@ enum NodeKey {
         layer: Uuid,
         island: usize,
     },
+}
+
+impl NodeKey {
+    /// All lands on a pad's barrel share one node; each severed piece keeps its own.
+    fn pad(item: &Object) -> Self {
+        if item.piece.detached { Self::DetachedPad(item.name.clone(), item.piece.ordinal) } else { Self::Pad(item.name.clone()) }
+    }
 }
 
 /// One interior contact point recorded to split a track: `parameter` is the fraction of a
@@ -678,7 +687,7 @@ impl Topology {
                     group.objects.insert(zone);
                     group.fills.push((zone, layer, island));
                 }
-                NodeKey::Point { .. } => {}
+                NodeKey::Point { .. } | NodeKey::DetachedPad(..) => {}
             }
         }
         let source_island = groups.remove(&source).map(|island| Island { source: true, ..island });
@@ -1027,7 +1036,7 @@ pub(crate) fn topology_in(
         for &index in &member_items {
             let item = &geometry.items[index];
             if item.kind == ObjectKind::Pad {
-                builder.node(NodeKey::Pad(item.name.clone()));
+                builder.node(NodeKey::pad(item));
             }
         }
         builder.refusal(&format!("the net has more than {MAX_NET_COPPER} copper objects for this analysis"));
@@ -1040,7 +1049,7 @@ pub(crate) fn topology_in(
         let item = &geometry.items[index];
         match item.kind {
             ObjectKind::Pad => {
-                builder.node(NodeKey::Pad(item.name.clone()));
+                builder.node(NodeKey::pad(item));
             }
             ObjectKind::Track => {
                 let id = identity(&item.name)?;
@@ -1111,7 +1120,7 @@ pub(crate) fn topology_in(
             let item = &geometry.items[contact];
             match item.kind {
                 ObjectKind::Pad => {
-                    let pad = builder.node(NodeKey::Pad(item.name.clone()));
+                    let pad = builder.node(NodeKey::pad(item));
                     builder.join(pad, zone_node);
                 }
                 ObjectKind::Via => {
@@ -1575,7 +1584,7 @@ fn join_pair(
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
         match item.kind {
-            ObjectKind::Pad => Ok(Some(builder.node(NodeKey::Pad(item.name.clone())))),
+            ObjectKind::Pad => Ok(Some(builder.node(NodeKey::pad(item)))),
             ObjectKind::Via => Ok(None),
             ObjectKind::Track => {
                 let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
@@ -1707,7 +1716,7 @@ fn land_contact(
             let via = other.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
             builder.via_layer(via, layer)
         }
-        _ => builder.node(NodeKey::Pad(other.name.clone())),
+        _ => builder.node(NodeKey::pad(other)),
     };
     let ends = inside.into_iter().map(|(point, margin)| (builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm }), margin)).collect();
     let shape = if tracks.contains_key(&id) {

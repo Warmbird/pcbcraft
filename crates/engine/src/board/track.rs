@@ -1909,7 +1909,8 @@ struct CarryPad {
     max_y: f64,
     from: [Point; 4],
     to: Option<[Point; 4]>,
-    changed_contour: Option<PadContour>,
+    /// Destination pieces on this layer when the pad's layer group changed; one must hold the end.
+    changed_contours: Vec<PadContour>,
     contour: PadContour,
 }
 
@@ -1926,13 +1927,23 @@ struct CarryIndex {
 
 impl CarryIndex {
     /// Group moved pad contours by copper layer and sort by `min_x` for fast overlap pruning.
-    fn new(old: Vec<(Land, PadContour)>, new: &BTreeMap<((String, String), usize), Land>) -> Self {
+    /// `new` lists every destination land of a pad: profiling can cut one layer group of a
+    /// castellated pad into a barrel-connected piece and one-layer detached pieces.
+    fn new(old: Vec<(Land, PadContour)>, new: &BTreeMap<(String, String), Vec<Land>>) -> Self {
         let mut grouped: BTreeMap<Uuid, Vec<CarryPad>> = BTreeMap::new();
         for (order, (land, contour)) in old.into_iter().enumerate() {
             let [min_x, min_y, max_x, max_y] = contour.bounds();
-            let peers = new.range((land.key.clone(), 0)..=(land.key.clone(), usize::MAX));
+            let peers = new.get(&land.key).map(Vec::as_slice).unwrap_or_default();
             for layer in &land.layers {
-                let destination = peers.clone().map(|(_, moved)| moved).find(|moved| moved.layers.contains(layer));
+                let on_layer: Vec<_> = peers.iter().filter(|moved| moved.layers.contains(layer)).collect();
+                let destination =
+                    on_layer.iter().copied().min_by_key(|moved| (moved.group != land.group, moved.barrel_connected != land.barrel_connected));
+                let changed_contours = match destination {
+                    Some(moved) if moved.group != land.group => {
+                        on_layer.iter().filter(|piece| piece.barrel_connected == moved.barrel_connected).map(|piece| piece.contour()).collect()
+                    }
+                    _ => Vec::new(),
+                };
                 grouped.entry(*layer).or_default().push(CarryPad {
                     order,
                     min_x,
@@ -1941,7 +1952,7 @@ impl CarryIndex {
                     max_y,
                     from: land.corners,
                     to: destination.map(|moved| moved.corners),
-                    changed_contour: destination.filter(|moved| moved.group != land.group).map(Land::contour),
+                    changed_contours,
                     contour: contour.clone(),
                 });
             }
@@ -1991,7 +2002,7 @@ impl CarryIndex {
         }
         let Some((_, pad)) = best else { return Ok(end) };
         let at = pad.to.map_or(end, |to| reframe(end, &pad.from, &to));
-        if pad.changed_contour.as_ref().is_some_and(|contour| !contour.overlaps_segment(at, at, radius)) {
+        if !pad.changed_contours.is_empty() && !pad.changed_contours.iter().any(|contour| contour.overlaps_segment(at, at, radius)) {
             return Err("this flip would disconnect an attached track from its pad");
         }
         Ok(at)
@@ -2010,7 +2021,7 @@ pub(super) struct CarryPass {
     old_projection: super::view::ProjectionIndex,
     new_projection: super::view::ProjectionIndex,
     old_lands: Vec<(Land, PadContour)>,
-    new_lands: BTreeMap<((String, String), usize), Land>,
+    new_lands: BTreeMap<(String, String), Vec<Land>>,
     index: Option<CarryIndex>,
     track_next: usize,
     carried: Vec<Track>,
@@ -2066,7 +2077,7 @@ impl CarryPass {
                 .into_iter()
                 .filter(|land| moved.contains(&land.key.0))
             {
-                self.new_lands.insert((land.key.clone(), land.group), land);
+                self.new_lands.entry(land.key.clone()).or_default().push(land);
             }
             self.footprint_next = self.footprint_next.saturating_add(count).min(total_footprints);
             if self.footprint_next < total_footprints {
@@ -2123,8 +2134,10 @@ pub(super) fn carry(before: BoardView<'_>, after: BoardView<'_>, moved: &BTreeSe
     if old.is_empty() {
         return Ok(Vec::new());
     }
-    let new: BTreeMap<_, _> =
-        lands(after).into_iter().filter(|land| moved.contains(&land.key.0)).map(|land| ((land.key.clone(), land.group), land)).collect();
+    let mut new = BTreeMap::<_, Vec<_>>::new();
+    for land in lands(after).into_iter().filter(|land| moved.contains(&land.key.0)) {
+        new.entry(land.key.clone()).or_default().push(land);
+    }
     let index = CarryIndex::new(old, &new);
     let mut carried = Vec::new();
     for track in before.tracks() {
@@ -2155,9 +2168,12 @@ fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -
     old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
 }
 
-/// The pads of the `moved` footprints that each track end lies on, by footprint and pad name.
-/// Tracks that touch none are left out.
-pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<(String, String)>; 2]> {
+/// A pad by footprint and pad name, and whether the touched copper still connects to its barrel.
+pub(super) type TouchedPad = ((String, String), bool);
+
+/// The pads of the `moved` footprints that each track end lies on. Copper that profiling cut off
+/// a pad's barrel counts apart from the pad. Tracks that touch none are left out.
+pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<TouchedPad>; 2]> {
     if view.tracks().is_empty() || moved.is_empty() {
         return BTreeMap::new();
     }
@@ -2166,7 +2182,7 @@ pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
         let on = |(land, contour): &&(Land, PadContour)| {
             land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
         };
-        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
+        pads.iter().filter(on).map(|(land, _)| (land.key.clone(), land.barrel_connected)).collect::<BTreeSet<_>>()
     };
     let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
     view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()

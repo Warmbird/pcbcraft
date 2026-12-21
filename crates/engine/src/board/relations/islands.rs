@@ -62,8 +62,12 @@ enum Binding {
     Via { state: &'static str, target: Option<crate::nets::NetAddress> },
 }
 
+/// Footprint, pad, layer group, barrel connection and position among the group's lands with that
+/// connection. Profiling can cut one group of a castellated pad into several lands.
+type LandKey = (String, String, usize, bool, usize);
+
 struct LandNode {
-    key: (String, String, usize),
+    key: LandKey,
     contour: Contour,
     layers: Vec<Uuid>,
     binding: Binding,
@@ -110,7 +114,11 @@ impl Vanished {
 /// A native pad has a convex integer core expanded by one radius. Corner winding,
 /// start index (e.g. on symmetric quarter turns), and repeated inline vertices on
 /// circles or ovals do not change its convex hull.
+/// Placed regions, such as a clipped castellated land, compare as exact material.
 pub(super) fn same_land_contour(before: &Contour, after: &Contour) -> bool {
+    if let (Some(before), Some(after)) = (before.resolved_regions(), after.resolved_regions()) {
+        return before == after;
+    }
     let (Some((before_verts, before_r)), Some((after_verts, after_r))) = (before.rounded_core(), after.rounded_core()) else {
         return false;
     };
@@ -144,7 +152,7 @@ struct Copper<'a> {
     local: &'a board::local_nets::LocalNets,
     land_nodes: Vec<LandNode>,
     via_nodes: Vec<ViaNode<'a>>,
-    land_index: HashMap<(String, String, usize), usize>,
+    land_index: HashMap<LandKey, usize>,
     via_index: HashMap<Uuid, usize>,
     memberships: board::via_nets::Memberships,
 }
@@ -182,7 +190,13 @@ impl<'a> Copper<'a> {
             let pin =
                 board::Pad::parse(&land.key.0, &land.key.1).and_then(|pad| project.board.component_pin_for(pad)).map(|(id, p)| (id, p.to_owned()));
             let membership = net[i];
-            let key = (land.key.0.clone(), land.key.1.clone(), land.group);
+            let ordinal = lands[..i]
+                .iter()
+                .rev()
+                .take_while(|other| other.group == land.group && other.key == land.key)
+                .filter(|other| other.barrel_connected == land.barrel_connected)
+                .count();
+            let key = (land.key.0.clone(), land.key.1.clone(), land.group, land.barrel_connected, ordinal);
             land_index.insert(key.clone(), i);
             land_nodes.push(LandNode {
                 key,

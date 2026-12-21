@@ -524,6 +524,7 @@ impl Findings {
     fn flush_pending_crossing(&mut self) {
         let Some(pending) = self.pending_crossing.take() else { return };
         self.push(Violation {
+            origin: Origin::Standard,
             kind: Kind::EdgeClearance,
             message: "Castellated pad violates clearance to another board edge".into(),
             at: pending.at,
@@ -1742,6 +1743,7 @@ impl BoardView<'_> {
             if land.castellated && land.contact.is_none() && found.last_unresolved.as_ref() != Some(&item.name) {
                 found.last_unresolved = Some(item.name.clone());
                 found.push(Violation {
+                    origin: Origin::Standard,
                     kind: Kind::EdgeClearance,
                     message: format!("Unresolved castellated pad {}: bind one straight exterior edge", item.name),
                     at: item.at,

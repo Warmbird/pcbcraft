@@ -101,26 +101,26 @@ pub(super) fn apply(
 }
 
 /// Route edits leave pads and the stackup fixed. A logical pad's projections
-/// share a name but occupy disjoint layer sets, so the first layer identifies
-/// the exact contour, including a barrel on a layer without a land.
-struct ObjectPositions<Name>(BTreeMap<Option<Uuid>, BTreeMap<Name, usize>>);
+/// share a name; the first layer and the piece identify the exact contour,
+/// including a barrel on a layer without a land and copper cut off the barrel.
+struct ObjectPositions<Name>(BTreeMap<Option<(Uuid, usize)>, BTreeMap<Name, usize>>);
 
 impl<Name: Borrow<str> + Ord> ObjectPositions<Name> {
-    /// Index projected pads by layer and all other objects by their unique names.
+    /// Index projected pads by layer and piece, and all other objects by their unique names.
     fn new<'a>(objects: &'a [Object]) -> Self
     where
         Name: From<&'a str>,
     {
         let mut positions = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (index, object) in objects.iter().enumerate() {
-            positions.entry(Self::pad_layer(object)).or_default().insert(Name::from(object.name.as_str()), index);
+            positions.entry(Self::pad_part(object)).or_default().insert(Name::from(object.name.as_str()), index);
         }
         Self(positions)
     }
 
     /// Match an object to the same projection in the other route snapshot.
     fn get(&self, object: &Object) -> Option<usize> {
-        self.0.get(&Self::pad_layer(object))?.get(object.name.as_str()).copied()
+        self.0.get(&Self::pad_part(object))?.get(object.name.as_str()).copied()
     }
 
     /// Look up an original track or one of its replacement fragments.
@@ -129,8 +129,8 @@ impl<Name: Borrow<str> + Ord> ObjectPositions<Name> {
     }
 
     /// Only pads share their display address across several copper projections.
-    fn pad_layer(object: &Object) -> Option<Uuid> {
-        if object.kind == ObjectKind::Pad { object.layers.first().copied() } else { None }
+    fn pad_part(object: &Object) -> Option<(Uuid, usize)> {
+        if object.kind == ObjectKind::Pad { Some((*object.layers.first()?, object.piece.ordinal)) } else { None }
     }
 }
 

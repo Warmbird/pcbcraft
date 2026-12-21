@@ -196,6 +196,7 @@ impl Overlay<'_> {
                 island,
                 net: None,
                 local_clearance_nm: 0,
+                piece: Default::default(),
                 mechanical: false,
             },
         );

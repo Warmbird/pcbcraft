@@ -317,7 +317,6 @@ impl Session {
         }
         board.footprints.retain(|f| !ids.contains(&f.id));
         board.reindex_footprints();
-        board.prune_castellations();
         self.change(next)?;
         Ok(())
     }

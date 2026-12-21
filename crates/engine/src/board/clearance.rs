@@ -198,6 +198,17 @@ pub(crate) enum ObjectKind {
     Other,
 }
 
+/// Which retained part of a pad an object is. Profiling can cut a castellated pad's copper into
+/// parts that share the pad's name but not its barrel, so the name alone does not identify them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LandPiece {
+    /// Position among the pad's consecutive projected lands; zero for every other object.
+    pub(crate) ordinal: usize,
+    /// Copper the profile severed from the plated barrel. It has neither the pad's net nor its
+    /// net-tie membership.
+    pub(crate) detached: bool,
+}
+
 /// An addressed copper or mechanical obstacle in the query's source snapshot. Membership indices are sorted,
 /// snapshot-local intended nets, never display names. Empty membership stays unknown; a set
 /// with several entries preserves a conflicting-net island rather than choosing its first net.
@@ -215,6 +226,7 @@ pub struct Object {
     pub mechanical: bool,
     /// Additional spacing requested by this pad's footprint or explicit pad process setting.
     pub(crate) local_clearance_nm: i64,
+    pub(crate) piece: LandPiece,
 }
 
 /// Exact represented-contour decision after candidate enumeration. Contact is independent of
@@ -805,7 +817,7 @@ impl TieClearance {
             ObjectKind::Track | ObjectKind::Via => &self.resolved_routes,
             ObjectKind::Other => return false,
         };
-        object.intended_nets.as_slice() == [net] && source.get(&object.name) == Some(&net)
+        !object.piece.detached && object.intended_nets.as_slice() == [net] && source.get(&object.name) == Some(&net)
     }
 
     /// An explicit unverified source or touched conductor invalidates the exemption, even
@@ -856,6 +868,9 @@ impl TieClearance {
         let approved = match (a_bridge, b_bridge) {
             (None, None) => {
                 let member = |object: &Object| {
+                    if object.piece.detached {
+                        return None;
+                    }
                     let (group, net) = self.pads.get(&object.name).copied()?;
                     Some((group, net?))
                 };
@@ -877,7 +892,7 @@ impl TieClearance {
     /// does not become a member by sharing one of the approved nets.
     fn approves_bridge_contact(&self, (group, member_nets): &(usize, Vec<usize>), other: &Object) -> bool {
         match other.kind {
-            ObjectKind::Pad => self.pads.get(&other.name).is_some_and(|(pad_group, _)| pad_group == group),
+            ObjectKind::Pad => !other.piece.detached && self.pads.get(&other.name).is_some_and(|(pad_group, _)| pad_group == group),
             ObjectKind::Track | ObjectKind::Via => {
                 matches!(other.intended_nets.as_slice(), [net] if self.resolved_routes.get(&other.name) == Some(net) && member_nets.contains(net))
             }
@@ -912,6 +927,7 @@ mod tie_clearance_tests {
             net: None,
             mechanical: false,
             local_clearance_nm: 0,
+            piece: LandPiece::default(),
         };
         let items = vec![
             object("route", ObjectKind::Track, 0, 0, &[0]),
@@ -985,6 +1001,7 @@ mod tie_clearance_tests {
                 net: None,
                 mechanical: false,
                 local_clearance_nm: 0,
+                piece: LandPiece::default(),
             }
         };
         let bridge = object("bridge", ObjectKind::Other, &[]);
@@ -1269,7 +1286,9 @@ impl BoardGeometry {
         let mut items = Vec::new();
         let mut shorted_pads = BTreeSet::new();
         let pad_process = super::pad_process::projected(view, |process| process.clearance_nm.is_some());
+        let mut ordinal = 0;
         for (index, land) in lands.iter().enumerate() {
+            ordinal = if index > 0 && lands[index - 1].key == land.key { ordinal + 1 } else { 0 };
             if node_nets[index].len() > 1 {
                 shorted_pads.insert(index);
             }
@@ -1291,6 +1310,7 @@ impl BoardGeometry {
             items.push(Object {
                 name,
                 local_clearance_nm,
+                piece: LandPiece { ordinal, detached: !land.barrel_connected },
                 kind: ObjectKind::Pad,
                 contour: land.contour(),
                 layers: land.layers.clone(),
@@ -1313,6 +1333,7 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 mechanical: false,
                 local_clearance_nm: 0,
+                piece: LandPiece::default(),
                 at: Point { x_nm: track.start.x_nm / 2 + track.end.x_nm / 2, y_nm: track.start.y_nm / 2 + track.end.y_nm / 2 },
             });
         }
@@ -1330,6 +1351,7 @@ impl BoardGeometry {
                 at: via.at,
                 mechanical: false,
                 local_clearance_nm: 0,
+                piece: LandPiece::default(),
             });
         }
         for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
@@ -1345,6 +1367,7 @@ impl BoardGeometry {
                 at: geometry.midpoint(),
                 mechanical: false,
                 local_clearance_nm: 0,
+                piece: LandPiece::default(),
             });
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
@@ -1367,6 +1390,7 @@ impl BoardGeometry {
                             at: hole.center,
                             mechanical: true,
                             local_clearance_nm: 0,
+                            piece: LandPiece::default(),
                         });
                     };
                     if !hole.machining.is_empty()
@@ -1391,6 +1415,7 @@ impl BoardGeometry {
                         at,
                         mechanical: true,
                         local_clearance_nm: 0,
+                        piece: LandPiece::default(),
                     });
                 }
             }
@@ -1413,6 +1438,7 @@ impl BoardGeometry {
                 net: None,
                 mechanical: false,
                 local_clearance_nm: 0,
+                piece: LandPiece::default(),
             });
         }
         Self {

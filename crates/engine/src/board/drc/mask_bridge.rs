@@ -295,7 +295,7 @@ impl FaceCheck {
             // multi-net tracks do not falsely implicate unrelated pad openings.
             let [net] = item.intended_nets.as_slice() else { continue };
             distinct_nets.insert(*net);
-            let tie_group = if item.kind == ObjectKind::Pad {
+            let tie_group = if item.kind == ObjectKind::Pad && !item.piece.detached {
                 geometry.net_tie_group(&item.name).and_then(|(group, tie_net)| (tie_net == *net).then_some(group))
             } else {
                 None

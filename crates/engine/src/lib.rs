@@ -13193,6 +13193,7 @@ impl Session {
             {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
+            project.prune_castellations(previous);
             board::track::protect_locked(previous, &project)?;
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()

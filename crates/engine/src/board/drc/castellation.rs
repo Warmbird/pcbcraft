@@ -1,10 +1,13 @@
 //! Board-local intent is tied to a placement, pad and addressed profile segment.
 //! Moving the outline never discovers a replacement edge implicitly.
 use super::{BoardView, Contour, Outline, Point, Session, Uuid, in_contour};
-use crate::{CommandError, board::view::PadView};
+use crate::{CommandError, Project, board::view::PadView};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub const BIND_CASTELLATIONS: &str = "pcb.bind_castellations";
 
@@ -72,6 +75,46 @@ impl Outline {
         let saved = bindings.get(key)?;
         let (actual, index) = self.candidate(pad)?;
         (*saved == actual).then_some(index)
+    }
+}
+
+impl Project {
+    /// Drop the castellation bindings this edit of `previous` left without a subject, in the same
+    /// undo step. Every edit is prepared through here, so no command prunes on its own. A binding
+    /// stays while its placement still has that pad marked castellated and its outline drawing can
+    /// still exist. Moving either one keeps it: the checks then report the pad until it is bound
+    /// again or moved back.
+    pub(crate) fn prune_castellations(&mut self, previous: &Self) {
+        if self.board.castellations.is_empty() || Arc::ptr_eq(&previous.board, &self.board) {
+            return;
+        }
+        let Some(target) = self.board_target() else { return };
+        let mut pads = BTreeSet::new();
+        // Footprint-owned open paths form joined contours, whose IDs no authored drawing has.
+        // Footprint cutouts join the authored paths only when one of those is open.
+        let (mut segments, mut cutouts) = (false, false);
+        for footprint in self.board.footprints() {
+            let Some(definition) = self.board.definition_for(footprint) else { continue };
+            segments |= !definition.outline_segments.is_empty();
+            cutouts |= !definition.outline_cutouts.is_empty();
+            pads.extend(definition.pads.iter().filter(|pad| pad.castellated).map(|pad| format!("footprint-{}:{}", footprint.id, pad.number)));
+        }
+        let ids = |project: &Self| -> BTreeSet<Uuid> {
+            let Some(view) = project.board_view(target) else { return BTreeSet::new() };
+            match &project.board.drawings {
+                Some(data) => data.items.iter().map(|drawing| drawing.id).collect(),
+                None => view.legacy_outline_drawing().into_iter().map(|drawing| drawing.id).collect(),
+            }
+        };
+        let (before, after) = (ids(previous), ids(self));
+        let joined = segments || cutouts && self.board_view(target).is_some_and(|view| view.authored_outline().iter().any(|drawing| !drawing.closed));
+        let keep = |key: &String, binding: &Binding| {
+            pads.contains(key) && (after.contains(&binding.drawing) || joined && !before.contains(&binding.drawing))
+        };
+        if self.board.castellations.iter().all(|(key, binding)| keep(key, binding)) {
+            return;
+        }
+        Arc::make_mut(&mut self.board).castellations.retain(|key, binding| keep(key, binding));
     }
 }
 

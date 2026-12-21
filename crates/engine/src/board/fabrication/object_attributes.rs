@@ -116,12 +116,13 @@ fn distinct_names(names: BTreeMap<usize, String>) -> BTreeMap<usize, String> {
 
 /// Without an accepted baseline, unwired terminals are absent from the schematic graph.
 /// Multiple copper lands mapped to one such terminal still share board intent. Add export-local
-/// memberships beyond all schematic/via IDs; leave single lands and unmapped lands unconnected.
+/// memberships beyond all schematic/via IDs; leave single lands, unmapped lands and copper cut off
+/// the pad's barrel unconnected.
 fn add_unaccepted_pad_groups(project: &Project, lands: &[Land], intrinsic: &mut [Option<usize>], memberships: &mut Memberships) {
     let mut next = intrinsic.iter().flatten().copied().chain(memberships.names.keys().copied()).max().map_or(0, |id| id + 1);
     let mut terminals = BTreeMap::new();
     for (node, land) in lands.iter().enumerate() {
-        if intrinsic[node].is_some() {
+        if intrinsic[node].is_some() || !land.barrel_connected {
             continue;
         }
         let Some(terminal) = Pad::parse(&land.key.0, &land.key.1).and_then(|pad| project.board.component_pin_for(pad)) else { continue };

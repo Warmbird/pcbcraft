@@ -570,8 +570,9 @@ pub(crate) struct Board {
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.
     pub(crate) placement_origin: Option<origin::Origin>,
-    /// Optional drill-map symbol overrides keyed by `<pth|npth>:<diameter nm>`.
+    /// Outline segment each castellated pad is bound to, keyed by `footprint-<id>:<pad>`.
     pub(crate) castellations: drc::castellation::Bindings,
+    /// Optional drill-map symbol overrides keyed by `<pth|npth>:<diameter nm>`.
     pub(crate) drill_map_symbols: fabrication::drill_map_chart::Overrides,
     /// Explicit pinned assembly output profile revisions, sorted by profile identity.
     pub(crate) assembly_profiles: Vec<assembly_profile::Adoption>,
@@ -822,23 +823,6 @@ impl Board {
         self.by_component = self.footprints.iter().enumerate().filter_map(|(index, footprint)| Some((footprint.schematic_owner()?, index))).collect();
     }
 
-    /// Drop castellation bindings whose footprint or outline drawing no longer exists.
-    pub(crate) fn prune_castellations(&mut self) {
-        if self.castellations.is_empty() {
-            return;
-        }
-        let footprints: std::collections::BTreeSet<u64> = self.footprints.iter().map(|f| f.id).collect();
-        let drawings: Option<std::collections::BTreeSet<uuid::Uuid>> = self.drawings.as_ref().map(|d| d.items.iter().map(|item| item.id).collect());
-        self.castellations.retain(|key, binding| {
-            let has_footprint = key
-                .split_once(':')
-                .and_then(|(fp, _)| crate::schematic::wiring::parse_id(fp, "footprint-"))
-                .is_some_and(|id| footprints.contains(&id));
-            let has_drawing = drawings.as_ref().map_or(self.outline.is_some(), |ids| ids.contains(&binding.drawing()));
-            has_footprint && has_drawing
-        });
-    }
-
     /// Whether retiring this component keeps its accepted physical placement for review.
     pub(super) fn retains_retired_component(&self, component: u64) -> bool {
         self.baseline.as_ref().is_some_and(|baseline| baseline.components.contains_key(&component))
@@ -857,7 +841,6 @@ impl Board {
         if self.by_component.remove(&component).is_some() || assigned {
             self.footprints.retain(|f| f.component != component);
             self.reindex_footprints();
-            self.prune_castellations();
             let used = self.used_package_keys();
             self.definitions.retain(|key, _| used.contains(key));
         }

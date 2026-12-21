@@ -21,6 +21,24 @@ struct Run {
     width_nm: Option<i64>,
 }
 
+/// Name a contacted land in refusal messages. The pieces of a pad on its barrel share one name, so
+/// keeping any of them keeps the pad. Copper that profiling cut off the barrel is named by piece,
+/// since neither the pad nor another piece can stand in for it.
+fn land_name(lands: &[Land], index: usize) -> String {
+    let land = &lands[index];
+    let pad = format!("pad {} of {}", land.key.1, land.key.0);
+    if land.barrel_connected {
+        return pad;
+    }
+    let piece = lands[..=index]
+        .iter()
+        .rev()
+        .take_while(|other| other.key == land.key)
+        .filter(|other| !other.barrel_connected && other.layers == land.layers)
+        .count();
+    format!("cut-off piece {piece} of {pad}")
+}
+
 /// Format a point for refusal messages.
 fn at(point: Point) -> String {
     format!("({}, {})", point.x_nm, point.y_nm)
@@ -409,8 +427,10 @@ impl ContactCheck {
                 Subject::Via(id, shape, layers) => self.record(format!("via {id}"), run, layers, shape),
                 Subject::Land(index, shape) => {
                     let land = &lands[index];
-                    self.touched_pads.entry(land.key.clone()).or_insert(run);
-                    self.record(format!("pad {} of {}", land.key.1, land.key.0), run, Some(land.layers.clone()), shape);
+                    if land.barrel_connected {
+                        self.touched_pads.entry(land.key.clone()).or_insert(run);
+                    }
+                    self.record(land_name(lands, index), run, Some(land.layers.clone()), shape);
                 }
                 Subject::Kept(index) => {
                     let contact = &self.contacts[index];
@@ -469,7 +489,7 @@ impl ContactCheck {
                     None => self.advance(Stage::PadGroups),
                 },
                 Stage::PadGroups => match lands.get(index) {
-                    Some(land) if !land.layers.contains(&self.run_layer) => match self.touched_pads.get(&land.key) {
+                    Some(land) if land.barrel_connected && !land.layers.contains(&self.run_layer) => match self.touched_pads.get(&land.key) {
                         Some(&run) => {
                             self.record(pad_name(&land.key), run, Some(land.layers.clone()), land.contour());
                             1

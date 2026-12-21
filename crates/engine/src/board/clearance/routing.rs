@@ -66,6 +66,7 @@ impl RouteFragments {
             island,
             net: None,
             local_clearance_nm: 0,
+            piece: Default::default(),
             mechanical: false,
         });
         let len = self.objects.len();

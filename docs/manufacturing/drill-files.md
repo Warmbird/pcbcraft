@@ -174,5 +174,6 @@ Ordinary and castellated rows with the same plating and diameter share an explic
 symbol override; the chart method distinguishes the rows. Exporting with
 `drill_maps: true` refuses if two distinct active tool keys map to the same symbol, if two
 hits share exact coordinates, if adjacent hits are too close to separate their
-symbols cleanly, or if a saved recipe disables drill output. Default exports
-without `drill_maps: true` are unaffected.
+symbols cleanly, if a saved recipe disables drill output, or if the board has a
+blind or buried via: the maps show only holes that run through the board. Default
+exports without `drill_maps: true` are unaffected.

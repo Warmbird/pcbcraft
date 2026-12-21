@@ -1291,9 +1291,6 @@ impl Session {
         } else {
             project.clone()
         };
-        if !next.board.castellations.is_empty() && (!selection.footprints.is_empty() || !selection.drawings.is_empty()) {
-            Arc::make_mut(&mut next.board).prune_castellations();
-        }
         if !remaining_arcs.is_empty() || !next.board.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs = remaining_arcs;
         }
