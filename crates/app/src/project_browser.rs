@@ -1181,10 +1181,11 @@ mod tests {
             .unwrap();
         let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
         let rev = app.session.revision();
+        let origin = json!({"x_nm": 0, "y_nm": 30_000_000});
         app.session
             .execute(
                 pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK,
-                &json!({"format": "dxf", "layer": top, "text": dxf, "units": "mm", "expected_revision": rev}),
+                &json!({"format": "dxf", "layer": top, "text": dxf, "units": "mm", "origin": origin, "expected_revision": rev}),
             )
             .unwrap();
         let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
