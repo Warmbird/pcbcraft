@@ -3464,7 +3464,13 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
     let mixed_rm_preview = s
         .execute(
             SET_VIA_PAD_STACK,
-            &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()}),
+            &json!({
+                "vias": [via],
+                "pads": [{"footprint": fp, "pad": "1"}],
+                "unconnected_lands": "remove",
+                "dry_run": true,
+                "expected_revision": s.revision(),
+            }),
         )
         .unwrap();
     assert_eq!(mixed_rm_preview["land_changes"], json!([{"layer": in1, "removed": 2, "restored": 0}, {"layer": in2, "removed": 2, "restored": 0}]));
@@ -3481,7 +3487,13 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
     let mixed_keep_preview = s
         .execute(
             SET_VIA_PAD_STACK,
-            &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "dry_run": true, "expected_revision": s.revision()}),
+            &json!({
+                "vias": [via],
+                "pads": [{"footprint": fp, "pad": "1"}],
+                "unconnected_lands": "keep",
+                "dry_run": true,
+                "expected_revision": s.revision(),
+            }),
         )
         .unwrap();
     assert_eq!(mixed_keep_preview["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 2}, {"layer": in2, "removed": 0, "restored": 2}]));
