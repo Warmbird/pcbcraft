@@ -64,6 +64,7 @@ mod detached_editors;
 mod display_units;
 mod editor_views;
 mod erc_job;
+mod erc_report_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod fabrication_check;
