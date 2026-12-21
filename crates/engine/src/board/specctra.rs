@@ -436,6 +436,7 @@ impl BoardView<'_> {
         left_out(&mut findings, "non_plated_hole", holes, "non-plated footprint holes");
         left_out(&mut findings, "mechanical_slot", slots, "mechanical footprint slots");
         left_out(&mut findings, "footprint_rule_area", rule_areas, "footprint rule areas");
+        left_out(&mut findings, "board_rule_area", self.effective_rules().rule_areas.len(), "board rule areas");
         left_out(&mut findings, "net_tie", net_ties, "net-tie copper bridges inside footprints");
         left_out(&mut findings, "track", self.tracks().len(), "existing tracks");
         left_out(&mut findings, "arc", self.arc_tracks().len(), "existing circular tracks");

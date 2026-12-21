@@ -115,11 +115,15 @@ impl Session {
         let source = self.clearance_query_with_rules(proposal.authority.target(), &serde_json::json!({}))?;
         let live = source.authority().rules();
         let captured = proposal.authority.rules();
-        // An explicit request for the same value has different provenance but identical limits.
+        // An explicit request for the same value has different provenance, and identical limits
+        // only when it does not strip a relaxing board rule area.
+        let strips_relaxing_area = captured.requested_clearance().is_some_and(|min| captured.rule_areas.iter().any(|area| area.clearance_nm < min));
         if captured.values != live.values
             || captured.hole_spacing != live.hole_spacing
             || captured.solder_mask != live.solder_mask
             || captured.parallel_runs != live.parallel_runs
+            || captured.rule_areas != live.rule_areas
+            || strips_relaxing_area
         {
             return Err(CommandError::InvalidParams("Proposal rules differ from the current board rules.".into()));
         }

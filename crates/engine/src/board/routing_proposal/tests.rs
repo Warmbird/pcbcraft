@@ -565,6 +565,73 @@ fn routing_job_report_refuses_diagnostic_rules_and_aborted_results() {
     }
 }
 
+#[test]
+fn routing_proposal_rejects_diagnostic_clearance_that_strips_relaxing_rule_area() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let rules = crate::board::rules::Values::default();
+    let area = |id: u128, name: &str, clearance_nm: i64| {
+        json!({
+            "id": Uuid::from_u128(id),
+            "name": name,
+            "layers": [fixture.front],
+            "containment": "entire",
+            "outline": {
+                "min": Point { x_nm: -9_000_000, y_nm: -9_000_000 },
+                "max": Point { x_nm: -7_000_000, y_nm: -7_000_000 }
+            },
+            "clearance_nm": clearance_nm
+        })
+    };
+
+    // An explicit request equal to the board default keeps identical limits when every area is at least as strict.
+    fixture
+        .session
+        .apply(
+            crate::SET_RULES,
+            &json!({
+                "board": fixture.board,
+                "rules": rules,
+                "rule_areas": [area(1, "Tight", rules.clearance_nm + 100_000)],
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let tight_query = fixture.session.clearance_query(target, rules.clearance_nm).unwrap();
+    let tight_proposal = build_five_track_proposal(&fixture, &tight_query);
+    assert!(fixture.session.routing_job_report(tight_proposal, example_run(RoutingJobOutcome::Finished)).is_ok());
+
+    // A relaxing area is stripped by an explicit diagnostic request, so report and apply must reject it.
+    fixture
+        .session
+        .apply(
+            crate::SET_RULES,
+            &json!({
+                "board": fixture.board,
+                "rules": rules,
+                "rule_areas": [area(2, "Relaxed", rules.clearance_nm / 2)],
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    let diagnostic_query = fixture.session.clearance_query(target, rules.clearance_nm).unwrap();
+    let stripped = build_five_track_proposal(&fixture, &diagnostic_query);
+    let report_err = fixture.session.routing_job_report(stripped.clone(), example_run(RoutingJobOutcome::Finished));
+    assert!(matches!(report_err, Err(CommandError::InvalidParams(_))));
+    assert!(matches!(fixture.session.apply_routing_proposal(&stripped), Err(CommandError::InvalidParams(_))));
+    assert_eq!(fixture.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+
+    // Capturing the live board rules without a diagnostic clearance override still reviews and applies cleanly.
+    let live_query = fixture.session.clearance_query_with_rules(target, &json!({})).unwrap();
+    let live_proposal = build_five_track_proposal(&fixture, &live_query);
+    let report = fixture.session.routing_job_report(live_proposal, example_run(RoutingJobOutcome::Finished)).unwrap();
+    assert!(report.drc().unwrap().introduces_no_new_findings());
+    assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
+}
+
 /// Editing the board after capture invalidates proposal authority and apply is refused with no
 /// silent rebase.
 #[test]
