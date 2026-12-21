@@ -142,7 +142,7 @@ fn prune_removed_members(layers: &mut Vec<Uuid>, removed: &BTreeSet<Uuid>) -> Re
 /// removed copper. The separate pruning list includes submitted memberships of new groups as well.
 pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(BoardSetup, Vec<PrunedGroupMembership>), crate::CommandError> {
     // Positional struct decoding would bypass preservation of omitted fields below.
-    if !value["stackup"].is_object() {
+    if value.get("stackup").is_some_and(|stack| !stack.is_object()) {
         return Err(crate::CommandError::InvalidParams("setup.stackup must be an object".into()));
     }
     let mut value = value.clone();
