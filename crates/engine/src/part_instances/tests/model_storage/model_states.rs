@@ -504,6 +504,7 @@ fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_
     Arc::make_mut(&mut candidate.linked_steps).insert(tall_sha.clone(), Arc::clone(&tall_step));
     let fp_key = candidate.board.footprints()[1].key().unwrap();
     let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_def.format = crate::board::definition::CURRENT_FORMAT.into();
     fp_def.assets = vec![
         Asset { id: "short-pkg".into(), sha256: short_sha, media_type: MediaType::Step, storage: Storage::Packaged, path: short_path.clone() },
         Asset { id: "tall-link".into(), sha256: tall_sha, media_type: MediaType::Step, storage: Storage::LibraryRelative, path: tall_path },

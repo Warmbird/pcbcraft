@@ -992,7 +992,15 @@ impl BoardView<'_> {
         let components = select_reference_components(project, board, rule)?;
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> = components.iter().map(|c| component_geometry(board.target, &c.footprint)).collect();
-        Ok(build_reference_report(board.target, rule, (reference, reference_geometry), board_geometry, &components, &geometries, declared_thickness_nm))
+        Ok(build_reference_report(
+            board.target,
+            rule,
+            (reference, reference_geometry),
+            board_geometry,
+            &components,
+            &geometries,
+            declared_thickness_nm,
+        ))
     }
 }
 
