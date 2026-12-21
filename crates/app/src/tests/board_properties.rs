@@ -443,7 +443,6 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
         .board_setup()
         .unwrap()
         .copper_stack()
-        .iter()
         .map(|c| c.layer)
         .collect();
     let blind_id = uuid::Uuid::from_u128(0xE102);

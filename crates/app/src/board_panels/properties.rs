@@ -529,9 +529,10 @@ fn span_endpoints_label(
         return format!("{}–{}", copper_layer_name(target, s), copper_layer_name(target, e));
     }
     if let Some(setup) = target.setup() {
-        let stack = setup.copper_stack();
-        if let (Some(first), Some(last)) = (stack.first(), stack.last()) {
-            return format!("Through ({}–{})", copper_layer_name(target, first.layer), copper_layer_name(target, last.layer));
+        let mut stack = setup.copper_stack();
+        if let Some(first) = stack.next() {
+            let last_layer = stack.last().map_or(first.layer, |c| c.layer);
+            return format!("Through ({}–{})", copper_layer_name(target, first.layer), copper_layer_name(target, last_layer));
         }
     }
     "Through".to_owned()
