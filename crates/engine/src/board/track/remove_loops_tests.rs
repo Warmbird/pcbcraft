@@ -1246,3 +1246,179 @@ fn unlocked_corner_stub_in_keep_tracks_is_not_reported_as_locked() {
     assert_eq!(report["exclusions"][stub.to_string()], "kept by keep_tracks", "{report}");
     assert!(all_tracks(&s).contains(&stub));
 }
+
+/// Preview excludes any resolved loop that shares an original track (directly or
+/// transitively) with an excluded loop so it never advertises an unapplicable selection ID,
+/// while preserving joint apply once all sharing loops are resolved.
+#[test]
+fn shared_original_propagates_exclusion_and_allows_joint_apply() {
+    let step = DEFAULT_WIDTH_NM / 4;
+
+    // 1) Direct shared-original conflict on the shared horizontal track fixture.
+    for reversed in [false, true] {
+        let (mut s, front) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+
+        let mk = |id: u128, start: Point, end: Point, locked: bool| Track {
+            id: Uuid::from_u128(id),
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            start,
+            end,
+            locked,
+        };
+
+        let shared_horiz = Uuid::from_u128(1);
+        let (left_y, right_y) = if reversed { (16 * MM, 14 * MM) } else { (14 * MM, 16 * MM) };
+        let (left_base, right_base): (u128, u128) = if reversed { (20, 10) } else { (10, 20) };
+
+        let (h_start, h_end) = if reversed { (at(40 * MM - step, 0), at(step, 0)) } else { (at(step, 0), at(40 * MM - step, 0)) };
+        tracks.push(mk(1, h_start, h_end, false));
+
+        let left_leg = Uuid::from_u128(left_base + 2);
+        let left_alt_1 = Uuid::from_u128(left_base + 3);
+        let left_alt_2 = Uuid::from_u128(left_base + 4);
+        tracks.push(mk(left_base + 1, at(step, 0), at(0, step), false));
+        tracks.push(mk(left_base + 2, at(0, step), at(0, 20 * MM), false));
+        tracks.push(mk(left_base + 3, at(16 * MM, 0), at(16 * MM, left_y), true));
+        tracks.push(mk(left_base + 4, at(16 * MM, left_y), at(0, left_y), true));
+
+        let right_leg = Uuid::from_u128(right_base + 2);
+        let right_alt_1 = Uuid::from_u128(right_base + 3);
+        let right_alt_2 = Uuid::from_u128(right_base + 4);
+        tracks.push(mk(right_base + 1, at(40 * MM - step, 0), at(40 * MM, step), false));
+        tracks.push(mk(right_base + 2, at(40 * MM, step), at(40 * MM, 20 * MM), false));
+        tracks.push(mk(right_base + 3, at(24 * MM, 0), at(24 * MM, right_y), true));
+        tracks.push(mk(right_base + 4, at(24 * MM, right_y), at(40 * MM, right_y), true));
+
+        tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+
+        // Only the left locked bypass is in keep_tracks: right is ambiguous, so left shares
+        // shared_horiz with an excluded row and must be excluded with no selection ID.
+        let left_only = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": [left_alt_1, left_alt_2]});
+        let left_only_preview = s.execute(REMOVE_LOOPS, &left_only).unwrap();
+        let rows = loops(&left_only_preview["loop_removal"]);
+        assert_eq!(rows.len(), 2, "reversed={reversed}: {left_only_preview}");
+        let left_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&left_leg)).expect("left row");
+        let right_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&right_leg)).expect("right row");
+        assert!(right_row["selection"].is_null(), "reversed={reversed}: {left_only_preview}");
+        assert_eq!(
+            right_row["exclusion"], "ambiguous: identify the complete retained path with keep_tracks",
+            "reversed={reversed}: {left_only_preview}"
+        );
+        assert!(left_row["selection"].is_null(), "reversed={reversed}: {left_only_preview}");
+        assert_eq!(left_row["exclusion"], "shares original copper with an excluded loop", "reversed={reversed}: {left_only_preview}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        // Including both locked bypasses resolves both rows; single-row apply is still
+        // rejected by the apply-time conflict check, while joint apply succeeds atomically.
+        let both_keep = [left_alt_1, left_alt_2, right_alt_1, right_alt_2];
+        let both_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep});
+        let both_preview = s.execute(REMOVE_LOOPS, &both_params).unwrap();
+        let rows = loops(&both_preview["loop_removal"]);
+        assert_eq!(rows.len(), 2, "reversed={reversed}: {both_preview}");
+        let left_id = rows.iter().find(|r| ids(&r["tracks"]).contains(&left_leg)).unwrap()["selection"].clone();
+        let right_id = rows.iter().find(|r| ids(&r["tracks"]).contains(&right_leg)).unwrap()["selection"].clone();
+        assert!(left_id.is_string() && right_id.is_string(), "reversed={reversed}: {both_preview}");
+
+        let one_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep, "selected": [left_id]});
+        let err = s.execute(REMOVE_LOOPS, &one_params).unwrap_err();
+        assert!(err.to_string().contains("stale, conflicting or unsafe"), "reversed={reversed}: {err}");
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        let all_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep, "selected": [left_id, right_id]});
+        let applied = s.execute(REMOVE_LOOPS, &all_params).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(loops(&applied["loop_removal"]).len(), 2, "reversed={reversed}: {applied}");
+        let split_originals: BTreeSet<Uuid> = applied["loop_removal"]["split_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["original"].as_str().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(split_originals, BTreeSet::from([shared_horiz, left_leg, right_leg]), "reversed={reversed}: {applied}");
+
+        let rerun_params = json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": both_keep});
+        let rerun = s.execute(REMOVE_LOOPS, &rerun_params).unwrap();
+        assert!(loops(&rerun["loop_removal"]).is_empty(), "reversed={reversed}: {rerun}");
+    }
+
+    // 2) Transitive shared-original conflict: left shares shared_horiz with right, and right
+    //    shares right_leg with bottom. Leaving bottom ambiguous excludes all three.
+    {
+        let (mut s, front) = blank_two_layer_board();
+        let mut project = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+
+        let mk = |id: u128, start: Point, end: Point, locked: bool| Track {
+            id: Uuid::from_u128(id),
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            start,
+            end,
+            locked,
+        };
+
+        tracks.push(mk(1, at(step, 0), at(40 * MM - step, 0), false));
+
+        let left_leg = Uuid::from_u128(12);
+        let left_alt_1 = Uuid::from_u128(13);
+        let left_alt_2 = Uuid::from_u128(14);
+        tracks.push(mk(11, at(step, 0), at(0, step), false));
+        tracks.push(mk(12, at(0, step), at(0, 20 * MM), false));
+        tracks.push(mk(13, at(16 * MM, 0), at(16 * MM, 14 * MM), true));
+        tracks.push(mk(14, at(16 * MM, 14 * MM), at(0, 14 * MM), true));
+
+        let right_stub = Uuid::from_u128(21);
+        let right_alt_1 = Uuid::from_u128(23);
+        let right_alt_2 = Uuid::from_u128(24);
+        tracks.push(mk(21, at(40 * MM - step, 0), at(40 * MM, step), false));
+        tracks.push(mk(22, at(40 * MM, step), at(40 * MM, 40 * MM - step), false));
+        tracks.push(mk(23, at(24 * MM, 0), at(24 * MM, 16 * MM), true));
+        tracks.push(mk(24, at(24 * MM, 16 * MM), at(40 * MM, 16 * MM), true));
+
+        let bot_leg = Uuid::from_u128(32);
+        let bot_alt_1 = Uuid::from_u128(33);
+        let bot_alt_2 = Uuid::from_u128(34);
+        tracks.push(mk(31, at(40 * MM, 40 * MM - step), at(40 * MM - step, 40 * MM), false));
+        tracks.push(mk(32, at(40 * MM - step, 40 * MM), at(20 * MM, 40 * MM), false));
+        tracks.push(mk(33, at(40 * MM, 24 * MM), at(26 * MM, 24 * MM), true));
+        tracks.push(mk(34, at(26 * MM, 24 * MM), at(26 * MM, 40 * MM), true));
+
+        tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+
+        let revision = s.revision();
+        let partial_keep = [left_alt_1, left_alt_2, right_alt_1, right_alt_2];
+        let preview =
+            s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": partial_keep})).unwrap();
+        let rows = loops(&preview["loop_removal"]);
+        assert_eq!(rows.len(), 3, "{preview}");
+        let left_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&left_leg)).expect("left row");
+        let right_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&right_stub)).expect("right row");
+        let bot_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&bot_leg)).expect("bottom row");
+        assert!(left_row["selection"].is_null() && right_row["selection"].is_null() && bot_row["selection"].is_null(), "{preview}");
+        assert_eq!(bot_row["exclusion"], "ambiguous: identify the complete retained path with keep_tracks", "{preview}");
+        assert_eq!(right_row["exclusion"], "shares original copper with an excluded loop", "{preview}");
+        assert_eq!(left_row["exclusion"], "shares original copper with an excluded loop", "{preview}");
+
+        let all_keep = [left_alt_1, left_alt_2, right_alt_1, right_alt_2, bot_alt_1, bot_alt_2];
+        let resolved = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": all_keep})).unwrap();
+        let selections: Vec<_> = loops(&resolved["loop_removal"]).iter().map(|r| r["selection"].clone()).collect();
+        assert_eq!(selections.len(), 3, "{resolved}");
+        assert!(selections.iter().all(Value::is_string), "{resolved}");
+
+        let apply_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": all_keep, "selected": selections});
+        let applied = s.execute(REMOVE_LOOPS, &apply_params).unwrap();
+        assert_eq!(loops(&applied["loop_removal"]).len(), 3, "{applied}");
+        let rerun = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": all_keep})).unwrap();
+        assert!(loops(&rerun["loop_removal"]).is_empty(), "{rerun}");
+    }
+}

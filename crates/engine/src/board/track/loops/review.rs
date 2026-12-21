@@ -24,12 +24,16 @@ impl Sweep {
         !self.keep.contains(&id) && self.allowed.as_ref().is_none_or(|allowed| allowed.contains(&id))
     }
 
-    fn bind(&self, report: &mut LoopRemovalReport) -> Result<BTreeSet<Uuid>, CommandError> {
+    async fn bind(&self, report: &mut LoopRemovalReport) -> Result<BTreeSet<Uuid>, CommandError> {
+        propagate_shared_exclusions_async(report).await;
         let encode_error = |e: serde_json::Error| CommandError::Unavailable(e.to_string());
         let scope = serde_json::to_vec(&(self.board, self.revision, &self.nets, &self.keep)).map_err(encode_error)?;
         let base = Sha256::new_with_prefix(scope);
         let mut ids = BTreeSet::new();
-        for row in report.loops.iter_mut().flatten() {
+        for (n, row) in report.loops.iter_mut().flatten().enumerate() {
+            if n > 0 && n.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             if row.exclusion.is_some() {
                 continue;
             }
@@ -63,7 +67,7 @@ pub(super) async fn plan(
     let (project, mut report) =
         remove_redundant_loops_async(source.clone(), candidate.clone(), lands.clone(), members, BTreeSet::new(), None, true, Some(sweep.clone()))
             .await?;
-    let eligible = sweep.bind(&mut report)?;
+    let eligible = sweep.bind(&mut report).await?;
     let Some(members) = replay else {
         return Ok((project, report));
     };
@@ -88,10 +92,62 @@ pub(super) async fn plan(
     sweep.allowed = Some(allowed);
     let (project, mut checked) =
         remove_redundant_loops_async(source, candidate, lands, members, BTreeSet::new(), None, true, Some(sweep.clone())).await?;
-    if sweep.bind(&mut checked)? != sweep.selected || checked.loops.as_ref().map_or(0, Vec::len) != sweep.selected.len() {
+    if sweep.bind(&mut checked).await? != sweep.selected || checked.loops.as_ref().map_or(0, Vec::len) != sweep.selected.len() {
         return Err(invalid());
     }
     Ok((project, checked))
+}
+
+/// Rows sharing an original copper item cannot be applied without one another:
+/// if any row in a shared-original component is excluded, no subset containing
+/// any other row in that component can pass apply-time validation, so exclude
+/// the entire component before minting selection IDs.
+async fn propagate_shared_exclusions_async(report: &mut LoopRemovalReport) {
+    let Some(rows) = report.loops.as_deref_mut() else {
+        return;
+    };
+    let n = rows.len();
+    if n <= 1 {
+        return;
+    }
+    let mut uf = UnionFind::new_async(n).await;
+    let mut owner: BTreeMap<Uuid, usize> = BTreeMap::new();
+    let mut steps = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        for &id in row.tracks.iter().chain(&row.arcs).chain(&row.vias) {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(&first) = owner.get(&id) {
+                uf.union(idx, first);
+            } else {
+                owner.insert(id, idx);
+            }
+        }
+    }
+    let mut blocked_roots = BTreeSet::new();
+    for (idx, row) in rows.iter().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if row.exclusion.is_some() {
+            blocked_roots.insert(uf.find(idx));
+        }
+    }
+    if blocked_roots.is_empty() {
+        return;
+    }
+    for (idx, row) in rows.iter_mut().enumerate() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if row.exclusion.is_none() && blocked_roots.contains(&uf.find(idx)) {
+            row.exclusion = Some("shares original copper with an excluded loop");
+        }
+    }
 }
 
 type Removed = BTreeMap<usize, BTreeMap<usize, Option<usize>>>;
