@@ -90,7 +90,7 @@ fn a_blind_via_keeps_drill_limits() {
     let profile = crate::board::fabrication_profile::install_test_profile(&mut pinned);
     run(&mut pinned, crate::PIN_FABRICATION_PROFILE, json!({"board":board,"pin":{"profile":profile,"revision":1}})).unwrap();
     let combined = encode_documents(pinned.snapshot().unwrap()).unwrap();
-    assert_eq!(reopened_format(&combined), "pcbcraft-board/100");
+    assert_eq!(reopened_format(&combined), "pcbcraft-board/101");
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
     let mut earlier = saved.clone();
     let text = String::from_utf8(saved[&path].clone()).unwrap().replace("pcbcraft-board/99", "pcbcraft-board/98");
