@@ -5080,6 +5080,23 @@ export interface CommandSignatures {
       "layers": ("same" | "neighboring");
       "length_nm": number;
     }>;
+    "rule_areas"?: Array<{
+      "clearance_nm": number;
+      "containment": ("center" | "entire");
+      "id": string;
+      "layers": Array<string>;
+      "name": string;
+      "outline": {
+        "max": {
+          "x_nm": number;
+          "y_nm": number;
+        };
+        "min": {
+          "x_nm": number;
+          "y_nm": number;
+        };
+      };
+    }>;
     "rules": (null | {
       "clearance_nm": number;
       "edge_clearance_nm": number;
