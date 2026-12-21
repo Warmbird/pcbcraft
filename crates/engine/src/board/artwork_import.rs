@@ -581,12 +581,18 @@ struct Ring {
     shape: usize,
 }
 
+/// Placed contours and any atomic entities whose boundary loops collapsed on the board grid.
+struct Placed {
+    rings: Vec<Ring>,
+    damaged_hatches: Vec<(usize, Finding)>,
+}
+
 /// Place every contour: mirror, scale, then move the anchor to the origin, rounding to whole
 /// nanometres and dropping repeated points. Contours that collapse are counted in `notes`.
 ///
 /// # Errors
 /// Refuses empty artwork and artwork reaching outside the board coordinate range.
-fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize>) -> Result<(Vec<Ring>, Vec<(usize, Finding)>), CommandError> {
+fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize>) -> Result<Placed, CommandError> {
     let sign = if options.mirror { -1. } else { 1. };
     let scaled = |p: P| [p[0] * sign * options.scale, p[1] * options.scale];
     let mut bounds: Option<(P, P)> = None;
@@ -676,7 +682,7 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
             rings.extend(shape_rings);
         }
     }
-    Ok((rings, damaged_hatches))
+    Ok(Placed { rings, damaged_hatches })
 }
 
 /// Split a path into drawings of at most `limit` points that meet end to end. A closed path that
@@ -1058,7 +1064,7 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     }
     let mut notes = std::mem::take(&mut parsed.notes);
-    let (rings, damaged_hatches) = place(&parsed.shapes, options, &mut notes)?;
+    let Placed { rings, damaged_hatches } = place(&parsed.shapes, options, &mut notes)?;
     if !damaged_hatches.is_empty() {
         let mut collapsed_skipped = Vec::with_capacity(damaged_hatches.len());
         for (entity, finding) in damaged_hatches {
