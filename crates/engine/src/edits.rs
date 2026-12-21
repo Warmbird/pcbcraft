@@ -401,7 +401,8 @@ mod tests {
             (s, json!({"from": {"symbol": left_uuid, "terminal": from_term}, "to": {"symbol": right_uuid, "terminal": to_term}}))
         };
 
-        let cases: [(&str, fn() -> (Session, Value)); 3] = [
+        type Setup = fn() -> (Session, Value);
+        let cases: [(&str, Setup); 3] = [
             (crate::schematic::place_fields::PLACE_FIELDS, setup_place_fields),
             (crate::schematic::label_pins::LABEL_PINS, setup_label_pins),
             (crate::wire::route::ROUTE_WIRE, setup_route_wire),
