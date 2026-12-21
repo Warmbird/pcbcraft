@@ -448,15 +448,19 @@ impl PcbApp {
                 match completion.report {
                     Ok(Some(Ok(prepared))) => match kind {
                         PendingKind::Preview => {
-                            let report = prepared.report().map_or(&Value::Null, |r| &r["loop_removal"]);
-                            match serde_json::from_value::<Preview>(report.clone()) {
-                                Ok(preview) => {
-                                    let valid: BTreeSet<Uuid> = preview.loops.iter().filter_map(|row| row.selection).collect();
-                                    edit.selected.retain(|id| valid.contains(id));
-                                    edit.preview = Some(preview);
-                                    edit.error = None;
+                            if let Some(loop_removal) = prepared.loop_removal() {
+                                let report = loop_removal.report(edit.board, true);
+                                match serde_json::from_value::<Preview>(report) {
+                                    Ok(preview) => {
+                                        let valid: BTreeSet<Uuid> = preview.loops.iter().filter_map(|row| row.selection).collect();
+                                        edit.selected.retain(|id| valid.contains(id));
+                                        edit.preview = Some(preview);
+                                        edit.error = None;
+                                    }
+                                    Err(error) => edit.error = Some(error.to_string()),
                                 }
-                                Err(error) => edit.error = Some(error.to_string()),
+                            } else {
+                                edit.error = Some("Loop review returned no report.".into());
                             }
                         }
                         PendingKind::Apply => {
@@ -496,7 +500,9 @@ impl PcbApp {
             };
             ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
             ui.label(shell::dim("Canvas: solid = retained copper, dashed = proposed removal, solid ring = retained via, dashed × = removed via."));
-            ui.label(format!("Selected: {selected_count} of {eligible} eligible"));
+            if edit.preview.is_some() {
+                ui.label(format!("Selected: {selected_count} of {eligible} eligible"));
+            }
 
             if !canvas_copper.is_empty() || !edit.keep_tracks.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -696,6 +702,7 @@ impl PcbApp {
         let apply = kind == PendingKind::Apply;
         if !apply {
             edit.selected.clear();
+            edit.preview = None;
         }
         edit.error = None;
         let params = edit.request_params(apply);
