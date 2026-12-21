@@ -322,7 +322,8 @@ pub(super) async fn prepare(
     next.board_fill = project.board_fill.clone();
 
     let skipped_json: Vec<_> = skipped.iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
-    let vias_json: Vec<_> = placed.iter().map(|via| json!({"id": via.id, "at": via.at})).collect();
+    // Trial IDs identify vias during DRC, but only committed vias have public IDs.
+    let vias_json: Vec<_> = placed.iter().map(|via| if dry_run { json!({"at": via.at}) } else { json!({"id": via.id, "at": via.at}) }).collect();
     let mut report = json!({
         "board": target.board,
         "dry_run": dry_run,

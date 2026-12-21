@@ -262,6 +262,12 @@ fn single_side_dry_run_occupied_and_admission_guards() {
     assert_eq!(preview["fence"]["sites"], 4);
     assert_eq!(preview["fence"]["occupied"], 1);
     assert_eq!(preview["fence"]["placed"], 3);
+    let preview_vias = preview["fence"]["vias"].as_array().unwrap();
+    assert_eq!(preview_vias.len(), 3);
+    for via in preview_vias {
+        assert!(via.get("id").is_none(), "preview must not expose trial via IDs: {via}");
+        assert!(via["at"].is_object());
+    }
 
     // Stale revision and read-only scope are refused before any mutation.
     let stale_params = json!({
@@ -289,6 +295,23 @@ fn single_side_dry_run_occupied_and_admission_guards() {
     assert!(matches!(ro.execute(FENCE_ROUTE, &ro_params), Err(CommandError::OutOfScope { .. })));
     assert!(matches!(ro.prepare_copper_edit(FENCE_ROUTE, &ro_params), Err(CommandError::OutOfScope { .. })));
 
+    // Applying the previewed right-side fence places the exact same coordinates with resolvable committed IDs.
+    let right_group = Uuid::from_u128(0x00fe_0ce2);
+    let right_res = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg], "sides": "right", "group": right_group})).unwrap();
+    assert_eq!(right_res["fence"]["dry_run"], false);
+    assert_eq!(right_res["fence"]["placed"], preview["fence"]["placed"]);
+    let applied_vias = right_res["fence"]["vias"].as_array().unwrap();
+    let positions: Vec<_> = applied_vias.iter().map(|via| json!({"at": via["at"]})).collect();
+    assert_eq!(preview["fence"]["vias"], json!(positions));
+    let board = view(&fx.session);
+    for via in applied_vias {
+        let id = Uuid::parse_str(via["id"].as_str().unwrap()).unwrap();
+        let committed = board.vias().iter().find(|v| v.id == id).unwrap();
+        assert_eq!(via["at"], json!(committed.at));
+        assert_eq!(committed.stitch_group, Some(right_group));
+    }
+    assert!(board.vias().iter().any(|v| v.id == occupied_via && v.stitch_group.is_none()));
+
     // Left-only row places 4 vias at y = -500_000 and never disturbs occupied_via at y = +500_000.
     let left_group = Uuid::from_u128(0x00fe_0ce3);
     let left_res = fence(&mut fx.session, json!({"target": fx.gnd_target, "tracks": [leg], "sides": "left", "group": left_group})).unwrap();
@@ -296,6 +319,50 @@ fn single_side_dry_run_occupied_and_admission_guards() {
     assert_eq!(left_res["fence"]["occupied"], 0);
     assert!(view(&fx.session).vias().iter().filter(|v| v.stitch_group == Some(left_group)).all(|v| v.at.y_nm == -500_000));
     assert!(view(&fx.session).vias().iter().any(|v| v.id == occupied_via && v.stitch_group.is_none()));
+}
+
+/// Prepared via fencing reports `dry_run()` according to the request flag without publishing previews.
+#[test]
+fn prepared_fence_dry_run_flag_matches_request() {
+    let mut fx = fence_fixture(2);
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    let leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    reference_plane(&mut fx);
+
+    let board_id = view(&fx.session).target.board;
+    let before = fx.session.snapshot().unwrap();
+    let revision = fx.session.revision();
+    for dry_run in [Some(true), Some(false), None] {
+        let mut params = json!({
+            "board": board_id,
+            "expected_revision": revision,
+            "target": fx.gnd_target,
+            "tracks": [leg],
+            "offset_nm": 500_000,
+            "pitch_nm": 1_000_000,
+            "via_diameter_nm": 400_000,
+            "via_drill_nm": 200_000,
+            "group": Uuid::from_u128(0x00fe_0ce4),
+        });
+        if let Some(flag) = dry_run {
+            params["dry_run"] = json!(flag);
+        }
+        let mut job = fx.session.prepare_copper_edit(FENCE_ROUTE, &params).unwrap().with_browser_fill(false);
+        while !job.step(128) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let expected_dry_run = dry_run == Some(true);
+        assert_eq!(prepared.dry_run(), expected_dry_run, "dry_run={dry_run:?}");
+        assert_eq!(prepared.is_effectful(), !expected_dry_run, "dry_run={dry_run:?}");
+        if expected_dry_run {
+            let (after_rev, report) = fx.session.commit_copper_edit_with_report(prepared).unwrap();
+            assert_eq!(after_rev, revision);
+            assert!(Arc::ptr_eq(&before, &fx.session.snapshot().unwrap()));
+            let report = report.unwrap();
+            assert_eq!(report["fence"]["dry_run"], true);
+            assert!(report["fence"]["vias"].as_array().unwrap().iter().all(|via| via.get("id").is_none() && via["at"].is_object()));
+        }
+    }
 }
 
 /// Circular arc routes (straight + native circular arc, including sharp inner arc joins)

@@ -666,6 +666,7 @@ impl CopperEditJob {
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
                 | crate::STITCH_ZONES
+                | crate::FENCE_ROUTE
         ) && self.params["dry_run"].as_bool() == Some(true)
     }
 

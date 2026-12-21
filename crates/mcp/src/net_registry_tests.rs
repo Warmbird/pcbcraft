@@ -1482,6 +1482,7 @@ fn fence_route_shares_live_and_headless_reports_without_inspection() {
         (result["revision"].clone(), report)
     };
     let start = editor.session.revision();
+    let mut preview_vias = Value::Null;
     for dry_run in [true, false] {
         let request = json!({
             "command": FENCE_ROUTE,
@@ -1505,8 +1506,23 @@ fn fence_route_shares_live_and_headless_reports_without_inspection() {
         assert_eq!(live["fence"]["placed"], 8);
         if dry_run {
             assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+            assert_eq!(live["fence"]["vias"], headless_result["fence"]["vias"]);
+            for via in live["fence"]["vias"].as_array().unwrap() {
+                assert!(via.get("id").is_none());
+                assert!(via["at"].is_object());
+            }
+            preview_vias = live["fence"]["vias"].clone();
         } else {
             assert_eq!(live["revision"], json!(start + 1));
+            let applied_vias = live["fence"]["vias"].as_array().unwrap();
+            let positions: Vec<_> = applied_vias.iter().map(|via| json!({"at": via["at"]})).collect();
+            assert_eq!(preview_vias, json!(positions));
+            let board_view = editor.session.project().unwrap().board_view(board).unwrap();
+            for via in applied_vias {
+                let id = via["id"].as_str().unwrap();
+                let committed = board_view.vias().iter().find(|v| v.id.to_string() == id).unwrap();
+                assert_eq!(via["at"], json!(committed.at));
+            }
         }
     }
 }
