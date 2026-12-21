@@ -210,7 +210,7 @@ pub(crate) enum SelectedFootprintModel<'a> {
     NoBody,
     Unbound,
     RecordMissing { definition: Reference, mode: Option<ModelMode>, alignment: Option<Alignment>, reason: String },
-    Native { definition: Reference, record: Arc<ModelRecord>, alignment: Option<Alignment>, embedded: bool },
+    Native { definition: Reference, record: Arc<ModelRecord>, alignment: Option<Alignment>, embedded: bool, assigned: bool },
     Imported(Vec<SelectedImportedBody<'a>>),
 }
 
@@ -237,7 +237,7 @@ pub(crate) fn select_footprint_model<'a>(
                 };
             };
             let embedded = project.model_storage.mode(definition) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
-            SelectedFootprintModel::Native { definition: definition.clone(), record, alignment: *alignment, embedded }
+            SelectedFootprintModel::Native { definition: definition.clone(), record, alignment: *alignment, embedded, assigned: true }
         }
         None => {
             let Some(fp_def) = project.board.definition_for(footprint) else {
@@ -261,7 +261,9 @@ pub(crate) fn select_footprint_model<'a>(
                 };
             };
             match link.resolve(catalog) {
-                Ok(record) => SelectedFootprintModel::Native { definition: link.model, record, alignment: link.alignment, embedded: false },
+                Ok(record) => {
+                    SelectedFootprintModel::Native { definition: link.model, record, alignment: link.alignment, embedded: false, assigned: false }
+                }
                 Err(reason) => {
                     SelectedFootprintModel::RecordMissing { definition: link.model, mode: Some(ModelMode::Link), alignment: link.alignment, reason }
                 }
@@ -500,7 +502,7 @@ pub(crate) fn resolve_footprint_model(project: &Project, footprint: &Footprint, 
             resolved.reason = Some(reason);
             resolved
         }
-        SelectedFootprintModel::Native { definition, record, alignment, embedded } => {
+        SelectedFootprintModel::Native { definition, record, alignment, embedded, assigned: _ } => {
             let storage = if embedded { ModelMode::Embed } else { ModelMode::Link };
             // The same metadata-only payload check as `pcb.inspect_model_states`, so an embedded
             // model the project does not carry is never reported as resolved.
