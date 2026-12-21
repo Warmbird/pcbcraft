@@ -497,9 +497,9 @@ fn via_protection(
 /// and `{handle}:via_type:detach`.
 fn via_type(
     ui: &mut Ui,
-    target: BoardView<'_>,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
     vias: &[&pcbcraft_engine::board::track::Via],
-    unit: LengthUnit,
+    unit: units::Unit,
     any_locked: bool,
     handle: &str,
     salt: impl std::hash::Hash + std::fmt::Debug,
