@@ -909,3 +909,79 @@ fn a_hierarchical_label_drag_cancels_on_focus_loss_or_disabled_input() {
         assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 0, y_nm: 0 }, "{mode}");
     }
 }
+
+/// Bus hierarchical labels and parent sheet pins keep authored literal text across painting,
+/// bounds and hit testing, while scalar interfaces still resolve schematic variables.
+#[test]
+fn bus_interface_uses_literal_text_for_hit_bounds_and_parent_pin() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::CREATE_CHILD, &json!({"name":"A","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let block = h.state().session.project().unwrap().sheet_symbols()[0].clone();
+    let child = h.state().session.project().unwrap().child_sheet(block.id).unwrap();
+    click(&mut h, "A");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"${SHEETNAME}[0..1]","direction":"output","bus":true,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        engine::ADD_LABEL,
+        &json!({"sheet":child.id(),"name":"${SHEETNAME}_SIG","direction":"output","bus":false,"x_nm":0,"y_nm":4 * grid,"expected_revision":revision}),
+    );
+    h.run();
+    let child_project = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let bus_id = child_project.hierarchical_labels().iter().find(|l| l.bus).unwrap().id;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let text_rect = |h: &Harness<'_, PcbApp>, needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let bus_rect = text_rect(&h, "${SHEETNAME}[0..1]").expect("child bus label painted literally");
+    assert!(text_rect(&h, "A_SIG").is_some());
+    assert!(text_rect(&h, "A[0..1]").is_none());
+    let trailing = egui::pos2(bus_rect.right() - 2., bus_rect.center().y);
+    let label_bounds = crate::hierarchy::bounds(
+        &h.ctx.debug_painter(),
+        &child_project,
+        &h.state().views.active.camera,
+        canvas,
+        crate::hierarchy::Kind::Label,
+        bus_id,
+    );
+    assert!(label_bounds.contains(trailing), "label bounds {label_bounds:?} should cover trailing bracket {trailing:?}");
+    point_click(&mut h, trailing);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, bus_id)));
+    h.key_press_modifiers(Modifiers::ALT, Key::Backspace);
+    h.run();
+    let parent_pin_rect = text_rect(&h, "${SHEETNAME}[0..1]").expect("parent bus pin painted literally");
+    assert!(text_rect(&h, "A_SIG").is_some());
+    assert!(text_rect(&h, "A[0..1]").is_none());
+    let parent_project = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let pin_bounds = crate::hierarchy::bounds(
+        &h.ctx.debug_painter(),
+        &parent_project,
+        &h.state().views.active.camera,
+        canvas,
+        crate::hierarchy::Kind::SheetPin,
+        bus_id,
+    );
+    let pin_left = egui::pos2(parent_pin_rect.left() + 2., parent_pin_rect.center().y);
+    assert!(pin_bounds.contains(pin_left), "sheet pin bounds {pin_bounds:?} should cover literal pin text {pin_left:?}");
+    point_click(&mut h, pin_left);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, bus_id)));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::sheets::RENAME_SHEET,
+        &json!({"sheet":child.id(),"name":"LongChild","expected_revision":revision}),
+    );
+    h.run();
+    assert!(text_rect(&h, "${SHEETNAME}[0..1]").is_some());
+    assert!(text_rect(&h, "LongChild_SIG").is_some());
+    assert!(text_rect(&h, "LongChild[0..1]").is_none());
+}

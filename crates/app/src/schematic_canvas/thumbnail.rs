@@ -109,7 +109,8 @@ impl Thumbnail {
             .map(|label| {
                 let at = grid_pos(label.at);
                 bounds = bounds.union(Rect::from_pos(at));
-                (at, project.resolved_net_name(&label.name).into_owned(), label.direction, label.orientation())
+                let name = if label.bus { label.name.clone() } else { project.resolved_net_name(&label.name).into_owned() };
+                (at, name, label.direction, label.orientation())
             })
             .collect();
         let paper = project.page().zip(project.frame()).map(|(page, frame)| {

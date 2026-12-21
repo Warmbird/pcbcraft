@@ -187,6 +187,16 @@ fn show_text(step: f32) -> bool {
     step >= theme::SCHEMATIC_MIN_GRID_SPACING
 }
 
+/// Bus interfaces keep authored text; scalar interfaces resolve schematic text variables.
+fn label_display_name<'a>(project: &Project, label: &'a engine::Label) -> std::borrow::Cow<'a, str> {
+    if label.bus { std::borrow::Cow::Borrowed(&label.name) } else { project.resolved_net_name(&label.name) }
+}
+
+/// Parent sheet pins mirror their child label's display rule: literal for buses, resolved for scalars.
+fn pin_display_name<'a>(project: &Project, block: &engine::SheetSymbol, pin: &engine::SheetPin<'a>) -> std::borrow::Cow<'a, str> {
+    if pin.label.bus { std::borrow::Cow::Borrowed(&pin.label.name) } else { project.resolved_sheet_pin_name(block, &pin.label.name) }
+}
+
 /// Paint native hierarchy geometry with shared chrome colors, metrics and typography.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
@@ -238,15 +248,8 @@ pub(super) fn paint(
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
-            let ink = pin_ink(
-                painter,
-                bounds,
-                camera.screen(point, rect),
-                pin.edge,
-                &project.resolved_sheet_pin_name(block, &pin.label.name),
-                step,
-                text_color,
-            );
+            let ink =
+                pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin_display_name(project, block, &pin), step, text_color);
             let pin_hatched = hatched || (hatch_unconfirmed_previews && moving_pin == Some((block.id, pin.label.id)));
             let width = if pin.label.bus { stroke.width * 2. } else { stroke.width };
             if pin_hatched {
@@ -284,9 +287,9 @@ pub(super) fn paint(
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
         let hatched = hatch_unconfirmed_previews
             && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
-        let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
+        let (pos, name, orientation) = (camera.screen(at, rect), label_display_name(project, label), label.orientation());
         if label.bus {
-            paint_bus_label(painter, pos, label, step, color, hatched);
+            paint_bus_label(painter, pos, &name, label, step, color, hatched);
         } else {
             paint_label_with_state(painter, pos, &name, label.direction, orientation, step, color, hatched);
         }
@@ -350,7 +353,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
         }),
         Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
             let pos = camera.screen(label.at, rect);
-            let ink = label_ink(painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), shown, color);
+            let ink = label_ink(painter, pos, &label_display_name(project, label), label.direction, label.orientation(), shown, color);
             let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
             scaled(drawn, pos, step / shown)
         }),
@@ -360,7 +363,7 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
                 block_rect(project, block, camera, rect),
                 camera.screen(pin.at, rect),
                 pin.edge,
-                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                &pin_display_name(project, block, &pin),
                 step,
                 color,
             );
@@ -443,7 +446,7 @@ fn pin_at<'a>(
                     bounds,
                     camera.screen(pin.at, rect),
                     pin.edge,
-                    &project.resolved_sheet_pin_name(block, &pin.label.name),
+                    &pin_display_name(project, block, &pin),
                     step,
                     egui::Color32::PLACEHOLDER,
                 );
@@ -584,8 +587,8 @@ fn paint_bus_slash(painter: &Painter, center: Pos2, axis: Vec2, step: f32, strok
 }
 
 /// Keep the same port geometry for drawing and hit testing, and distinguish its bus ink.
-fn paint_bus_label(painter: &Painter, pos: Pos2, label: &engine::Label, step: f32, color: egui::Color32, hatched: bool) {
-    let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), step, color);
+fn paint_bus_label(painter: &Painter, pos: Pos2, name: &str, label: &engine::Label, step: f32, color: egui::Color32, hatched: bool) {
+    let ink = label_ink(painter, pos, name, label.direction, label.orientation(), step, color);
     let axis = match label.orientation() {
         PinOrientation::Right => Vec2::X,
         PinOrientation::Left => -Vec2::X,
@@ -630,8 +633,7 @@ pub(super) fn hit(
     let tokens = Tokens::drawing();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
-        let ink =
-            label_ink(&painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), step, tokens.schematic_wire);
+        let ink = label_ink(&painter, pos, &label_display_name(project, label), label.direction, label.orientation(), step, tokens.schematic_wire);
         let marker = Rect::from_points(&ink.outline).expand(theme::SCHEMATIC_PIN_HIT_RADIUS);
         if marker.contains(pointer) || ink.text.is_some_and(|text| text.visual_bounding_rect().contains(pointer)) {
             return Some((Kind::Label, label.id, label.at));
