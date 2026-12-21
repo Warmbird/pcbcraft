@@ -2665,7 +2665,13 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 /// Refuse inevitable count overflow before resolving source-contact defaults (which may
 /// build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
-fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
+fn edit_candidate(
+    project: &Project,
+    command: &str,
+    params: &Value,
+    changes: Option<&replacements::Changes>,
+    fill_authority: &std::sync::Arc<()>,
+) -> Result<CandidateEdit, CommandError> {
     let route = (command == ADD_TRACKS).then(|| route_addition(project, params)).transpose()?;
     let via_at = if command == ADD_VIA {
         let at: Point = param(params, "at")?;
@@ -2957,7 +2963,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             return Err(CommandError::InvalidParams("Specify either unconnected_lands or pad_stack".into()));
         }
         if has_policy {
-            let (next, changes) = land_selection::edit(project, params, &changed)?;
+            let (next, changes) = land_selection::edit(project, params, &changed, fill_authority)?;
             return Ok(CandidateEdit {
                 candidate: (next.board != project.board).then_some(next),
                 added: changed,

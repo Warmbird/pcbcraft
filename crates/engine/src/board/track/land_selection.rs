@@ -1,8 +1,70 @@
 //! Change only the unused-land policy, retaining each selected object's authored geometry.
 use super::*;
-use crate::board::padstack::{UnconnectedInner, ViaUnconnectedInner, inner_lands::InnerLandResolution};
+use crate::board::{
+    fill::{Fill, FillObservation, compute_cancellable},
+    padstack::{
+        UnconnectedInner, ViaUnconnectedInner,
+        inner_lands::{InnerLandResolution, Pin},
+    },
+};
+use std::sync::Arc;
 
-pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>) -> Result<(Project, Value), CommandError> {
+/// Resolve before and candidate fills under one captured pour authority without mutating live fill.
+fn resolve_pour(
+    before: BoardView<'_>,
+    after: BoardView<'_>,
+    same_board: bool,
+    fill_authority: &Arc<()>,
+) -> Result<(Option<Arc<Fill>>, Option<Arc<Fill>>), CommandError> {
+    let target = before.target;
+    let project = before.project();
+    let (observed_authority, observation) = before.observe_zone_fill();
+    if !Arc::ptr_eq(&observed_authority, fill_authority) {
+        return Err(CommandError::Unavailable("Copper fill changed during this edit.".into()));
+    }
+    let pour_error = |message: String| CommandError::Unavailable(format!("Copper zones could not be poured: {message}"));
+    let (before_fill, after_fill, ready_stamp) = match observation {
+        FillObservation::Suppressed => (None, None, None),
+        FillObservation::Failed { message, .. } => return Err(pour_error(message)),
+        FillObservation::Ready { stamp, fill } => {
+            let after_fill = if after.zones().is_empty() {
+                None
+            } else if same_board {
+                Some(fill.clone())
+            } else {
+                Some(compute_cancellable(after, None, &mut |_| {}).map_err(pour_error)?)
+            };
+            (Some(fill), after_fill, Some(stamp))
+        }
+        FillObservation::Pending => {
+            if before.zones().is_empty() {
+                (None, None, None)
+            } else {
+                let before_fill = compute_cancellable(before, None, &mut |_| {}).map_err(pour_error)?;
+                let after_fill =
+                    if same_board { before_fill.clone() } else { compute_cancellable(after, None, &mut |_| {}).map_err(pour_error)? };
+                (Some(before_fill), Some(after_fill), None)
+            }
+        }
+    };
+    let (current_authority, current_observation) = before.observe_zone_fill();
+    if !Arc::ptr_eq(&current_authority, fill_authority)
+        || ready_stamp.as_ref().is_some_and(|stamp| !project.fill_source_current(target, fill_authority, Some(stamp)))
+    {
+        return Err(CommandError::Unavailable("Copper fill changed during this edit.".into()));
+    }
+    if let FillObservation::Failed { message, .. } = current_observation {
+        return Err(pour_error(message));
+    }
+    Ok((before_fill, after_fill))
+}
+
+pub(super) fn edit(
+    project: &Project,
+    params: &Value,
+    selected: &BTreeSet<Uuid>,
+    fill_authority: &Arc<()>,
+) -> Result<(Project, Value), CommandError> {
     let invalid = |message: &str| CommandError::InvalidParams(message.into());
     let target = project.board_target().ok_or_else(|| invalid("Open a board first"))?;
     let before = project.board_view(target).ok_or_else(|| invalid("Board unavailable"))?;
@@ -19,17 +81,21 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
         _ => return Err(invalid("unconnected_lands must be \"keep\" or \"remove\"")),
     };
     let mut next = project.clone();
-    let board = std::sync::Arc::make_mut(&mut next.board);
+    let board = Arc::make_mut(&mut next.board);
     for via in board.vias.iter_mut().filter(|via| selected.contains(&via.id)) {
         via.pad_stack.get_or_insert_with(Default::default).unconnected_inner =
             Some(if remove { ViaUnconnectedInner::None } else { ViaUnconnectedInner::Same });
     }
+    let mut selected_pads = BTreeSet::new();
     for address in pads {
         let id = address["footprint"].as_str().unwrap_or_default();
         let number = address["pad"].as_str().unwrap_or_default();
         let properties = before.pad_properties(id, number).ok_or_else(|| invalid("Unknown plated pad"))?;
         let placed = before.placement(id).ok_or_else(|| invalid("Unknown footprint"))?;
         crate::board::transform::require_unlocked_placements(project, [Some(placed)])?;
+        let mut default = properties.default.clone();
+        default.process = None;
+        default.finished_hole = None;
         let mut pad = properties.effective.clone();
         if pad.drill_nm.is_none() {
             return Err(invalid("Only plated through-hole pads support unused lands"));
@@ -47,16 +113,26 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
         pad.pad_stack.get_or_insert_with(Default::default).unconnected_inner =
             Some(if remove { UnconnectedInner::None } else { UnconnectedInner::Same });
         let index = board.footprints.binary_search_by_key(&placed.id, |fp| fp.id).map_err(|_| invalid("Unknown footprint"))?;
-        board.footprints[index].pad_overrides.insert(number.into(), pad);
-        board.pad_override_format = true;
+        let overrides = &mut board.footprints[index].pad_overrides;
+        if pad == default {
+            if overrides.remove(number).is_some() {
+                board.pad_override_format = true;
+            }
+        } else {
+            overrides.insert(number.into(), pad);
+            board.pad_override_format = true;
+        }
+        selected_pads.insert((id, number));
     }
     validate(project, &mut board.tracks, &mut board.vias).map_err(CommandError::InvalidParams)?;
     crate::board::padstack::validate_board(board).map_err(CommandError::InvalidParams)?;
     protect_locked(project, &next)?;
+    let same_board = next.board == project.board;
     let after = next.board_view(target).ok_or_else(|| invalid("Board unavailable"))?;
+    let (before_fill, after_fill) = resolve_pour(before, after, same_board, fill_authority)?;
     let order = after.copper_order();
-    let old = InnerLandResolution::for_inspection(before);
-    let new = InnerLandResolution::for_inspection(after);
+    let old = InnerLandResolution::for_inspection_with_fill(before, before_fill.as_ref());
+    let new = InnerLandResolution::for_inspection_with_fill(after, after_fill.as_ref());
     let mut layers = Vec::new();
     for &layer in order.iter().skip(1).take(order.len().saturating_sub(2)) {
         let mut removed = 0usize;
@@ -68,22 +144,20 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
         for (a, b) in before.vias().iter().zip(after.vias()).filter(|(v, _)| selected.contains(&v.id)) {
             count(old.via_copper_diameter_on(a, &order, layer).is_some(), new.via_copper_diameter_on(b, &order, layer).is_some());
         }
-        for address in pads {
-            let id = address["footprint"].as_str().unwrap_or_default();
-            let number = address["pad"].as_str().unwrap_or_default();
+        for &(id, number) in &selected_pads {
             let present = |resolved: &InnerLandResolution| {
-                resolved.pad_layers(id, number).is_none_or(|entries| entries.iter().any(|e| e.layer == layer && e.land.is_some()))
+                resolved.pad_layers(id, number).is_some_and(|entries| entries.iter().any(|e| e.layer == layer && e.land.is_some()))
             };
             count(present(&old), present(&new));
         }
         layers.push(json!({"layer": layer, "removed": removed, "restored": restored}));
     }
+    let _pin_before = Pin::new(before, Some(&old));
+    let _pin_after = Pin::new(after, Some(&new));
     if via_edit_loses_contact(before, after, selected) {
         return Err(invalid("The edit would disconnect existing copper"));
     }
-    for address in pads {
-        let id = address["footprint"].as_str().unwrap_or_default();
-        let number = address["pad"].as_str().unwrap_or_default();
+    for &(id, number) in &selected_pads {
         if pad_edit_loses_contact(before, after, id, number) {
             return Err(invalid("The edit would disconnect existing copper"));
         }

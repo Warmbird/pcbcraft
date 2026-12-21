@@ -3252,3 +3252,479 @@ fn set_via_pad_stack_rejects_missing_operation_without_clearing_custom_via() {
     session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_uuid], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
     assert!(view(&session).vias()[0].pad_stack.is_none());
 }
+
+/// F1 regression: returning a pinned format-27 plated pad (with inherited process/finished_hole
+/// and authored inner-layer geometry) through keep -> remove -> keep and remove -> keep -> remove
+/// (alone and mixed with vias) normalizes inherited fields, removes redundant overrides, preserves
+/// real layer geometry, survives save/reopen, and undoes atomically in one Undo step.
+#[test]
+fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
+    use crate::board::{
+        definition::{basic_components, read_saved, write_saved},
+        finished_hole::{FinishedHole, Tolerance},
+        pad_process::Process,
+    };
+    use crate::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+
+    let mut definition = basic_components("header-1x02-254").unwrap().as_ref().clone();
+    definition.library = "original-padstack".into();
+    definition.id = "pinned-unconn-27".into();
+    definition.revision = 1;
+    definition.format = UNCONNECTED_INNER_FOOTPRINT_FORMAT.into();
+
+    let inherited_process = Process { clearance_nm: Some(250_000), ..Process::default() };
+    let inherited_hole = FinishedHole {
+        tolerance: Some(Tolerance { plus_nm: 50_000, minus_nm: 50_000 }),
+        press_fit: false,
+    };
+    let in1_pad1 = LandGeometry { width_nm: 1_400_000, height_nm: 1_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    let in1_pad2 = LandGeometry { width_nm: 1_300_000, height_nm: 1_300_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+
+    for (idx, (policy, in1_geom)) in [(UnconnectedInner::Same, in1_pad1), (UnconnectedInner::None, in1_pad2)].into_iter().enumerate() {
+        let pad = &mut definition.pads[idx];
+        pad.shape = PadShape::Circle;
+        pad.width_nm = 1_600_000;
+        pad.height_nm = 1_600_000;
+        pad.rotation = 0;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = Some(800_000);
+        pad.opposite_copper = None;
+        pad.process = Some(inherited_process);
+        pad.finished_hole = Some(inherited_hole);
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Inner { index: 1 },
+                feature: LayerFeature::Shape { land: OffsetLand { geometry: in1_geom, offset: pt(0, 0) } },
+            }],
+            unconnected_inner: Some(policy),
+            ..PadStack::default()
+        }));
+    }
+    definition.validate().unwrap();
+    let file = write_saved(&definition).unwrap();
+    assert_eq!(read_saved(&file).unwrap().as_ref(), &definition);
+
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": definition.library,
+        "name": "Original pinned format-27",
+        "license": definition.license,
+    });
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({
+            "source": "pinned-f27-fixture",
+            "documents": {
+                "library.json": manifest.to_string(),
+                "footprints/pinned-unconn-27.json": String::from_utf8(file).unwrap(),
+            }
+        }),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": s.revision()})).unwrap();
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    outline(&mut s);
+
+    let [_, in1, in2, _] = four_copper(&s);
+    let fp = view(&s).footprints().next().unwrap().id;
+    let via_stack = json!({"copper": [{"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 740_000}}]});
+    add_via(&mut s, pt(30_000_000, 30_000_000), Some(via_stack));
+    let via = view(&s).vias()[0].id;
+
+    let pad_in1_diam = |sess: &Session, pad_num: &str| {
+        view(sess)
+            .footprints()
+            .find(|f| f.id == fp)
+            .unwrap()
+            .pads
+            .into_iter()
+            .find(|p| p.number == pad_num)
+            .unwrap()
+            .copper_land_on(in1)
+            .map(|land| land.size_nm.0)
+    };
+    let assert_reopen_matches = |sess: &Session| {
+        let saved = save_board(sess).0;
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(encode_documents(reopened).unwrap(), saved);
+    };
+
+    // Sequence A: pinned keep (pad 1) -> remove -> keep, alone.
+    assert_eq!(pad_in1_diam(&s, "1"), Some(1_400_000));
+    assert!(!view(&s).pad_properties(&fp, "1").unwrap().overridden);
+    let before_a = save_board(&s).0;
+    let preview_a_rm = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(preview_a_rm["land_changes"], json!([{"layer": in1, "removed": 1, "restored": 0}, {"layer": in2, "removed": 1, "restored": 0}]));
+    assert_eq!(save_board(&s).0, before_a, "dry_run must not mutate saved bytes");
+
+    let apply_a_rm = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(apply_a_rm["land_changes"], preview_a_rm["land_changes"]);
+    assert_eq!(pad_in1_diam(&s, "1"), None);
+    assert!(view(&s).pad_properties(&fp, "1").unwrap().overridden);
+    assert_reopen_matches(&s);
+
+    let preview_a_keep = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(preview_a_keep["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 1}, {"layer": in2, "removed": 0, "restored": 1}]));
+
+    let apply_a_keep = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(apply_a_keep["land_changes"], preview_a_keep["land_changes"]);
+    assert!(!view(&s).pad_properties(&fp, "1").unwrap().overridden, "returning to normalized pinned default must drop redundant override");
+    assert_eq!(pad_in1_diam(&s, "1"), Some(1_400_000), "pinned In1 layer geometry must be preserved");
+    assert_reopen_matches(&s);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pad_in1_diam(&s, "1"), None, "one Undo must return pad 1 to remove");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pad_in1_diam(&s, "1"), Some(1_400_000));
+    assert!(!view(&s).pad_properties(&fp, "1").unwrap().overridden);
+
+    // Sequence B: pinned remove (pad 2) -> keep -> remove, alone.
+    assert_eq!(pad_in1_diam(&s, "2"), None);
+    assert!(!view(&s).pad_properties(&fp, "2").unwrap().overridden);
+    let preview_b_keep = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "keep", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(preview_b_keep["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 1}, {"layer": in2, "removed": 0, "restored": 1}]));
+
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(pad_in1_diam(&s, "2"), Some(1_300_000), "restoring pinned-remove pad to keep must preserve authored In1 geometry");
+    assert!(view(&s).pad_properties(&fp, "2").unwrap().overridden);
+    assert_reopen_matches(&s);
+
+    let preview_b_rm = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(preview_b_rm["land_changes"], json!([{"layer": in1, "removed": 1, "restored": 0}, {"layer": in2, "removed": 1, "restored": 0}]));
+
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    assert!(!view(&s).pad_properties(&fp, "2").unwrap().overridden, "returning pinned-remove pad to remove must drop redundant override");
+    assert_eq!(pad_in1_diam(&s, "2"), None);
+    assert_reopen_matches(&s);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pad_in1_diam(&s, "2"), Some(1_300_000));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pad_in1_diam(&s, "2"), None);
+
+    // Sequence C: mixed selection (via + pinned keep pad 1) through remove -> keep, save/reopen and one Undo.
+    let mixed_rm_preview = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(mixed_rm_preview["land_changes"], json!([{"layer": in1, "removed": 2, "restored": 0}, {"layer": in2, "removed": 2, "restored": 0}]));
+
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(pad_in1_diam(&s, "1"), None);
+    assert_eq!(view(&s).resolve_all_via_copper_diameters_on(in1)[&via], None);
+    assert_reopen_matches(&s);
+
+    let mixed_keep_preview = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(mixed_keep_preview["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 2}, {"layer": in2, "removed": 0, "restored": 2}]));
+
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"vias": [via], "pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    assert!(!view(&s).pad_properties(&fp, "1").unwrap().overridden);
+    assert_eq!(pad_in1_diam(&s, "1"), Some(1_400_000));
+    assert_eq!(view(&s).resolve_all_via_copper_diameters_on(in1)[&via], Some(740_000));
+    assert_reopen_matches(&s);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pad_in1_diam(&s, "1"), None);
+    assert_eq!(view(&s).resolve_all_via_copper_diameters_on(in1)[&via], None);
+
+    // Sequence D: real board-local layer override is retained when switching remove -> keep.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let mut custom_pad = view(&s).pad_properties(&fp, "1").unwrap().effective.clone();
+    custom_pad.process = None;
+    custom_pad.finished_hole = None;
+    custom_pad.pad_stack.as_mut().unwrap().copper.push(CopperOverride {
+        layer: CopperSelector::Inner { index: 2 },
+        feature: LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry { width_nm: 1_200_000, height_nm: 1_200_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                offset: pt(0, 0),
+            },
+        },
+    });
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp, "pad": "1", "properties": custom_pad, "expected_revision": s.revision()})).unwrap();
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.execute(
+        SET_VIA_PAD_STACK,
+        &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    assert!(view(&s).pad_properties(&fp, "1").unwrap().overridden, "real board-local layer override must not be dropped");
+    let pad1_after = view(&s).footprints().find(|f| f.id == fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+    assert_eq!(pad1_after.copper_land_on(in1).unwrap().size_nm.0, 1_400_000);
+    assert_eq!(pad1_after.copper_land_on(in2).unwrap().size_nm.0, 1_200_000);
+}
+
+/// F2 regression: zone-only via and plated pad preview/apply resolve before and candidate counts
+/// under one captured pour authority, report zero removals on the zone-connected layer and true
+/// removals elsewhere, match refilled inspection and Gerbers, respect explicit unfill, fail on
+/// stale or failed fill, and leave live fill and Undo history untouched on dry run.
+#[test]
+fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
+    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+
+    let mut s = super::tests::route_edit_fixture();
+    outline(&mut s);
+    let [_, in1, in2, _] = four_copper(&s);
+
+    // Connect pad 1 of the placed through-hole footprint to a second resistor so pad 1 has a net.
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    s.apply(
+        CONNECT_PINS,
+        &json!({
+            "from": {"symbol": symbols[0], "terminal": "1"},
+            "to": {"symbol": symbols[1], "terminal": "1"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": symbols[1],
+            "library": "original-padstack",
+            "definition": "dual-face",
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"component": symbols[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let pad_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let pad_addr = format!("{fp_id}:1");
+    let net_target = view(&s).net_class_target_for_copper(&pad_addr).unwrap().unwrap();
+
+    // Place a same-net through via (explicit net assignment, no track on any layer) near pad 1.
+    let via_at = pt(pad_center.x_nm + 4_000_000, pad_center.y_nm);
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": via_at,
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "target": net_target,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let via_id = view(&s).vias()[0].id;
+
+    // Add a same-net zone on In1 covering both pad 1 and the via; leave In2 empty.
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "layer": in1,
+            "target": net_target,
+            "options": ZoneOptions::default(),
+            "points": [
+                pt(pad_center.x_nm - 3_000_000, pad_center.y_nm - 3_000_000),
+                pt(via_at.x_nm + 3_000_000, pad_center.y_nm - 3_000_000),
+                pt(via_at.x_nm + 3_000_000, pad_center.y_nm + 3_000_000),
+                pt(pad_center.x_nm - 3_000_000, pad_center.y_nm + 3_000_000),
+            ],
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let (live_gen_before, live_fill_before) = view(&s).completed_zone_fill().unwrap();
+    let rev_before = s.revision();
+    let bytes_before = save_board(&s).0;
+
+    // 1. Dry-run preview with filled zone: zero removals on zone-connected In1, two removals on unused In2.
+    let preview = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pads": [{"footprint": fp_id, "pad": "1"}],
+                "unconnected_lands": "remove",
+                "dry_run": true,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        preview["land_changes"],
+        json!([
+            {"layer": in1, "removed": 0, "restored": 0},
+            {"layer": in2, "removed": 2, "restored": 0},
+        ]),
+        "zone-connected In1 must report 0 removals and unused In2 must report 2"
+    );
+    let (live_gen_after_dry, live_fill_after_dry) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(live_gen_after_dry, live_gen_before, "dry_run must not alter live fill generation");
+    assert!(std::sync::Arc::ptr_eq(&live_fill_after_dry, &live_fill_before), "dry_run must not replace live fill");
+    assert_eq!(s.revision(), rev_before, "dry_run must not advance revision");
+    assert_eq!(save_board(&s).0, bytes_before, "dry_run must not alter saved bytes");
+
+    // 2. Apply and refill: apply counts match preview, refilled inspection and Gerbers agree.
+    let applied = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pads": [{"footprint": fp_id, "pad": "1"}],
+                "unconnected_lands": "remove",
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(applied["land_changes"], preview["land_changes"]);
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+
+    let via_inspected = &view(&s).inspect_vias()[0];
+    assert_eq!(layer_entry(via_inspected, in1)["state"], "land");
+    assert_eq!(layer_entry(via_inspected, in1)["connected"], json!(true));
+    assert_eq!(layer_entry(via_inspected, in2)["state"], "none");
+    assert_eq!(layer_entry(via_inspected, in2)["connected"], json!(false));
+
+    let inspected = s.inspect();
+    let fp_json = inspected["project"]["board"]["footprints"].as_array().unwrap().iter().find(|f| f["id"] == fp_id).unwrap();
+    let pin1 = fp_json["pins"].as_array().unwrap().iter().find(|p| p["pad"]["pad"] == "1").unwrap();
+    assert_eq!(layer_entry(pin1, in1)["state"], "land");
+    assert_eq!(layer_entry(pin1, in1)["connected"], json!(true));
+    assert_eq!(layer_entry(pin1, in2)["state"], "none");
+    assert_eq!(layer_entry(pin1, in2)["connected"], json!(false));
+
+    let files = view(&s).fabrication_outputs().unwrap();
+    let in1_gbr = files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap();
+    let in2_gbr = files.iter().find(|f| f.contents.contains("Copper,L3,Inr")).unwrap();
+    assert!(in1_gbr.contents.contains("ViaPad"), "zone-connected In1 Gerber must emit ViaPad");
+    assert!(!in2_gbr.contents.contains("ViaPad"), "unused In2 Gerber must omit ViaPad");
+    let in1_flashes = in1_gbr.contents.matches("D03*").count();
+    let in2_flashes = in2_gbr.contents.matches("D03*").count();
+    assert_eq!(in1_flashes, in2_flashes + 2, "In1 Gerber must keep both zone-connected via and plated pad flashes while In2 omits both");
+
+    // 3. Undo restores keep in one step; verify explicit UNFILL_ZONES is respected.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save_board(&s).0, bytes_before, "one Undo must restore original board bytes");
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert!(!view(&s).zone_fill_enabled());
+    let unfill_preview = s
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pads": [{"footprint": fp_id, "pad": "1"}],
+                "unconnected_lands": "remove",
+                "dry_run": true,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        unfill_preview["land_changes"],
+        json!([
+            {"layer": in1, "removed": 2, "restored": 0},
+            {"layer": in2, "removed": 2, "restored": 0},
+        ]),
+        "explicit unfill must suppress pour connections on In1"
+    );
+    assert!(!view(&s).zone_fill_enabled(), "dry_run must preserve explicit unfill");
+
+    // 4. Stale fill authority must fail.
+    let target = view(&s).target;
+    let params = json!({
+        "vias": [via_id],
+        "pads": [{"footprint": fp_id, "pad": "1"}],
+        "unconnected_lands": "remove",
+        "dry_run": true,
+        "expected_revision": s.revision(),
+    });
+    let mut stale_job = s.prepare_copper_edit(SET_VIA_PAD_STACK, &params).unwrap();
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    while !stale_job.step(32) {}
+    assert!(stale_job.take_result().is_err(), "stale fill authority must fail the edit");
+
+    // 5. Failed fill must fail.
+    let fill_job = s.prepare_zone_fill(target, true).unwrap();
+    assert!(s.fail_zone_fill(fill_job.source(), "injected pour failure".into()));
+    let failed = s.execute(SET_VIA_PAD_STACK, &params);
+    assert!(failed.is_err(), "failed zone fill must refuse land-selection preview/apply");
+}

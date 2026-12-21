@@ -128,6 +128,16 @@ impl InnerLandResolution {
         if !view.has_dynamic_unconnected_inner() {
             return Arc::default();
         }
+        Self::for_inspection_with_fill(view, fill)
+    }
+
+    /// Full per-layer connectivity and resolved lands for board inspection against an explicit
+    /// `fill` (or `None` when pours are suppressed), sharing the snapshot cache keyed by `fill`.
+    pub(crate) fn for_inspection_with_fill(view: BoardView<'_>, fill: Option<&Arc<fill::Fill>>) -> Arc<Self> {
+        let order = view.copper_order();
+        if order.is_empty() || (view.vias().is_empty() && view.project().board.footprints().is_empty()) {
+            return Arc::default();
+        }
         let key = Key::with_fill(view, fill);
         if let Some(hit) = Cache::lock(view.project()).find(&key) {
             return hit;

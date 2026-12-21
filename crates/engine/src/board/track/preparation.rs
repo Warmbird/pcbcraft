@@ -1632,7 +1632,13 @@ impl CopperEditJob {
                     };
                     (pending.0, Some(contacts))
                 } else {
-                    let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
+                    let edit = edit_candidate(
+                        &self.context.source.snapshot,
+                        ADD_TRACKS,
+                        prefix,
+                        self.displacements.as_ref(),
+                        &self.context.source.fill_authority,
+                    )?;
                     if prefix.get("corner_radius_nm").and_then(Value::as_i64).is_some()
                         && let (Some(sharp), Some(created)) = (&edit.candidate, &edit.created)
                         && sharp.board.teardrops.is_empty()
@@ -1786,7 +1792,13 @@ impl CopperEditJob {
                     } else if self.command == super::bundle_route::ROUTE_BUNDLE {
                         super::bundle_route::candidate(&self.context.source, &self.params)?
                     } else {
-                        edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
+                        edit_candidate(
+                            &self.context.source.snapshot,
+                            self.command,
+                            &self.params,
+                            self.displacements.as_ref(),
+                            &self.context.source.fill_authority,
+                        )?
                     };
                     if self.command == ADD_TRACKS
                         && self.params.get("corner_radius_nm").and_then(Value::as_i64).is_some()
@@ -3044,7 +3056,8 @@ mod tests {
         let pads = view(&s).footprints().flat_map(|f| f.pads).collect::<Vec<_>>();
         for (a, b) in pads.iter().flat_map(|a| pads.iter().map(move |b| (a, b))).filter(|(a, b)| a.center != b.center) {
             let p = json!({"layer":copper_layers(&s)[0],"width_nm":250_000,"points":[a.center,b.center],"expected_revision":s.revision()});
-            let CandidateEdit { candidate, added, .. } = edit_candidate(s.project().unwrap(), ADD_TRACKS, &p, None).unwrap();
+            let CandidateEdit { candidate, added, .. } =
+                edit_candidate(s.project().unwrap(), ADD_TRACKS, &p, None, &s.project().unwrap().fill_authority()).unwrap();
             let expected_short = short(candidate.as_ref().unwrap(), &added).is_some();
             let mut job = s.prepare_copper_edit(ADD_TRACKS, &p).unwrap();
             while !job.step(7) {}
