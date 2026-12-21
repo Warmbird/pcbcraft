@@ -316,7 +316,7 @@ fn batched_run_honors_cancellation_behind_a_full_queue_and_fails_closed_on_overf
         let mut frames = vec![b"{\"method\":\"notifications/initialized\"}\n".to_vec(); if is_batch { 63 } else { 64 }];
         frames.push(format!("{notification}\n").into_bytes());
         let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload };
-        let result = server.serve_cancellable(BufReader::new(input), writer);
+        let result = server.serve_cancellable_with_progress(BufReader::new(input), writer);
         if overload {
             assert!(result.unwrap_err().to_string().contains("queue full"));
         } else {
@@ -371,7 +371,7 @@ fn pending_cancellation_overflow_prevents_the_last_queued_edit() {
                 b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":17}}\n".to_vec(),
             ];
             let writer = CancelOnProgress { input: Some(tx), output: SharedVecWriter(Arc::clone(&bytes)), frames, overload: false };
-            server.serve_cancellable(BufReader::new(input), writer).unwrap();
+            server.serve_cancellable_with_progress(BufReader::new(input), writer).unwrap();
             let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
             let responses: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
             responses[256].clone()
@@ -396,7 +396,7 @@ fn failed_stdout_does_not_wait_for_stdin_eof() {
         let input = BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 });
         // An empty fixed-size destination fails the first write_all with WriteZero.
         let output = std::io::Cursor::new([0_u8; 0]);
-        let _ = done.send(server.serve_cancellable(input, output));
+        let _ = done.send(server.serve_cancellable_with_progress(input, output));
     });
     tx.send(b"not-json\n".to_vec()).unwrap();
     let response = result.recv_timeout(std::time::Duration::from_secs(5));
@@ -482,7 +482,7 @@ fn serve_cancellable_emits_progress_notifications_and_honors_cancelled_notificat
     drop(tx);
 
     let mut server = Server::new(Box::new(new_headless_with_project(SessionScope::Edit)));
-    server.serve_cancellable(BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 }), writer).unwrap();
+    server.serve_cancellable_with_progress(BufReader::new(ChannelReader { rx, buf: Vec::new(), pos: 0 }), writer).unwrap();
 
     let text = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     let frames: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();

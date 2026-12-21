@@ -63,7 +63,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
-                        --connection-file reads the port and credential from a desktop startup file.
+                        --connection-file reads the port and credential from a desktop startup file
+                        and reads it again when the editor restarts.
        pcbcraft-cli preroute-check --project FILE_OR_FOLDER [--board UUID] [--grid-nm NM]
                         Run read-only pre-route checks on a saved project; exits 0 when clean
                         and 1 when findings are reported.
@@ -682,6 +683,18 @@ impl Backend for CliHeadless {
 
     fn take_timing(&mut self) -> Option<pcbcraft_mcp::timing::PhaseDetails> {
         self.inner.take_timing()
+    }
+
+    fn supports_execute_batch(&self) -> bool {
+        self.inner.supports_execute_batch()
+    }
+
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        self.inner.execute_batch(params, cancelled)
+    }
+
+    fn take_step_timings(&mut self) -> Vec<pcbcraft_mcp::timing::StepTiming> {
+        self.inner.take_step_timings()
     }
 }
 
@@ -1378,11 +1391,11 @@ fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
     let mut server = Server::new(backend).with_optional_timing(timing);
     #[cfg(feature = "plugins")]
     {
-        server.serve_cancellable(io::BufReader::new(io::stdin()), io::stdout()).map_err(|error| error.to_string())
+        server.serve_cancellable_with_progress(io::BufReader::new(io::stdin()), io::stdout()).map_err(|error| error.to_string())
     }
     #[cfg(not(feature = "plugins"))]
     {
-        server.serve(io::stdin().lock(), io::stdout().lock()).map_err(|error| error.to_string())
+        server.serve_stdio(io::stdout().lock()).map_err(|error| error.to_string())
     }
 }
 
