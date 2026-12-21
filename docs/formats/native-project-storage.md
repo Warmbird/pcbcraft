@@ -145,9 +145,10 @@ every earlier record optional too and a required `rating_rules` list of `categor
 [waived ERC findings](../schematic/erc-waivers.md), with the rating rules optional too and a
 required `erc_waivers` list with one waiver per line, `pcbcraft-project/83` while any output
 recipe stores custom placement columns, `pcbcraft-project/84` while a net class overrides
-a plated drill or slot width limit, or `pcbcraft-project/85` while it has no board
-and has [matching groups](matching-groups.md#groups-before-there-is-a-board), each with every earlier
-record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
+a plated drill or slot width limit, `pcbcraft-project/85` while it has no board
+and has [matching groups](matching-groups.md#groups-before-there-is-a-board), or
+`pcbcraft-project/86` while it has fabrication profiles or fabrication-profile revision
+watermarks, each with every earlier record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
 its groups in its own document instead),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
@@ -644,7 +645,7 @@ physical pad number. Reset removes the override and retains the board's format.
 Boards with a pinned [fabrication profile](fabrication-profiles.md#project-pinning-and-board-adoption)
 use `pcbcraft-board/101` and a required `fabrication_profile` object (`profile`,
 `revision` and 64-character lowercase SHA-256 `digest`), while keeping all
-`pcbcraft-board/100` records optional, including jumper waivers. Projects carrying pinned fabrication profiles
+`pcbcraft-board/100` records optional, including jumper waivers. Projects carrying fabrication profiles
 or fabrication-profile revision watermarks use `pcbcraft-project/86` and a required
 nonempty `fabrication_profiles` catalog, while keeping the earlier feature records optional.
 In `/86`, `comments: true` preserves ownership of the comments folder even after deletion
@@ -1798,10 +1799,9 @@ the field; an empty list, null, an empty note and unknown fields are refused.
 
 Project/76 accepts every project/75 record, class thermal settings and the
 `simulation_setup` field included, each optional, and requires at least one
-component with alternates. Projects with page references, review comments,
-decoupling ties or fabrication profiles use formats 78, 79, 80 or 86 respectively, which accept
-alternates optionally. Otherwise,
-clearing the last list returns to the earlier header. Earlier headers refuse the field, and earlier releases report
+component with alternates. Project formats 78–86 accept alternates optionally.
+If no other feature requires one of those formats, clearing the last list returns
+to the earlier header. Earlier headers refuse the field, and earlier releases report
 the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
 for the command.

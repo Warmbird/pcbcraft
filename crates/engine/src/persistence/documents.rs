@@ -1457,7 +1457,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (false, false, None) => Vec::new(),
         _ => {
             return Err(format!(
-                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {SIMULATION_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {SIMULATION_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
             ));
         }
     };
@@ -1500,7 +1500,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         || project.output_recipes.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(
-            "project.json: output_recipes requires project format 47, 57, 60, 62, 63, 68–76 or 78–81 and a nonempty array; formats 47, 57 and 60 require it."
+            "project.json: output_recipes requires project format 47, 57, 60, 62, 63, 68–76 or 78–86 and a nonempty array; formats 47, 57 and 60 require it."
                 .into(),
         );
     }
@@ -1886,7 +1886,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !open_format {
         return Err(format!(
-            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT}."
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT}."
         ));
     }
     if class_thermal_format && !has_thermal {
@@ -3292,7 +3292,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             documents.keys().find(|path| super::assets::is_model_asset_path(path) && !embedded.contains(&((*path).clone(), documents[*path].len())))
     {
         return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT} with model storage."
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT}, {SIMULATION_SETUP_PROJECT_FORMAT}, {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {FABRICATION_PROFILE_PROJECT_FORMAT} with model storage."
         ));
     }
     let payloads: super::assets::Payloads = documents
