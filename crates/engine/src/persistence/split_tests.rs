@@ -707,6 +707,14 @@ fn a_format_placement_columns_is_refused_by_a_reader_up_to_82() {
     assert!(super::documents::project_owns_simulation_setup(&with_setup[ENTRY_POINT]));
     assert!(with_setup.contains_key(SIMULATION_SETUP_PATH));
     decode_documents(&with_setup).unwrap();
+
+    // A class limit raises the format without losing either the layout or setup ownership.
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).unwrap(), "pcbcraft-project/84");
+    assert!(super::documents::project_owns_simulation_setup(&combined[ENTRY_POINT]));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
 }
 
 /// The refusal for a document written by a newer release, naming the found and newest formats.
@@ -717,9 +725,24 @@ fn newer(path: &str, found: &str, newest: &str) -> String {
 #[test]
 fn earlier_readers_recognize_named_via_types_as_newer() {
     let format = super::documents::VIA_TYPE_BOARD_FORMAT;
-    for previous in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99"] {
+    for previous in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99", "pcbcraft-board/100"] {
         assert_eq!(super::documents::refuse_newer_format("board.json", format, previous).unwrap_err(), newer("board.json", format, previous));
     }
+}
+
+/// A reader that supports placement columns but not class hole limits must refuse the saved entry.
+#[test]
+fn a_format_84_project_with_class_hole_limits_is_refused_by_a_format_83_reader() {
+    use super::documents::{PLACEMENT_COLUMNS_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":500_000}}));
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let format = entry["format"].as_str().unwrap();
+    assert_eq!(format, "pcbcraft-project/84");
+    let refused = refuse_newer_format(ENTRY_POINT, format, PLACEMENT_COLUMNS_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/84", "pcbcraft-project/83"));
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or
@@ -736,7 +759,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::PLACEMENT_COLUMNS_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::VIA_TYPE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
@@ -771,10 +794,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/101");
+        value["format"] = json!("pcbcraft-board/102");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/101", super::documents::VIA_TYPE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::VIA_TYPE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1360,7 +1383,7 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         for i in 0..(16 * scale) as i64 {
             let x = (i % 16) * 10_160_000;
             let y = (i / 16) * 10_160_000;
-            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y,"connect_pins":false}));
             let symbol = s.project().unwrap().symbols().last().unwrap().id();
             symbol_ids.push(symbol.clone());
             apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));

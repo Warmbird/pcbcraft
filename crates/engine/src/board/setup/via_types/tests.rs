@@ -35,7 +35,15 @@ fn named_constructions_round_trip_and_undo_without_touching_custom_vias() {
     let mut s = board();
     s.apply(ADD_VIA, &json!({"at":{"x_nm":3000000,"y_nm":2000000},"via_diameter_nm":740000,"via_drill_nm":340000,"expected_revision":s.revision()}))
         .unwrap();
+    let layers = order(setup(&s).stackup());
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":9000000,"y_nm":2000000},"via_diameter_nm":710000,"via_drill_nm":320000,
+        "span":{"start":layers[0],"end":layers[1]},"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/99");
     let mut types = definitions(&s);
     let rev = s.revision();
     let preview = run(&mut s, json!({"via_types":types,"dry_run":true})).unwrap();
@@ -222,8 +230,8 @@ fn named_types_require_their_own_board_header() {
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
     let saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
-    assert_eq!(saved["format"], "pcbcraft-board/100");
-    for format in [old, "pcbcraft-board/100"] {
+    assert_eq!(saved["format"], "pcbcraft-board/101");
+    for format in [old, "pcbcraft-board/101"] {
         for list in [Some(types.clone()), Some(json!([])), None] {
             let mut value = saved.clone();
             value["format"] = json!(format);
