@@ -268,8 +268,7 @@ impl TerminalSwapJob {
         let (copper, touches_routed) = if has_copper {
             let presentation = board_view.copper_presentation(!snapshot.board.zones.is_empty()).map_err(CommandError::Unavailable)?;
             let copper = presentation.copper;
-            let routed_islands: BTreeSet<usize> =
-                copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
+            let routed_islands: BTreeSet<usize> = copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
             let zone_nets: BTreeSet<Uuid> = snapshot.board.zones.iter().map(|zone| zone.net).collect();
             let mut island_footprints: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
             if !snapshot.board.zones.is_empty() {
@@ -294,9 +293,7 @@ impl TerminalSwapJob {
             (super::super::track::Copper::default(), false)
         };
         if touches_routed && !allow_routed {
-            return Err(CommandError::Unavailable(
-                "swap touches routed copper; pass allow_routed: true to include routed connections".into(),
-            ));
+            return Err(CommandError::Unavailable("swap touches routed copper; pass allow_routed: true to include routed connections".into()));
         }
         yield_unit().await;
         // Group declarations compare primary types, but the placed part can select alternates.

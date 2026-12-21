@@ -946,11 +946,7 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     let stub = Point { x_nm: pad2.x_nm, y_nm: pad2.y_nm + 3_000_000 };
     run(&mut s, ADD_TRACKS, json!({"board":params["board"],"layer":layer,"points":[pad2, stub]}));
     let pin_params = pin_swap_params(params.clone());
-    assert_preview_refused(
-        &mut s,
-        pin_params.clone(),
-        "swap touches routed copper; pass allow_routed: true to include routed connections",
-    );
+    assert_preview_refused(&mut s, pin_params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
     let tracks_before = s.project().unwrap().board.tracks.clone();
     let mut opt_in = pin_params;
     opt_in["allow_routed"] = json!(true);
@@ -977,11 +973,7 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     };
     run(&mut s, arc::SET_ARCS, json!({"board":params["board"],"arcs":[arc]}));
     let mut pin_params = pin_swap_params(params.clone());
-    assert_preview_refused(
-        &mut s,
-        pin_params.clone(),
-        "swap touches routed copper; pass allow_routed: true to include routed connections",
-    );
+    assert_preview_refused(&mut s, pin_params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
     pin_params["allow_routed"] = json!(true);
     let preview = run(&mut s, PREVIEW_SWAP, pin_params);
     assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
@@ -1005,11 +997,7 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
         json!({"board":params["board"],"layer":layer,"points":zone_points,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}),
     );
     let mut gate_params = params;
-    assert_preview_refused(
-        &mut s,
-        gate_params.clone(),
-        "swap touches routed copper; pass allow_routed: true to include routed connections",
-    );
+    assert_preview_refused(&mut s, gate_params.clone(), "swap touches routed copper; pass allow_routed: true to include routed connections");
     gate_params["allow_routed"] = json!(true);
     let preview = run(&mut s, PREVIEW_SWAP, gate_params);
     assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
@@ -1022,19 +1010,19 @@ fn swap_preview_reports_estimated_length_saved() {
 
     let (mut s, params) = fixture(true, true);
     let fps: Vec<_> = s.project().unwrap().boards().next().unwrap().footprint_ids().collect();
-    // Place the two peer resistors on opposite sides of U3 so swapping pins 2 and 3 changes
-    // the total airwire length cleanly.
-    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[1],"x_nm":0,"y_nm":-20_000_000,"rotation":0,"bottom":false}));
-    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[2],"x_nm":0,"y_nm":20_000_000,"rotation":0,"bottom":false}));
+    // Place the two peer resistors on opposite sides along X so swapping pins 2 (x=2mm) and
+    // 3 (x=3mm) uncrosses their airwires and saves 2 mm of total length.
+    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[1],"x_nm":20_000_000,"y_nm":0,"rotation":0}));
+    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[2],"x_nm":-20_000_000,"y_nm":0,"rotation":0}));
 
     let pin_params = pin_swap_params(params);
-    let preview = run(&mut s, PREVIEW_SWAP, pin_params.clone());
+    let preview = run(&mut s, PREVIEW_SWAP, pin_params);
     let change = &preview["back_annotation_preview"]["changes"][0];
     let before_nm = change["before_length_nm"].as_i64().unwrap();
     let after_nm = change["after_length_nm"].as_i64().unwrap();
     let saved_nm = change["estimated_length_saved_nm"].as_i64().unwrap();
     assert_eq!(saved_nm, before_nm - after_nm);
-    assert_ne!(saved_nm, 0, "crossing vs uncrossing swap should report a non-zero length delta");
+    assert!(saved_nm > 0, "uncrossing swap should save airwire length (saved={saved_nm})");
 
     let p = s.project().unwrap();
     let view = p.board_view(p.board_target().unwrap()).unwrap();
