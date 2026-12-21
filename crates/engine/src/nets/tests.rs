@@ -11,9 +11,11 @@ mod appearance;
 mod codec;
 mod numbering;
 mod pair_commands;
+mod pair_proposal;
 mod pairs;
 mod properties;
 mod reconciliation;
+mod removal_late;
 mod selection;
 
 /// All circuit authoring uses the same revision-checked command path as GUI and MCP.
@@ -34,6 +36,21 @@ fn circuit(count: usize, board: bool) -> (Session, Vec<Value>) {
         pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
     }
     (session, pins)
+}
+
+/// Expected ownership comes from the fixture's registered physical board or project UUID,
+/// independently of the production electrical-owner accessor used by the collector.
+fn fixture_scope(project: &crate::Project, board: bool) -> Scope {
+    let expected = if board {
+        let physical = project.board_target().expect("fixture must register a physical board");
+        assert_ne!(physical.board, project.id());
+        Scope { kind: ScopeKind::Board, id: physical.board }
+    } else {
+        assert!(project.board_target().is_none());
+        Scope { kind: ScopeKind::Schematic, id: project.id() }
+    };
+    assert_eq!(project.net_scope(), expected);
+    expected
 }
 
 /// Connect two exact terminal appearances, returning the new authored wire ID.
@@ -418,6 +435,55 @@ fn first_board_creation_moves_registry_and_preserves_historical_scope() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     apply(&mut session, "edit.redo", json!({}));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
+}
+
+/// The browser must not reconstruct topology while preparing a board-owned registry, even
+/// when its projected graph is cold and the source contains historical schematic anchors.
+#[test]
+fn erc_worker_defers_board_owned_registry_validation_until_dispatch() {
+    use crate::net_labels::TOPOLOGY_BUILDS;
+    let (mut session, pins) = circuit(4, false);
+    connect(&mut session, &pins[0], &pins[1]);
+    let middle = connect(&mut session, &pins[1], &pins[2]);
+    connect(&mut session, &pins[2], &pins[3]);
+    promote(&mut session, &pins[0]);
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    connect(&mut session, &pins[1], &pins[2]);
+    apply(&mut session, crate::board::identity::CREATE_BOARD, json!({}));
+    for name in ["Second", "Third", "Fourth"] {
+        apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":name}));
+        let sheet = session.project().unwrap().sheets().find(|s| s.name == name).unwrap().target;
+        for i in 0..64 {
+            apply(
+                &mut session,
+                crate::PLACE_SYMBOL,
+                json!({"sheet":sheet.id(),"definition":"header-4","x_nm":(i%8)*25_400_000,"y_nm":(i/8)*25_400_000}),
+            );
+        }
+    }
+    let project = session.project().unwrap();
+    assert_eq!(project.net_scope().kind, ScopeKind::Board);
+    assert!(project.net_registry.records.iter().any(|r| !r.lineage.is_empty()));
+    let expected = crate::erc::run(project, session.revision());
+    let before = TOPOLOGY_BUILDS.get();
+    let mut canceled = session.erc_job().unwrap();
+    for _ in 0..32 {
+        assert!(canceled.worker_batch().unwrap().is_none());
+    }
+    drop(canceled);
+    assert!(session.erc_report().is_none());
+    let mut job = session.erc_job().unwrap();
+    let request = loop {
+        if let Some(request) = job.worker_batch().unwrap() {
+            break request;
+        }
+    };
+    assert_eq!(TOPOLOGY_BUILDS.get(), before, "no UI graph rebuild on either capture");
+    let response = crate::erc::execute_worker(request.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+    assert!(TOPOLOGY_BUILDS.get() > before, "the worker reconstructed the graph");
+    let done = job.worker_completed(&response).unwrap();
+    assert_eq!(done.report().total_errors(), expected.total_errors());
+    assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
 }
 
 /// Joining two meaningful networks is a real merge with source-qualified persistent lineage;

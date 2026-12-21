@@ -17,12 +17,14 @@
 //! and wiring or topology edits diff changed placements and wired-terminal deltas so only touched
 //! parts recompute. Anything else runs the full check, which also rebuilds the cache.
 
-use super::{Appearance, MAX_FINDINGS, Marker, Report, Target, wire_ends::WireEntry};
+use super::{Appearance, MAX_FINDINGS, Marker, Report, Target, finding, finding_key, wire_ends::WireEntry};
 use crate::{
     Project, SheetTarget,
+    erc::waivers::{self, Screen},
     schematic::{ElectricalType, PinNumber, Point, SymbolPlacement, Terminal, place},
     sheets::SchematicSheet,
 };
+use serde_json::json;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -165,13 +167,15 @@ impl<'a> AppearanceCache<'a> {
     }
 }
 
-/// Replay contributions through the report's limits in the full check's order.
+/// Replay contributions through the report's limits in the full check's order, leaving out
+/// findings `screen` covers.
 pub(super) fn assemble<'a>(
     project: &Project,
     revision: u64,
     index: &Index,
     parts: impl Iterator<Item = &'a [PartEntry]>,
     wires: impl Iterator<Item = &'a [WireEntry]>,
+    screen: &mut Screen,
 ) -> Report {
     let mut report = Report {
         project: project.id(),
@@ -189,12 +193,51 @@ pub(super) fn assemble<'a>(
     for entry in parts.flatten() {
         match entry {
             PartEntry::Unconnected { component, terminal } => {
+                let token = terminal.as_str();
+                if screen.watches() {
+                    let target = Target { part: format!("component-{component}"), terminal: token.to_owned() };
+                    let circuit = || {
+                        project
+                            .components
+                            .get(component)
+                            .and_then(|part| {
+                                part.definition
+                                    .pins()
+                                    .iter()
+                                    .find(|pin| pin.number == token)
+                                    .map(|pin| vec![json!(project.effective_pin(part, pin)).to_string()])
+                            })
+                            .unwrap_or_default()
+                    };
+                    let waived = || waivers::Finding::Pin(finding("unconnected_pin", &target, cache.resolve(*component, token)));
+                    if screen.covers(&finding_key("unconnected_pin", &target), None, circuit, waived) {
+                        continue;
+                    }
+                }
                 report.record_finding("unconnected_pin", || {
-                    let token = terminal.as_str();
                     (Target { part: format!("component-{component}"), terminal: token.to_owned() }, cache.resolve(*component, token))
                 });
             }
             PartEntry::MarkerFinding { rule, component, terminal } => {
+                if screen.watches() {
+                    let target = Target { part: format!("component-{component}"), terminal: terminal.clone() };
+                    let circuit = || {
+                        let Some(part) = project.components.get(component) else { return Vec::new() };
+                        let Some(&expected) = part.no_connects.get(terminal) else { return Vec::new() };
+                        let pin = part.definition.pins().iter().find(|pin| pin.number == *terminal);
+                        let graph = project.borrowed_electrical_connectivity();
+                        let nets: BTreeSet<usize> =
+                            project.component_terminals(*component, terminal).filter_map(|terminal| graph.net_index_for(terminal)).collect();
+                        let mut circuit = vec![json!(expected).to_string()];
+                        circuit.extend(pin.map(|pin| json!(project.effective_pin(part, pin)).to_string()));
+                        circuit.extend(nets.into_iter().flat_map(|net| waivers::pins_on_net(project, graph, net)));
+                        circuit
+                    };
+                    let waived = || waivers::Finding::Pin(finding(rule, &target, cache.resolve(*component, terminal)));
+                    if screen.covers(&finding_key(rule, &target), None, circuit, waived) {
+                        continue;
+                    }
+                }
                 report.record_finding(rule, || {
                     (Target { part: format!("component-{component}"), terminal: terminal.clone() }, cache.resolve(*component, terminal))
                 });
@@ -220,6 +263,20 @@ pub(super) fn assemble<'a>(
             }
         }
         if let Some(finding) = &entry.finding {
+            if screen.watches() {
+                let circuit = || {
+                    let graph = project.borrowed_electrical_connectivity();
+                    finding
+                        .target
+                        .endpoint()
+                        .and_then(|endpoint| graph.net_index_for_endpoint(endpoint))
+                        .map(|net| waivers::counted(graph.net_names(net), waivers::pins_on_net(project, graph, net)))
+                        .unwrap_or_default()
+                };
+                if screen.covers(&finding.key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {
+                    continue;
+                }
+            }
             report.total_findings += 1;
             report.total_errors += usize::from(finding.severity == "error");
             if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
@@ -368,8 +425,15 @@ impl Cache {
     }
 
     /// Assemble the cached contributions into the report a full check gives for `revision`.
-    fn report(&self, revision: u64) -> Report {
-        assemble(&self.project, revision, &self.index, self.parts.values().map(Vec::as_slice), self.sheets.iter().map(|sheet| sheet.wires.as_slice()))
+    fn report(&self, revision: u64, screen: &mut Screen) -> Report {
+        assemble(
+            &self.project,
+            revision,
+            &self.index,
+            self.parts.values().map(Vec::as_slice),
+            self.sheets.iter().map(|sheet| sheet.wires.as_slice()),
+            screen,
+        )
     }
 }
 
@@ -503,6 +567,11 @@ impl Live {
     /// Check `project` at `revision`, reusing the last snapshot's contributions when the change
     /// between them is proven to stay within its affected set, and running in full otherwise.
     pub fn check(&mut self, project: &Project, revision: u64) -> Report {
+        self.screen(project, revision, &mut Screen::default())
+    }
+
+    /// The same check, leaving out the findings `screen` covers.
+    pub(crate) fn screen(&mut self, project: &Project, revision: u64, screen: &mut Screen) -> Report {
         let cache = match self.cache.take().and_then(|cache| cache.update(project)) {
             Some(cache) => {
                 self.runs.incremental += 1;
@@ -513,7 +582,7 @@ impl Live {
                 Cache::full(project)
             }
         };
-        let report = cache.report(revision);
+        let report = cache.report(revision, screen);
         self.cache = Some(cache);
         report
     }

@@ -62,6 +62,7 @@ pub struct Job {
     live: Option<Live>,
     next: usize,
     rules: Vec<RuleRun>,
+    screen: Option<super::Screen<'static>>,
     report: Option<Report>,
     finished: bool,
     capture: Option<super::transport::Capture>,
@@ -80,6 +81,7 @@ impl Session {
             live,
             next: 0,
             rules: Vec::with_capacity(RULES.len()),
+            screen: None,
             report: None,
             finished: false,
             capture: None,
@@ -135,15 +137,17 @@ impl Job {
             return false;
         }
         if let Some(rule) = RULES.get(self.next) {
+            let screen = self.screen.get_or_insert_with(|| super::Screen::new(self.source.snapshot.erc_waivers()));
             let entry = match self.live.as_mut() {
-                Some(live) => live.evaluate_rule(rule, &self.source.snapshot, self.source.revision),
-                None => rule_run(rule, &self.source.snapshot, self.source.revision),
+                Some(live) => live.evaluate_rule(rule, &self.source.snapshot, self.source.revision, screen),
+                None => rule_run(rule, &self.source.snapshot, self.source.revision, screen),
             };
             self.rules.push(entry);
             self.next += 1;
             return false;
         }
-        self.report = Some(report(&self.source.snapshot, self.source.revision, std::mem::take(&mut self.rules)));
+        let screen = self.screen.take().unwrap_or_default();
+        self.report = Some(report(&self.source.snapshot, self.source.revision, std::mem::take(&mut self.rules), screen));
         self.finished = true;
         true
     }

@@ -1,6 +1,6 @@
 //! The registry kept current across edits, with the same report as a full run.
 
-use super::{NO_CONNECT, RULES, Report, Rule, RuleResult, RuleRun, report, rule_entry, rule_run};
+use super::{NO_CONNECT, RULES, Report, Rule, RuleResult, RuleRun, Screen, entry, report, rule_run};
 use crate::{Project, no_connect};
 
 /// Runs the registry after each edit. A rule with incremental support recomputes only what the
@@ -13,18 +13,19 @@ pub struct Live {
 
 impl Live {
     /// Evaluate one registered rule using incremental state where supported, or in full.
-    pub(super) fn evaluate_rule(&mut self, rule: &Rule, project: &Project, revision: u64) -> RuleRun {
+    pub(super) fn evaluate_rule(&mut self, rule: &Rule, project: &Project, revision: u64, screen: &mut Screen) -> RuleRun {
         if rule.id == NO_CONNECT.id {
-            rule_entry(rule, RuleResult::NoConnectCheck(self.no_connect.check(project, revision)))
+            entry(rule, RuleResult::NoConnectCheck(self.no_connect.screen(project, revision, screen)))
         } else {
-            rule_run(rule, project, revision)
+            rule_run(rule, project, revision, screen)
         }
     }
 
     /// The report for `project` at `revision`. Read-only; changes no project, history or revision.
     pub fn run(&mut self, project: &Project, revision: u64) -> Report {
-        let rules = RULES.iter().map(|rule| self.evaluate_rule(rule, project, revision)).collect();
-        report(project, revision, rules)
+        let mut screen = Screen::new(project.erc_waivers());
+        let rules = RULES.iter().map(|rule| self.evaluate_rule(rule, project, revision, &mut screen)).collect();
+        report(project, revision, rules, screen)
     }
 
     /// Forget every kept result, so the next run is a full one.

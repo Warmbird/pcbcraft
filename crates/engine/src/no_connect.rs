@@ -2,6 +2,7 @@
 
 use crate::{
     CommandError, PartInstance, Project, Session, SheetTarget,
+    erc::waivers::Screen,
     library::MAX_TERMINALS,
     schematic::{Connectivity, ElectricalType, Point, Terminal, wiring::PinNumber},
 };
@@ -126,15 +127,29 @@ pub struct Report {
 impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn record_finding(&mut self, rule: &'static str, detail: impl FnOnce() -> (Target, Vec<Appearance>)) {
-        let severity = if rule == "unconnected_pin" { "warning" } else { "error" };
         self.total_findings += 1;
-        self.total_errors += usize::from(severity == "error");
+        self.total_errors += usize::from(severity(rule) == "error");
         if self.findings.len() < MAX_FINDINGS {
             let (target, appearances) = detail();
-            self.findings.push(Finding { key: format!("{rule}/{}/{}", target.part, target.terminal), rule, severity, target, appearances });
+            self.findings.push(finding(rule, &target, appearances));
         }
         self.truncated = self.total_findings > self.findings.len();
     }
+}
+
+/// An open pin is a warning; a marker that conflicts with the circuit is an error.
+fn severity(rule: &str) -> &'static str {
+    if rule == "unconnected_pin" { "warning" } else { "error" }
+}
+
+/// The stable key of one rule's finding on one terminal.
+fn finding_key(rule: &str, target: &Target) -> String {
+    format!("{rule}/{}/{}", target.part, target.terminal)
+}
+
+/// Describe one rule's finding on one terminal.
+fn finding(rule: &'static str, target: &Target, appearances: Vec<Appearance>) -> Finding {
+    Finding { key: finding_key(rule, target), rule, severity: severity(rule), target: target.clone(), appearances }
 }
 
 /// The identical terminal-intent rule used by transactions and the folder writer.
@@ -194,11 +209,16 @@ impl Project {
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
     pub fn check_no_connects(&self, revision: u64) -> Report {
+        self.screen_no_connects(revision, &mut Screen::default())
+    }
+
+    /// The same check, leaving out the findings `screen` covers. Marker records keep their issues.
+    pub(crate) fn screen_no_connects(&self, revision: u64, screen: &mut Screen) -> Report {
         let sheets = self.no_connect_sheets();
         let index = live::Index::new(self, &sheets);
         let mut scratch = live::PartScratch::default();
         let parts = self.components.values().map(|part| self.part_entries(part, &index, &mut scratch)).collect::<Vec<_>>();
-        live::assemble(self, revision, &index, parts.iter().map(Vec::as_slice), sheets.iter().map(|sheet| sheet.wires.as_slice()))
+        live::assemble(self, revision, &index, parts.iter().map(Vec::as_slice), sheets.iter().map(|sheet| sheet.wires.as_slice()), screen)
     }
 
     /// Each sheet's share of a check, in sheet order: its wired terminals and its wire-end

@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+mod adoption;
 mod model_states;
 
 const SET: &str = "project.set_model_storage";
@@ -86,7 +87,7 @@ fn place(session: &mut Session, models: &[(&str, &[u8], &str)], index: usize) {
     let reference = Reference { library: "parts-demo".into(), id: id.clone(), revision: 1 };
     let resolved = session.libraries.resolve_part(&reference).unwrap();
     let params = json!({"library":"parts-demo","definition":id,"definition_revision":1,
-        "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0});
+        "definition_digest":sources::part_digest(resolved),"x_nm":10_000_000 * index as i64,"y_nm":0,"connect_pins":false});
     apply(session, PLACE_PART, params);
 }
 
@@ -125,6 +126,39 @@ fn zip(entries: &Documents) -> Vec<u8> {
         writer.write_all(bytes).unwrap();
     }
     writer.finish().unwrap().into_inner()
+}
+
+/// Browser ERC must not copy, hash or send embedded geometry. Compare the entire archive
+/// and number of capture batches, excluding only the request UUID and source revision.
+#[test]
+fn erc_worker_ignores_embedded_assets_and_matches_direct_check() {
+    fn capture(session: &Session) -> (usize, String) {
+        let expected = crate::erc::run(session.project().unwrap(), session.revision());
+        let mut job = session.erc_job().unwrap();
+        let mut batches = 0;
+        let payload = loop {
+            batches += 1;
+            if let Some(payload) = job.worker_batch().unwrap() {
+                break payload;
+            }
+        };
+        let response = crate::erc::execute_worker(payload.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+        let done = job.worker_completed(&response).unwrap();
+        assert_eq!(done.report().total_errors(), expected.total_errors());
+        assert_eq!(serde_json::to_vec(done.report()).unwrap(), serde_json::to_vec(&expected).unwrap());
+        (batches, payload.rsplit_once(':').unwrap().1.to_owned())
+    }
+
+    let bytes = format!("ISO-10303-21;\n/*{}*/\nEND-ISO-10303-21;\n", "x".repeat(1024 * 1024)).into_bytes();
+    let mut session = fixture(&[("resistor-body", &bytes, "allowed")], library(&[&bytes]));
+    let linked = capture(&session);
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    assert_eq!(session.project().unwrap().asset_payload(&asset(&bytes)), Some(bytes.as_slice()));
+    assert_eq!(capture(&session), linked);
+    let mut snapshot = session.snapshot().unwrap();
+    crate::persistence::assets::store(Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads), vec![42; 1024 * 1024]).unwrap();
+    session.open_snapshot(snapshot);
+    assert_eq!(capture(&session), linked);
 }
 
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project
@@ -613,6 +647,68 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(simulation_sources(&reopened), vec![settings]);
     assert_eq!(reopened.net_labels()[0].name, "${PROJECTNAME}");
     assert_eq!(encode_documents(reopened).unwrap(), with_expression);
+}
+
+/// One copy deletes the only part using an embedded model, which drops its bytes; the other
+/// places a second part using that model. The merged project keeps the second part with its
+/// embedded bytes. When the other copy edits something else instead, no part uses the model and
+/// the merged project carries no bytes for it.
+#[test]
+fn a_merge_keeps_embedded_bytes_for_a_surviving_part() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| {
+        let symbol = session.project().unwrap().symbols()[0].id();
+        apply(session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    });
+    let theirs = edit(&|session| place(session, models, 0));
+    let unrelated = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(!ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    let merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(merged.documents.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.components().count(), 1);
+    assert_eq!(project.asset_payload(&asset(BODY)), Some(BODY));
+
+    let merged = crate::project_merge::merge(&base, &ours, &unrelated, None).unwrap();
+    assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+}
+
+/// One copy switches every model to Link, which drops the embedded bytes, and the other edits only
+/// a project parameter. The merged project links every model and carries no model bytes, which its
+/// format would refuse, instead of restoring them from the other copy.
+#[test]
+fn a_merge_after_a_switch_to_link_carries_no_model_bytes() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| try_set(session, json!({"default":"link"})).unwrap());
+    let theirs = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(base.contains_key(&asset(BODY)) && !ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
+        let merged = crate::project_merge::merge(&base, ours, theirs, None).unwrap();
+        assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.model_storage().is_default());
+        assert_eq!(project.resolve_text(None, "${REVISION}").text, "B");
+    }
 }
 
 #[test]
