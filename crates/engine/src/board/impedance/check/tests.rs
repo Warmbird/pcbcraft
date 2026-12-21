@@ -1205,8 +1205,7 @@ fn worker_matches_headless_on_format_1_baseline_with_unplaced_lowest_id_componen
         let lowest = net.terminals.iter().min_by_key(|k| (k.component, k.terminal.len(), &k.terminal)).unwrap();
         let accepted_ref = accepted_baseline.components[&lowest.component].reference.clone();
         let expected_net = format!("{accepted_ref}.{}", lowest.terminal);
-        let board_fps = s.project().unwrap().board.footprints();
-        let from_comp = board_fps.iter().find(|fp| fp.id == unnamed.from.footprint).unwrap().component;
+        let from_comp = view(&s).footprint_part(&unnamed.from.footprint).unwrap();
         let other = if from_comp == lowest.component { &unnamed.to } else { &unnamed.from };
         (lowest.component, expected_net, other.position, format!("{}:{}", other.footprint, other.pad.number.as_str()))
     };
