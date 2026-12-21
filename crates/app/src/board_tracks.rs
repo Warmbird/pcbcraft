@@ -334,6 +334,7 @@ pub(super) struct State {
     pub(super) via_tool: bool,
     pub(super) via_target: Option<pcbcraft_engine::nets::ClassTarget>,
     pub(super) via_choices: Option<(BoardTarget, u64, Vec<crate::board_net_choice::NetChoice>)>,
+    pub(super) via_type_preview: Option<crate::board_panels::properties::ViaTypePreview>,
     /// The canvas rect of the last Via tool click, to show a zone net menu at the via's point.
     pub(super) via_canvas: Option<Rect>,
     pub(super) width_nm: i64,
@@ -424,6 +425,7 @@ impl Default for State {
             via_tool: false,
             via_target: None,
             via_choices: None,
+            via_type_preview: None,
             via_canvas: None,
             width_nm: DEFAULT_WIDTH_NM,
             via_diameter_nm: DEFAULT_VIA_DIAMETER_NM,
@@ -775,6 +777,7 @@ impl State {
         if target_changed {
             self.via_target = None;
             self.via_choices = None;
+            self.via_type_preview = None;
         }
         let reset = target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some());
         if reset || self.rules_source.is_none() {
@@ -858,6 +861,7 @@ impl State {
         self.bundle.cancel();
         self.via_target = None;
         self.via_choices = None;
+        self.via_type_preview = None;
         self.draft = None;
         self.reduced_corners = Default::default();
         self.take_key_requests();

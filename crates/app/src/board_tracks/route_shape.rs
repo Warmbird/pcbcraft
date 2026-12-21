@@ -121,6 +121,7 @@ impl State {
         self.via_tool = false;
         self.via_target = None;
         self.via_choices = None;
+        self.via_type_preview = None;
         self.pair.cancel();
         self.bundle.cancel();
         self.radius.active = true;

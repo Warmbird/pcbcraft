@@ -2559,6 +2559,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
     let mut route_index = RouteIndex::new();
+    let mut add_via_review: Option<(Option<super::fabrication_profile::FabricationProfile>, bool, bool, String)> = None;
     if let Some(RouteAddition { mut layer, points, changes, segment_widths_nm }) = route {
         let widths = if let Some(widths) = segment_widths_nm {
             widths
@@ -2691,42 +2692,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             drill_nm,
             test_points: Default::default(),
         };
-        let review = if let Some(p) = &active_profile {
-            let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
-            let resolved = planned_via.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
-            super::setup::via_types::review_construction(&subject, &resolved, setup, p).map_err(CommandError::InvalidParams)?
-        } else {
-            super::setup::via_types::Review::default()
-        };
-        let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
-        if !allowed && !dry {
-            let mut reasons = review.errors;
-            reasons.extend(review.conflicts);
-            return Err(CommandError::InvalidParams(reasons.join("; ")));
-        }
-        if dry {
-            report = Some(json!({
-                "dry_run": true,
-                "allowed": allowed,
-                "via": super::setup::via_types::via_geometry_json(&planned_via),
-                "review": review,
-            }));
-            if !allowed {
-                return Ok(CandidateEdit {
-                    candidate: None,
-                    added,
-                    displaced: BTreeSet::new(),
-                    route: route_index,
-                    replacements: None,
-                    report,
-                    first_segment_width_nm,
-                    contact_check: None,
-                    created: None,
-                });
-            }
-        } else if active_profile.is_some() {
-            report = Some(json!({"review": review}));
-        }
+        add_via_review = Some((active_profile, enforce, dry, subject));
         added.insert(id);
         created.iter_mut().for_each(|c| c.vias.push(id));
         vias.push(planned_via);
@@ -3067,6 +3033,47 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         && needs_defaults
     {
         size_from_zone_net(&mut next, via, address, params)?;
+    }
+    if let Some((active_profile, enforce, dry, subject)) = add_via_review
+        && let Some(&via_id) = added.first()
+        && let Some(final_via) = next.board.vias.iter().find(|v| v.id == via_id)
+    {
+        let review = if let Some(p) = &active_profile {
+            let setup = next.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
+            let resolved = final_via.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
+            super::setup::via_types::review_construction(&subject, &resolved, setup, p).map_err(CommandError::InvalidParams)?
+        } else {
+            super::setup::via_types::Review::default()
+        };
+        let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
+        if !allowed && !dry {
+            let mut reasons = review.errors;
+            reasons.extend(review.conflicts);
+            return Err(CommandError::InvalidParams(reasons.join("; ")));
+        }
+        if dry {
+            report = Some(json!({
+                "dry_run": true,
+                "allowed": allowed,
+                "via": super::setup::via_types::via_geometry_json(final_via),
+                "review": review,
+            }));
+            if !allowed {
+                return Ok(CandidateEdit {
+                    candidate: None,
+                    added,
+                    displaced: BTreeSet::new(),
+                    route: route_index,
+                    replacements: None,
+                    report,
+                    first_segment_width_nm,
+                    contact_check: None,
+                    created: None,
+                });
+            }
+        } else if active_profile.is_some() {
+            report = Some(json!({"review": review}));
+        }
     }
     protect_locked(project, &next)?;
     Ok(CandidateEdit {

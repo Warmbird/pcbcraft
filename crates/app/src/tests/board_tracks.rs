@@ -216,6 +216,11 @@ pub(super) fn routable<'a>() -> Harness<'a, PcbApp> {
     routable_with("resistor-0402")
 }
 
+/// Two 0402 resistors whose first terminals share an accepted net, on a four-layer board.
+pub(super) fn routable_four_layer<'a>() -> Harness<'a, PcbApp> {
+    routable_connected("resistor-0402", 10_160_000, &["1"], 4)
+}
+
 /// Select a physical package with enough pad spacing for the fixture's authored class rules.
 fn routable_with<'a>(definition: &str) -> Harness<'a, PcbApp> {
     routable_spaced(definition, 10_160_000)
