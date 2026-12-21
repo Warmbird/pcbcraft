@@ -275,6 +275,33 @@ fn named_types_require_their_own_board_header() {
 }
 
 #[test]
+fn named_via_types_keep_the_pad_override_marker_across_a_reopen() {
+    let mut s = board();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    s.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&flagged);
+    assert!(String::from_utf8_lossy(&flagged[&path]).contains("pcbcraft-board/60"));
+
+    let types = definitions(&s);
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let saved_json: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(saved_json["format"], "pcbcraft-board/101");
+    assert_eq!(saved_json["pad_override_format"], json!(true));
+
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(reopened.board.pad_override_format);
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+
+    let mut s = Session::default();
+    s.open_snapshot(reopened);
+    run(&mut s, json!({"via_types":[]})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
+}
+
+#[test]
 fn compare_enforce_and_unknown_are_distinct() {
     let mut s = board();
     let types = definitions(&s);

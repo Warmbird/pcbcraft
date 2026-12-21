@@ -2452,7 +2452,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     if let Some(marker) = board.pad_override_format {
         if !reference_format && !curved_vocabulary && !relations_format {
-            return Err("board.json: pad_override_format is a board format 83–100 record".into());
+            return Err("board.json: pad_override_format is a board format 83–101 record".into());
         }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
@@ -6053,8 +6053,9 @@ impl BoardHeaderSteps {
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a reference-only or slanted dimension, a solder mask rule,
 /// a matching-group path member, Keep layout, a code, a parallel run limit, a matching-group pair
-/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit, or a blind or buried via) takes
-/// precedence and there are no remaining pad overrides to recover it from.
+/// member or pair skew limit, readable text, a hatched zone, a waiver, a drill or slot limit,
+/// a blind or buried via, or a named via construction) takes precedence and there are no remaining
+/// pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if board.pad_override_format
@@ -6072,7 +6073,8 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.zones.iter().any(|zone| zone.options.hatch.is_some())
             || !board.waivers.is_empty()
             || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-            || board.vias.iter().any(|via| via.span.is_some()))
+            || board.vias.iter().any(|via| via.span.is_some())
+            || board.setup.as_ref().is_some_and(|setup| !setup.stackup().via_types.is_empty()))
         && !checks.placement_format.has_pad_overrides
     {
         bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
@@ -6247,7 +6249,8 @@ fn has_hole_limit_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool
     waivers.iter().any(|w| matches!(w.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth))
 }
 
-/// A jumper waiver takes precedence and needs format 100. Otherwise a blind or buried via needs
+/// Named via constructions take precedence and need format 101. Otherwise a jumper waiver takes
+/// precedence and needs format 100. Otherwise a blind or buried via needs
 /// format 99. Otherwise a non-default drill or slot limit needs format 98, as does a waiver for one. Otherwise waivers need 97 and hatching needs 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
