@@ -233,8 +233,7 @@ pub(super) fn visit(
                 .filter(|(_, group_faces): &(i64, Vec<Face>)| !group_faces.is_empty())
                 .collect()
         } else {
-            let via_faces: Vec<Face> =
-                all_via_faces.iter().copied().filter(|face| face.layer.is_none_or(|layer| via.reaches(layer))).collect();
+            let via_faces: Vec<Face> = all_via_faces.iter().copied().filter(|face| face.layer.is_none_or(|layer| via.reaches(layer))).collect();
             if via_faces.is_empty() { Vec::new() } else { vec![(via.diameter_nm, via_faces)] }
         };
         for (diameter_nm, via_faces) in groups {
