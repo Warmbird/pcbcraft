@@ -2138,7 +2138,7 @@ fn no_connect_show_focuses_the_detached_source_window() {
     h.state_mut().bind_editor_host(HostId(1));
     h.state_mut().run_erc(&ctx);
     h.state_mut().bind_editor_host(HostId::ROOT);
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     focus(&mut h, &peer, false);
     let before = h.state().session.snapshot().unwrap();
     h.get_by_label("Show R1 pin 1").click();
@@ -2171,7 +2171,7 @@ fn erc_dialog_uses_another_open_schematic_after_source_closes() {
         app.bind_editor_host(HostId::ROOT);
         (root, remaining, source)
     };
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     peer.borrow_mut().close = true;
     h.run_steps(3);
     let app = h.state();
@@ -2209,7 +2209,7 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         app.run_erc(&ctx);
         app.bind_editor_host(HostId::ROOT);
     }
-    h.run_steps(8);
+    super::no_connect::finish_erc(&mut h);
     let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
     let source = inspection.source.view();
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
