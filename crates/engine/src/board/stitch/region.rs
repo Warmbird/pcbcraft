@@ -340,7 +340,9 @@ pub(super) async fn prepare(
         "vias": vias,
         "skipped": skipped,
     });
-    Ok(((!dry_run && !placed.is_empty()).then_some(next), json!({"stitching": report})))
+    // Return the non-empty candidate on dry runs too so shared finalization enforces the same
+    // relation and document-size checks before `CopperEditJob` drops the preview candidate.
+    Ok(((!placed.is_empty()).then_some(next), json!({"stitching": report})))
 }
 
 #[cfg(test)]
