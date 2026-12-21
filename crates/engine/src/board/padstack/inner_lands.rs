@@ -27,6 +27,7 @@ use crate::{
         track::{CopperItems, IslandBuilder, Land, Via, lands_from_footprints},
         view::{BoardTarget, BoardView, CopperLayers, PadLand},
     },
+    schematic::Point,
 };
 use serde_json::{Value, json};
 use std::{
@@ -400,7 +401,7 @@ struct PadRecord {
 
 /// One copper item on one layer, as indexed for contact queries.
 enum Feature {
-    Track { node: usize, contour: PadContour },
+    Track { node: usize, start: Point, end: Point, half_width: f64, contour: PadContour },
     Arc { node: usize, geom: ArcGeometry },
     Zone { zone: usize, island: usize },
     Pad { node: usize, contour: PadContour },
@@ -460,6 +461,7 @@ struct Islands {
     node_island: Vec<usize>,
     island_net: Vec<Option<usize>>,
     island_conflict: Vec<bool>,
+    island_unresolved: Vec<bool>,
     island_persistent: Vec<Option<Uuid>>,
     persistent_map: BTreeMap<usize, Option<Uuid>>,
     pad_node: BTreeMap<(String, String), usize>,
@@ -475,6 +477,26 @@ impl Islands {
             _ => ia == ib && !self.island_conflict[ia],
         }
     }
+
+    /// Whether a track or arc ending on an inner land can connect to `a` without crossing known
+    /// foreign-net copper: neither baseline island has a net conflict or unresolved assignment,
+    /// and they do not belong to two distinct known nets.
+    fn compatible_endpoint(&self, a: usize, b: usize) -> bool {
+        let (ia, ib) = (self.node_island[a], self.node_island[b]);
+        if self.island_conflict[ia] || self.island_conflict[ib] || self.island_unresolved[ia] || self.island_unresolved[ib] {
+            return false;
+        }
+        match (self.island_net[ia], self.island_net[ib]) {
+            (Some(na), Some(nb)) => na == nb,
+            _ => true,
+        }
+    }
+}
+
+/// Whether either end cap of a track or arc touches `contour`.
+fn endpoint_touches(start: Point, end: Point, half_width: f64, contour: &PadContour) -> bool {
+    PadContour::capsule(start, start, half_width).touches(contour)
+        || PadContour::capsule(end, end, half_width).touches(contour)
 }
 
 /// One resumable resolution of one snapshot. Each [`Work::step`] must receive a view of the
@@ -726,6 +748,7 @@ impl Work {
             node_island: vec![0usize; total_nodes],
             island_net: vec![None; members.len()],
             island_conflict: vec![false; members.len()],
+            island_unresolved: vec![false; members.len()],
             island_persistent: vec![None; members.len()],
             persistent_map,
             pad_node: BTreeMap::new(),
@@ -737,6 +760,7 @@ impl Work {
                 .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
             let ids: BTreeSet<usize> = nodes.iter().filter_map(|&n| intrinsic.get(n).copied().flatten()).collect();
             islands.island_conflict[island_idx] = ids.len() > 1;
+            islands.island_unresolved[island_idx] = unresolved;
             let single = if !unresolved && ids.len() == 1 { ids.first().copied() } else { None };
             islands.island_net[island_idx] = single;
             islands.island_persistent[island_idx] = single.and_then(|m| islands.persistent_map.get(&m).copied().flatten());
@@ -761,9 +785,10 @@ impl Work {
             all.push(bounds);
         };
         for (idx, track) in tracks.iter().enumerate() {
-            let contour = PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.0);
+            let half_width = track.width_nm as f64 / 2.0;
+            let contour = PadContour::capsule(track.start, track.end, half_width);
             let bounds = Bounds::from_contour(&contour);
-            add(track.layer, Feature::Track { node: track_start + idx, contour }, bounds);
+            add(track.layer, Feature::Track { node: track_start + idx, start: track.start, end: track.end, half_width, contour }, bounds);
         }
         for (idx, (arc, geom)) in self.arcs.iter().zip(&self.arc_geoms).enumerate() {
             add(arc.layer, Feature::Arc { node: arc_start + idx, geom: *geom }, Bounds::from_arc(geom));
@@ -817,10 +842,20 @@ impl Work {
         let lands = &self.lands;
         let fill = self.fill.as_deref();
         layer_index.index.any_overlapping_counted(contour, &mut probe.search, &mut probe.visits, |item| match &layer_index.features[item] {
-            Feature::Track { node: other, contour: track } => islands.same_net(node, *other) && contour.touches(track),
+            Feature::Track { node: other, start, end, half_width, contour: track } => {
+                if islands.same_net(node, *other) {
+                    contour.touches(track)
+                } else {
+                    islands.compatible_endpoint(node, *other) && endpoint_touches(*start, *end, *half_width, contour)
+                }
+            }
             Feature::Arc { node: other, geom } => {
-                islands.same_net(node, *other)
-                    && if contour.resolved_regions().is_some() { PadContour::from_arc(*geom).touches(contour) } else { geom.touches_contour(contour) }
+                if islands.same_net(node, *other) {
+                    if contour.resolved_regions().is_some() { PadContour::from_arc(*geom).touches(contour) } else { geom.touches_contour(contour) }
+                } else {
+                    islands.compatible_endpoint(node, *other)
+                        && endpoint_touches(geom.start_point(), geom.end_point(), geom.half_width(), contour)
+                }
             }
             Feature::Zone { zone, island } => fill.is_some_and(|fill| {
                 persistent == Some(fill.zones[*zone].net)

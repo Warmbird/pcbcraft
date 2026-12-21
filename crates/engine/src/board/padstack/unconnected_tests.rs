@@ -3012,3 +3012,250 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
             .is_err()
     );
 }
+
+/// F1 regression: an unassigned 1.60 mm via (0.30 mm drill) and an unassigned 0.20 mm In1 track
+/// ending 0.65 mm radially from its center (overlapping the 0.80 mm land radius while staying
+/// 0.40 mm clear of the 0.15 mm barrel) preserve and restore the In1 land in both edit orders,
+/// keeping actual connectivity, DRC and Gerber in agreement.
+#[test]
+fn netless_annulus_only_endpoint_preserves_and_restores_land_for_both_edit_orders() {
+    use crate::board::track::{CopperItems, islands_with_arcs, lands};
+
+    let via_at = pt(35_000_000, 35_000_000);
+    let stub_start = pt(via_at.x_nm + 3_000_000, via_at.y_nm);
+    let stub_end = pt(via_at.x_nm + 650_000, via_at.y_nm);
+
+    let assert_connected_in1 = |session: &Session, via_uuid: Uuid, in1: Uuid, in2: Uuid, label: &str| {
+        let board = view(session);
+        let inspected = board.inspect_vias();
+        let entry = inspected.iter().find(|v| v["id"] == via_uuid.to_string()).unwrap();
+        assert_eq!(layer_entry(entry, in1)["connected"], json!(true), "{label}: In1 must be connected");
+        assert_eq!(layer_entry(entry, in1)["state"], "land", "{label}: In1 must keep/restore land");
+        assert_eq!(
+            layer_entry(entry, in1)["land"],
+            json!({"shape": "circle", "diameter_nm": 1_600_000}),
+            "{label}: In1 land diameter must be 1.60 mm"
+        );
+        assert_eq!(layer_entry(entry, in2)["connected"], json!(false), "{label}: In2 must stay unconnected");
+        assert_eq!(layer_entry(entry, in2)["state"], "none", "{label}: In2 must drop land");
+
+        let order = board.copper_order();
+        let pad_lands = lands(board);
+        let via_groups = board.resolve_via_conductive_groups_if_dynamic();
+        let items = CopperItems {
+            lands: &pad_lands,
+            tracks: board.tracks(),
+            vias: board.vias(),
+            arcs: board.arc_tracks(),
+            copper_order: &order,
+            via_groups: via_groups.as_deref(),
+        };
+        let (_copper, members) = islands_with_arcs(items).unwrap();
+        let track_node = pad_lands.len();
+        let via_node = pad_lands.len() + board.tracks().len();
+        assert!(
+            members.iter().any(|island| island.contains(&track_node) && island.contains(&via_node)),
+            "{label}: In1 track and via must belong to the same electrical island"
+        );
+
+        let drc = board.check_design(Rules::default());
+        let via_str = via_uuid.to_string();
+        assert!(
+            !drc.violations.iter().any(|v| v.items.iter().any(|item| item == &via_str)),
+            "{label}: DRC must not flag the connected netless via: {:?}",
+            drc.violations
+        );
+
+        let files = board.fabrication_outputs().unwrap();
+        let in1_gerber = &files.iter().find(|f| f.contents.contains("Copper,L2,Inr")).unwrap().contents;
+        let in2_gerber = &files.iter().find(|f| f.contents.contains("Copper,L3,Inr")).unwrap().contents;
+        assert!(in1_gerber.contains("ViaPad"), "{label}: In1 Gerber must flash the 1.60 mm land");
+        assert!(!in2_gerber.contains("ViaPad"), "{label}: In2 Gerber must not flash a removed via land");
+    };
+
+    // Order 1: track routed BEFORE setting unconnected_lands = "remove".
+    {
+        let mut session = four_layer_fixture();
+        let [_front, in1, in2, _back] = four_copper(&session);
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "at": via_at,
+                    "via_diameter_nm": 1_600_000,
+                    "via_drill_nm": 300_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let via_uuid = view(&session).vias()[0].id;
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer": in1,
+                    "width_nm": 200_000,
+                    "points": [stub_start, stub_end],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        session
+            .apply(
+                SET_VIA_PAD_STACK,
+                &json!({
+                    "vias": [via_uuid],
+                    "unconnected_lands": "remove",
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        assert_connected_in1(&session, via_uuid, in1, in2, "order 1 (track before remove)");
+    }
+
+    // Order 2: track routed AFTER setting unconnected_lands = "remove".
+    {
+        let mut session = four_layer_fixture();
+        let [_front, in1, in2, _back] = four_copper(&session);
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "at": via_at,
+                    "via_diameter_nm": 1_600_000,
+                    "via_drill_nm": 300_000,
+                    "pad_stack": {"unconnected_lands": "remove"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let via_uuid = view(&session).vias()[0].id;
+        let before = view(&session);
+        let inspected = before.inspect_vias();
+        let entry = inspected.iter().find(|v| v["id"] == via_uuid.to_string()).unwrap();
+        assert_eq!(layer_entry(entry, in1)["state"], "none");
+        assert_eq!(layer_entry(entry, in2)["state"], "none");
+
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer": in1,
+                    "width_nm": 200_000,
+                    "points": [stub_start, stub_end],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        assert_connected_in1(&session, via_uuid, in1, in2, "order 2 (track after remove)");
+    }
+
+    // Existing mid-segment netless pass-through contact on In2 before switching to "remove" must be
+    // refused by the via lost-contact guard rather than silently disconnecting existing copper.
+    {
+        let mut session = four_layer_fixture();
+        let [_front, _in1, in2, _back] = four_copper(&session);
+        session
+            .apply(
+                ADD_VIA,
+                &json!({
+                    "at": via_at,
+                    "via_diameter_nm": 1_600_000,
+                    "via_drill_nm": 300_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let via_uuid = view(&session).vias()[0].id;
+        let y_mid = via_at.y_nm + 650_000;
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer": in2,
+                    "width_nm": 200_000,
+                    "points": [pt(via_at.x_nm - 3_000_000, y_mid), pt(via_at.x_nm + 3_000_000, y_mid)],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        let rev = session.revision();
+        assert!(
+            session
+                .apply(
+                    SET_VIA_PAD_STACK,
+                    &json!({
+                        "vias": [via_uuid],
+                        "unconnected_lands": "remove",
+                        "expected_revision": rev,
+                    }),
+                )
+                .is_err(),
+            "removing a land that disconnects an existing mid-segment track must be refused"
+        );
+        assert_eq!(session.revision(), rev);
+    }
+}
+
+/// F2 regression: `pcb.set_via_pad_stack` with valid vias and `expected_revision` but neither
+/// `pad_stack` nor `unconnected_lands` must fail without altering saved bytes, revision, authored
+/// pad stack or Undo history; explicit `pad_stack: null` still clears the stack as documented.
+#[test]
+fn set_via_pad_stack_rejects_missing_operation_without_clearing_custom_via() {
+    let mut session = four_layer_fixture();
+    let via_at = pt(25_000_000, 25_000_000);
+    let custom_stack = json!({
+        "copper": [
+            {"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 900_000}}
+        ],
+        "mask": {
+            "front": {"kind": "open", "expansion_nm": 50_000}
+        },
+        "unconnected_lands": "remove",
+    });
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 1_000_000,
+                "via_drill_nm": 300_000,
+                "pad_stack": custom_stack,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_uuid = view(&session).vias()[0].id;
+    let before_rev = session.revision();
+    let before_bytes = save_board(&session).0;
+    let before_stack = view(&session).vias()[0].pad_stack.clone();
+    assert!(before_stack.is_some());
+
+    // Missing both operation keys must fail with zero mutation.
+    for bad in [
+        json!({"vias": [via_uuid], "expected_revision": before_rev}),
+        json!({"vias": [via_uuid], "unconnected_lands": "keep", "pad_stack": null, "expected_revision": before_rev}),
+        json!({"vias": [via_uuid], "unconnected_lands": null, "expected_revision": before_rev}),
+    ] {
+        assert!(session.apply(SET_VIA_PAD_STACK, &bad).is_err(), "expected refusal for {bad}");
+        assert_eq!(session.revision(), before_rev);
+        assert_eq!(save_board(&session).0, before_bytes);
+        assert_eq!(view(&session).vias()[0].pad_stack, before_stack);
+    }
+
+    // Undo history must remain untouched: one Undo reverses the ADD_VIA, one Redo restores it.
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(view(&session).vias().is_empty());
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(view(&session).vias()[0].pad_stack, before_stack);
+    assert_eq!(save_board(&session).0, before_bytes);
+
+    // Explicit `pad_stack: null` clears the custom stack as documented.
+    session
+        .apply(
+            SET_VIA_PAD_STACK,
+            &json!({"vias": [via_uuid], "pad_stack": null, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    assert!(view(&session).vias()[0].pad_stack.is_none());
+}

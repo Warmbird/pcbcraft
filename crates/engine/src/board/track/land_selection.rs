@@ -13,7 +13,11 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
     if params.get("pad_stack").is_some() {
         return Err(invalid("Specify either unconnected_lands or a replacement pad_stack"));
     }
-    let remove = params["unconnected_lands"] == "remove";
+    let remove = match params.get("unconnected_lands").and_then(Value::as_str) {
+        Some("remove") => true,
+        Some("keep") => false,
+        _ => return Err(invalid("unconnected_lands must be \"keep\" or \"remove\"")),
+    };
     let mut next = project.clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     for via in board.vias.iter_mut().filter(|via| selected.contains(&via.id)) {
@@ -73,6 +77,9 @@ pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>)
             count(present(&old), present(&new));
         }
         layers.push(json!({"layer": layer, "removed": removed, "restored": restored}));
+    }
+    if via_edit_loses_contact(before, after, selected) {
+        return Err(invalid("The edit would disconnect existing copper"));
     }
     for address in pads {
         let id = address["footprint"].as_str().unwrap_or_default();

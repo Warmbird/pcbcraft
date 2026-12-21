@@ -1007,6 +1007,76 @@ pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
     })
 }
 
+/// Compare direct contacts against edited vias while keeping the rest of the copper fixed.
+pub(super) fn via_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>, selected: &BTreeSet<Uuid>) -> bool {
+    if selected.is_empty() {
+        return false;
+    }
+    let old_lands = lands(before);
+    let new_lands = lands(after);
+    let order = before.copper_order();
+    let before_vias = before.resolve_via_conductive_groups_if_dynamic();
+    let after_vias = after.resolve_via_conductive_groups_if_dynamic();
+    let builder = |lands: &[Land], via_groups: Option<&[super::padstack::inner_lands::ViaConductiveGroups]>| {
+        IslandBuilder::try_with_arcs(CopperItems {
+            lands,
+            tracks: before.tracks(),
+            vias: before.vias(),
+            arcs: before.arc_tracks(),
+            copper_order: &order,
+            via_groups,
+        })
+    };
+    let (Ok(old_index), Ok(new_index)) = (builder(&old_lands, before_vias.as_deref()), builder(&new_lands, after_vias.as_deref())) else {
+        return true;
+    };
+    let old_via_start = old_lands.len() + before.tracks().len();
+    let new_via_start = new_lands.len() + before.tracks().len();
+    let old_arc_start = old_via_start + before.vias().len();
+    let new_arc_start = new_via_start + before.vias().len();
+    for (via_idx, Via { id, .. }) in before.vias().iter().enumerate() {
+        if !selected.contains(id) {
+            continue;
+        }
+        let old_via = old_via_start + via_idx;
+        let new_via = new_via_start + via_idx;
+        for track_idx in 0..before.tracks().len() {
+            if old_index.routed_contact(old_lands.len() + track_idx, old_via)
+                && !new_index.routed_contact(new_lands.len() + track_idx, new_via)
+            {
+                return true;
+            }
+        }
+        for arc_idx in 0..before.arc_tracks().len() {
+            if old_index.routed_contact(old_arc_start + arc_idx, old_via)
+                && !new_index.routed_contact(new_arc_start + arc_idx, new_via)
+            {
+                return true;
+            }
+        }
+        for other_idx in 0..before.vias().len() {
+            if other_idx != via_idx
+                && old_index.routed_contact(old_via_start + other_idx, old_via)
+                && !new_index.routed_contact(new_via_start + other_idx, new_via)
+            {
+                return true;
+            }
+        }
+        let old_pad_keys: BTreeSet<&(String, String)> = old_lands
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| old_index.routed_contact(*idx, old_via))
+            .map(|(_, land)| &land.key)
+            .collect();
+        for key in old_pad_keys {
+            if !new_lands.iter().enumerate().any(|(idx, land)| &land.key == key && new_index.routed_contact(idx, new_via)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detect a lost direct contact, even if another route still connects the two objects.
 /// This is a geometry-only edit: the pad, track and via indices must be stable across candidates.
 pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper: &BTreeSet<Uuid>, footprints: &BTreeSet<String>) -> bool {
@@ -2886,7 +2956,15 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         added.extend(changed);
     } else if command == SET_VIA_PAD_STACK {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
-        if params.get("unconnected_lands").is_some() {
+        let has_policy = params.get("unconnected_lands").is_some();
+        let has_stack = params.get("pad_stack").is_some();
+        if has_policy && has_stack {
+            return Err(CommandError::InvalidParams("Specify either unconnected_lands or a replacement pad_stack".into()));
+        }
+        if !has_policy && !has_stack {
+            return Err(CommandError::InvalidParams("Specify either unconnected_lands or pad_stack".into()));
+        }
+        if has_policy {
             let (next, changes) = land_selection::edit(project, params, &changed)?;
             return Ok(CandidateEdit {
                 candidate: (next.board != project.board).then_some(next),
