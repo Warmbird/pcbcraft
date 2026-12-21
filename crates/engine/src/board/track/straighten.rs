@@ -887,10 +887,7 @@ pub(super) async fn zones_preserve_connectivity(
     canceled_message: &str,
 ) -> Result<ZoneConnectivity, CommandError> {
     let after = fill_before_and_after(project, target, next, before, canceled, host, canceled_message).await?;
-    Ok(before
-        .as_ref()
-        .zip(after.as_ref())
-        .map_or(ZoneConnectivity::Changed, |(before, after)| compare_pad_via_groups(&before.copper, &after.copper)))
+    Ok(before.as_ref().zip(after.as_ref()).map_or(ZoneConnectivity::Changed, |(before, after)| compare_pad_via_groups(&before.copper, &after.copper)))
 }
 
 /// Plan the straightening of the addressed tracks on one board snapshot and, unless nothing

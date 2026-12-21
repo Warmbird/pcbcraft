@@ -1377,7 +1377,8 @@ fn retrace_refuses_narrowing_that_joins_separate_zone_islands() {
     assert_eq!(shown["segments"][0]["new_width_nm"], 200_000, "{shown}");
     assert_eq!((s.revision(), s.undo.len()), (rev_before, undo_before));
 
-    let apply = json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": false, "reviewed": shown["changes"], "expected_revision": rev_before});
+    let apply =
+        json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": false, "reviewed": shown["changes"], "expected_revision": rev_before});
     let applied = s.execute(RETRACE_TRACKS, &apply).unwrap()["retrace_tracks"].clone();
     assert_eq!(applied, shown);
     assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
@@ -1422,11 +1423,7 @@ fn compare_pad_via_groups_checks_combined_partitions_in_both_directions() {
         vias: BTreeMap::from([(via_a, 5), (via_b, 5)]),
         ..Copper::default()
     };
-    let mixed = Copper {
-        pads: BTreeMap::from([(pad_a, 0), (pad_b, 2)]),
-        vias: BTreeMap::from([(via_a, 2), (via_b, 1)]),
-        ..Copper::default()
-    };
+    let mixed = Copper { pads: BTreeMap::from([(pad_a, 0), (pad_b, 2)]), vias: BTreeMap::from([(via_a, 2), (via_b, 1)]), ..Copper::default() };
 
     assert_eq!(compare_pad_via_groups(&base, &renumbered), ZoneConnectivity::Unchanged);
     assert_eq!(compare_pad_via_groups(&base, &split), ZoneConnectivity::Split);
