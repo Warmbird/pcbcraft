@@ -1394,11 +1394,9 @@ fn row_actions(ui: &mut Ui, report: &Arc<erc::Report>, row: &Row, index: usize, 
                 request.waive = Some(erc_waivers::Draft::new(source, report, id.clone(), summary.clone()));
             }
         }
-        Some(Waiver::Remove(id, _)) => {
-            if button("Remove waiver", source.is_some(), waiver_target("remove_waiver", id)).clicked() {
-                request.unwaive = Some(id.clone());
-            }
+        Some(Waiver::Remove(id, _)) if button("Remove waiver", source.is_some(), waiver_target("remove_waiver", id)).clicked() => {
+            request.unwaive = Some(id.clone());
         }
-        None => {}
+        _ => {}
     }
 }

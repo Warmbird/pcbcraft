@@ -76,7 +76,8 @@ fn reach(h: &mut Harness<'_, PcbApp>, label: &str) -> egui::Rect {
     wheel(h, area.center(), egui::MouseWheelUnit::Point, 10_000.);
     for _ in 0..80 {
         if let Some(found) = h.query_by_label(label).map(|node| node.rect())
-            && body.y_range().contains_range(found.y_range())
+            && body.top() <= found.top()
+            && found.bottom() <= body.bottom()
         {
             return found;
         }
