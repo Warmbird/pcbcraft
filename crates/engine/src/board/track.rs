@@ -1041,16 +1041,12 @@ pub(super) fn via_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
         let old_via = old_via_start + via_idx;
         let new_via = new_via_start + via_idx;
         for track_idx in 0..before.tracks().len() {
-            if old_index.routed_contact(old_lands.len() + track_idx, old_via)
-                && !new_index.routed_contact(new_lands.len() + track_idx, new_via)
-            {
+            if old_index.routed_contact(old_lands.len() + track_idx, old_via) && !new_index.routed_contact(new_lands.len() + track_idx, new_via) {
                 return true;
             }
         }
         for arc_idx in 0..before.arc_tracks().len() {
-            if old_index.routed_contact(old_arc_start + arc_idx, old_via)
-                && !new_index.routed_contact(new_arc_start + arc_idx, new_via)
-            {
+            if old_index.routed_contact(old_arc_start + arc_idx, old_via) && !new_index.routed_contact(new_arc_start + arc_idx, new_via) {
                 return true;
             }
         }

@@ -495,8 +495,7 @@ impl Islands {
 
 /// Whether either end cap of a track or arc touches `contour`.
 fn endpoint_touches(start: Point, end: Point, half_width: f64, contour: &PadContour) -> bool {
-    PadContour::capsule(start, start, half_width).touches(contour)
-        || PadContour::capsule(end, end, half_width).touches(contour)
+    PadContour::capsule(start, start, half_width).touches(contour) || PadContour::capsule(end, end, half_width).touches(contour)
 }
 
 /// One resumable resolution of one snapshot. Each [`Work::step`] must receive a view of the
@@ -853,8 +852,7 @@ impl Work {
                 if islands.same_net(node, *other) {
                     if contour.resolved_regions().is_some() { PadContour::from_arc(*geom).touches(contour) } else { geom.touches_contour(contour) }
                 } else {
-                    islands.compatible_endpoint(node, *other)
-                        && endpoint_touches(geom.start_point(), geom.end_point(), geom.half_width(), contour)
+                    islands.compatible_endpoint(node, *other) && endpoint_touches(geom.start_point(), geom.end_point(), geom.half_width(), contour)
                 }
             }
             Feature::Zone { zone, island } => fill.is_some_and(|fill| {
