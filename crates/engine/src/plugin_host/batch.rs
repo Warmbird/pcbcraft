@@ -15,14 +15,23 @@ use web_time::Instant;
 
 use super::{RunReport, SessionHost};
 use crate::{
-    CommandError, EXPECTED_REVISION, PLACE_SYMBOL, Session, annotation, command, error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
+    ADD_TRACKS, CommandError, EXPECTED_REVISION, MOVE_SYMBOL, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, annotation, command,
+    error_codes::ErrorCode, schematic::sheet_inspect::INSPECT_SHEET,
 };
 
 /// Strict subset of [`super::COMMANDS`] allowed in `engine.execute_batch`.
 ///
 /// `annotate.apply` is excluded because JSON batch steps have fixed arguments (no intra-batch
 /// token forwarding) and review tokens remain isolated to the disposable scratch session.
-pub const BATCH_COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW];
+pub const BATCH_COMMANDS: &[&str] = &[
+    INSPECT_SHEET,
+    "project.rename",
+    PLACE_SYMBOL,
+    MOVE_SYMBOL,
+    SET_SYMBOL_FIELDS,
+    ADD_TRACKS,
+    annotation::PREVIEW,
+];
 
 /// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
 pub const EXECUTE_BATCH: &str = "engine.execute_batch";

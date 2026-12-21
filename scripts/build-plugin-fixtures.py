@@ -707,6 +707,378 @@ TWO_EDITS_WAT = """\
 """
 
 
+BENCH_WORKFLOW_MANIFEST = {
+    "id": "bench-workflow",
+    "name": "Matched Benchmark Workflow",
+    "version": "0.1.0",
+    "description": "Runs N matched edit operations (place_symbol, move_symbol, set_symbol_fields, add_tracks) inside one transaction for #100 PR G benchmarks.",
+    "capabilities": ["commands@0.2"],
+    "runtime": {
+        "module": "plugin.wasm",
+        "entries": [
+            {
+                "name": "run-workflow",
+                "effect": "edit",
+                "job": True,
+                "input_schema": {
+                    "type": "object",
+                    "required": ["ops", "base_revision", "layer"],
+                    "properties": {
+                        "ops": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "base_revision": {"type": "integer", "minimum": 0},
+                        "layer": {"type": "string", "minLength": 1, "maxLength": 64},
+                    },
+                    "additionalProperties": False,
+                },
+            }
+        ],
+        "commands": [
+            "schematic.place_symbol",
+            "schematic.move_symbol",
+            "schematic.set_symbol_fields",
+            "board.add_tracks",
+        ],
+        "limits": {
+            "fuel": 100_000_000_000,
+            "memory_mib": 16,
+            "deadline_ms": 5_000,
+            "host_calls": 256,
+        },
+    },
+}
+
+BENCH_WORKFLOW_WAT = """\
+;; Original PCBCraft matched-benchmark fixture component (built by scripts/build-plugin-fixtures.py).
+;; World: craft:plugin@0.2.0 command-plugin
+;; Entry: run-workflow (effect: edit, job: true)
+;; Params: {"ops": <1..1000>, "base_revision": <u32>, "layer": "<uuid>"}
+;; Loop i in 0..ops (k = i / 4, phase = i % 4):
+;;   phase 0: schematic.place_symbol -> tracks new revision as sym_id
+;;   phase 1: schematic.move_symbol
+;;   phase 2: schematic.set_symbol_fields
+;;   phase 3: board.add_tracks
+;; Returns ok({"ops": <ops>, "revision": <final_rev>}).
+(component
+  (import "craft:plugin/types@0.2.0" (instance $types
+    (export "json" (type (eq string)))
+    (export "command-failure" (type (record (field "command" string) (field "reason" string))))
+    (export "field-failure" (type (record (field "field" string) (field "reason" string))))
+    (export "plugin-error" (type (variant
+      (case "permission-denied" string)
+      (case "command-failed" (type "command-failure"))
+      (case "limit-exceeded" string)
+      (case "invalid-manifest" (type "field-failure"))
+      (case "invalid-input" (type "field-failure"))
+      (case "trap" string)
+      (case "cancelled")
+      (case "unsupported" string))))))
+  (import "craft:plugin/commands@0.2.0" (instance $commands
+    (export "run" (func (param "command" string) (param "args" string)
+                        (result (result string (error (type "plugin-error"))))))))
+  (import "craft:plugin/control@0.2.0" (instance $control
+    (export "progress" (func (param "fraction" f32) (param "message" string)))))
+  (export "craft:plugin/entry@0.2.0" (instance
+    (export "execute" (func (param "entry" string) (param "params" string)
+                            (result (result string (error (type "plugin-error")))))))))
+"""
+
+
+def build_bench_workflow_module() -> bytes:
+    """Core module 1 for bench-workflow: loops 0..ops issuing place/move/set_fields/add_tracks."""
+    RETPTR = 256
+    DIGITS_BUF = 400
+    LAYER_BUF = 416
+    OUT_BUF = 480
+    ARGS_BUF = 544
+    strings = StringTable(1024)
+
+    # Core types:
+    # 0: commands_run(cmd_ptr, cmd_len, args_ptr, args_len, retptr) -> ()
+    # 1: control_progress(fraction: f32, msg_ptr, msg_len) -> ()
+    # 2: execute(entry_ptr, entry_len, params_ptr, params_len) -> retptr
+    # 3: write_bytes(dst, src, len) -> new_dst
+    # 4: write_u32(dst, val) -> new_dst
+    # 5: find_u32(data_ptr, data_len, key_ptr, key_len) -> u32
+    # 6: find_str(data_ptr, data_len, key_ptr, key_len, out_ptr) -> out_len
+    type_sec = section(
+        1,
+        vec(
+            [
+                core_func_type([VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], []),
+                core_func_type([VAL_F32, VAL_I32, VAL_I32], []),
+                core_func_type([VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
+                core_func_type([VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
+                core_func_type([VAL_I32, VAL_I32], [VAL_I32]),
+                core_func_type([VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
+                core_func_type([VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32], [VAL_I32]),
+            ]
+        ),
+    )
+
+    import_sec = section(
+        2,
+        vec(
+            [
+                core_name("env") + core_name("memory") + b"\x02\x00" + uleb(1),
+                core_name("env") + core_name("commands_run") + b"\x00" + uleb(0),
+                core_name("env") + core_name("control_progress") + b"\x00" + uleb(1),
+            ]
+        ),
+    )
+
+    # Defined funcs:
+    # 2: write_bytes (type 3)
+    # 3: write_u32 (type 4)
+    # 4: find_u32 (type 5)
+    # 5: find_str (type 6)
+    # 6: execute (type 2)
+    FN_RUN = 0
+    FN_WRITE_BYTES = 2
+    FN_WRITE_U32 = 3
+    FN_FIND_U32 = 4
+    FN_FIND_STR = 5
+    FN_EXECUTE = 6
+
+    func_sec = section(3, vec([uleb(3), uleb(4), uleb(5), uleb(6), uleb(2)]))
+    export_sec = section(7, vec([core_name("execute") + b"\x00" + uleb(FN_EXECUTE)]))
+
+    # Func 2: write_bytes(dst:0, src:1, len:2) -> new_dst; local 3 = i
+    f_wb = bytearray()
+    f_wb += b"\x02\x40\x03\x40"  # block; loop
+    f_wb += b"\x20\x03\x20\x02\x4F\x0D\x01"  # if i >= len br 1
+    f_wb += b"\x20\x00\x20\x03\x6A"  # dst + i
+    f_wb += b"\x20\x01\x20\x03\x6A\x2D\x00\x00"  # load8_u(src + i)
+    f_wb += b"\x3A\x00\x00"  # store8
+    f_wb += b"\x20\x03\x41\x01\x6A\x21\x03"  # i += 1
+    f_wb += b"\x0C\x00\x0B\x0B"  # br 0; end; end
+    f_wb += b"\x20\x00\x20\x02\x6A"  # return dst + len
+
+    # Func 3: write_u32(dst:0, val:1) -> new_dst; local 2 = count, local 3 = tmp
+    f_wu = bytearray()
+    f_wu += b"\x03\x40"  # loop
+    f_wu += emit_i32_const(DIGITS_BUF) + b"\x20\x02\x6A"  # DIGITS_BUF + count
+    f_wu += b"\x20\x01\x41\x0A\x70\x41\x30\x6A"  # (val % 10) + '0'
+    f_wu += b"\x3A\x00\x00"  # store8
+    f_wu += b"\x20\x02\x41\x01\x6A\x21\x02"  # count += 1
+    f_wu += b"\x20\x01\x41\x0A\x6E\x22\x01"  # val /= 10; tee 1
+    f_wu += b"\x0D\x00\x0B"  # br_if 0 (while val != 0); end loop
+    f_wu += b"\x02\x40\x03\x40"  # block; loop (reverse digits into dst)
+    f_wu += b"\x20\x02\x45\x0D\x01"  # if count == 0 br 1
+    f_wu += b"\x20\x02\x41\x01\x6B\x22\x02"  # count -= 1; tee 2
+    f_wu += emit_i32_const(DIGITS_BUF) + b"\x6A\x2D\x00\x00\x21\x03"  # tmp = load8_u(DIGITS_BUF + count)
+    f_wu += b"\x20\x00\x20\x03\x3A\x00\x00"  # store8(dst, tmp)
+    f_wu += b"\x20\x00\x41\x01\x6A\x21\x00"  # dst += 1
+    f_wu += b"\x0C\x00\x0B\x0B"  # br 0; end; end
+    f_wu += b"\x20\x00"  # return dst
+
+    # Func 4: find_u32(data_ptr:0, data_len:1, key_ptr:2, key_len:3) -> u32
+    # locals: 4=i, 5=j, 6=val, 7=ch
+    f_fu = bytearray()
+    f_fu += b"\x02\x40\x03\x40"  # block; loop over i
+    f_fu += b"\x20\x04\x20\x03\x6A\x20\x01\x4B\x0D\x01"  # if i + key_len > data_len br 1
+    f_fu += b"\x41\x00\x21\x05"  # j = 0
+    f_fu += b"\x02\x40\x03\x40"  # inner block; loop over j
+    f_fu += b"\x20\x05\x20\x03\x4F\x0D\x01"  # if j >= key_len br 1 (matched!)
+    f_fu += b"\x20\x00\x20\x04\x6A\x20\x05\x6A\x2D\x00\x00"  # data[i+j]
+    f_fu += b"\x20\x02\x20\x05\x6A\x2D\x00\x00"  # key[j]
+    f_fu += b"\x47\x0D\x01"  # if ne br 1 (mismatch)
+    f_fu += b"\x20\x05\x41\x01\x6A\x21\x05\x0C\x00\x0B\x0B"  # j += 1; br 0; end; end
+    # if j == key_len: parse digits starting at i + key_len
+    f_fu += b"\x20\x05\x20\x03\x46\x04\x40"
+    f_fu += b"\x20\x04\x20\x03\x6A\x21\x05"  # j = i + key_len
+    # skip spaces
+    f_fu += b"\x02\x40\x03\x40"
+    f_fu += b"\x20\x05\x20\x01\x4F\x0D\x01"
+    f_fu += b"\x20\x00\x20\x05\x6A\x2D\x00\x00\x41\x20\x47\x0D\x01"
+    f_fu += b"\x20\x05\x41\x01\x6A\x21\x05\x0C\x00\x0B\x0B"
+    f_fu += b"\x41\x00\x21\x06"  # val = 0
+    f_fu += b"\x02\x40\x03\x40"
+    f_fu += b"\x20\x05\x20\x01\x4F\x0D\x01"  # if j >= data_len br 1
+    f_fu += b"\x20\x00\x20\x05\x6A\x2D\x00\x00\x22\x07"  # ch = data[j]
+    f_fu += b"\x41\x30\x6B\x41\x09\x4B\x0D\x01"  # if (ch - '0') >u 9 br 1
+    f_fu += b"\x20\x06\x41\x0A\x6C\x20\x07\x41\x30\x6B\x6A\x21\x06"  # val = val*10 + (ch-'0')
+    f_fu += b"\x20\x05\x41\x01\x6A\x21\x05\x0C\x00\x0B\x0B"
+    f_fu += b"\x20\x06\x0F"  # return val
+    f_fu += b"\x0B"  # end if
+    f_fu += b"\x20\x04\x41\x01\x6A\x21\x04\x0C\x00\x0B\x0B"  # i += 1; br 0; end; end
+    f_fu += b"\x00"  # unreachable if key not found
+
+    # Func 5: find_str(data_ptr:0, data_len:1, key_ptr:2, key_len:3, out_ptr:4) -> out_len
+    # locals: 5=i, 6=j, 7=n, 8=ch
+    f_fs = bytearray()
+    f_fs += b"\x02\x40\x03\x40"
+    f_fs += b"\x20\x05\x20\x03\x6A\x20\x01\x4B\x0D\x01"  # if i + key_len > data_len br 1
+    f_fs += b"\x41\x00\x21\x06"  # j = 0
+    f_fs += b"\x02\x40\x03\x40"
+    f_fs += b"\x20\x06\x20\x03\x4F\x0D\x01"
+    f_fs += b"\x20\x00\x20\x05\x6A\x20\x06\x6A\x2D\x00\x00"
+    f_fs += b"\x20\x02\x20\x06\x6A\x2D\x00\x00\x47\x0D\x01"
+    f_fs += b"\x20\x06\x41\x01\x6A\x21\x06\x0C\x00\x0B\x0B"
+    f_fs += b"\x20\x06\x20\x03\x46\x04\x40"  # if j == key_len
+    f_fs += b"\x20\x05\x20\x03\x6A\x21\x06"  # j = i + key_len
+    f_fs += b"\x41\x00\x21\x07"  # n = 0
+    f_fs += b"\x02\x40\x03\x40"
+    f_fs += b"\x20\x06\x20\x01\x4F\x0D\x01"  # if j >= data_len br 1
+    f_fs += b"\x20\x00\x20\x06\x6A\x2D\x00\x00\x22\x08"  # ch = data[j]
+    f_fs += b"\x41\x22\x46\x0D\x01"  # if ch == '"' br 1
+    f_fs += b"\x20\x04\x20\x07\x6A\x20\x08\x3A\x00\x00"  # out[n] = ch
+    f_fs += b"\x20\x07\x41\x01\x6A\x21\x07"  # n += 1
+    f_fs += b"\x20\x06\x41\x01\x6A\x21\x06\x0C\x00\x0B\x0B"
+    f_fs += b"\x20\x07\x0F"  # return n
+    f_fs += b"\x0B"  # end if
+    f_fs += b"\x20\x05\x41\x01\x6A\x21\x05\x0C\x00\x0B\x0B"
+    f_fs += b"\x00"  # unreachable
+
+    # Strings for execute
+    s_key_ops = strings.add('"ops":')
+    s_key_base_rev = strings.add('"base_revision":')
+    s_key_layer = strings.add('"layer":"')
+    s_key_rev = strings.add('"revision":')
+    s_cmd_place = strings.add("schematic.place_symbol")
+    s_cmd_move = strings.add("schematic.move_symbol")
+    s_cmd_fields = strings.add("schematic.set_symbol_fields")
+    s_cmd_tracks = strings.add("board.add_tracks")
+    s_p0_a = strings.add('{"definition":"resistor","x_nm":')
+    s_ynm = strings.add(',"y_nm":')
+    s_exprev = strings.add(',"expected_revision":')
+    s_close = strings.add("}")
+    s_p1_a = strings.add('{"symbol":"symbol-')
+    s_p1_b = strings.add('","x_nm":')
+    s_p2_b = strings.add('","reference":"R')
+    s_p2_c = strings.add('","value":"')
+    s_p2_d = strings.add('R","expected_revision":')
+    s_p3_a = strings.add('{"layer":"')
+    s_p3_b = strings.add('","width_nm":250000,"points":[{"x_nm":')
+    s_p3_c = strings.add('},{"x_nm":')
+    s_p3_d = strings.add('}],"expected_revision":')
+    s_out_a = strings.add('{"ops":')
+    s_out_b = strings.add(',"revision":')
+
+    def emit_wb(lit: tuple[int, int]) -> bytes:
+        # expects dst on stack, returns new_dst on stack
+        return emit_i32_const(lit[0]) + emit_i32_const(lit[1]) + b"\x10" + uleb(FN_WRITE_BYTES)
+
+    def emit_call_cmd(cmd: tuple[int, int], ptr_local: int) -> bytes:
+        # calls commands_run(cmd, ARGS_BUF, ptr - ARGS_BUF, RETPTR); on err returns RETPTR
+        b_out = bytearray()
+        b_out += emit_i32_const(cmd[0]) + emit_i32_const(cmd[1])
+        b_out += emit_i32_const(ARGS_BUF)
+        b_out += bytes([0x20, ptr_local]) + emit_i32_const(ARGS_BUF) + b"\x6B"
+        b_out += emit_i32_const(RETPTR)
+        b_out += b"\x10" + uleb(FN_RUN)
+        b_out += emit_i32_const(RETPTR) + b"\x2D\x00\x00\x04\x40"  # if err != 0
+        b_out += emit_i32_const(RETPTR) + b"\x0F\x0B"  # return RETPTR; end
+        return bytes(b_out)
+
+    # Func 6: execute(entry_ptr:0, entry_len:1, params_ptr:2, params_len:3) -> retptr
+    # locals: 4=ops, 5=rev, 6=layer_len, 7=sym_id, 8=i, 9=k, 10=phase, 11=col, 12=row, 13=p
+    L_OPS, L_REV, L_LAYER_LEN, L_SYM_ID, L_I, L_K, L_PHASE, L_COL, L_ROW, L_P = range(4, 14)
+    f_ex = bytearray()
+    # ops = find_u32(params, '"ops":')
+    f_ex += b"\x20\x02\x20\x03" + emit_i32_const(s_key_ops[0]) + emit_i32_const(s_key_ops[1]) + b"\x10" + uleb(FN_FIND_U32) + bytes([0x21, L_OPS])
+    # rev = find_u32(params, '"base_revision":')
+    f_ex += b"\x20\x02\x20\x03" + emit_i32_const(s_key_base_rev[0]) + emit_i32_const(s_key_base_rev[1]) + b"\x10" + uleb(FN_FIND_U32) + bytes([0x21, L_REV])
+    # layer_len = find_str(params, '"layer":"', LAYER_BUF)
+    f_ex += b"\x20\x02\x20\x03" + emit_i32_const(s_key_layer[0]) + emit_i32_const(s_key_layer[1]) + emit_i32_const(LAYER_BUF) + b"\x10" + uleb(FN_FIND_STR) + bytes([0x21, L_LAYER_LEN])
+
+    # loop i in 0..ops
+    f_ex += b"\x02\x40\x03\x40"
+    f_ex += bytes([0x20, L_I, 0x20, L_OPS, 0x4F, 0x0D, 0x01])  # if i >= ops br 1
+    f_ex += bytes([0x20, L_I]) + emit_i32_const(4) + b"\x6E" + bytes([0x22, L_K])  # k = i / 4
+    f_ex += emit_i32_const(25) + b"\x70" + bytes([0x21, L_COL])  # col = k % 25
+    f_ex += bytes([0x20, L_K]) + emit_i32_const(25) + b"\x6E" + bytes([0x21, L_ROW])  # row = k / 25
+    f_ex += bytes([0x20, L_I]) + emit_i32_const(4) + b"\x70" + bytes([0x21, L_PHASE])  # phase = i % 4
+
+    # if phase == 0 (place_symbol)
+    f_ex += bytes([0x20, L_PHASE, 0x45, 0x04, 0x40])
+    f_ex += emit_i32_const(ARGS_BUF) + emit_wb(s_p0_a)
+    f_ex += bytes([0x20, L_COL]) + emit_i32_const(20_320_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_ynm)
+    f_ex += bytes([0x20, L_ROW]) + emit_i32_const(20_320_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_exprev)
+    f_ex += bytes([0x20, L_REV]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_close) + bytes([0x21, L_P])
+    f_ex += emit_call_cmd(s_cmd_place, L_P)
+    f_ex += emit_i32_const(RETPTR) + b"\x28\x02\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08"
+    f_ex += emit_i32_const(s_key_rev[0]) + emit_i32_const(s_key_rev[1]) + b"\x10" + uleb(FN_FIND_U32)
+    f_ex += bytes([0x22, L_REV, 0x21, L_SYM_ID])  # rev = sym_id = reply.revision
+    f_ex += b"\x05"  # else
+    # if phase == 1 (move_symbol)
+    f_ex += bytes([0x20, L_PHASE, 0x41, 0x01, 0x46, 0x04, 0x40])
+    f_ex += emit_i32_const(ARGS_BUF) + emit_wb(s_p1_a)
+    f_ex += bytes([0x20, L_SYM_ID]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p1_b)
+    f_ex += bytes([0x20, L_COL]) + emit_i32_const(20_320_000) + b"\x6C" + emit_i32_const(2_540_000) + b"\x6A\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_ynm)
+    f_ex += bytes([0x20, L_ROW]) + emit_i32_const(20_320_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_exprev)
+    f_ex += bytes([0x20, L_REV]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_close) + bytes([0x21, L_P])
+    f_ex += emit_call_cmd(s_cmd_move, L_P)
+    f_ex += emit_i32_const(RETPTR) + b"\x28\x02\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08"
+    f_ex += emit_i32_const(s_key_rev[0]) + emit_i32_const(s_key_rev[1]) + b"\x10" + uleb(FN_FIND_U32) + bytes([0x21, L_REV])
+    f_ex += b"\x05"  # else
+    # if phase == 2 (set_symbol_fields)
+    f_ex += bytes([0x20, L_PHASE, 0x41, 0x02, 0x46, 0x04, 0x40])
+    f_ex += emit_i32_const(ARGS_BUF) + emit_wb(s_p1_a)
+    f_ex += bytes([0x20, L_SYM_ID]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p2_b)
+    f_ex += bytes([0x20, L_K, 0x41, 0x01, 0x6A, 0x10]) + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p2_c)
+    f_ex += bytes([0x20, L_K]) + emit_i32_const(10) + b"\x6C" + emit_i32_const(1000) + b"\x6A\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p2_d)
+    f_ex += bytes([0x20, L_REV]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_close) + bytes([0x21, L_P])
+    f_ex += emit_call_cmd(s_cmd_fields, L_P)
+    f_ex += emit_i32_const(RETPTR) + b"\x28\x02\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08"
+    f_ex += emit_i32_const(s_key_rev[0]) + emit_i32_const(s_key_rev[1]) + b"\x10" + uleb(FN_FIND_U32) + bytes([0x21, L_REV])
+    f_ex += b"\x05"  # else (phase == 3: add_tracks)
+    f_ex += emit_i32_const(ARGS_BUF) + emit_wb(s_p3_a)
+    f_ex += emit_i32_const(LAYER_BUF) + bytes([0x20, L_LAYER_LEN, 0x10]) + uleb(FN_WRITE_BYTES)
+    f_ex += emit_wb(s_p3_b)
+    f_ex += bytes([0x20, L_COL]) + emit_i32_const(5_000_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_ynm)
+    f_ex += bytes([0x20, L_ROW]) + emit_i32_const(2_000_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p3_c)
+    f_ex += bytes([0x20, L_COL]) + emit_i32_const(5_000_000) + b"\x6C" + emit_i32_const(2_500_000) + b"\x6A\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_ynm)
+    f_ex += bytes([0x20, L_ROW]) + emit_i32_const(2_000_000) + b"\x6C\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_p3_d)
+    f_ex += bytes([0x20, L_REV]) + b"\x10" + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_close) + bytes([0x21, L_P])
+    f_ex += emit_call_cmd(s_cmd_tracks, L_P)
+    f_ex += emit_i32_const(RETPTR) + b"\x28\x02\x04" + emit_i32_const(RETPTR) + b"\x28\x02\x08"
+    f_ex += emit_i32_const(s_key_rev[0]) + emit_i32_const(s_key_rev[1]) + b"\x10" + uleb(FN_FIND_U32) + bytes([0x21, L_REV])
+    f_ex += b"\x0B\x0B\x0B"  # end 3 ifs
+    f_ex += bytes([0x20, L_I, 0x41, 0x01, 0x6A, 0x21, L_I, 0x0C, 0x00, 0x0B, 0x0B])  # i += 1; br 0; end loop; end block
+
+    # Write ok({"ops":ops,"revision":rev}) into OUT_BUF
+    f_ex += emit_i32_const(OUT_BUF) + emit_wb(s_out_a)
+    f_ex += bytes([0x20, L_OPS, 0x10]) + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_out_b)
+    f_ex += bytes([0x20, L_REV, 0x10]) + uleb(FN_WRITE_U32)
+    f_ex += emit_wb(s_close) + bytes([0x21, L_P])
+    f_ex += emit_i32_const(RETPTR) + b"\x41\x00\x36\x02\x00"  # tag = 0 (ok)
+    f_ex += emit_i32_const(RETPTR) + emit_i32_const(OUT_BUF) + b"\x36\x02\x04"
+    f_ex += emit_i32_const(RETPTR) + bytes([0x20, L_P]) + emit_i32_const(OUT_BUF) + b"\x6B\x36\x02\x08"
+    f_ex += emit_i32_const(RETPTR)
+
+    code_sec = section(
+        10,
+        vec(
+            [
+                core_func_body([(1, VAL_I32)], bytes(f_wb)),
+                core_func_body([(2, VAL_I32)], bytes(f_wu)),
+                core_func_body([(4, VAL_I32)], bytes(f_fu)),
+                core_func_body([(4, VAL_I32)], bytes(f_fs)),
+                core_func_body([(10, VAL_I32)], bytes(f_ex)),
+            ]
+        ),
+    )
+    data_sec = section(11, vec([b"\x00\x41" + sleb(strings.base) + b"\x0B" + uleb(len(strings.buf)) + bytes(strings.buf)]))
+    return b"\x00asm\x01\x00\x00\x00" + type_sec + import_sec + func_sec + export_sec + code_sec + data_sec
+
+
 def fixtures() -> dict[str, dict[str, bytes]]:
     read_wasm = build_component(
         build_logic_module(
@@ -732,6 +1104,7 @@ def fixtures() -> dict[str, dict[str, bytes]]:
             ok_json='{"renamed":"Plugin Renamed","placed":"resistor"}',
         )
     )
+    bench_wasm = build_component(build_bench_workflow_module())
     return {
         "read-sheet": {
             "manifest.json": (json.dumps(READ_SHEET_MANIFEST, indent=2) + "\n").encode("utf-8"),
@@ -743,26 +1116,42 @@ def fixtures() -> dict[str, dict[str, bytes]]:
             "plugin.wat": TWO_EDITS_WAT.encode("utf-8"),
             "plugin.wasm": two_edits_wasm,
         },
+        "bench-workflow": {
+            "manifest.json": (json.dumps(BENCH_WORKFLOW_MANIFEST, indent=2) + "\n").encode("utf-8"),
+            "plugin.wat": BENCH_WORKFLOW_WAT.encode("utf-8"),
+            "plugin.wasm": bench_wasm,
+        },
     }
 
 
-def rust_proof(destination: Path) -> None:
+def _compile_rust_component(source: Path) -> bytes:
     # Fail the link if the Rust stack/static data no longer fit the first page.
     with tempfile.TemporaryDirectory() as tmp:
-        module = Path(tmp) / "proof.wasm"
+        module = Path(tmp) / (source.stem + ".wasm")
         subprocess.run([
             "rustc", "--edition=2024", "--crate-type=cdylib", "--target=wasm32-unknown-unknown",
             "-Copt-level=s", "-Cpanic=abort", "-Cstrip=symbols", "-Clink-arg=--import-memory",
             "-Clink-arg=-zstack-size=16384", "-Clink-arg=--initial-memory=65536",
-            str(FIXTURES_DIR / "proof.rs"), "-o", str(module),
+            str(source), "-o", str(module),
         ], check=True)
-        component = build_component(module.read_bytes(), heap_start=65536)
+        return build_component(module.read_bytes(), heap_start=65536)
+
+
+def rust_proof(destination: Path) -> None:
+    component = _compile_rust_component(FIXTURES_DIR / "proof.rs")
     for name in ("read-sheet", "two-edits"):
         package = destination / name
         package.mkdir(parents=True, exist_ok=True)
         (package / "manifest.json").write_bytes((FIXTURES_DIR / name / "manifest.json").read_bytes())
         (package / "plugin.wasm").write_bytes(component)
     print(f"Rust proof component: {hashlib.sha256(component).hexdigest()}")
+
+    bench_component = _compile_rust_component(FIXTURES_DIR / "bench_workflow.rs")
+    bench_pkg = destination / "bench-workflow"
+    bench_pkg.mkdir(parents=True, exist_ok=True)
+    (bench_pkg / "manifest.json").write_bytes((FIXTURES_DIR / "bench-workflow" / "manifest.json").read_bytes())
+    (bench_pkg / "plugin.wasm").write_bytes(bench_component)
+    print(f"Rust bench component: {hashlib.sha256(bench_component).hexdigest()}")
 
 
 def main(argv: list[str]) -> int:

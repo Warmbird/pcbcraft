@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-performance-harness = ["dep:pollster", "dep:sha2", "dep:web-sys"]
+performance-harness = ["dep:pollster", "dep:sha2", "dep:web-sys", "pcbcraft-engine/command-phase-timing", "plugins"]
 # Shared Craft plugin contracts and native WASM execution (docs/RFC/plugin-host.md); off by default.
 plugins = ["pcbcraft-engine/plugins", "pcbcraft-mcp/plugins"]
 

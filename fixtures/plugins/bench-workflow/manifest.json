@@ -1,0 +1,56 @@
+{
+  "id": "bench-workflow",
+  "name": "Matched Benchmark Workflow",
+  "version": "0.1.0",
+  "description": "Runs N matched edit operations (place_symbol, move_symbol, set_symbol_fields, add_tracks) inside one transaction for #100 PR G benchmarks.",
+  "capabilities": [
+    "commands@0.2"
+  ],
+  "runtime": {
+    "module": "plugin.wasm",
+    "entries": [
+      {
+        "name": "run-workflow",
+        "effect": "edit",
+        "job": true,
+        "input_schema": {
+          "type": "object",
+          "required": [
+            "ops",
+            "base_revision",
+            "layer"
+          ],
+          "properties": {
+            "ops": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "base_revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "layer": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    ],
+    "commands": [
+      "schematic.place_symbol",
+      "schematic.move_symbol",
+      "schematic.set_symbol_fields",
+      "board.add_tracks"
+    ],
+    "limits": {
+      "fuel": 100000000000,
+      "memory_mib": 16,
+      "deadline_ms": 5000,
+      "host_calls": 256
+    }
+  }
+}

@@ -124,6 +124,9 @@ pub struct PhaseDetails {
     pub deferred_queue_wait_ns: u64,
     /// Deferred background job worker execution time.
     pub deferred_run_ns: u64,
+    /// Scratch-session capture duration for a WebAssembly plugin transaction.
+    #[serde(default)]
+    pub plugin_begin_ns: u64,
     /// WebAssembly plugin compilation and validation time.
     #[serde(default)]
     pub plugin_compile_ns: u64,
@@ -170,6 +173,7 @@ impl PhaseDetails {
                 .saturating_add(self.batch_commit_ns)
                 .saturating_add(self.deferred_queue_wait_ns)
                 .saturating_add(self.deferred_run_ns)
+                .saturating_add(self.plugin_begin_ns)
                 .saturating_add(self.plugin_compile_ns)
                 .saturating_add(self.plugin_execution_ns)
                 .saturating_add(self.plugin_commands_ns)
@@ -201,6 +205,7 @@ impl PhaseDetails {
         self.batch_commit_ns = self.batch_commit_ns.saturating_add(other.batch_commit_ns);
         self.deferred_queue_wait_ns = self.deferred_queue_wait_ns.saturating_add(other.deferred_queue_wait_ns);
         self.deferred_run_ns = self.deferred_run_ns.saturating_add(other.deferred_run_ns);
+        self.plugin_begin_ns = self.plugin_begin_ns.saturating_add(other.plugin_begin_ns);
         self.plugin_compile_ns = self.plugin_compile_ns.saturating_add(other.plugin_compile_ns);
         self.plugin_execution_ns = self.plugin_execution_ns.saturating_add(other.plugin_execution_ns);
         self.plugin_commands_ns = self.plugin_commands_ns.saturating_add(other.plugin_commands_ns);
@@ -241,6 +246,7 @@ impl PhaseDetails {
         scale(&mut self.batch_commit_ns);
         scale(&mut self.deferred_queue_wait_ns);
         scale(&mut self.deferred_run_ns);
+        scale(&mut self.plugin_begin_ns);
         scale(&mut self.plugin_compile_ns);
         scale(&mut self.plugin_execution_ns);
         scale(&mut self.plugin_commands_ns);

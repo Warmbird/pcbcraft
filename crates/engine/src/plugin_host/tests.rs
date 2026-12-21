@@ -11,7 +11,9 @@ const HASH: &str = "approved-package-hash";
 
 fn open() -> Arc<Mutex<Session>> {
     let mut session = Session::default();
-    session.execute("project.new", &json!({})).unwrap();
+    session.execute("project.new", &json!({"create_board": true})).unwrap();
+    let revision = session.revision();
+    session.execute(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": revision})).unwrap();
     // Start with a fresh history, like opening an existing design.
     session.open_snapshot(session.snapshot().unwrap());
     Arc::new(Mutex::new(session))
@@ -56,9 +58,25 @@ fn catalog_is_exactly_the_runnable_contracts() {
     let mut host = host(&live);
     let catalog = host.command_catalog();
     assert_eq!(catalog.iter().map(|schema| schema.name.as_str()).collect::<Vec<_>>(), COMMANDS);
+    let (board_id, front_layer) = {
+        let session = live.lock().unwrap();
+        let project = session.project().unwrap();
+        let board = project.board_target().unwrap();
+        let layer = project
+            .board_view(board)
+            .and_then(|view| view.setup())
+            .unwrap()
+            .layers()
+            .iter()
+            .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper)
+            .unwrap()
+            .id;
+        (board.board, layer)
+    };
     host.begin_transaction().unwrap();
-    let revision = live.lock().unwrap().revision();
+    let mut current_revision = live.lock().unwrap().revision();
     let mut token = Value::Null;
+    let mut placed_symbol = String::new();
     for schema in catalog {
         let id = schema.name.as_str();
         assert!(!crate::replaces_project(id) && !crate::headless_only(id));
@@ -68,13 +86,31 @@ fn catalog_is_exactly_the_runnable_contracts() {
         let (effect, args) = match id {
             INSPECT_SHEET | annotation::PREVIEW => (Effect::Read, json!({})),
             "project.rename" => (Effect::Edit, json!({"name":"Guest"})),
-            PLACE_SYMBOL => (Effect::Edit, resistor(revision + 1)),
+            PLACE_SYMBOL => (Effect::Edit, resistor(current_revision)),
+            MOVE_SYMBOL => (Effect::Edit, json!({"symbol":placed_symbol,"x_nm":2_540_000,"y_nm":0,"expected_revision":current_revision})),
+            SET_SYMBOL_FIELDS => (Effect::Edit, json!({"symbol":placed_symbol,"reference":"R9","value":"4.7k","expected_revision":current_revision})),
+            ADD_TRACKS => (
+                Effect::Edit,
+                json!({
+                    "board": board_id,
+                    "layer": front_layer,
+                    "width_nm": 250_000,
+                    "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 5_000_000, "y_nm": 0}],
+                    "expected_revision": current_revision
+                }),
+            ),
             annotation::APPLY => (Effect::Edit, json!({"token":token})),
             _ => (Effect::Open, Value::Null), // No unreviewed additions.
         };
         assert_ne!(effect, Effect::Open);
         assert_eq!(schema.effect, effect);
         let result = host.run_command(id, &args).unwrap();
+        if let Some(rev) = result["revision"].as_u64() {
+            current_revision = rev;
+        }
+        if id == PLACE_SYMBOL {
+            placed_symbol = host.transaction.as_ref().unwrap().scratch.project().unwrap().symbols().last().unwrap().id();
+        }
         if id == annotation::PREVIEW {
             token = result["token"].clone();
         }
