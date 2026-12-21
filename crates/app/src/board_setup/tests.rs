@@ -1064,3 +1064,71 @@ fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile(
     click(&mut h, "Apply board setup");
     assert_eq!(current(&h), TextReadability::BottomOrRight);
 }
+
+/// Clearing the last via type must remove `via_types` from the dialog's stack draft so the user
+/// can keep editing and apply pending stack changes in the same dialog without resurrecting it.
+#[test]
+fn clearing_last_via_type_keeps_board_setup_draft_ready_for_stack_apply() {
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    click(&mut h, "Apply board setup");
+
+    click(&mut h, "Board setup");
+    replace(&mut h, "Layer name Top", "Front Cu");
+    page(&mut h, "Via types");
+    click(&mut h, "Add via type");
+    click(&mut h, "Preview via types");
+    click(&mut h, "Apply via types");
+    {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        assert_eq!(edit.error, None);
+        assert_eq!(edit.candidate.setup.stackup().via_types.len(), 1);
+    }
+    assert_eq!(h.state().session.project().unwrap().board_setup().unwrap().stackup().via_types.len(), 1);
+
+    click(&mut h, "Remove");
+    click(&mut h, "Preview via types");
+    click(&mut h, "Apply via types");
+    {
+        let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+        assert_eq!(edit.error, None);
+        assert!(edit.candidate.setup.stackup().via_types.is_empty());
+    }
+    assert!(h.state().session.project().unwrap().board_setup().unwrap().stackup().via_types.is_empty());
+
+    page(&mut h, "Physical stackup");
+    h.get_by_role_and_label(egui::Role::TextInput, "Front Cu thickness").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Copper role").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Copper role").click();
+    h.run();
+    click(&mut h, "Plane");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message, None);
+
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let top = setup.copper_stack().next().unwrap();
+    assert_eq!(setup.layers().iter().find(|l| l.id == top.layer).unwrap().name, "Front Cu");
+    assert_eq!(top.role, Some(CopperRole::Plane));
+    assert!(setup.stackup().via_types.is_empty());
+
+    let encoded = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let board_path = h.state().session.project().unwrap().board_document_path().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&encoded[&board_path]).unwrap()["format"],
+        pcbcraft_engine::persistence::CURRENT_BOARD_FORMAT
+    );
+
+    click(&mut h, "Undo");
+    let after_undo_stack = h.state().session.project().unwrap().board_setup().unwrap();
+    assert_eq!(after_undo_stack.layers().iter().find(|l| l.id == top.layer).unwrap().name, "Top");
+    assert_eq!(after_undo_stack.copper_stack().next().unwrap().role, None);
+    assert!(after_undo_stack.stackup().via_types.is_empty());
+
+    click(&mut h, "Undo");
+    assert_eq!(h.state().session.project().unwrap().board_setup().unwrap().stackup().via_types.len(), 1);
+    click(&mut h, "Undo");
+    assert!(h.state().session.project().unwrap().board_setup().unwrap().stackup().via_types.is_empty());
+}
