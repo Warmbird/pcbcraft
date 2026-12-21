@@ -489,8 +489,11 @@ impl Session {
                 (Err(_), None) => {}
             }
             validate_stored(&next, &original.net_classes).map_err(CommandError::InvalidParams)?;
-            let mut candidate =
-                if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
+            let mut candidate = if original.layout.is_none() || original.numeric_id_high_water.is_none() {
+                original.with_board_folders(original.layout_root().unwrap_or(".")).map_err(CommandError::InvalidParams)?
+            } else {
+                original.clone()
+            };
             if !candidate.has_sheet_occurrences() {
                 candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }

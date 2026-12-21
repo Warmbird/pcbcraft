@@ -55,8 +55,8 @@ const TEXT_FIELDS: &[&str] = &[
     "definition",
     "manufacturer",
 ];
-/// Counts, revisions, angles and positions in a stored dictionary, such as the group list of a
-/// compact part-group membership row.
+/// Counts, revisions, angles, pollution degrees and positions in a stored dictionary, such as the
+/// group list of a compact part-group membership row.
 const PLAIN_FIELDS: &[&str] = &[
     "definition_revision",
     "revision",
@@ -68,6 +68,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "pin_1_pad",
     "at_nm",
     "groups",
+    "pollution_degree",
 ];
 /// Endings of measured values.
 const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];

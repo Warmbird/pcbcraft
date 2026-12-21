@@ -1077,3 +1077,135 @@ fn decoupling_ties_merge_one_by_one() {
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
+
+/// Renumbering leaves every `pollution_degree` value (1..=4) untouched, and merging two branches
+/// from a low-watermark base (`numeric_id_high_water < 4`) where both copies add a component and
+/// `theirs` declares an insulation requirement with `pollution_degree: 2` succeeds in
+/// `pcbcraft-project/86` with `pollution_degree == 2` preserved.
+#[test]
+fn insulation_requirement_pollution_degree_survives_renumbering() {
+    use crate::{
+        board::materials::MaterialGroup,
+        creepage::{InsulationType, OvervoltageCategory, PollutionDegree, SET_REQUIREMENT},
+        net_classes,
+        persistence::INSULATION_PROJECT_FORMAT,
+    };
+    let new = Renumber { after: 0, last: 4, shift: 10 };
+    for degree in 1..=4 {
+        let mut document = json!({
+            "insulation_requirements": [{
+                "class_a": "00000000-0000-0000-0000-000000000001",
+                "class_b": "00000000-0000-0000-0000-000000000002",
+                "insulation": "reinforced",
+                "pollution_degree": degree,
+                "material_group": "IIIa",
+                "overvoltage_category": "III"
+            }]
+        });
+        new.document(ENTRY_POINT, &mut document).unwrap();
+        assert_eq!(document["insulation_requirements"][0]["pollution_degree"], json!(degree));
+    }
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    apply(&mut session, net_classes::CREATE, json!({"name":"Mains","rules":{}}));
+    apply(&mut session, net_classes::CREATE, json!({"name":"SELV","rules":{}}));
+    let class = |name: &str| session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+    let (mains, selv) = (class("Mains"), class("SELV"));
+    let base = save(&session);
+    assert!(parse(&base).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap() < 4);
+
+    let ours = edited(&base, |session| {
+        let placed = symbol(session, 0);
+        rename(session, &placed, "R10");
+    });
+    let theirs = edited(&base, |session| {
+        let placed = symbol(session, 1);
+        rename(session, &placed, "R20");
+        apply(
+            session,
+            SET_REQUIREMENT,
+            json!({
+                "class_a": mains,
+                "class_b": selv,
+                "requirement": {
+                    "insulation": "reinforced",
+                    "pollution_degree": 2,
+                    "material_group": "IIIa",
+                    "overvoltage_category": "III"
+                }
+            }),
+        );
+    });
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    assert_eq!(parse(&merged.documents).unwrap()[ENTRY_POINT]["format"], json!(INSULATION_PROJECT_FORMAT));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(references(&project), ["R10", "R20"]);
+    let requirement = project.insulation_requirement(mains, selv).unwrap();
+    assert_eq!(requirement.insulation, InsulationType::Reinforced);
+    assert_eq!(requirement.pollution_degree, Some(PollutionDegree::Two));
+    assert_eq!(requirement.material_group, Some(MaterialGroup::ThreeA));
+    assert_eq!(requirement.overvoltage_category, Some(OvervoltageCategory::Three));
+}
+
+/// Disjoint pairwise insulation requirements merge cleanly in canonical order, same-pair edits
+/// report one conflict naming the pair, clearing every requirement between both copies drops the
+/// list and downgrades the format, and deleting a class referenced by the other copy is refused.
+#[test]
+fn insulation_requirements_merge_by_pair_and_downgrade_when_cleared() {
+    use crate::{
+        creepage::{InsulationType, PollutionDegree, SET_REQUIREMENT, canonical_pair},
+        net_classes,
+        persistence::INSULATION_PROJECT_FORMAT,
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for name in ["Mains", "SELV", "Aux"] {
+        apply(&mut session, net_classes::CREATE, json!({"name":name,"rules":{}}));
+    }
+    let class = |name: &str| session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+    let (mains, selv, aux) = (class("Mains"), class("SELV"), class("Aux"));
+    let plain = save(&session);
+    let plain_format = parse(&plain).unwrap()[ENTRY_POINT]["format"].clone();
+    let set = |from: &Documents, a: uuid::Uuid, b: uuid::Uuid, requirement: Value| {
+        edited(from, |session| apply(session, SET_REQUIREMENT, json!({"class_a":a,"class_b":b,"requirement":requirement})))
+    };
+
+    // Disjoint additions merge cleanly without conflict.
+    let ours = set(&plain, mains, selv, json!({"insulation":"basic","pollution_degree":2}));
+    let theirs = set(&plain, selv, aux, json!({"insulation":"reinforced","pollution_degree":3}));
+    let merged = merge(&plain, &ours, &theirs, None).unwrap();
+    assert_eq!(parse(&merged.documents).unwrap()[ENTRY_POINT]["format"], json!(INSULATION_PROJECT_FORMAT));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.insulation_requirements().len(), 2);
+    assert_eq!(project.insulation_requirement(mains, selv).unwrap().pollution_degree, Some(PollutionDegree::Two));
+    assert_eq!(project.insulation_requirement(selv, aux).unwrap().pollution_degree, Some(PollutionDegree::Three));
+
+    // Same-pair conflicting edits report one conflict naming the pair and settle with preference.
+    let conflict_theirs = set(&plain, mains, selv, json!({"insulation":"double","pollution_degree":4}));
+    let (lo, hi) = canonical_pair(mains, selv).unwrap();
+    let found = conflicts(merge(&plain, &ours, &conflict_theirs, None));
+    assert_eq!(found, [format!("The insulation requirement between {lo} and {hi} changed on both sides")]);
+    let settled = merge(&plain, &ours, &conflict_theirs, Some(Side::Theirs)).unwrap();
+    let project = decode_documents(&settled.documents).unwrap();
+    assert_eq!(project.insulation_requirement(mains, selv).unwrap().insulation, InsulationType::Double);
+    assert_eq!(project.insulation_requirement(mains, selv).unwrap().pollution_degree, Some(PollutionDegree::Four));
+
+    // Disjoint clears remove the last requirements, omit the field, and restore the earlier format.
+    let both = merged.documents;
+    let cleared_first = set(&both, mains, selv, Value::Null);
+    let cleared_second = set(&both, selv, aux, Value::Null);
+    let empty = merge(&both, &cleared_first, &cleared_second, None).unwrap();
+    let entry = &parse(&empty.documents).unwrap()[ENTRY_POINT];
+    assert!(entry.get("insulation_requirements").is_none());
+    assert_eq!(entry["format"], plain_format);
+    assert!(decode_documents(&empty.documents).unwrap().insulation_requirements().is_empty());
+
+    // Deleting a class on one side while the other references it in a new requirement is refused.
+    let deleted_aux = edited(&plain, |session| apply(session, net_classes::REMOVE, json!({"class":aux})));
+    match merge(&plain, &deleted_aux, &theirs, None) {
+        Err(Refusal::Invalid(message)) => assert!(message.starts_with("The merged project does not fit together"), "{message}"),
+        other => panic!("expected invalid merge refusal: {other:?}"),
+    }
+}
