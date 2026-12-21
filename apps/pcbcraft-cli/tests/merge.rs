@@ -399,10 +399,7 @@ fn write_folder_documents(documents: &Documents, root: &Path) {
 /// Every schematic object's `(Kind, counter, uuid)` sorted for deterministic comparison.
 fn saved_object_ids(project: &pcbcraft_engine::Project) -> Vec<(pcbcraft_engine::identity::Kind, u64, String)> {
     assert!(project.saves_object_ids(), "expected saved schematic object IDs");
-    let ids: Vec<_> = project
-        .object_keys()
-        .map(|(kind, counter)| (kind, counter, project.object_uuid(kind, counter).unwrap().to_string()))
-        .collect();
+    let ids: Vec<_> = project.object_keys().map(|(k, c)| (k, c, project.object_uuid(k, c).unwrap().to_string())).collect();
     assert!(!ids.is_empty());
     ids
 }
@@ -558,7 +555,7 @@ fn merge_preserves_already_saved_object_uuids() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|symbol| symbol["component"].as_str() == Some(component_id))
+            .find(|symbol| symbol["component_id"].as_str() == Some(component_id))
             .unwrap()["uuid"]
             .as_str()
             .unwrap()
