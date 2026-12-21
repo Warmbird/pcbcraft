@@ -67,7 +67,7 @@ part that was not turned before reports `rotation` with only `after`.
 `also_changed` names other board data that differs, without details: `setup`
 (layers and stackup), `rules`, `matching_groups`, `waivers`, `pour_keepouts`,
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
-`reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
+`reference_intent`, `electrical_targets`, `assembly_profiles`, `board_nets`, `accepted_connections`,
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An
 empty list means that all of it is equal. A package choice that came or went with
 its part's placement is left out, as is a footprint definition that only one

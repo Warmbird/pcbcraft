@@ -70,7 +70,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "groups",
 ];
 /// Endings of measured values.
-const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];
+const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes", "_milliohms"];
 /// Prefixes of object IDs written as text, such as `footprint-12`.
 const PREFIXES: &[&str] =
     &["component", "footprint", "symbol", "wire", "junction", "label", "net-label", "sheet-pin", "bus", "bus-entry", "text", "graphic"];

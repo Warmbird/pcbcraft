@@ -28,6 +28,8 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "bus_entries",
     "assembly_variants",
     "part_group_memberships",
+    "schematic_directives",
+    "electrical_targets",
     TIES,
 ];
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.

@@ -321,6 +321,7 @@ fn renumbering_moves_references_and_refuses_unknown_numbers() {
         "population":{"15":true},
         "path":{"from":{"footprint":"footprint-16","pad":"16"}},
         "local_nets":[{"id":12,"name":"A"},{"footprint":12,"pad":"1","net":12}],
+        "electrical_targets":[{"id":"00000000-0000-0000-0000-000000000001","entries":[{"kind":"impedance","target_milliohms":15}]}],
         "counter":21
     });
     new.document("sheet.json", &mut document).unwrap();
@@ -334,6 +335,7 @@ fn renumbering_moves_references_and_refuses_unknown_numbers() {
             "population":{"20":true},
             "path":{"from":{"footprint":"footprint-21","pad":"16"}},
             "local_nets":[{"id":12,"name":"A"},{"footprint":17,"pad":"1","net":12}],
+            "electrical_targets":[{"id":"00000000-0000-0000-0000-000000000001","entries":[{"kind":"impedance","target_milliohms":15}]}],
             "counter":21
         })
     );
@@ -584,6 +586,52 @@ fn deleting_the_last_tracks_on_both_sides_omits_the_list() {
     let merged = merge(&base, &delete(tracks[0]), &delete(tracks[1]), None).unwrap();
     assert!(board(&parse(&merged.documents).unwrap()).unwrap().get("tracks").is_none());
     assert!(decode_documents(&merged.documents).unwrap().boards().next().unwrap().tracks().is_empty());
+}
+
+/// The project has two schematic directives and each copy deletes a different one. Both without
+/// and with Update PCB in each copy, the merged documents omit the empty `schematic_directives`
+/// and `electrical_targets` lists and decode cleanly.
+#[test]
+fn deleting_the_last_directives_on_both_sides_omits_the_lists() {
+    let seed = edited(&base(), |session| {
+        let second = session.project().unwrap().symbols()[1].id();
+        let third = resistor(session, 2);
+        connect(session, &second, "2", &third, "1");
+        update_board(session);
+    });
+    let (project_id, net_a, net_b) = {
+        let session = open(&seed);
+        let project = session.project().unwrap();
+        let terminals = project.persistent_terminal_nets().unwrap();
+        let components: Vec<_> = project.symbols.iter().map(|s| s.component).collect();
+        (project.id(), terminals[&(components[0], "2".into())], terminals[&(components[1], "2".into())])
+    };
+    let first = json!({"id":uuid::Uuid::from_u128(1),"net":net_a,"entries":[{"kind":"impedance","target_milliohms":50_000}]});
+    let second = json!({"id":uuid::Uuid::from_u128(2),"net":net_b,"entries":[{"kind":"impedance","target_milliohms":100_000}]});
+
+    for update in [false, true] {
+        let base_docs = edited(&seed, |session| {
+            apply(session, crate::directives::SET, json!({"project":project_id,"directives":[first, second]}));
+            if update {
+                update_board(session);
+            }
+        });
+        let keep_only = |directive: Value| {
+            edited(&base_docs, move |session| {
+                apply(session, crate::directives::SET, json!({"project":project_id,"directives":[directive]}));
+                if update {
+                    update_board(session);
+                }
+            })
+        };
+        let merged = merge(&base_docs, &keep_only(second.clone()), &keep_only(first.clone()), None).unwrap();
+        let parsed = parse(&merged.documents).unwrap();
+        assert!(parsed[ENTRY_POINT].get("schematic_directives").is_none());
+        assert!(board(&parsed).unwrap().get("electrical_targets").is_none());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.schematic_directives().is_empty());
+        assert!(project.board.electrical_targets.is_empty());
+    }
 }
 
 /// One copy adds a Simulation setup, saved as project format 74, which claims it without a
