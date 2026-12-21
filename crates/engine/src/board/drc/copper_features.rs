@@ -322,6 +322,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
     let mut conn_primary_large_diff = false;
     let mut conn_fallback_non_empty = false;
     let mut conn_probe_failed = false;
+    let mut conn_inner_failed = false;
 
     // Run primary and standard recovery openings first. Suppress duplicates locally,
     // not across the island: another bridge on the same island may need a smaller probe.
@@ -355,6 +356,9 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 if let Some((width, at)) = measure_neck(island, opened, &result.opened_islands, candidate, members, limit).await {
                     let pt = [at.x_nm as f64, at.y_nm as f64];
                     if is_duplicate_neck(candidate, pt, &markers, &reported_regions).await {
+                        if !is_large_diff {
+                            reported_regions.push(candidate.clone());
+                        }
                         continue;
                     }
                     markers.push(pt);
@@ -433,7 +437,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                 prev = radius;
                 yield_unit().await;
                 let Some(mut result) = open_and_diff(island, radius, 0).await else {
-                    conn_probe_failed = true;
+                    conn_inner_failed = true;
                     continue;
                 };
                 let opened = &result.opened;
@@ -476,6 +480,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
         // cannot be separated by a whole-nanometre opening; inspect opposing straight walls
         // directly while requiring continuous copper into legal shoulders at both ends.
         let maybe_collapsed = conn_probe_failed
+            || conn_inner_failed
             || conn_primary_large_diff
             || (conn_primary_empty && (conn_fallback_non_empty || fallback_radius >= limit / 2 || fallback_radius <= 0));
         if maybe_collapsed {
