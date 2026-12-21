@@ -23,7 +23,7 @@ pub const MAX_WAIVERS: usize = 1_000;
 /// Longest reason, in characters.
 pub const MAX_REASON: usize = 500;
 /// Longest finding key, in bytes.
-const MAX_KEY_LEN: usize = 256;
+pub(crate) const MAX_KEY_LEN: usize = 256;
 /// Hexadecimal digits of a fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 

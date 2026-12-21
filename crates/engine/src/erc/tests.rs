@@ -667,6 +667,56 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
     assert!(refs.truncated);
 }
 
+/// A 24-claimant duplicate group would exceed the 256-byte waiver key limit if every part ID
+/// were concatenated; its bounded fingerprint key passes waiver validation, keeps all 24 part
+/// IDs on the finding, and round-trips through `schematic.waive_erc_finding`.
+#[test]
+fn large_duplicate_reference_group_waives_with_bounded_key() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for i in 0..24i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = s.project().unwrap().clone();
+    let expected_ids: Vec<String> = Arc::make_mut(&mut project.components)
+        .values_mut()
+        .map(|part| {
+            part.reference = "R1".to_owned();
+            part.id()
+        })
+        .collect();
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let refs = before.reference_designators().unwrap();
+    assert_eq!(refs.total_findings, 1);
+    let dup = &refs.findings[0];
+    assert_eq!(dup.rule, references::DUPLICATE_REFERENCE);
+    assert_eq!(dup.reference, "R1");
+    assert_eq!(dup.parts, expected_ids);
+    assert!(dup.key.starts_with("duplicate_reference/#"));
+    assert!(dup.key.len() <= waivers::MAX_KEY_LEN);
+    assert!(waivers::valid_finding(&json!({"key":dup.key})));
+    assert_eq!(dup.key, run(s.project().unwrap(), s.revision()).reference_designators().unwrap().findings[0].key);
+
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":dup.key},"reason":"Intentional parallel group","expected_revision":s.revision()})).unwrap();
+
+    let after = run(s.project().unwrap(), s.revision());
+    let after_refs = after.reference_designators().unwrap();
+    assert_eq!(after_refs.total_findings, 0);
+    assert!(after_refs.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 1);
+    let waived = &after.waived[0];
+    assert_eq!(waived.id.key, dup.key);
+    assert_eq!(waived.reason, "Intentional parallel group");
+    let waivers::Finding::ReferenceDesignators(ref waived_finding) = waived.finding else { panic!("expected reference designators finding") };
+    assert_eq!(waived_finding.key, dup.key);
+    assert_eq!(waived_finding.reference, "R1");
+    assert_eq!(waived_finding.parts, expected_ids);
+    assert_eq!(waived_finding.appearances.len(), 24);
+}
+
 /// Reopen a snapshot with its lazy `named_graph` cache cleared, matching a freshly opened file.
 fn cold_session(session: &Session) -> Session {
     let mut project = (*session.snapshot().unwrap()).clone();

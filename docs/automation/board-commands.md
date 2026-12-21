@@ -408,8 +408,9 @@ The rules, in this order, are:
   limit with a pair of nets that could not be compared is in both lists (or in
   `waived` and `not_checked`).
 - `reference_designators`: `result.reference_designators` contains errors for
-  case-sensitive duplicates (`duplicate_reference/<reference>/<part_1>,<part_2>,...`)
-  and unannotated references ending in `?` or empty (`unannotated_reference/<part>`).
+  case-sensitive duplicates (`duplicate_reference/<reference>/<part_1>,<part_2>,...`,
+  or `duplicate_reference/#<fingerprint>` when longer than 256 bytes) and
+  unannotated references ending in `?` or empty (`unannotated_reference/<part>`).
   Findings name the affected parts and each placed sheet, symbol, unit and position.
   At most 256 detailed findings are retained; `total_findings` is exact.
 

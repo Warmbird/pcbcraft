@@ -39,7 +39,9 @@ pub struct Appearance {
 /// One duplicate-reference or unannotated-reference finding.
 ///
 /// Finding keys depend only on the rule id and stable identities, never report order:
-/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`
+/// - `duplicate_reference/<reference>/<part_1>,<part_2>,...`, or
+///   `duplicate_reference/#<fingerprint>` when the plain key would exceed the waiver key limit or
+///   contain control characters
 /// - `unannotated_reference/<part>`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -77,6 +79,31 @@ impl Report {
 pub fn is_unannotated(reference: &str) -> bool {
     let trimmed = reference.trim();
     trimmed.is_empty() || trimmed.ends_with('?')
+}
+
+/// Build a deterministic finding key that always satisfies the ERC waiver key bounds.
+fn finding_key(rule: &'static str, reference: &str, ids: &[String]) -> String {
+    if rule != DUPLICATE_REFERENCE {
+        return format!("{rule}/{}", ids[0]);
+    }
+    let id_bytes: usize = ids.iter().map(String::len).sum();
+    let plain_len = rule.len() + 1 + reference.len() + 1 + id_bytes + ids.len().saturating_sub(1);
+    if plain_len <= waivers::MAX_KEY_LEN && !reference.chars().any(char::is_control) {
+        let mut key = String::with_capacity(plain_len);
+        key.push_str(rule);
+        key.push('/');
+        key.push_str(reference);
+        key.push('/');
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                key.push(',');
+            }
+            key.push_str(id);
+        }
+        return key;
+    }
+    let identity: Vec<String> = std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+    format!("{rule}/#{}", waivers::fingerprint(&identity))
 }
 
 /// Collect placed appearances for a single waived finding, in part, sheet and symbol order.
@@ -133,19 +160,14 @@ pub(crate) async fn check(project: &Project, revision: u64, screen: &mut Screen<
             report.truncated = true;
             continue;
         }
-        let mut key = if rule == DUPLICATE_REFERENCE { format!("{rule}/{reference}/") } else { format!("{rule}/") };
         let mut ids = Vec::with_capacity(parts.len());
         let mut ordinals = Vec::with_capacity(parts.len());
         for part in parts {
             batch.item().await;
-            let id = part.id();
-            if !ids.is_empty() {
-                key.push(',');
-            }
-            key.push_str(&id);
             ordinals.push(part.ordinal);
-            ids.push(id);
+            ids.push(part.id());
         }
+        let key = finding_key(rule, reference, &ids);
         let circuit = || std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
         let waived = || {
             waivers::Finding::ReferenceDesignators(Finding {
