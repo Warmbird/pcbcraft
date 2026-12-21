@@ -7,8 +7,14 @@ use std::{
     process::{Command, Output},
 };
 
-use pcbcraft_engine::{PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, persistence::encode_packed};
-use serde_json::json;
+use pcbcraft_engine::{
+    PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session,
+    persistence::{
+        CURRENT_PROJECT_FORMAT, Documents, ENTRY_POINT, decode_documents, decode_packed, document_format, encode_documents, encode_packed,
+        encode_packed_documents,
+    },
+};
+use serde_json::{Value, json};
 
 /// A project with one resistor, R1.
 fn base() -> Session {
@@ -303,4 +309,283 @@ fn an_output_inside_an_input_folder_is_refused() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged.pc"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+}
+
+/// A schematic-only project with resistor R1, two named nets, and a boardless matching group so
+/// stripping its schematic UUIDs produces a strictly valid `pcbcraft-project/85` document set.
+fn legacy_85_base() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    add(&mut session, 0);
+    for (index, name) in ["RX_D0", "RX_D1"].into_iter().enumerate() {
+        let revision = session.revision();
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({
+                    "name": name,
+                    "style": "local",
+                    "x_nm": i64::try_from(index).unwrap() * 2_540_000,
+                    "y_nm": 25_400_000,
+                    "expected_revision": revision,
+                }),
+            )
+            .unwrap();
+    }
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let nets: Vec<String> = entry["schematic_instances"]["net_registry"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(nets.len(), 2);
+    let revision = session.revision();
+    session
+        .execute(
+            "matching_groups.create",
+            &json!({
+                "expected_revision": revision,
+                "name": "RGMII RX",
+                "members": [{"kind": "net", "net": nets[0]}, {"kind": "net", "net": nets[1]}],
+                "reference": {"kind": "net", "net": nets[0]},
+                "tolerance": {"kind": "relative_to_reference", "length_nm": 1_000_000},
+            }),
+        )
+        .unwrap();
+    session
+}
+
+/// Strip schematic object UUIDs from `session` and stamp `format` (for example
+/// `pcbcraft-project/85`) so the documents match a real pre-UUID release.
+fn legacy_documents(session: &Session, format: &str) -> Documents {
+    let mut documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    for (path, bytes) in &mut documents {
+        let lists: &[&str] = if path == ENTRY_POINT {
+            &["components"]
+        } else if path.starts_with("sheets/") {
+            &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+        } else {
+            continue;
+        };
+        let mut value: Value = serde_json::from_slice(bytes).unwrap();
+        if path == ENTRY_POINT {
+            value["format"] = json!(format);
+        }
+        for list in lists {
+            for record in value.get_mut(*list).and_then(Value::as_array_mut).into_iter().flatten() {
+                record.as_object_mut().unwrap().remove("uuid");
+            }
+        }
+        *bytes = serde_json::to_vec_pretty(&value).unwrap();
+    }
+    let raw = decode_documents(&documents).unwrap();
+    assert!(!raw.saves_object_ids(), "legacy fixture must not carry saved object IDs");
+    assert_eq!(document_format(&documents[ENTRY_POINT]).as_deref(), Some(format));
+    documents
+}
+
+fn write_packed_documents(documents: &Documents, path: &Path) -> Vec<u8> {
+    let bytes = encode_packed_documents(documents.clone()).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn write_folder_documents(documents: &Documents, root: &Path) {
+    pcbcraft_storage::save(root, None, documents, &mut |_| Ok(())).unwrap();
+}
+
+/// Every schematic object's `(Kind, counter, uuid)` sorted for deterministic comparison.
+fn saved_object_ids(project: &pcbcraft_engine::Project) -> Vec<(pcbcraft_engine::identity::Kind, u64, String)> {
+    assert!(project.saves_object_ids(), "expected saved schematic object IDs");
+    let ids: Vec<_> = project
+        .object_keys()
+        .map(|(kind, counter)| (kind, counter, project.object_uuid(kind, counter).unwrap().to_string()))
+        .collect();
+    assert!(!ids.is_empty());
+    ids
+}
+
+/// Number of boardless matching groups reported by `matching_groups.inspect`.
+fn matching_group_count(project: std::sync::Arc<pcbcraft_engine::Project>) -> usize {
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    session.execute("matching_groups.inspect", &json!({})).unwrap()["matching_groups"].as_array().unwrap().len()
+}
+
+/// Three byte-identical legacy `/85` copies (containing a component, symbol, net labels and a
+/// boardless matching group) merge cleanly with zero conflicts: replacing `ours.pc` is a no-op
+/// that preserves the exact `/85` package bytes, while writing a new output folder or package
+/// adopts permanent `/86` IDs once and leaves every input untouched. Independent normal opens of
+/// the legacy package still allocate distinct fresh UUID sets.
+#[test]
+fn identical_legacy_85_inputs_merge_cleanly_and_preserve_noop_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let legacy = legacy_documents(&legacy_85_base(), "pcbcraft-project/85");
+
+    // In-place package merge on three byte-identical /85 packages stays a byte-exact no-op.
+    let original = write_packed_documents(&legacy, &path("base.pc"));
+    write_packed_documents(&legacy, &path("ours.pc"));
+    write_packed_documents(&legacy, &path("theirs.pc"));
+    let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "ours.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert_eq!(fs::read(path("ours.pc")).unwrap(), original, "no-op package merge must preserve exact bytes");
+    let raw_ours = decode_packed(&fs::read(path("ours.pc")).unwrap()).unwrap();
+    assert_eq!(document_format(&raw_ours.documents[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/85"));
+    assert!(!raw_ours.project.saves_object_ids());
+
+    // Writing to a new package upgrades once to /86 with stable IDs and keeps all inputs intact.
+    let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "merged.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let merged_packed = decode_packed(&fs::read(path("merged.pc")).unwrap()).unwrap();
+    assert_eq!(document_format(&merged_packed.documents[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let packed_ids = saved_object_ids(&merged_packed.project);
+    assert_eq!(saved_object_ids(&pcbcraft_storage::preview(&path("merged.pc")).unwrap()), packed_ids);
+    assert_eq!(matching_group_count(merged_packed.project), 1);
+    for name in ["base.pc", "ours.pc", "theirs.pc"] {
+        assert_eq!(fs::read(path(name)).unwrap(), original, "{name}");
+    }
+
+    // Identical /85 folders merge cleanly into a new /86 folder without mutating input folders.
+    for name in ["base", "ours", "theirs"] {
+        write_folder_documents(&legacy, &path(name));
+    }
+    let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let (merged_raw, root) = pcbcraft_storage::preview_raw_with_folder_root(&path("merged")).unwrap();
+    assert!(root.is_some());
+    let folder_ids = saved_object_ids(&merged_raw);
+    assert_eq!(saved_object_ids(&pcbcraft_storage::preview(&path("merged")).unwrap()), folder_ids);
+    assert_eq!(parts(&path("merged")), parts(&path("base")));
+    assert_eq!(matching_group_count(merged_raw), 1);
+    for name in ["base", "ours", "theirs"] {
+        assert!(!pcbcraft_storage::preview_raw_with_folder_root(&path(name)).unwrap().0.saves_object_ids(), "{name}");
+    }
+
+    // Normal independent opens of the legacy /85 package still allocate fresh independent UUIDs.
+    let first = pcbcraft_storage::preview(&path("base.pc")).unwrap();
+    let second = pcbcraft_storage::preview(&path("base.pc")).unwrap();
+    assert_ne!(saved_object_ids(&first), saved_object_ids(&second));
+}
+
+/// Disjoint edits in legacy `/85` packed and folder copies merge without spurious UUID conflicts
+/// and adopt permanent `/86` object IDs once when saving the merged result (both for new outputs
+/// and for in-place package replacement).
+#[test]
+fn disjoint_edits_in_legacy_85_folder_and_packed_copies_merge_and_adopt_ids_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = legacy_85_base();
+    let ours = with_part(&base, 1, "R10");
+    let theirs = with_part(&base, 2, "R20");
+    let base_docs = legacy_documents(&base, "pcbcraft-project/85");
+    let ours_docs = legacy_documents(&ours, "pcbcraft-project/85");
+    let theirs_docs = legacy_documents(&theirs, "pcbcraft-project/85");
+
+    // Packed copies -> new merged.pc.
+    let base_bytes = write_packed_documents(&base_docs, &path("base.pc"));
+    let ours_bytes = write_packed_documents(&ours_docs, &path("ours.pc"));
+    let theirs_bytes = write_packed_documents(&theirs_docs, &path("theirs.pc"));
+    let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "merged.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("new internal numbers"), "{}", text(&output.stderr));
+    let merged_packed = decode_packed(&fs::read(path("merged.pc")).unwrap()).unwrap();
+    assert_eq!(document_format(&merged_packed.documents[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let packed_ids = saved_object_ids(&merged_packed.project);
+    assert_eq!(saved_object_ids(&pcbcraft_storage::preview(&path("merged.pc")).unwrap()), packed_ids);
+    let references: Vec<_> = parts(&path("merged.pc")).into_iter().map(|(reference, _)| reference).collect();
+    assert_eq!(references, ["R1", "R10", "R20"]);
+    assert_eq!(matching_group_count(merged_packed.project), 1);
+    assert_eq!(fs::read(path("base.pc")).unwrap(), base_bytes);
+    assert_eq!(fs::read(path("ours.pc")).unwrap(), ours_bytes);
+    assert_eq!(fs::read(path("theirs.pc")).unwrap(), theirs_bytes);
+
+    // Packed copies -> in-place replacement of ours.pc adopts IDs once and writes /86.
+    let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "ours.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let replaced = decode_packed(&fs::read(path("ours.pc")).unwrap()).unwrap();
+    assert_eq!(document_format(&replaced.documents[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+    let replaced_ids = saved_object_ids(&replaced.project);
+    assert_eq!(saved_object_ids(&pcbcraft_storage::preview(&path("ours.pc")).unwrap()), replaced_ids);
+    let references: Vec<_> = parts(&path("ours.pc")).into_iter().map(|(reference, _)| reference).collect();
+    assert_eq!(references, ["R1", "R10", "R20"]);
+    assert_eq!(matching_group_count(replaced.project), 1);
+
+    // Folder copies -> new merged folder.
+    write_folder_documents(&base_docs, &path("base"));
+    write_folder_documents(&ours_docs, &path("ours"));
+    write_folder_documents(&theirs_docs, &path("theirs"));
+    let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let (merged_folder, root) = pcbcraft_storage::preview_raw_with_folder_root(&path("merged")).unwrap();
+    assert!(root.is_some());
+    let folder_ids = saved_object_ids(&merged_folder);
+    assert_eq!(saved_object_ids(&pcbcraft_storage::preview(&path("merged")).unwrap()), folder_ids);
+    let references: Vec<_> = parts(&path("merged")).into_iter().map(|(reference, _)| reference).collect();
+    assert_eq!(references, ["R1", "R10", "R20"]);
+    assert_eq!(matching_group_count(merged_folder), 1);
+    for name in ["base", "ours", "theirs"] {
+        assert!(!pcbcraft_storage::preview_raw_with_folder_root(&path(name)).unwrap().0.saves_object_ids(), "{name}");
+    }
+}
+
+/// Already-saved `/86` schematic UUIDs stay intact through packed and folder merges, including on
+/// newly added objects of `theirs` whose internal numeric counters were renumbered.
+#[test]
+fn merge_preserves_already_saved_object_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = base();
+    let ours = with_part(&base, 1, "R10");
+    let theirs = with_part(&base, 2, "R20");
+
+    let uuid_by_reference = |project: std::sync::Arc<pcbcraft_engine::Project>, reference: &str| -> (String, String) {
+        let mut session = Session::default();
+        session.open_snapshot(project);
+        let inspected = session.inspect();
+        let component = inspected["project"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["reference"].as_str() == Some(reference))
+            .unwrap();
+        let component_id = component["id"].as_str().unwrap();
+        let component_uuid = component["uuid"].as_str().unwrap().to_owned();
+        let symbol_uuid = inspected["project"]["sheets"][0]["schematic"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|symbol| symbol["component"].as_str() == Some(component_id))
+            .unwrap()["uuid"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (component_uuid, symbol_uuid)
+    };
+    let expected_r1 = uuid_by_reference(base.snapshot().unwrap(), "R1");
+    let expected_r10 = uuid_by_reference(ours.snapshot().unwrap(), "R10");
+    let expected_r20 = uuid_by_reference(theirs.snapshot().unwrap(), "R20");
+
+    save(&base, &path("base.pc"));
+    save(&ours, &path("ours.pc"));
+    save(&theirs, &path("theirs.pc"));
+    let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "merged.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+
+    for (name, session) in [("base", &base), ("ours", &ours), ("theirs", &theirs)] {
+        pcbcraft_storage::conversion::create(session.snapshot().unwrap(), &path(name), pcbcraft_engine::persistence::Encoding::Json).unwrap();
+    }
+    let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+
+    for merged_path in [path("merged.pc"), path("merged")] {
+        let (merged, _) = pcbcraft_storage::preview_raw_with_folder_root(&merged_path).unwrap();
+        assert!(merged.saves_object_ids(), "{}", merged_path.display());
+        assert_eq!(uuid_by_reference(std::sync::Arc::clone(&merged), "R1"), expected_r1);
+        assert_eq!(uuid_by_reference(std::sync::Arc::clone(&merged), "R10"), expected_r10);
+        assert_eq!(uuid_by_reference(merged, "R20"), expected_r20);
+    }
 }

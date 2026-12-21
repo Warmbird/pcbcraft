@@ -226,10 +226,17 @@ pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
     pcbcraft_engine::persistence::prepare_opened(project)
 }
 
+/// Read a disposable preview and its split folder root without running opening upgrades
+/// (`prepare_opened`), leaving unsaved legacy object IDs unallocated. Intended for consumers
+/// such as three-way merge that compare saved projects before adopting fresh in-memory IDs.
+pub fn preview_raw_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    read_project_with(path, folder::bound_preview)
+}
+
 /// Preview a project and return the folder the storage reader used, if it was a split project.
 /// Packed archives do not have a folder root, even if the archive is named `project.pc`.
 pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
-    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
+    let (project, folder_root) = preview_raw_with_folder_root(path)?;
     Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
@@ -867,5 +874,48 @@ mod tests {
         let error = r"\\?\UNC\nas\projects\Relay\board.json: exceeds size limit".to_owned();
         assert_eq!(spell_as_shown(error.clone(), resolved, shown), r"N:\Relay\board.json: exceeds size limit");
         assert_eq!(spell_as_shown(error.clone(), resolved, resolved), error);
+    }
+
+    /// Raw preview leaves pre-UUID projects unallocated while ordinary preview still allocates
+    /// independent in-memory UUIDs on every open.
+    #[test]
+    fn raw_preview_defers_legacy_object_id_allocation_unlike_normal_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut documents = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut documents {
+            let lists: &[&str] = if path == ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if path == ENTRY_POINT {
+                value["format"] = serde_json::json!("pcbcraft-project/68");
+            }
+            for list in lists {
+                for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        let folder = dir.path().join("legacy");
+        save(&folder, None, &documents, &mut |_| Ok(())).unwrap();
+        let archive = dir.path().join("legacy.pc");
+        fs::write(&archive, pcbcraft_engine::persistence::encode_packed_documents(documents).unwrap()).unwrap();
+
+        for path in [&folder, &archive] {
+            let (raw, root) = preview_raw_with_folder_root(path).unwrap();
+            assert!(!raw.saves_object_ids(), "{}", path.display());
+            assert_eq!(root.is_some(), path == &folder);
+            let first = preview(path).unwrap();
+            let second = preview(path).unwrap();
+            assert!(first.saves_object_ids() && second.saves_object_ids());
+            let ids = |opened: &Project| opened.object_keys().map(|(k, c)| opened.object_uuid(k, c).unwrap()).collect::<Vec<_>>();
+            assert!(!ids(&first).is_empty());
+            assert_ne!(ids(&first), ids(&second), "independent opens must allocate fresh UUID sets");
+        }
     }
 }
