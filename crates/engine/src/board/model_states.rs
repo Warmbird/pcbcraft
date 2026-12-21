@@ -319,7 +319,7 @@ impl Project {
                     rows.push(row);
                     continue;
                 }
-                SelectedFootprintModel::Native { definition, record, alignment, embedded } => {
+                SelectedFootprintModel::Native { definition, record, alignment, embedded, assigned: _ } => {
                     row.model = Some(definition);
                     (record, alignment, embedded)
                 }
