@@ -459,12 +459,7 @@ impl Project {
     }
 
     /// Build aliased or independent unit connections using the same sheet and route index.
-    async fn build_graph_batched(
-        &self,
-        source_page: Option<(usize, usize)>,
-        alias: bool,
-        batch: &mut crate::erc::Batch,
-    ) -> Connectivity {
+    async fn build_graph_batched(&self, source_page: Option<(usize, usize)>, alias: bool, batch: &mut crate::erc::Batch) -> Connectivity {
         let mut symbols = Vec::new();
         for symbol in self.all_symbols() {
             batch.item().await;
