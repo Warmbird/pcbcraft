@@ -286,6 +286,7 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
         ],
     };
     let item = module_with_pads(true, |pad| {
+        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
         if pad.number == "10" {
             pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
         }
@@ -339,31 +340,31 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     .unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
-    // Place module at (0,0) and R1 at (5mm, 15.7mm), add the outline and bind castellations so
-    // pad 10 is clipped, then place R2 at (2mm, 15.7mm) so R2 pad 1 overlaps only the detached top arm.
+    // Place module at (0,0) and R1 at (5mm, 22mm), add the outline and bind castellations so
+    // pad 10 (at y = 19mm) is clipped, then place R2 at (2mm, 22mm) so R2 pad 1 overlaps only the detached top arm.
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
         .unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     s.apply(
         crate::ADD_DRAWING,
         &json!({
             "layer":outline_layer,"closed":true,
-            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":0,"y_nm":20_000_000}],
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":25_000_000},{"x_nm":0,"y_nm":25_000_000}],
             "expected_revision":s.revision()
         }),
     )
     .unwrap();
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
         .unwrap();
 
     let layers = copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
     let module_fp = view(&s).footprints().find(|f| f.position == p(0, 0)).unwrap();
-    let r1_fp = view(&s).footprints().find(|f| f.position == p(5_000_000, 15_700_000)).unwrap();
-    let r2_fp = view(&s).footprints().find(|f| f.position == p(2_000_000, 15_700_000)).unwrap();
+    let r1_fp = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let r2_fp = view(&s).footprints().find(|f| f.position == p(2_000_000, 22_000_000)).unwrap();
     let (module_id, r1_id, r2_id) = (module_fp.id.clone(), r1_fp.id.clone(), r2_fp.id.clone());
     let pad10_net = module_fp.pads.iter().find(|pad| pad.number == "10").unwrap().net_membership.unwrap();
     let r2_pad1_net = r2_fp.pads.iter().find(|pad| pad.number == "1").unwrap().net_membership.unwrap();
@@ -371,7 +372,7 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
 
     // F1: A track elsewhere on the detached top arm must inherit R2 pad 1's net via the detached
     // island rather than joining to the drilled arm's island, with sync and stepped DRC in agreement.
-    let arm_points = [p(500_000, 15_700_000), p(500_000, 17_000_000)];
+    let arm_points = [p(500_000, 22_000_000), p(500_000, 23_500_000)];
     s.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":150_000,"points":arm_points,"expected_revision":s.revision()})).unwrap();
     let arm_track_id = view(&s).tracks()[0].id;
     let intent = s.project().unwrap().board_intent_memberships();
@@ -393,12 +394,12 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     .unwrap();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":front,"width_nm":150_000,"points":[p(4_475_000, 15_700_000), p(1_200_000, 15_700_000)],"expected_revision":s.revision()}),
+        &json!({"layer":front,"width_nm":150_000,"points":[p(4_475_000, 22_000_000), p(1_200_000, 22_000_000)],"expected_revision":s.revision()}),
     )
     .unwrap();
     s.apply(
         crate::ADD_TRACKS,
-        &json!({"layer":back,"width_nm":150_000,"points":[p(500_000, 15_700_000), p(500_000, 12_700_000)],"expected_revision":s.revision()}),
+        &json!({"layer":back,"width_nm":150_000,"points":[p(500_000, 22_000_000), p(500_000, 19_000_000)],"expected_revision":s.revision()}),
     )
     .unwrap();
     assert_eq!(view(&s).tracks().len(), 2);
