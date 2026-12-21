@@ -587,3 +587,39 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
     assert!(field(&h).is_some());
     assert!(h.state().fabrication_exports.captured.is_none());
 }
+
+#[test]
+fn command_search_fabrication_export_updates_pcb_output_preflight() {
+    let mut h = super::board_views::board_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
+    super::manufacturing::assembly_drawing_board(&mut h, true);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0);
+
+    // Assembly archive export via Command Search must not touch PCB Layout Output preflight.
+    run_export(&mut h, pcbcraft_engine::EXPORT_ASSEMBLY, &json!({}));
+    assert!(h.state().fabrication_exports.captured.is_some());
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0);
+    assert!(!h.state().views.active.board.output_preflight.is_pending());
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    // Fabrication archive export via Command Search clears and starts PCB Layout Output preflight.
+    run_export(&mut h, pcbcraft_engine::EXPORT_FABRICATION, &json!({}));
+    assert!(h.state().fabrication_exports.captured.is_some());
+    for _ in 0..120 {
+        if h.query_by_label_contains("Output preflight ·").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run();
+    }
+    assert!(h.query_by_label_contains("Output preflight ·").is_some(), "Command Search fabrication export populates Output preflight");
+    assert!(h.state().views.active.board.output_preflight.generation() > 0);
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+}

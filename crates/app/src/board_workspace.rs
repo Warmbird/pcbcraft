@@ -1135,6 +1135,8 @@ impl PcbApp {
         }
         let Some(target) = self.views.active.board.target else { return };
         self.file_notice = None;
+        let view_id = self.views.active.id();
+        let job = self.prepare_output_preflight(view_id, target);
         let stem = self
             .session
             .project()
@@ -1154,6 +1156,9 @@ impl PcbApp {
                 let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
                 self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)
             });
+        if result.is_ok() {
+            self.start_output_preflight(view_id, target, job);
+        }
         self.message = result.err();
     }
 

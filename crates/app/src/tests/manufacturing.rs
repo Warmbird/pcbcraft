@@ -322,6 +322,100 @@ fn manufacturing_generate_zip_after_in_place_switch_leaves_pcb_output_preflight_
     assert!(h.query_by_label_contains("Output preflight ·").is_some(), "parked PCB Output preflight survives Manufacturing export");
 }
 
+/// Publishing a saved fabrication recipe as a folder from PCB Layout clears and starts Output
+/// preflight without blocking folder publication, while publishing from Manufacturing leaves a
+/// parked PCB Output preflight untouched.
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_output_folder_updates_pcb_output_preflight() {
+    let mut h = board_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
+    assembly_drawing_board(&mut h, true);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0);
+
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Save recipe");
+    click(&mut h, "Publish as folder…");
+    assert!(h.state().fabrication_exports.captured_package.is_some(), "folder publication started without blocking");
+    for _ in 0..120 {
+        if h.query_by_label_contains("Output preflight ·").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run();
+    }
+    assert!(h.query_by_label_contains("Output preflight ·").is_some(), "folder publication populates PCB Layout Output preflight");
+    let generation_before = h.state().views.active.board.output_preflight.generation();
+    assert!(generation_before > 0);
+    let _ = h.state_mut().fabrication_exports.captured_package.take().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    // Switching in-place to Manufacturing and publishing as folder must leave the parked PCB preflight untouched.
+    click(&mut h, "Open the Manufacturing workspace");
+    click(&mut h, "Configure fabrication outputs");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    assert!(h.state().fabrication_exports.captured_package.is_some());
+    assert_eq!(
+        h.state().views.active.board.output_preflight.generation(),
+        generation_before,
+        "Manufacturing folder publish must not clear a parked PCB Output preflight"
+    );
+    assert!(!h.state().views.active.board.output_preflight.is_pending());
+    let _ = h.state_mut().fabrication_exports.captured_package.take().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+}
+
+/// Exporting a saved fabrication recipe from the PCB Layout Manufacture -> Fabrication menu
+/// updates Output preflight on success and clears stale captures if a later capture fails.
+#[test]
+fn ribbon_export_fabrication_recipe_updates_and_clears_pcb_output_preflight() {
+    let mut h = board_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
+    assembly_drawing_board(&mut h, true);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click(&mut h, "Configure fabrication outputs");
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+    let recipe_id = h.state().session.project().unwrap().output_recipes()[0].id;
+    assert_eq!(h.state().views.active.board.output_preflight.generation(), 0);
+
+    let ctx = h.ctx.clone();
+    h.state_mut().export_fabrication_recipe(&ctx, recipe_id);
+    assert!(h.state().fabrication_exports.captured.is_some(), "ribbon recipe export started");
+    for _ in 0..120 {
+        if h.query_by_label_contains("Output preflight ·").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run();
+    }
+    assert!(h.query_by_label_contains("Output preflight ·").is_some(), "ribbon recipe export populates Output preflight");
+    let generation_first = h.state().views.active.board.output_preflight.generation();
+    assert!(generation_first > 0);
+    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+
+    // A failed recipe capture clears the previous Output preflight instead of leaving stale results.
+    h.state_mut().export_fabrication_recipe(&ctx, uuid::Uuid::nil());
+    h.run();
+    assert!(h.state().message.is_some(), "unknown recipe reports an error");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().views.active.board.output_preflight.generation() > generation_first);
+    assert!(!h.state().views.active.board.output_preflight.is_pending());
+    assert!(h.query_by_label_contains("Output preflight ·").is_none(), "stale preflight was cleared");
+}
+
 /// Two resistors joined by one net on terminal 1, with an accepted netlist, a two-layer setup and
 /// a closed outline, under live control. Returns the board's front copper layer and the pad
 /// centres of the net's unrouted connection.

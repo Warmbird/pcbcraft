@@ -344,6 +344,15 @@ impl PcbApp {
             return Err(reason);
         }
         self.fabrication_exports.idle()?;
+        let view_id = self.views.active.id();
+        let preflight = if id != EXPORT_ASSEMBLY {
+            self.session
+                .project()
+                .and_then(|project| project.resolve_board(params.get("board").and_then(Value::as_str)).ok())
+                .map(|board| (board, self.prepare_output_preflight(view_id, board)))
+        } else {
+            None
+        };
         let archive = self.session.export_board_archive(id, params).map_err(|error| error.to_string())?;
         let project = self.session.project().ok_or("Open a project first.")?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str)).map_err(|error| error.to_string())?;
@@ -360,6 +369,11 @@ impl PcbApp {
         let source = Source { board, opening: self.session.history_root_revision(), kind };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, name, archive, directory, self.preferences.open_manufacturing_after_export)?;
+        if let Some((preflight_board, job)) = preflight
+            && preflight_board == board
+        {
+            self.start_output_preflight(view_id, board, job);
+        }
         self.file_notice = None;
         Ok(())
     }

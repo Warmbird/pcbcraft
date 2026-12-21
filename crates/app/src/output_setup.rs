@@ -574,17 +574,36 @@ impl PcbApp {
     /// their inline configuration directly. Once the export is queued, the "Open in Manufacturing
     /// after an output run" checkbox value is remembered in the per-user preference, even if the
     /// later save is cancelled or fails; a refused start leaves the preference unchanged.
+    /// Clear any existing PCB Layout Output preflight on `view_id` if it currently shows `board`,
+    /// and capture a fresh lifecycle job in constant setup work without scanning before export.
+    pub(super) fn prepare_output_preflight(&mut self, view_id: ViewId, board: BoardTarget) -> Option<pcbcraft_engine::board::lifecycle::Job> {
+        let board_view = self.views.view(view_id).is_some_and(|view| pcb_layout_board_view(view, board));
+        if !board_view {
+            return None;
+        }
+        if let Some(view) = self.views.view_mut(view_id) {
+            view.board.output_preflight.clear();
+        }
+        // Capture advisory authority in constant setup work; do not scan before export.
+        self.session.lifecycle_job(board)
+    }
+
+    /// Start a previously captured Output preflight job if `view_id` still shows `board` in PCB Layout.
+    pub(super) fn start_output_preflight(&mut self, view_id: ViewId, board: BoardTarget, job: Option<pcbcraft_engine::board::lifecycle::Job>) {
+        if let Some(job) = job
+            && let Some(view) = self.views.view_mut(view_id)
+            && pcb_layout_board_view(view, board)
+        {
+            view.board.output_preflight.start(job);
+        }
+    }
+
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
         }
         self.file_notice = None;
-        let board_view = self.views.view(draft.view).is_some_and(|view| pcb_layout_board_view(view, draft.board));
-        if board_view && let Some(view) = self.views.view_mut(draft.view) {
-            view.board.output_preflight.clear();
-        }
-        // Capture advisory authority in constant setup work; do not scan before export.
-        let job = board_view.then(|| self.session.lifecycle_job(draft.board)).flatten();
+        let job = self.prepare_output_preflight(draft.view, draft.board);
         let saved = draft.saved_recipe(content);
         let params = match saved {
             Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
@@ -595,12 +614,7 @@ impl PcbApp {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
         self.preferences.open_manufacturing_after_export = draft.open_in_viewer;
-        if let Some(job) = job
-            && let Some(view) = self.views.view_mut(draft.view)
-            && pcb_layout_board_view(view, draft.board)
-        {
-            view.board.output_preflight.start(job);
-        }
+        self.start_output_preflight(draft.view, draft.board, job);
         self.message = None;
         Ok(())
     }
@@ -620,10 +634,12 @@ impl PcbApp {
         }
         let recipe = draft.saved_recipe(content).ok_or_else(|| "Save the recipe first.".to_owned())?;
         self.file_notice = None;
+        let job = self.prepare_output_preflight(draft.view, draft.board);
         let params = json!({"board": draft.board.board, "recipe": recipe});
         let run = self.session.export_fabrication_recipe(&params).map_err(|error| error.to_string())?;
         let root = self.files.package_excluded_folder().map(std::path::Path::to_owned);
         self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, root)?;
+        self.start_output_preflight(draft.view, draft.board, job);
         self.message = None;
         Ok(())
     }
