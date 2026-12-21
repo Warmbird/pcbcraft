@@ -416,6 +416,8 @@ impl Next {
             users.extend(
                 self.classes.iter().filter(|other| other.clearance_to.contains_key(&class.id)).map(|other| format!("net class \"{}\"", other.name)),
             );
+            let pairs = &project.net_classes().pair_classes;
+            users.extend(pairs.iter().filter(|pair| pair.net_class == Some(class.id)).map(|pair| format!("pair class \"{}\"", pair.name)));
             users.extend(rules.iter().filter(|rule| rule.scope.names_class(class.id)).map(|rule| format!("design rule \"{}\"", rule.name)));
             if runs.iter().any(|run| run.classes.contains(&Some(class.id))) {
                 users.push("a parallel run limit of the board".into());
@@ -456,7 +458,7 @@ impl Next {
             candidate.prepare_storage_metadata()?;
         }
         if let Some(definitions) = classes {
-            let mut catalog = Catalog { definitions, ..Catalog::default() };
+            let mut catalog = Catalog { definitions, pair_classes: project.net_classes().pair_classes.clone(), ..Catalog::default() };
             catalog.format = catalog.content_format().into();
             candidate.net_classes = Arc::new(catalog);
         }

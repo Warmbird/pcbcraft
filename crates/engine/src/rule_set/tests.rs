@@ -575,6 +575,69 @@ fn missing_classes_are_removed_only_when_asked_and_unused() {
     assert!(session.project().unwrap().design_rules().is_empty());
 }
 
+/// Two local pair classes share an ordinary class that can be updated by a rule set.
+fn with_pair_classes() -> Session {
+    let mut session = empty();
+    let signal = class(&mut session, "Signal", json!({}));
+    for (id, name) in [(1, "Lane"), (2, "Clock")] {
+        let params = json!({"class":Uuid::from_u128(id),"name":name,"priority":1,"net_class":signal,"gap_nm":250_000,"pairs":[]});
+        edit(&mut session, net_classes::SET_PAIR_CLASS, params).unwrap();
+    }
+    session
+}
+
+/// Ordinary class additions, updates and removals leave the local pair catalog intact.
+#[test]
+fn rule_set_preserves_pair_classes() {
+    let mut session = with_pair_classes();
+    let signal = named(&session, "Signal").id;
+    let mut document = export(&mut session);
+    document["net_classes"][0]["name"] = json!("Data");
+    let added = Uuid::from_u128(3);
+    document["net_classes"].as_array_mut().unwrap().push(json!({"id":added,"name":"Power","rules":{}}));
+    let unused = class(&mut session, "Unused", json!({}));
+    let before = session.snapshot().unwrap();
+    import(&mut session, &document, json!({"remove_missing":true}));
+    assert_eq!(named(&session, "Data").id, signal);
+    assert_eq!(named(&session, "Power").id, added);
+    let catalog = session.project().unwrap().net_classes();
+    assert!(catalog.get(unused).is_none());
+    assert_eq!(catalog.pair_classes, before.net_classes().pair_classes);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&saved[crate::persistence::ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["net_classes"]["format"], "pcbcraft-net-classes/5");
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.net_classes(), catalog);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &session.snapshot().unwrap());
+}
+
+/// A new ordinary class cannot take a local pair class's UUID.
+#[test]
+fn rule_set_refuses_pair_class_id_collision() {
+    let mut session = with_pair_classes();
+    let mut document = export(&mut empty());
+    document["net_classes"] = json!([{"id":Uuid::from_u128(1),"name":"Power","rules":{}}]);
+    let review = refused(&mut session, &document, json!({}));
+    assert_eq!(review["errors"], json!(["Pair classes need distinct names and IDs separate from net classes."]));
+}
+
+/// Both preview and import identify the pair classes blocking removal.
+#[test]
+fn rule_set_names_pair_classes_using_a_removed_class() {
+    let mut session = with_pair_classes();
+    let document = export(&mut empty());
+    let options = json!({"remove_missing":true});
+    let review = refused(&mut session, &document, options.clone());
+    let message = r#"Net class "Signal" can't be removed. It is still used by pair class "Lane", pair class "Clock"."#;
+    assert_eq!(review["errors"], json!([message]));
+    let mut params = request(&document, &options);
+    params["acceptance"] = json!("0".repeat(64));
+    assert!(matches!(edit(&mut session, IMPORT, params), Err(CommandError::InvalidParams(reason)) if reason == message));
+}
+
 /// A class stays while a rule that remains names it, and goes together with one that does not.
 #[test]
 fn a_removed_class_is_checked_against_the_rules_that_remain() {
