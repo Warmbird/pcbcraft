@@ -1065,11 +1065,23 @@ pub(super) fn islands_with_arc_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeo
 
 /// Join direct pad contacts while keeping intentional cross-net tie edges out of the
 /// logical roots. Routed contacts are already in `members` and are never removed.
-pub(super) fn with_logical_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>, ties: &DirectPadTies) -> Vec<Vec<usize>> {
+pub(super) fn with_logical_pad_contacts(lands: &[Land], _copper: &Copper, members: Vec<Vec<usize>>, ties: &DirectPadTies) -> Vec<Vec<usize>> {
     let contours: Vec<_> = lands.iter().map(Land::contour).collect();
     let bounds: Vec<_> = contours.iter().map(PadContour::bounds).collect();
+    let mut island_of = vec![None; lands.len()];
+    for (island, nodes) in members.iter().enumerate() {
+        for &node in nodes {
+            if let Some(slot) = island_of.get_mut(node) {
+                *slot = Some(island);
+            }
+        }
+    }
     let mut parent: Vec<usize> = (0..members.len()).collect();
-    for_each_logical_pad_contact(lands, &contours, &bounds, ties, |i, j| join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]));
+    for_each_logical_pad_contact(lands, &contours, &bounds, ties, |i, j| {
+        if let (Some(a), Some(b)) = (island_of[i], island_of[j]) {
+            join(&mut parent, a, b);
+        }
+    });
     let mut merged = BTreeMap::<usize, Vec<usize>>::new();
     for (island, nodes) in members.into_iter().enumerate() {
         merged.entry(find(&mut parent, island)).or_default().extend(nodes);
@@ -1453,7 +1465,7 @@ impl IslandBuilder {
     /// An empty policy leaves ordinary boards without a per-land map.
     pub(super) fn install_direct_pad_ties(&mut self, lands: &[Land], ties: &DirectPadTies) {
         if !ties.is_empty() {
-            self.direct_pad_ties = lands.iter().map(|land| ties.member(&land.key)).collect();
+            self.direct_pad_ties = lands.iter().map(|land| land.barrel_connected.then(|| ties.member(&land.key)).flatten()).collect();
         }
     }
 
@@ -1712,7 +1724,9 @@ fn for_each_logical_pad_contact(
         return;
     }
     for_each_pad_contact(lands, contours, bounds, |i, j| {
-        if !allows_direct_pad_tie(ties.member(&lands[i].key), ties.member(&lands[j].key)) {
+        let a = lands[i].barrel_connected.then(|| ties.member(&lands[i].key)).flatten();
+        let b = lands[j].barrel_connected.then(|| ties.member(&lands[j].key)).flatten();
+        if !allows_direct_pad_tie(a, b) {
             visit(i, j);
         }
     });

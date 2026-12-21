@@ -266,6 +266,159 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
 }
 
 #[test]
+fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
+    use crate::{
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        UNROUTE_CONNECTION,
+        board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::basic_components,
+            setup::LayerPurpose,
+        },
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "10" {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+    });
+    let definition = item.footprint().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated U fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"castellated-u-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}),
+    )
+    .unwrap();
+    for x in [0_i64, 10_000_000, 20_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
+    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "1" && pad.number != "10").map(|pad| &pad.number).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"10"},"unconnected_pads":unused,"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let peer_def = basic_components("resistor-0402").unwrap();
+    for (_, component) in &symbols[1..] {
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component":component,"library":peer_def.library,"definition":peer_def.id,
+                "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+    }
+    // Net A connects module pad 10 (symbol pin 2) to R1 pad 1; Net B connects module pad 1 to R2 pad 1.
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    // Place module at (0,0), R1 at (5mm, 15.7mm), and R2 at (2mm, 15.7mm) so R2 pad 1 overlaps only the detached top arm.
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
+        .unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":outline_layer,"closed":true,
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":0,"y_nm":20_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let module_fp = view(&s).footprints().find(|f| f.position == p(0, 0)).unwrap();
+    let r1_fp = view(&s).footprints().find(|f| f.position == p(5_000_000, 15_700_000)).unwrap();
+    let r2_fp = view(&s).footprints().find(|f| f.position == p(2_000_000, 15_700_000)).unwrap();
+    let (module_id, r1_id, r2_id) = (module_fp.id.clone(), r1_fp.id.clone(), r2_fp.id.clone());
+    let pad10_net = module_fp.pads.iter().find(|pad| pad.number == "10").unwrap().net_membership.unwrap();
+    let r2_pad1_net = r2_fp.pads.iter().find(|pad| pad.number == "1").unwrap().net_membership.unwrap();
+    assert_ne!(pad10_net, r2_pad1_net);
+
+    // F1: A track elsewhere on the detached top arm must inherit R2 pad 1's net via the detached
+    // island rather than joining to the drilled arm's island, with sync and stepped DRC in agreement.
+    let arm_points = [p(500_000, 15_700_000), p(500_000, 17_000_000)];
+    s.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":150_000,"points":arm_points,"expected_revision":s.revision()})).unwrap();
+    let arm_track_id = view(&s).tracks()[0].id;
+    let intent = s.project().unwrap().board_intent_memberships();
+    let memberships = view(&s).copper_query_memberships(&intent).unwrap();
+    assert_eq!(memberships.get(&arm_track_id), Some(&r2_pad1_net), "detached arm track must get overlapping ordinary pad's net");
+    assert_ne!(memberships.get(&arm_track_id), Some(&pad10_net), "detached arm track must not inherit drilled pad's net");
+    let report = view(&s).check_design(Default::default());
+    assert!(!report.counts.contains_key(&Kind::ShortCircuit), "overlap on detached arm must not create a false short: {report:?}");
+    check_in_steps(&s);
+
+    // F2: Remove the probe track and move R2 away, then route from same-net R1 pad 1 onto the
+    // front detached arm while a back track joins the back detached arm to the drilled arm.
+    // Unroute must reject the pads as disconnected without deleting tracks, keeping opposite faces separate.
+    s.apply("edit.undo", &json!({})).unwrap();
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":r2_id,"x_nm":15_000_000,"y_nm":5_000_000,"rotation":0,"side":"front","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({"layer":front,"width_nm":150_000,"points":[p(4_475_000, 15_700_000), p(1_200_000, 15_700_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({"layer":back,"width_nm":150_000,"points":[p(500_000, 15_700_000), p(500_000, 12_700_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).tracks().len(), 2);
+    let (front_track, back_track) = (view(&s).tracks()[0].id, view(&s).tracks()[1].id);
+    let lands = track::lands(view(&s));
+    let (islands, _) = track::islands(&lands, view(&s).tracks(), view(&s).vias());
+    assert_ne!(islands.tracks[&front_track], islands.pads[&(module_id.clone(), "10".to_owned())]);
+    assert_ne!(islands.tracks[&front_track], islands.tracks[&back_track], "opposite-face detached arms must stay separate");
+
+    for (from, to) in [
+        (json!({"footprint":module_id,"pad":"10"}), json!({"footprint":r1_id,"pad":"1"})),
+        (json!({"footprint":r1_id,"pad":"1"}), json!({"footprint":module_id,"pad":"10"})),
+    ] {
+        let err =
+            s.execute(UNROUTE_CONNECTION, &json!({"board":board,"from":from,"to":to,"expected_revision":s.revision()})).unwrap_err().to_string();
+        assert!(err.contains("not joined by routed copper"), "expected disconnected refusal, got: {err}");
+        assert_eq!(view(&s).tracks().len(), 2, "failed unroute must not delete tracks");
+    }
+}
+
+#[test]
 fn castellated_rotated_oval_land_keeps_copper_pad_function() {
     let item = module_with_pads(true, |pad| {
         if pad.number == "10" {

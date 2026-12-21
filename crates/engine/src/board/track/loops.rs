@@ -1205,7 +1205,7 @@ impl IslandContext<'_> {
                 contours.push(contour);
                 layers.push(Some(land.layers.clone()));
                 if !self.direct_pad_ties.is_empty() {
-                    pad_ties.push(self.direct_pad_ties.member(&land.key));
+                    pad_ties.push(land.barrel_connected.then(|| self.direct_pad_ties.member(&land.key)).flatten());
                 }
             }
         }
@@ -4588,7 +4588,7 @@ async fn verify_surviving_connectivity_async(
         if local_pi > 0 && local_pi.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if let Some(land) = lands.get(li) {
+        if let Some(land) = lands.get(li).filter(|land| land.barrel_connected) {
             if let Some(&first_port) = pad_key_port.get(&land.key) {
                 surviving_uf.union(first_port, local_pi);
             } else {

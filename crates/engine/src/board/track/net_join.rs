@@ -84,7 +84,10 @@ impl NetJoin {
         let touch = |i: usize, j: usize| {
             let ((_, (a, la, ba), _), (_, (b, lb, bb), _)) = (&nodes[i], &nodes[j]);
             let pads_touch = match (land(i), land(j), pad_ties) {
-                (Some(a), Some(b), Some(ties)) => !allows_direct_pad_tie(ties.member(&a.key), ties.member(&b.key)),
+                (Some(a), Some(b), Some(ties)) => !allows_direct_pad_tie(
+                    a.barrel_connected.then(|| ties.member(&a.key)).flatten(),
+                    b.barrel_connected.then(|| ties.member(&b.key)).flatten(),
+                ),
                 (Some(_), Some(_), None) => false,
                 _ => true,
             };
@@ -97,9 +100,9 @@ impl NetJoin {
                 && a.touches(b)
         };
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
-        // Lands of one pad are adjacent in node order.
+        // Barrel-connected lands of one pad are adjacent in node order.
         for i in 1..nodes.len() {
-            if land(i - 1).zip(land(i)).is_some_and(|(a, b)| a.key == b.key) {
+            if land(i - 1).zip(land(i)).is_some_and(|(a, b)| a.barrel_connected && b.barrel_connected && a.key == b.key) {
                 join(&mut parent, i - 1, i);
             }
         }

@@ -319,9 +319,11 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             for land in projected {
                 yield_unit().await;
                 land.validate_material().map_err(CommandError::Unavailable)?;
-                for (endpoint, address) in endpoints.iter_mut().zip(addresses) {
-                    if address == (Some(id.as_str()), Some(land.key.1.as_str())) {
-                        endpoint.get_or_insert(lands.len());
+                if land.barrel_connected {
+                    for (endpoint, address) in endpoints.iter_mut().zip(addresses) {
+                        if address == (Some(id.as_str()), Some(land.key.1.as_str())) {
+                            endpoint.get_or_insert(lands.len());
+                        }
                     }
                 }
                 lands.push(land);
@@ -374,7 +376,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     let mut before = vec![None; no_removals.len()];
     let original = contacts.walk(to, &no_removals, &mut before).await;
     let from_key = &lands[from].key;
-    let same_from = |pad: usize| lands.get(pad).is_some_and(|land| &land.key == from_key);
+    let same_from = |pad: usize| lands.get(pad).is_some_and(|land| land.barrel_connected && &land.key == from_key);
     let Some(mut first) = before[from] else {
         return Err(CommandError::InvalidParams("The pads are not joined by routed copper.".into()));
     };
@@ -390,7 +392,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
         }
     }
     let mut protected = no_removals.clone();
-    for pad in (0..lands.len()).filter(|&pad| !same_from(pad)) {
+    for pad in (0..lands.len()).filter(|&pad| lands[pad].barrel_connected && !same_from(pad)) {
         yield_unit().await;
         let mut node = pad;
         while let Some(parent) = before[node] {
@@ -422,7 +424,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     }
     let mut after = vec![None; remove.len()];
     contacts.walk(to, &remove, &mut after).await;
-    for pad in 0..lands.len() {
+    for pad in (0..lands.len()).filter(|&pad| lands[pad].barrel_connected) {
         yield_unit().await;
         let retained = if same_from(pad) { after[pad].is_none() } else { before[pad].is_none() || after[pad].is_some() };
         if !retained {
@@ -615,7 +617,9 @@ impl Contacts {
         let mut by_pad = BTreeMap::<_, Vec<_>>::new();
         for (index, land) in lands.iter().enumerate() {
             yield_unit().await;
-            by_pad.entry(&land.key).or_default().push(index);
+            if land.barrel_connected {
+                by_pad.entry(&land.key).or_default().push(index);
+            }
         }
         let mut pad_group = vec![None; lands.len()];
         let mut pad_groups = Vec::new();
@@ -719,13 +723,16 @@ async fn airwire_delta(
     let mut copper = Copper::default();
     for (node, land) in lands.iter().enumerate() {
         yield_unit().await;
-        if parent.get(node).copied().flatten().is_some() {
+        if land.barrel_connected && parent.get(node).copied().flatten().is_some() {
             // Before any other walk, these are precisely the original component.
             copper.pads.insert(land.key.clone(), to);
         }
     }
     for (node, land) in lands.iter().enumerate() {
         yield_unit().await;
+        if !land.barrel_connected {
+            continue;
+        }
         let in_affected = super::super::Pad::parse(&land.key.0, &land.key.1)
             .and_then(|pad| view.project().board.component_pin_for(pad))
             .is_some_and(|terminal| affected_terminals.contains(&terminal));
@@ -734,7 +741,7 @@ async fn airwire_delta(
             DELTA_WALKS.with(|walks| walks.set(walks.get() + 1));
             for member in contacts.walk(node, no_removals, parent).await {
                 yield_unit().await;
-                if let Some(land) = lands.get(member) {
+                if let Some(land) = lands.get(member).filter(|land| land.barrel_connected) {
                     copper.pads.insert(land.key.clone(), node);
                 }
             }
@@ -746,7 +753,7 @@ async fn airwire_delta(
         yield_unit().await;
         old.insert((line.net, edge(&line.from, &line.to)));
     }
-    if let Some(land) = lands.get(from) {
+    if let Some(land) = lands.get(from).filter(|land| land.barrel_connected) {
         copper.pads.insert(land.key.clone(), lands.len());
     }
     let address = |end: &Endpoint| json!({"footprint":end.footprint,"pad":end.pad.number.as_str()});
