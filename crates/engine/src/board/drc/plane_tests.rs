@@ -410,7 +410,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
         "reason": "Request-local plane web waiver",
         "expected_revision": s.revision()
     });
-    s.apply(crate::board::drc::waivers::WAIVE, &params).unwrap();
+    s.apply(crate::board::drc::waivers::WAIVE_FINDING, &params).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&saved);
     let text = String::from_utf8_lossy(&saved[&path]);
