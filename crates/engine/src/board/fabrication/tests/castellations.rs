@@ -210,6 +210,10 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
     let pad10_lands: Vec<_> = lands.iter().filter(|land| land.key == pad10_key).collect();
     assert_eq!(pad10_lands.len(), 2, "clipped U-shaped compound land splits into drilled and detached arms");
     assert_eq!(pad10_lands.iter().filter(|land| land.barrel_connected).count(), 1);
+    let detached_land = pad10_lands.iter().find(|land| !land.barrel_connected).unwrap();
+    assert!(detached_land.net.is_none());
+    assert!(detached_land.role_membership.is_none());
+    assert!(detached_land.round_drill.is_none());
     let layer = pad10_lands[0].layers[0];
     let probe = |id: u128, x_nm: i64, y_nm: i64| track::Track {
         id: Uuid::from_u128(id),
@@ -235,19 +239,17 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
     check_in_steps(&s);
     assert!(view(&s).fabrication_outputs().is_ok());
 
-    // A layer group clipped entirely outside the board has no barrel-connected copper and cannot bind.
-    let detached_override = module_with_pads(true, |pad| {
-        if pad.number == "1" {
-            let geometry = LandGeometry { width_nm: 600_000, height_nm: 600_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
-            let land = OffsetLand { geometry, offset: Point { x_nm: -2_000_000, y_nm: 0 } };
-            let copper = vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } }];
-            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
-        }
-    });
-    let mut s_empty = place_castellated_board(&detached_override, 0);
-    let board = view(&s_empty).target.board;
-    assert!(s_empty.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s_empty.revision()})).is_err());
-    assert!(view(&s_empty).fabrication_outputs().is_err());
+    // Moving the board edge outside the U-bridge leaves the pad unclipped (single continuous land)
+    // and breaks the castellation binding, confirming profiling alone severed the two arms.
+    move_edge(&mut s, -2_000_000, 0);
+    let unclipped_lands = track::lands(view(&s));
+    let unclipped_pad10: Vec<_> = unclipped_lands.iter().filter(|land| land.key == pad10_key).collect();
+    assert_eq!(unclipped_pad10.len(), 1);
+    let (unclipped_islands, _) = track::islands(&unclipped_lands, &tracks, &[]);
+    assert_eq!(unclipped_islands.tracks[&drilled_arm.id], unclipped_islands.pads[&pad10_key]);
+    assert_eq!(unclipped_islands.tracks[&detached_arm_a.id], unclipped_islands.pads[&pad10_key]);
+    assert!(s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).is_err());
+    assert!(view(&s).fabrication_outputs().is_err());
 }
 
 #[test]
@@ -338,7 +340,11 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     assert!(!report.counts.contains_key(&Kind::OutsideBoard), "{report:?}");
     let after_paste = view(&s).fabrication_outputs().unwrap();
     assert_eq!(read_gerber(&after_paste, TOP[0]).flashes.len(), 20);
-    assert_eq!(read_gerber(&after_paste, ("-PTH.gbr", "Plated,1,2,PTH", "Positive")).flashes.len(), 20);
+    assert_eq!(read_xnc(file(&after_paste, "-PTH.drl")).unwrap().hit_records.len(), 20);
+    let with_maps = view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, ..Default::default() }).unwrap();
+    let drill_map = read_gerber(&with_maps.files, ("-PTH.gbr", "Plated,1,2,PTH", "Positive"));
+    assert_eq!(drill_map.flashes.len(), 20);
+    assert!(drill_map.flashes.iter().all(|(_, ap)| ap.function == Some("CastellatedDrill")));
 
     // Undo, redo, and save/reopen preserve deterministic bytes and export parity.
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
