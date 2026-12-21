@@ -422,7 +422,19 @@ impl WireEndsJob {
                     for (&id, &at) in range.take(remaining) {
                         self.last_junction = Some(id);
                         processed += 1;
-                        check_wire_junction(project, sheet, sheet_target, &self.degree, &self.owners, &self.named, &self.entries, id, at, report, screen);
+                        check_wire_junction(
+                            project,
+                            sheet,
+                            sheet_target,
+                            &self.degree,
+                            &self.owners,
+                            &self.named,
+                            &self.entries,
+                            id,
+                            at,
+                            report,
+                            screen,
+                        );
                     }
                     *completed += processed;
                     remaining -= processed;

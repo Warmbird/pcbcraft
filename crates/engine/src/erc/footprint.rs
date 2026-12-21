@@ -179,11 +179,16 @@ fn check_component(
     }
     let part_id = part.id();
     let key = format!("{rule}/{part_id}");
-    if screen.covers(&key, None, || circuit, || {
-        let target = Target { part: part_id.clone(), reference: part.reference().to_owned() };
-        let appearances = materialize_appearances(project, units);
-        waivers::Finding::Footprint(Finding { key: key.clone(), rule, severity: "error", target, footprint: footprint.clone(), appearances })
-    }) {
+    if screen.covers(
+        &key,
+        None,
+        || circuit,
+        || {
+            let target = Target { part: part_id.clone(), reference: part.reference().to_owned() };
+            let appearances = materialize_appearances(project, units);
+            waivers::Finding::Footprint(Finding { key: key.clone(), rule, severity: "error", target, footprint: footprint.clone(), appearances })
+        },
+    ) {
         return;
     }
     if listed {

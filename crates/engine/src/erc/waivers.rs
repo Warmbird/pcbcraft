@@ -141,9 +141,7 @@ impl Screen {
             self.waived.push(waived);
         }
         for (waiver, changed) in tail.open {
-            if changed
-                && let Some((_, open_changed)) = self.open.iter_mut().find(|(open, _)| open.finding == waiver.finding)
-            {
+            if changed && let Some((_, open_changed)) = self.open.iter_mut().find(|(open, _)| open.finding == waiver.finding) {
                 *open_changed = true;
             }
         }
@@ -189,10 +187,8 @@ impl Screen {
 
     /// The covered findings in rule order, and the waivers left without one.
     pub(crate) fn finish(self) -> (Vec<Waived>, Vec<StaleWaiver>) {
-        let stale = self
-            .open
-            .into_iter()
-            .map(|(waiver, changed)| StaleWaiver { status: if changed { Stale::Changed } else { Stale::NotFound }, waiver });
+        let stale =
+            self.open.into_iter().map(|(waiver, changed)| StaleWaiver { status: if changed { Stale::Changed } else { Stale::NotFound }, waiver });
         (self.waived, stale.collect())
     }
 }
