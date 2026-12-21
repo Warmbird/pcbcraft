@@ -19,7 +19,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     REMOVE_LOOPS,
     board::{
-        arc::{ArcGeometry, Direction},
+        arc::{Direction, geometry::ArcGeometry},
         track::{
             MIN_WIDTH_NM,
             preparation::{CopperEditJob, PreparedCopperEdit},
