@@ -2,12 +2,13 @@
 
 use super::{Action, Edit, Value};
 use crate::board_drc::jobs::Queue;
-use pcbcraft_chrome::properties;
+use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::TerminalSwapJob;
 
 #[derive(Debug, Default)]
 pub(super) struct SwapDraft {
     gate: bool,
+    allow_routed: bool,
     from: String,
     to: String,
     pub(super) review: Option<Value>,
@@ -31,6 +32,7 @@ pub(super) fn show(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, body_heigh
             let draft = edit.swap.as_mut()?;
             ui.label("Exchange two terminals or units from the same group in the pinned symbol. Review the pad connections before applying.");
             let changed = ui.checkbox(&mut draft.gate, "Swap gates (units)").changed()
+                | ui.checkbox(&mut draft.allow_routed, "Include routed connections").changed()
                 | properties::text(ui, "First ID", &mut draft.from).changed()
                 | properties::text(ui, "Second ID", &mut draft.to).changed();
             if changed {
@@ -63,11 +65,23 @@ pub(super) fn show(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, body_heigh
                     gate: draft.gate,
                     from: draft.from.clone(),
                     to: draft.to.clone(),
+                    allow_routed: draft.allow_routed,
                 });
             }
             if let Some(change) = draft.review.as_ref().and_then(|review| review.get("changes")?.get(0)) {
                 let text = |key: &str| change.get(key).and_then(Value::as_str).unwrap_or_default();
                 ui.strong(format!("{} {}: {} ↔ {}", text("reference"), text("kind"), text("from"), text("to")));
+                if let Some(saved_nm) = change.get("estimated_length_saved_nm").and_then(Value::as_i64) {
+                    let summary = if saved_nm >= 0 {
+                        format!("Estimated length saved: {}", units::label(saved_nm, edit.unit))
+                    } else {
+                        format!("Estimated length change: +{} longer", units::label(saved_nm.saturating_neg(), edit.unit))
+                    };
+                    ui.label(summary);
+                }
+                if change.get("touches_routed_copper").and_then(Value::as_bool).unwrap_or(false) {
+                    ui.label("Touches routed copper; existing routing is left unchanged.");
+                }
                 if let Some(pads) = change.get("pads").and_then(Value::as_array) {
                     for row in pads {
                         let pad = row.get("pad").and_then(Value::as_str).unwrap_or("?");

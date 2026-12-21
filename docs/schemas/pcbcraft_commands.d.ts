@@ -2090,6 +2090,11 @@ export interface CommandSignatures {
     "expected_revision": number;
     "token": string;
   }): unknown;
+  "pcb.apply_terminal_swap"(options: {
+    "board": string;
+    "expected_revision": number;
+    "plan_token": string;
+  }): unknown;
   "pcb.apply_update"(options: {
     "accept_loss"?: Array<string>;
     "board"?: string;
@@ -2194,6 +2199,9 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.cancel_relation_preview"(options: {
     "token": string;
+  }): unknown;
+  "pcb.cancel_terminal_swap"(options: {
+    "plan_token": string;
   }): unknown;
   "pcb.cancel_update"(options: {
     "plan_token": string;
@@ -4164,6 +4172,15 @@ export interface CommandSignatures {
       "pick": (0 | 1);
       "relation": string;
     }>;
+  }): unknown;
+  "pcb.preview_terminal_swap"(options: {
+    "allow_routed"?: boolean;
+    "board": string;
+    "expected_revision": number;
+    "footprint": string;
+    "from": string;
+    "kind": ("pin" | "gate");
+    "to": string;
   }): unknown;
   "pcb.preview_update"(options: {
     "board"?: string;

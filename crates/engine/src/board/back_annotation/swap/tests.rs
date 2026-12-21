@@ -495,17 +495,56 @@ fn browser_swap_matches_native_on_unsaved_multisheet_with_no_connect_and_reports
     assert!(!error.contains("EOF while parsing"), "{error}");
 }
 
-/// Browser preparation must refuse tracks, zones, circular arcs and teardrops in O(1)
-/// before creating a job or starting document capture.
+/// Browser swap worker transport skips embedded 3D STEP models and base64-encodes non-UTF-8
+/// packaged project assets so valid projects never fail UTF-8 validation.
 #[test]
-fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
+fn browser_swap_handles_binary_assets_and_skips_step_models() {
+    let (s, params) = fixture(true, true);
+    let mut snapshot = s.snapshot().unwrap().as_ref().clone();
+    let payloads = Arc::make_mut(&mut snapshot.asset_payloads);
+    let binary_asset = b"\x89PNG\r\n\x1a\n\xff\x00\xfe\x80packaged-binary-asset".to_vec();
+    let (asset_path, _) = crate::persistence::assets::store(payloads, binary_asset.clone()).unwrap();
+    let model_sha = "a".repeat(64);
+    let model_bytes: Arc<[u8]> = Arc::from(b"\xff\xfeISO-10303-21;\x00\x80binary-step".as_slice());
+    crate::persistence::assets::insert_model(payloads, &model_sha, model_bytes.clone()).unwrap();
+    let model_path = crate::persistence::assets::model_asset_path(&model_sha);
+    let base = Arc::new(snapshot);
+
+    let mut browser = Session::default();
+    browser.open_snapshot(base.clone());
+    let mut native = Session::default();
+    native.open_snapshot(base);
+
+    let mut swap_params = pin_swap_params(params);
+    swap_params["expected_revision"] = json!(browser.revision());
+    let mut job = browser.prepare_terminal_swap(&swap_params).unwrap();
+    let request = (1..256).find_map(|_| job.capture_browser_request(1).unwrap()).unwrap();
+    assert!(request.contains("\"binary_documents\":{"), "expected binary_documents in request");
+    assert!(request.contains(&asset_path), "expected packaged binary asset in worker request");
+    assert!(!request.contains(&model_path), "STEP model assets must be omitted from worker request");
+
+    let response = worker::execute(&request).unwrap();
+    let report = browser.install_terminal_swap_preview(job.accept_browser_response(&response).unwrap().unwrap()).unwrap();
+    let expected = run(&mut native, PREVIEW_SWAP, swap_params);
+    assert_eq!(report["back_annotation_preview"]["changes"], expected["back_annotation_preview"]["changes"]);
+
+    browser.apply(APPLY_SWAP, &approval(&report)).unwrap();
+    native.apply(APPLY_SWAP, &approval(&expected)).unwrap();
+    let browser_after = browser.snapshot().unwrap();
+    let native_after = native.snapshot().unwrap();
+    assert_eq!(browser_after.asset_payload(&asset_path), Some(binary_asset.as_slice()));
+    assert_eq!(browser_after.asset_payload(&model_path), Some(model_bytes.as_ref()));
+    assert_browser_matches_native(&browser_after, &native_after);
+}
+
+/// Browser preparation must refuse teardrops in O(1) before creating a job or starting capture.
+#[test]
+fn browser_prepare_refuses_teardrop_boards_immediately() {
     use crate::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP,
         board::{
-            arc::{self, ArcTrack, Direction},
             setup::LayerPurpose,
             teardrop::{self, Length, Parameters, Record},
-            zones::ADD_ZONE,
         },
         schematic::Point,
     };
@@ -522,54 +561,6 @@ fn browser_prepare_refuses_routed_arc_teardrop_and_zone_boards_immediately() {
         assert!(s.swap_plan.is_none());
     };
 
-    // 1. Straight track
-    let (mut s, params) = fixture(true, true);
-    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
-    run(
-        &mut s,
-        ADD_TRACKS,
-        json!({"board":params["board"],"layer":layer,"points":[{"x_nm":0,"y_nm":20_000_000},{"x_nm":5_000_000,"y_nm":20_000_000}]}),
-    );
-    assert_refused_immediately(&mut s, params, "terminal swaps require a board without tracks, vias or copper zones");
-
-    // 2. Copper zone (no tracks or vias)
-    let (mut s, params) = fixture(true, true);
-    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let p = s.project().unwrap();
-    let layer =
-        p.board_view(p.board_target().unwrap()).unwrap().setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
-    let nets = p.inspect_net_registry().unwrap();
-    let zone_points = [
-        Point { x_nm: 0, y_nm: 20_000_000 },
-        Point { x_nm: 10_000_000, y_nm: 20_000_000 },
-        Point { x_nm: 10_000_000, y_nm: 30_000_000 },
-        Point { x_nm: 0, y_nm: 30_000_000 },
-    ];
-    run(
-        &mut s,
-        ADD_ZONE,
-        json!({"board":params["board"],"layer":layer,"points":zone_points,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}),
-    );
-    assert_refused_immediately(&mut s, params, "terminal swaps require a board without tracks, vias or copper zones");
-
-    // 3. Circular arc (no straight tracks, vias or zones)
-    let (mut s, params) = fixture(true, true);
-    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
-    let arc = ArcTrack {
-        id: Uuid::from_u128(0xa11c),
-        layer,
-        width_nm: 250_000,
-        center: Point { x_nm: 0, y_nm: 20_000_000 },
-        start: Point { x_nm: 5_000_000, y_nm: 20_000_000 },
-        end: Point { x_nm: 0, y_nm: 25_000_000 },
-        direction: Direction::Clockwise,
-    };
-    run(&mut s, arc::SET_ARCS, json!({"board":params["board"],"arcs":[arc]}));
-    assert_refused_immediately(&mut s, params, arc::UNSUPPORTED);
-
-    // 4. Teardrops (both command-authored and isolated teardrop-only board check)
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
     let p = s.project().unwrap();
@@ -915,25 +906,146 @@ fn swap_refuses_an_exchanged_terminal_with_two_pads() {
     assert_preview_refused(&mut s, pin_swap_params(params), "a swap must exchange distinct terminals with one accepted pad each");
 }
 
-/// A clean layout can preview; its first track makes the same request unsafe for this slice.
+/// Unrelated routed copper is left intact; routed copper touching an exchanged pad or a zone on
+/// an exchanged net is refused by default and allowed only with `allow_routed: true`.
 #[test]
-fn swap_refuses_to_reconnect_an_already_routed_layout() {
-    let (mut s, mut params) = fixture(true, true);
-    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    run(&mut s, PREVIEW_SWAP, params.clone());
-    let setup = s.project().unwrap().board_setup().unwrap();
-    let layer = setup.layers().iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
+fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() {
+    use crate::{
+        ADD_TRACKS, INITIALIZE_BOARD_SETUP,
+        board::{
+            arc::{self, ArcTrack, Direction},
+            setup::LayerPurpose,
+            zones::ADD_ZONE,
+        },
+        schematic::Point,
+    };
+
+    // 1. Unrelated track does not block preview or apply and is preserved unchanged.
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     run(
         &mut s,
-        crate::ADD_TRACKS,
-        json!({"board":params["board"],"layer":layer,
-        "points":[{"x_nm":0,"y_nm":20_000_000},{"x_nm":5_000_000,"y_nm":20_000_000}]}),
+        ADD_TRACKS,
+        json!({"board":params["board"],"layer":layer,"points":[{"x_nm":0,"y_nm":20_000_000},{"x_nm":5_000_000,"y_nm":20_000_000}]}),
     );
-    let before = s.snapshot().unwrap();
-    params["expected_revision"] = json!(s.revision());
-    assert!(s.execute(PREVIEW_SWAP, &params).unwrap_err().to_string().contains("without tracks, vias or copper zones"));
-    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-    assert!(s.swap_plan.is_none());
+    let track_before = s.project().unwrap().board.tracks.clone();
+    let pin_params = pin_swap_params(params.clone());
+    let unrelated = run(&mut s, PREVIEW_SWAP, pin_params.clone());
+    assert_eq!(unrelated["back_annotation_preview"]["changes"][0]["touches_routed_copper"], false);
+    run(&mut s, APPLY_SWAP, approval(&unrelated));
+    assert_eq!(s.project().unwrap().board.tracks, track_before);
+
+    // 2. Track touching an exchanged pad is refused by default and allowed with allow_routed: true.
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let p = s.project().unwrap();
+    let board_view = p.board_view(p.board_target().unwrap()).unwrap();
+    let layer = board_view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let pad2 = board_view.footprints().next().unwrap().pads.iter().find(|pad| pad.number == "2").unwrap().center;
+    let stub = Point { x_nm: pad2.x_nm, y_nm: pad2.y_nm + 3_000_000 };
+    run(&mut s, ADD_TRACKS, json!({"board":params["board"],"layer":layer,"points":[pad2, stub]}));
+    let pin_params = pin_swap_params(params.clone());
+    assert_preview_refused(
+        &mut s,
+        pin_params.clone(),
+        "swap touches routed copper; pass allow_routed: true to include routed connections",
+    );
+    let tracks_before = s.project().unwrap().board.tracks.clone();
+    let mut opt_in = pin_params;
+    opt_in["allow_routed"] = json!(true);
+    let preview = run(&mut s, PREVIEW_SWAP, opt_in);
+    assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+    run(&mut s, APPLY_SWAP, approval(&preview));
+    assert_eq!(s.project().unwrap().board.tracks, tracks_before);
+
+    // 3. Circular arc touching an exchanged pad is refused by default and allowed with allow_routed: true.
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let p = s.project().unwrap();
+    let board_view = p.board_view(p.board_target().unwrap()).unwrap();
+    let layer = board_view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let pad2 = board_view.footprints().next().unwrap().pads.iter().find(|pad| pad.number == "2").unwrap().center;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa11c),
+        layer,
+        width_nm: 250_000,
+        center: Point { x_nm: pad2.x_nm, y_nm: pad2.y_nm + 2_000_000 },
+        start: pad2,
+        end: Point { x_nm: pad2.x_nm + 2_000_000, y_nm: pad2.y_nm + 2_000_000 },
+        direction: Direction::Clockwise,
+    };
+    run(&mut s, arc::SET_ARCS, json!({"board":params["board"],"arcs":[arc]}));
+    let mut pin_params = pin_swap_params(params.clone());
+    assert_preview_refused(
+        &mut s,
+        pin_params.clone(),
+        "swap touches routed copper; pass allow_routed: true to include routed connections",
+    );
+    pin_params["allow_routed"] = json!(true);
+    let preview = run(&mut s, PREVIEW_SWAP, pin_params);
+    assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+
+    // 4. Copper zone on an exchanged net is refused by default and allowed with allow_routed: true.
+    let (mut s, params) = fixture(true, true);
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let p = s.project().unwrap();
+    let layer =
+        p.board_view(p.board_target().unwrap()).unwrap().setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let nets = p.inspect_net_registry().unwrap();
+    let zone_points = [
+        Point { x_nm: 0, y_nm: 20_000_000 },
+        Point { x_nm: 10_000_000, y_nm: 20_000_000 },
+        Point { x_nm: 10_000_000, y_nm: 30_000_000 },
+        Point { x_nm: 0, y_nm: 30_000_000 },
+    ];
+    run(
+        &mut s,
+        ADD_ZONE,
+        json!({"board":params["board"],"layer":layer,"points":zone_points,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}),
+    );
+    let mut gate_params = params;
+    assert_preview_refused(
+        &mut s,
+        gate_params.clone(),
+        "swap touches routed copper; pass allow_routed: true to include routed connections",
+    );
+    gate_params["allow_routed"] = json!(true);
+    let preview = run(&mut s, PREVIEW_SWAP, gate_params);
+    assert_eq!(preview["back_annotation_preview"]["changes"][0]["touches_routed_copper"], true);
+}
+
+/// Preview reports exact before/after accepted-ratsnest airwire length and estimated length saved.
+#[test]
+fn swap_preview_reports_estimated_length_saved() {
+    use crate::{SET_FOOTPRINT_TRANSFORM, board::placement_report::airwire_length_nm};
+
+    let (mut s, params) = fixture(true, true);
+    let fps: Vec<_> = s.project().unwrap().boards().next().unwrap().footprint_ids().collect();
+    // Place the two peer resistors on opposite sides of U3 so swapping pins 2 and 3 changes
+    // the total airwire length cleanly.
+    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[1],"x_nm":0,"y_nm":-20_000_000,"rotation":0,"bottom":false}));
+    run(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":params["board"],"footprint":fps[2],"x_nm":0,"y_nm":20_000_000,"rotation":0,"bottom":false}));
+
+    let pin_params = pin_swap_params(params);
+    let preview = run(&mut s, PREVIEW_SWAP, pin_params.clone());
+    let change = &preview["back_annotation_preview"]["changes"][0];
+    let before_nm = change["before_length_nm"].as_i64().unwrap();
+    let after_nm = change["after_length_nm"].as_i64().unwrap();
+    let saved_nm = change["estimated_length_saved_nm"].as_i64().unwrap();
+    assert_eq!(saved_nm, before_nm - after_nm);
+    assert_ne!(saved_nm, 0, "crossing vs uncrossing swap should report a non-zero length delta");
+
+    let p = s.project().unwrap();
+    let view = p.board_view(p.board_target().unwrap()).unwrap();
+    let pad_pos = |fp: &str, pad: &str| view.footprints().find(|f| f.id == fp).unwrap().pads.iter().find(|p| p.number == pad).unwrap().center;
+    let expected_before = airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[1], "2"))
+        + airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[2], "2"));
+    let expected_after = airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[1], "2"))
+        + airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[2], "2"));
+    assert_eq!(before_nm, expected_before);
+    assert_eq!(after_nm, expected_after);
+    assert_eq!(saved_nm, expected_before - expected_after);
 }
 
 /// A read-only session may review and discard a swap, but approving it is an edit.

@@ -2,7 +2,8 @@
 use std::{cmp::Ordering, collections::VecDeque};
 
 use super::*;
-use crate::persistence::{Documents, decode_documents, encode_documents};
+use crate::persistence::{Documents, assets, decode_documents, encode_documents};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "terminal-swap\n";
@@ -20,6 +21,8 @@ struct Request {
     defer_net_reconciliation: bool,
     outer_relations: bool,
     documents: BTreeMap<String, String>,
+    #[serde(default)]
+    binary_documents: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -122,65 +125,117 @@ struct SerializeRequest {
     nonce: Uuid,
     out: String,
     pending: VecDeque<(String, Vec<u8>)>,
+    binary: VecDeque<(String, Vec<u8>)>,
+    in_binary: bool,
     current: Option<(Vec<u8>, usize)>,
     first: bool,
 }
 
 impl SerializeRequest {
-    /// Incrementally validate UTF-8 and JSON-escape encoded documents within a bounded byte budget.
+    /// Incrementally serialize UTF-8 documents and base64-encoded packaged assets within a bounded byte budget.
     fn step(&mut self, budget: usize) -> Result<bool, String> {
         let mut remaining = budget.saturating_mul(2048).max(4096);
         while remaining > 0 {
-            if self.current.is_none() {
-                let Some((path, bytes)) = self.pending.pop_front() else {
-                    return Ok(true);
-                };
-                if !self.first {
-                    self.out.push(',');
-                }
-                self.first = false;
-                let key = serde_json::to_string(&path).map_err(|error| error.to_string())?;
-                self.out.push_str(&key);
-                self.out.push_str(":\"");
-                self.current = Some((bytes, 0));
-            }
-            let Some((bytes, offset)) = &mut self.current else {
-                return Ok(true);
-            };
-            let take = remaining.min(bytes.len().saturating_sub(*offset));
-            let end = *offset + take;
-            let slice = &bytes[*offset..end];
-            let valid = match std::str::from_utf8(slice) {
-                Ok(text) => text,
-                Err(error) if error.error_len().is_none() && end < bytes.len() => {
-                    if error.valid_up_to() == 0 {
-                        return Ok(false);
+            if !self.in_binary {
+                if self.current.is_none() {
+                    let Some((path, bytes)) = self.pending.pop_front() else {
+                        self.in_binary = true;
+                        self.first = true;
+                        self.out.push_str("},\"binary_documents\":{");
+                        if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
+                            return Err(WIRE_LIMIT_ERROR.into());
+                        }
+                        continue;
+                    };
+                    if !self.first {
+                        self.out.push(',');
                     }
-                    std::str::from_utf8(&slice[..error.valid_up_to()]).map_err(|err| err.to_string())?
+                    self.first = false;
+                    let key = serde_json::to_string(&path).map_err(|error| error.to_string())?;
+                    self.out.push_str(&key);
+                    self.out.push_str(":\"");
+                    self.current = Some((bytes, 0));
                 }
-                Err(error) => return Err(error.to_string()),
-            };
-            if !valid.is_empty() {
-                let escaped = serde_json::to_string(valid).map_err(|error| error.to_string())?;
-                let inner = escaped.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or("Bad JSON string encoding")?;
-                self.out.push_str(inner);
-                *offset += valid.len();
-                remaining = remaining.saturating_sub(valid.len());
-            }
-            if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
-                return Err(WIRE_LIMIT_ERROR.into());
-            }
-            if *offset >= bytes.len() {
-                self.out.push('"');
-                self.current = None;
+                let Some((bytes, offset)) = &mut self.current else {
+                    continue;
+                };
+                let take = remaining.min(bytes.len().saturating_sub(*offset));
+                let end = *offset + take;
+                let slice = &bytes[*offset..end];
+                let valid = match std::str::from_utf8(slice) {
+                    Ok(text) => text,
+                    Err(error) if error.error_len().is_none() && end < bytes.len() => {
+                        if error.valid_up_to() == 0 {
+                            return Ok(false);
+                        }
+                        std::str::from_utf8(&slice[..error.valid_up_to()]).map_err(|err| err.to_string())?
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                if !valid.is_empty() {
+                    let escaped = serde_json::to_string(valid).map_err(|error| error.to_string())?;
+                    let inner = escaped.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or("Bad JSON string encoding")?;
+                    self.out.push_str(inner);
+                    *offset += valid.len();
+                    remaining = remaining.saturating_sub(valid.len());
+                }
                 if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
                     return Err(WIRE_LIMIT_ERROR.into());
                 }
-            } else if valid.len() < take {
-                return Ok(false);
+                if *offset >= bytes.len() {
+                    self.out.push('"');
+                    self.current = None;
+                    if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
+                        return Err(WIRE_LIMIT_ERROR.into());
+                    }
+                } else if valid.len() < take {
+                    return Ok(false);
+                }
+            } else {
+                if self.current.is_none() {
+                    let Some((path, bytes)) = self.binary.pop_front() else {
+                        return Ok(true);
+                    };
+                    if !self.first {
+                        self.out.push(',');
+                    }
+                    self.first = false;
+                    let key = serde_json::to_string(&path).map_err(|error| error.to_string())?;
+                    self.out.push_str(&key);
+                    self.out.push_str(":\"");
+                    self.current = Some((bytes, 0));
+                }
+                let Some((bytes, offset)) = &mut self.current else {
+                    return Ok(true);
+                };
+                let avail = bytes.len().saturating_sub(*offset);
+                let take = if avail <= remaining {
+                    avail
+                } else {
+                    let aligned = (remaining / 3) * 3;
+                    if aligned == 0 {
+                        return Ok(false);
+                    }
+                    aligned
+                };
+                if take > 0 {
+                    self.out.push_str(&STANDARD.encode(&bytes[*offset..*offset + take]));
+                    *offset += take;
+                    remaining = remaining.saturating_sub(take);
+                }
+                if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
+                    return Err(WIRE_LIMIT_ERROR.into());
+                }
+                if *offset >= bytes.len() {
+                    self.out.push('"');
+                    self.current = None;
+                    if self.out.len() > PREFIX.len() + MAX_WIRE_BYTES {
+                        return Err(WIRE_LIMIT_ERROR.into());
+                    }
+                }
             }
         }
-        Ok(self.current.is_none() && self.pending.is_empty())
+        Ok(self.in_binary && self.current.is_none() && self.binary.is_empty())
     }
 }
 
@@ -241,8 +296,27 @@ impl TerminalSwapJob {
                 self.browser.capture = CaptureState::Idle;
                 return Err(WIRE_LIMIT_ERROR.into());
             }
-            self.browser.capture =
-                CaptureState::Serializing(SerializeRequest { nonce, out, pending: documents.into_iter().collect(), current: None, first: true });
+            let mut pending = VecDeque::new();
+            let mut binary = VecDeque::new();
+            for (path, bytes) in documents {
+                if assets::is_model_asset_path(&path) {
+                    continue;
+                }
+                if assets::is_asset_path(&path) {
+                    binary.push_back((path, bytes));
+                } else {
+                    pending.push_back((path, bytes));
+                }
+            }
+            self.browser.capture = CaptureState::Serializing(SerializeRequest {
+                nonce,
+                out,
+                pending,
+                binary,
+                in_binary: false,
+                current: None,
+                first: true,
+            });
             return Ok(None);
         }
         if let CaptureState::Serializing(state) = &mut self.browser.capture {
@@ -308,7 +382,14 @@ pub fn execute(request: &str) -> Option<String> {
 }
 
 fn check(request: Request) -> Result<Checked, Refusal> {
-    let documents: Documents = request.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+    let mut documents: Documents = request.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+    for (path, encoded) in request.binary_documents {
+        if documents.contains_key(&path) {
+            return Err(Refusal::Invalid(format!("Duplicate swap worker document: {path}")));
+        }
+        let bytes = STANDARD.decode(encoded.as_bytes()).map_err(|error| Refusal::Invalid(error.to_string()))?;
+        documents.insert(path, bytes);
+    }
     let snapshot = decode_documents(&documents).map_err(Refusal::Invalid)?;
     let effective = snapshot.board_view(request.target).ok_or_else(|| Refusal::Invalid("Unknown swap worker board".into()))?.effective_rules();
     let source = Source {

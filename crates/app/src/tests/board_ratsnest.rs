@@ -235,7 +235,10 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     app.views.sync(&app.session);
     app.views.select_board_reference(footprint.clone(), &app.session, app.preferences.selection_follow);
     h.run();
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
     click(&mut h, "Swap pins or gates…");
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
+    h.get_by_label("Include routed connections");
     type_field(&mut h, "First ID", "1");
     type_field(&mut h, "Second ID", "2");
     assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
@@ -243,13 +246,16 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     for _ in 0..12 {
         h.run();
     }
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
     h.get_by_label("U1 pin: 1 ↔ 2");
+    h.get_by_label("Estimated length change: +1 mm longer");
     h.get_by_label("Pad 1: Net-0002 → Unconnected (no-connect: unmarked → marked)");
     h.get_by_label("Pad 2: Unconnected → Net-0002 (no-connect: marked → unmarked)");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     type_field(&mut h, "Second ID", "1");
     assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
     click(&mut h, "Discard swap proposal");
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
     h.get_by_label("Swap pins or gates…");
     assert_eq!(h.state().session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -280,6 +286,11 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         let response = &response["result"];
         let row = &response["back_annotation_preview"]["changes"][0];
         assert_eq!(row["kind"], "pin");
+        assert_eq!(row["touches_routed_copper"], false);
+        assert_eq!(
+            row["estimated_length_saved_nm"].as_i64().unwrap(),
+            row["before_length_nm"].as_i64().unwrap() - row["after_length_nm"].as_i64().unwrap()
+        );
         assert_eq!(row["pads"][0]["pad"], "1");
         assert_eq!(row["pads"][0]["before_net"], "Net-0002");
         assert!(row["pads"][0]["after_net"].is_null());

@@ -75,6 +75,7 @@ struct SwapPreconditions<'a> {
     kind: &'a str,
     from: &'a str,
     to: &'a str,
+    allow_routed: bool,
     swap: SchematicSwap<'a>,
 }
 
@@ -91,12 +92,6 @@ fn check_swap_preconditions<'a>(snapshot: &'a Project, board: BoardTarget, param
         .get(&component)
         .filter(|_| snapshot.component_is_board_eligible(component))
         .ok_or_else(|| CommandError::Unavailable("the footprint is pending removal".into()))?;
-    if !snapshot.board.tracks.is_empty() || !snapshot.board.vias.is_empty() || !snapshot.board.zones.is_empty() {
-        return Err(CommandError::Unavailable("terminal swaps require a board without tracks, vias or copper zones".into()));
-    }
-    if !snapshot.board.arcs.is_empty() {
-        return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
-    }
     if !snapshot.board.teardrops.is_empty() {
         return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
     }
@@ -115,6 +110,7 @@ fn check_swap_preconditions<'a>(snapshot: &'a Project, board: BoardTarget, param
     let kind = params.get("kind").and_then(Value::as_str).unwrap_or_default();
     let from = params.get("from").and_then(Value::as_str).unwrap_or_default();
     let to = params.get("to").and_then(Value::as_str).unwrap_or_default();
+    let allow_routed = params.get("allow_routed").and_then(Value::as_bool).unwrap_or(false);
     let swap = match kind {
         "pin" => {
             part.definition.check_pin_swap(from, to).map_err(CommandError::InvalidParams)?;
@@ -136,7 +132,7 @@ fn check_swap_preconditions<'a>(snapshot: &'a Project, board: BoardTarget, param
     if swap.exchange.is_empty() || swap.exchange.keys().any(|key| package.mapping.get(*key).is_none_or(|pads| pads.pads().len() != 1)) {
         return Err(CommandError::Unavailable("a swap must exchange distinct terminals with one accepted pad each".into()));
     }
-    Ok(SwapPreconditions { id, component, part, accepted, package, kind, from, to, swap })
+    Ok(SwapPreconditions { id, component, part, accepted, package, kind, from, to, allow_routed, swap })
 }
 
 impl Session {
@@ -208,7 +204,7 @@ impl TerminalSwapJob {
     pub fn progress(&self) -> Progress {
         Progress {
             stage: if self.pending.is_some() { "Checking swap documents" } else { "Preparing terminal swap" },
-            completed: if self.done { 7 } else { self.candidate_steps },
+            completed: if self.done { 7 } else { self.candidate_steps.min(6) },
             total: 7,
         }
     }
@@ -262,7 +258,46 @@ impl TerminalSwapJob {
     ) -> Result<PreparedTerminalSwap, CommandError> {
         let snapshot = &source.snapshot;
         let board = source.target();
-        let SwapPreconditions { id, component, part, accepted, package, kind, from, to, swap } = check_swap_preconditions(snapshot, board, &params)?;
+        let SwapPreconditions { id, component, part, accepted, package, kind, from, to, allow_routed, swap } =
+            check_swap_preconditions(snapshot, board, &params)?;
+        let board_view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let has_copper = !snapshot.board.tracks.is_empty()
+            || !snapshot.board.vias.is_empty()
+            || !snapshot.board.arcs.is_empty()
+            || !snapshot.board.zones.is_empty();
+        let (copper, touches_routed) = if has_copper {
+            let presentation = board_view.copper_presentation(!snapshot.board.zones.is_empty()).map_err(CommandError::Unavailable)?;
+            let copper = presentation.copper;
+            let routed_islands: BTreeSet<usize> =
+                copper.tracks.values().chain(copper.vias.values()).chain(copper.arcs.values()).copied().collect();
+            let zone_nets: BTreeSet<Uuid> = snapshot.board.zones.iter().map(|zone| zone.net).collect();
+            let mut island_footprints: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+            if !snapshot.board.zones.is_empty() {
+                for ((fp, _), &island) in &copper.pads {
+                    island_footprints.entry(island).or_default().insert(fp.as_str());
+                }
+            }
+            let touches_routed = swap.exchange.keys().any(|&terminal| {
+                let Some(pad) = package.mapping.get(terminal).and_then(|pads| pads.pads().first()) else {
+                    return false;
+                };
+                let key = (id.to_owned(), pad.clone());
+                let on_routed_island = copper
+                    .pads
+                    .get(&key)
+                    .is_some_and(|island| routed_islands.contains(island) || island_footprints.get(island).is_some_and(|fps| fps.len() > 1));
+                let on_zone_net = presentation.pad_nets.get(&key).is_some_and(|(net_id, _)| zone_nets.contains(net_id));
+                on_routed_island || on_zone_net
+            });
+            (copper, touches_routed)
+        } else {
+            (super::super::track::Copper::default(), false)
+        };
+        if touches_routed && !allow_routed {
+            return Err(CommandError::Unavailable(
+                "swap touches routed copper; pass allow_routed: true to include routed connections".into(),
+            ));
+        }
         yield_unit().await;
         // Group declarations compare primary types, but the placed part can select alternates.
         let active: BTreeMap<_, _> = part
@@ -323,14 +358,31 @@ impl TerminalSwapJob {
                 "before_no_connect":before_no_connect,"after_no_connect":after_no_connect})
             })
             .collect::<Vec<_>>();
+        let before_nets = affected_net_indices(accepted, &swap);
+        let before_ratsnest = board_view.build_ratsnest::<true>(&copper, Some(&before_nets)).await.map_err(CommandError::Unavailable)?;
         yield_unit().await;
         after.source = update::capture_source(&next)?;
         Arc::make_mut(&mut next.board).baseline = Some(Arc::new(after));
+        let after_nets = next.board.baseline.as_deref().map(|baseline| affected_net_indices(baseline, &swap)).unwrap_or_default();
+        let after_view = next.board_view(board).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let after_ratsnest = after_view.build_ratsnest::<true>(&copper, Some(&after_nets)).await.map_err(CommandError::Unavailable)?;
+        let total_length_nm = |ratsnest: &super::super::ratsnest::Ratsnest| -> i64 {
+            ratsnest
+                .lines
+                .iter()
+                .map(|line| super::super::placement_report::airwire_length_nm(line.from.position, line.to.position))
+                .fold(0_i64, i64::saturating_add)
+        };
+        let before_length_nm = total_length_nm(&before_ratsnest);
+        let after_length_nm = total_length_nm(&after_ratsnest);
+        let estimated_length_saved_nm = before_length_nm.saturating_sub(after_length_nm);
         let next = Project::with_allocation_watermark(Arc::new(next), snapshot.numeric_id_high_water);
         let token = crate::fresh_id()?;
         let revision = source.revision();
         let report = json!({"revision":revision,"back_annotation_preview":{"board":board.board,"plan_token":token,"changes":[{
-            "kind":kind,"part_instance":part.id(),"reference":part.reference(),"footprint":id,"from":from,"to":to,"pads":rows
+            "kind":kind,"part_instance":part.id(),"reference":part.reference(),"footprint":id,"from":from,"to":to,
+            "before_length_nm":before_length_nm,"after_length_nm":after_length_nm,
+            "estimated_length_saved_nm":estimated_length_saved_nm,"touches_routed_copper":touches_routed,"pads":rows
         }]}});
         let plan = CachedSwap { source, token, next, highest };
         Ok(PreparedTerminalSwap { plan, request, report })
@@ -546,6 +598,17 @@ fn net_membership(nets: &[NetState], swap: Option<&SchematicSwap<'_>>) -> Vec<(V
         .collect::<Vec<_>>();
     groups.sort_unstable();
     groups
+}
+
+/// Accepted net indices containing any terminal exchanged by `swap`, in ascending order.
+fn affected_net_indices(baseline: &Baseline, swap: &SchematicSwap<'_>) -> Vec<usize> {
+    baseline
+        .nets
+        .iter()
+        .enumerate()
+        .filter(|(_, net)| net.terminals.iter().any(|t| t.component == swap.component && swap.exchange.contains_key(t.terminal.as_str())))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Index the addressed pads in one scan; absent groups are unconnected.

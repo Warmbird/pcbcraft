@@ -407,11 +407,13 @@ shows when a review is preparing. Editing an input clears the preview and discar
 pending work. **Discard swap proposal** leaves both documents alone.
 
 `pcb.preview_terminal_swap` takes explicit `board`, `footprint`, `kind` (`pin`
-or `gate`), `from`, `to`, and `expected_revision`. The exact pinned
+or `gate`), `from`, `to`, optional `allow_routed` (default `false`), and
+`expected_revision`. The exact pinned
 [symbol definition](../libraries/symbol-schema.md#pin-and-gate-swap-groups) must declare both
 members in the same group. The report identifies the part instance and the
-terminal and pad exchanges, with old and new net labels and any before/after
-no-connect marker state. A gate swap exchanges
+terminal and pad exchanges, with old and new net labels, any before/after
+no-connect marker state, `before_length_nm`, `after_length_nm`,
+`estimated_length_saved_nm`, and `touches_routed_copper`. A gate swap exchanges
 the two placed unit identities at their existing locations and keeps shared
 terminals fixed. A pin swap exchanges logical pin roles at fixed drawing slots
 so existing schematic wire paths and symbol geometry stay unchanged. The
@@ -430,8 +432,11 @@ read-only session may preview and cancel a swap; Apply is an edit and returns
 without consuming the reviewed token.
 
 Resolve duplicate part references before previewing a swap. This workflow
-requires a synchronized accepted board without tracks, vias,
-arcs, teardrops or copper zones. It does not reroute copper or run DRC. Each exchanged terminal
+requires a synchronized accepted board without teardrops. Unrelated routed nets
+and copper zones are left untouched. Swaps that touch routed copper or a copper
+zone on an exchanged net are refused unless `allow_routed` is `true` (or
+**Include routed connections** is enabled in Properties). It does not reroute
+copper or run DRC. Each exchanged terminal
 must map to one physical pad. Paired terminals must have matching electrical types
 after applying the part's selected alternate functions. Both gates must be placed
 and have identical body drawings, with matching attachment positions and pin

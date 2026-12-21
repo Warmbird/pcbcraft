@@ -2960,6 +2960,12 @@ const TERMINAL_SWAP_PREVIEW_PARAMS: &[Param] = &[
     Param { required: true, name: "kind", summary: "pin or gate", kind: ParamKind::TerminalSwapKind },
     Param { required: true, name: "from", summary: "First terminal or unit ID", kind: ParamKind::Text },
     Param { required: true, name: "to", summary: "Second terminal or unit ID", kind: ParamKind::Text },
+    Param {
+        required: false,
+        name: "allow_routed",
+        summary: "Include swaps that touch routed copper or copper zones; default false refuses them",
+        kind: ParamKind::Flag,
+    },
     EXPECTED_REVISION,
 ];
 const SWAP_PLAN_TOKEN: Param = Param {

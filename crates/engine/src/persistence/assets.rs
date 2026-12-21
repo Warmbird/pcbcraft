@@ -16,7 +16,7 @@ fn is_digest(name: &str) -> bool {
 }
 
 /// A project asset: `assets/<sha256>`, or an embedded 3D model at `assets/<sha256>.step`.
-pub(super) fn is_asset_path(path: &str) -> bool {
+pub(crate) fn is_asset_path(path: &str) -> bool {
     path.strip_prefix("assets/").is_some_and(is_digest) || is_model_asset_path(path)
 }
 

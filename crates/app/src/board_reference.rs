@@ -46,7 +46,7 @@ pub(super) enum Action {
     Appearance { source: ViewInput, footprint: String, appearance: Option<Text>, offset: Point },
     Rename { source: ViewInput, component: String, reference: String },
     PreviewRename { source: ViewInput, footprint: String, reference: String },
-    PreviewSwap { source: ViewInput, footprint: String, gate: bool, from: String, to: String },
+    PreviewSwap { source: ViewInput, footprint: String, gate: bool, from: String, to: String, allow_routed: bool },
     ApplySwap { source: ViewInput, token: String },
     CancelSwap { token: String },
 }
@@ -106,12 +106,15 @@ impl Edit {
 }
 
 impl State {
-    /// The offset and appearance draft, or an explicit rename, must survive until Apply or Reset.
-    /// A stale draft can only be reloaded, so it no longer holds up review.
+    /// The offset and appearance draft, an explicit rename, or an active terminal swap review must
+    /// survive until Apply, Reset, or Discard. A stale draft can only be reloaded, so it no longer
+    /// holds up review.
     pub(super) fn has_pending_edit(&self, source: ViewInput) -> bool {
-        self.draft
-            .as_ref()
-            .is_some_and(|edit| edit.source == source && self.selected.as_ref() == Some(&edit.footprint) && (edit.dirty || edit.rename.is_some()))
+        self.draft.as_ref().is_some_and(|edit| {
+            edit.source == source
+                && (self.selected.as_ref() == Some(&edit.footprint) && (edit.dirty || edit.rename.is_some() || edit.swap.is_some())
+                    || edit.swap.as_ref().is_some_and(|swap| swap.pending || swap.queue.busy()))
+        })
     }
 
     /// Preserve a draft for repeated selection of the same reference; changing targets drops its draft.
@@ -361,8 +364,8 @@ impl PcbApp {
                 self.preview_reference_rename(source, footprint, reference);
                 return;
             }
-            Action::PreviewSwap { footprint, gate, from, to, .. } => {
-                self.preview_terminal_swap(source, footprint, gate, from, to);
+            Action::PreviewSwap { footprint, gate, from, to, allow_routed, .. } => {
+                self.preview_terminal_swap(source, footprint, gate, from, to, allow_routed);
                 return;
             }
             Action::ApplySwap { token, .. } => {
@@ -393,11 +396,11 @@ impl PcbApp {
     }
 
     /// Capture the current form and queue the shared detached swap preparation.
-    fn preview_terminal_swap(&mut self, source: ViewInput, footprint: String, gate: bool, from: String, to: String) {
+    fn preview_terminal_swap(&mut self, source: ViewInput, footprint: String, gate: bool, from: String, to: String, allow_routed: bool) {
         let Some(target) = self.views.active.board.target else { return };
         let kind = if gate { "gate" } else { "pin" };
         let result = self.session.prepare_terminal_swap(&json!({
-            "board":target.board,"footprint":footprint,"kind":kind,"from":from,"to":to,"expected_revision":source.revision
+            "board":target.board,"footprint":footprint,"kind":kind,"from":from,"to":to,"allow_routed":allow_routed,"expected_revision":source.revision
         }));
         if let Some(edit) = &mut self.views.active.board.reference.draft
             && let Some(swap) = &mut edit.swap
