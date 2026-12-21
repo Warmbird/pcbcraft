@@ -592,7 +592,14 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
 /// Build a board with a straight spine, two parallel removable loops, and one locked parallel
 /// loop so Remove Loops exercises both candidate selection and protected-copper exclusions.
 fn parallel_loops_board() -> (Harness<'static, PcbApp>, String, uuid::Uuid) {
-    let mut h = super::board_views::board_harness();
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let top = super::board_tracks::layer_named(&h, "Top");
     let target = h.state().session.project().unwrap().board_target().unwrap().board;
     let p = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
@@ -607,9 +614,9 @@ fn parallel_loops_board() -> (Harness<'static, PcbApp>, String, uuid::Uuid) {
     let spine = super::board_tracks::tracks(&h)[0].id;
     add(&mut h, vec![p(-4, 0), p(0, 0)]);
     add(&mut h, vec![p(10, 0), p(14, 0)]);
-    add(&mut h, vec![p(0, 0), p(0, 6), p(10, 6), p(10, 0)]);
-    add(&mut h, vec![p(0, 0), p(0, -6), p(10, -6), p(10, 0)]);
-    add(&mut h, vec![p(0, 0), p(0, 3), p(10, 3), p(10, 0)]);
+    add(&mut h, vec![p(0, 0), p(2, 6), p(8, 6), p(10, 0)]);
+    add(&mut h, vec![p(0, 0), p(2, -6), p(8, -6), p(10, 0)]);
+    add(&mut h, vec![p(0, 0), p(3, 3), p(7, 3), p(10, 0)]);
     let locked_seg = super::board_tracks::tracks(&h)
         .into_iter()
         .find(|t| t.start.y_nm == 3_000_000 && t.end.y_nm == 3_000_000)
