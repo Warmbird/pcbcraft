@@ -535,7 +535,7 @@ impl BoardFragment {
         }
         connectivity::validate(project, &circuits, &components)?;
         let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).chain(arcs.iter().map(|a| a.layer)).collect();
-        let layers = view.layers().into_iter().filter(|l| used.contains(&l.id)).collect();
+        let layers: Vec<_> = view.layers().into_iter().filter(|l| used.contains(&l.id)).collect();
         let anchor = footprints
             .first()
             .map(|f| Point { x_nm: f.x_nm, y_nm: f.y_nm })

@@ -933,8 +933,8 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
-    let primary = base.filter(|_| !layers.is_empty()).into_iter().flat_map(move |land| make(key, net, membership, 0, land, layers, drill));
-    primary.chain(entries.into_iter().enumerate().flat_map(move |(index, (layer, land))| {
+    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, membership, 0, land, layers, drill)).unwrap_or_default();
+    primary.into_iter().chain(entries.into_iter().enumerate().flat_map(move |(index, (layer, land))| {
         let Some(key) = secondary_key.as_ref() else { return Vec::new() };
         if let Some(land) = land {
             return make(key.clone(), secondary_net.clone(), membership, index + 1, land, vec![layer], drill);

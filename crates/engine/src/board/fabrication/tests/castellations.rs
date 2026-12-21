@@ -337,8 +337,8 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     assert!(!report.counts.contains_key(&Kind::EdgeClearance), "{report:?}");
     assert!(!report.counts.contains_key(&Kind::OutsideBoard), "{report:?}");
     let after_paste = view(&s).fabrication_outputs().unwrap();
-    assert_eq!(read_gerber(&after_paste.files, TOP[0]).flashes.len(), 20);
-    assert_eq!(read_gerber(&after_paste.files, ("-PTH.gbr", "Plated,1,2,PTH", "Positive")).flashes.len(), 20);
+    assert_eq!(read_gerber(&after_paste, TOP[0]).flashes.len(), 20);
+    assert_eq!(read_gerber(&after_paste, ("-PTH.gbr", "Plated,1,2,PTH", "Positive")).flashes.len(), 20);
 
     // Undo, redo, and save/reopen preserve deterministic bytes and export parity.
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -348,10 +348,10 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     assert_eq!(view(&s).footprints().count(), 1);
     s.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 20);
-    assert_eq!(view(&s).fabrication_outputs().unwrap().files, after_paste.files);
+    assert_eq!(view(&s).fabrication_outputs().unwrap(), after_paste);
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
-    assert_eq!(view(&reopened).fabrication_outputs().unwrap().files, after_paste.files);
+    assert_eq!(view(&reopened).fabrication_outputs().unwrap(), after_paste);
 
     // Copying placement alone omits bindings so the pasted copy stays unresolved and blocks export.
     let mut solo = bound();
