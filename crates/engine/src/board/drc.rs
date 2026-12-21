@@ -1684,7 +1684,9 @@ impl BoardView<'_> {
                     message: format!("Unresolved castellated pad {}: bind one straight exterior edge", item.name),
                     at: item.at,
                     items: vec![item.name.clone()],
+                    clearance: None,
                     nets: Vec::new(),
+                    measure: None,
                 });
             }
         }
@@ -1720,23 +1722,33 @@ impl BoardView<'_> {
                 && let Some((bound, _)) = &land.contact
             {
                 let plated = land.plated_contour();
-                if found.last_crossing.as_ref() != Some(&item.name)
-                    && edges.iter().enumerate().any(|(index, edge)| {
+                if found.last_crossing.as_ref() != Some(&item.name) {
+                    let mut worst: Option<(f64, bool)> = None;
+                    for (index, edge) in edges.iter().enumerate() {
                         if index == *bound {
-                            return false;
+                            continue;
                         }
                         let (gap, crosses) = edge.measure(&plated);
-                        crosses || gap < rules.edge_clearance_nm as f64
-                    })
-                {
-                    found.last_crossing = Some(item.name.clone());
-                    found.push(Violation {
-                        kind: Kind::EdgeClearance,
-                        message: "Castellated pad violates clearance to another board edge".into(),
-                        at: item.at,
-                        items: vec![item.name.clone()],
-                        nets: Vec::new(),
-                    });
+                        if crosses || gap < rules.edge_clearance_nm as f64 {
+                            worst = Some(match worst {
+                                Some((best_gap, true)) if !crosses => (best_gap, true),
+                                Some((best_gap, best_crosses)) if best_crosses == crosses && best_gap <= gap => (best_gap, best_crosses),
+                                _ => (gap, crosses),
+                            });
+                        }
+                    }
+                    if let Some((distance, crosses)) = worst {
+                        found.last_crossing = Some(item.name.clone());
+                        found.push(Violation {
+                            kind: Kind::EdgeClearance,
+                            message: "Castellated pad violates clearance to another board edge".into(),
+                            at: item.at,
+                            items: vec![item.name.clone()],
+                            clearance: None,
+                            nets: Vec::new(),
+                            measure: Some(Measure { crosses, ..Measure::new(distance, rules.edge_clearance_nm) }),
+                        });
+                    }
                 }
                 continue;
             }
