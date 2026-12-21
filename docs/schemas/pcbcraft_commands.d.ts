@@ -576,6 +576,8 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "intent": {
+      "max_length_nm"?: (number | null);
+      "min_length_nm"?: (number | null);
       "working_voltage"?: ({
         "basis": ("dc" | "peak_ac");
         "magnitude": {
@@ -598,6 +600,7 @@ export interface CommandSignatures {
         });
       } | null);
     };
+    "only"?: ("working_voltage" | "length_limits");
     "target": ({
       "address": {
         "net": string;
@@ -3399,6 +3402,27 @@ export interface CommandSignatures {
     "gap_nm"?: number;
     "rotation"?: number;
     "side"?: ("front" | "back");
+  }): unknown;
+  "pcb.placement_length_guide"(options: {
+    "board"?: string;
+    "footprint": string;
+    "limits"?: Array<{
+      "far": {
+        "footprint": string;
+        "pad": string;
+      };
+      "max_length_nm": number;
+      "near_pad": string;
+    }>;
+    "metric"?: ("manhattan" | "octilinear");
+    "pose"?: {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
+      "rotation"?: number;
+      "side"?: ("front" | "back");
+    };
   }): unknown;
   "pcb.placement_report"(options: {
     "board"?: string;
@@ -7410,6 +7434,12 @@ export interface CommandSignatures {
   "view.set_layer_visibility"(options: {
     "mode": ("all" | "active");
     "view": number;
+  }): unknown;
+  /** Window command. */
+  "view.set_length_guide"(options: {
+    "metric"?: ("manhattan" | "octilinear");
+    "view": number;
+    "visible"?: boolean;
   }): unknown;
   /** Window command. */
   "view.set_net_color"(options: {
