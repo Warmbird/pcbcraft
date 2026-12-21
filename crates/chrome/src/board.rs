@@ -421,6 +421,45 @@ pub fn via_with_state(
     }
 }
 
+/// Paint a barrel-only via (no copper ring on the active layer, e.g. removed unused inner land or
+/// out-of-span blind/buried via) while preserving selection, net focus, dimming and preview state.
+#[allow(clippy::too_many_arguments)]
+pub fn via_barrel_with_state(
+    p: &Painter,
+    center: Pos2,
+    drill_radius: f32,
+    selected: bool,
+    preview: bool,
+    emphasized: Option<bool>,
+    state: PreviewState,
+) {
+    let s = canvas_scheme::active();
+    let drill = drill_radius.max(0.5);
+    let outline = if preview {
+        Some(s.route_preview.gamma_multiply(0.8))
+    } else if selected || emphasized == Some(true) {
+        Some(s.selection)
+    } else {
+        None
+    };
+    let fill = if emphasized == Some(false) { s.plated_hole.gamma_multiply(0.45) } else { s.plated_hole };
+    let draw = |painter: &Painter, fill: Color32, outline: Option<Color32>| {
+        if let Some(stroke_color) = outline {
+            painter.circle(center, drill, fill, Stroke::new(1.5, stroke_color));
+        } else {
+            painter.circle_filled(center, drill, fill);
+        }
+    };
+    match state {
+        PreviewState::Solid => draw(p, fill, outline),
+        PreviewState::CommitHatched => {
+            let ink = outline.unwrap_or(s.selection);
+            crate::preview_style::hatched_circle(p, center, drill.max(2.), 0.0, ink, Some(fill));
+        }
+        PreviewState::DeferredDimmed => draw(&deferred_preview_painter(p), fill, Some(s.route_preview.gamma_multiply(0.8))),
+    }
+}
+
 /// Mark a blocking via's copper while preserving its physical drill opening.
 pub fn collision_via(p: &Painter, center: Pos2, radius: f32, drill_radius: f32) {
     via_land(p, center, radius, drill_radius, canvas_scheme::active().collision);

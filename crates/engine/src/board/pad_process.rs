@@ -144,7 +144,7 @@ impl Process {
 }
 
 /// Index only pads with authored process intent so ordinary copper objects stay cheap to prepare.
-pub(super) fn projected(view: BoardView<'_>, includes: impl Fn(Process) -> bool + Copy) -> BTreeMap<String, (Process, bool)> {
+pub(crate) fn projected(view: BoardView<'_>, includes: impl Fn(Process) -> bool + Copy) -> BTreeMap<String, (Process, bool)> {
     let board = &view.project().board;
     if !board
         .definitions

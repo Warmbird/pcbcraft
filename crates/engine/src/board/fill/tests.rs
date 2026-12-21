@@ -39,6 +39,7 @@ fn pour_center_avoids_concavities_holes_and_removed_copper() {
         dropped: 0,
         removed: vec![],
         clearance_nm: 0,
+        isolated_thermals: Default::default(),
     };
     let target = pour_center(&zone, Some(&fill)).unwrap();
     assert_eq!(fill.islands[0].region.contains([target.x_nm, target.y_nm]).unwrap(), Some(true));

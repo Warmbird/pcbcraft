@@ -6202,7 +6202,7 @@ struct BoardPlacementFormat {
     has_pad_overrides: bool,
     /// Whether a board-local pad override carries separate paste openings (board format 67).
     has_windowed_overrides: bool,
-    /// Whether a board-local pad override carries an `unconnected_inner` policy (board format 70).
+    /// Whether a board-local pad override carries an `unconnected_inner` policy (board format 102).
     has_unconnected_inner_overrides: bool,
 }
 

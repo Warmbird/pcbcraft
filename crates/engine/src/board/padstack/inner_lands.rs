@@ -448,6 +448,8 @@ enum UnconnectedInnerPolicy {
 /// One placed physical pad captured for resolution, with its static land per copper layer.
 struct PadRecord {
     key: (String, String),
+    name: String,
+    through_hole: bool,
     layers: Vec<Uuid>,
     lands: Vec<Option<PadLand>>,
     drill: Option<PadContour>,
@@ -580,6 +582,8 @@ pub(crate) struct Work {
     builder: Option<IslandBuilder>,
     islands: Islands,
     layers: BTreeMap<Uuid, LayerIndex>,
+    pad_process: BTreeMap<String, (crate::board::pad_process::Process, bool)>,
+    zone_options: Vec<Option<crate::board::zones::Options>>,
     propagate_queue: VecDeque<RestoredSeed>,
     candidates: Option<BTreeMap<Uuid, CandidateIndex>>,
     probe: Probe,
@@ -613,6 +617,8 @@ impl Work {
             builder: None,
             islands: Islands::default(),
             layers: BTreeMap::new(),
+            pad_process: BTreeMap::new(),
+            zone_options: Vec::new(),
             propagate_queue: VecDeque::new(),
             candidates: None,
             probe: Probe::default(),
@@ -684,6 +690,8 @@ impl Work {
                 let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { continue };
                 self.pads.push(PadRecord {
                     key: (footprint.id.clone(), pad.number.clone()),
+                    name: format!("{}:{}", footprint.id, pad.number),
+                    through_hole: pad.drill_nm.is_some() || pad.plated_slot.is_some(),
                     layers: layers.clone(),
                     lands: layers.iter().map(|&layer| pad.copper_land_on(layer)).collect(),
                     drill: pad.drill_nm.map(|d| PadContour::capsule(pad.center, pad.center, d as f64 / 2.0)),
@@ -853,6 +861,12 @@ impl Work {
             add(arc.layer, Feature::Arc { node: arc_start + idx, geom: *geom }, Bounds::from_arc(geom));
         }
         if let Some(fill) = fill {
+            self.pad_process = crate::board::pad_process::projected(view, |process| process.zone_connection.is_some());
+            self.zone_options = fill
+                .zones
+                .iter()
+                .map(|zf| view.zones().iter().find(|z| z.id == zf.id).and_then(|z| view.project().effective_zone_options(z).ok()))
+                .collect();
             for (zone_idx, zone) in fill.zones.iter().enumerate() {
                 for (island_idx, island) in zone.islands.iter().enumerate() {
                     if let Some(bounds) = island.region.bounds_nm() {
@@ -893,7 +907,7 @@ impl Work {
         fill: Option<&fill::Fill>,
         node: usize,
         persistent: Option<Uuid>,
-        own_pad: Option<&(String, String)>,
+        own_pad: Option<&PadRecord>,
         layer: Uuid,
         contour: &PadContour,
         probe: &mut Probe,
@@ -917,11 +931,25 @@ impl Work {
                 }
             }
             Feature::Zone { zone, island } => fill.is_some_and(|fill| {
-                persistent == Some(fill.zones[*zone].net)
-                    && fill::intersects_copper(&fill.zones[*zone].islands[*island].region, contour, 0).unwrap_or(false)
+                let zf = &fill.zones[*zone];
+                if persistent != Some(zf.net) {
+                    return false;
+                }
+                if let Some(pad) = own_pad {
+                    if zf.isolated_thermals.contains(&pad.name) {
+                        return false;
+                    }
+                    if let Some(options) = self.zone_options.get(*zone).and_then(Option::as_ref) {
+                        let process = self.pad_process.get(&pad.name).map_or_else(crate::board::pad_process::Process::default, |&(p, _)| p);
+                        if process.resolve(options, pad.through_hole).0 == crate::board::pad_process::Connection::None {
+                            return false;
+                        }
+                    }
+                }
+                fill::intersects_copper(&zf.islands[*island].region, contour, 0).unwrap_or(false)
             }),
             Feature::Pad { node: other, contour: pad } => {
-                own_pad.is_none_or(|own| *own != lands[*other].key) && islands.same_net(node, *other) && contour.touches(pad)
+                own_pad.is_none_or(|own| own.key != lands[*other].key) && islands.same_net(node, *other) && contour.touches(pad)
             }
             Feature::Via { node: other, contour: via } => node != *other && islands.same_net(node, *other) && contour.touches(via),
         })
@@ -1007,7 +1035,7 @@ impl Work {
                 .map(|(&layer, static_land)| {
                     let test_contour = static_land.as_ref().map(PadLand::contour).or_else(|| pad.drill.clone());
                     let connected = match (pad_node, test_contour.as_ref()) {
-                        (Some(node), Some(contour)) => self.touches(fill, node, persistent, Some(&pad.key), layer, contour, &mut probe),
+                        (Some(node), Some(contour)) => self.touches(fill, node, persistent, Some(pad), layer, contour, &mut probe),
                         _ => false,
                     };
                     let land = if !self.inner.contains(&layer) || connected || static_land.is_none() {

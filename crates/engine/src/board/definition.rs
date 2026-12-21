@@ -1079,7 +1079,7 @@ impl RectPad {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }
 
-    /// Whether this pad authors an `unconnected_inner` policy (requiring footprint format 22 or board format 70).
+    /// Whether this pad authors an `unconnected_inner` policy (requiring footprint format 27 or board format 102).
     pub(crate) fn has_unconnected_inner(&self) -> bool {
         self.pad_stack.as_deref().is_some_and(super::padstack::PadStack::has_unconnected_inner)
     }

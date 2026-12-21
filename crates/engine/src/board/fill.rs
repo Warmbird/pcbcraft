@@ -131,6 +131,9 @@ pub struct ZoneFill {
     pub dropped: usize,
     pub removed: Vec<RemovedIsland>,
     pub clearance_nm: i64,
+    /// Same-net pads (`footprint-<id>:<pad>`) whose thermal relief produced zero connected spokes
+    /// on this `(zone, layer)` (or were isolated after failing to stabilize with spokes).
+    pub(crate) isolated_thermals: BTreeSet<String>,
 }
 
 /// A modeled group in the completed fill graph. IDs are local to this result and give neither
@@ -431,6 +434,9 @@ struct ZoneSources<'a> {
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
     solids: &'a Solids,
+    /// `(zone_id, layer_id, pad_name)` entries forced to isolated (`Connection::None`) after an
+    /// earlier convergence pass found zero thermal spokes to the restored land.
+    forced_isolated: &'a BTreeSet<(Uuid, Uuid, String)>,
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -451,7 +457,7 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules, solids, forced_isolated } = *sources;
     let rules = view.effective_rules().values;
     let (minimum, classes) = &zone_rules[&zone.net];
     let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
@@ -526,6 +532,7 @@ fn zone_fill(
     check_cancel(canceled)?;
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
+    let mut isolated_thermals = BTreeSet::new();
     // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
     // footprint overrides still win in `Process::resolve`, which also raises every spoke to the
     // zone's minimum width so the trim below keeps it. Clearances above are unaffected.
@@ -533,7 +540,11 @@ fn zone_fill(
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
     for (index, pad) in scope {
-        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&thermal_options, pad.through_hole);
+        let (mut connection, thermal_gap, spoke_width) = pad.process.resolve(&thermal_options, pad.through_hole);
+        if connection == Connection::Thermal && forced_isolated.contains(&(zone.id, layer, pad.object.name.clone())) {
+            connection = Connection::None;
+            isolated_thermals.insert(pad.object.name.clone());
+        }
         if connection == Connection::Solid {
             continue;
         }
@@ -566,7 +577,16 @@ fn zone_fill(
         cuts
     };
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
-    let mut result = ZoneFill { id: zone.id, net: zone.net, layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    let mut result = ZoneFill {
+        id: zone.id,
+        net: zone.net,
+        layer,
+        islands: Vec::new(),
+        dropped: 0,
+        removed: Vec::new(),
+        clearance_nm: clearance,
+        isolated_thermals,
+    };
     // The minimum-width trim runs on this layer's material, so a multi-layer zone is trimmed on
     // each of its layers independently.
     let (islands, narrow) = open_to_width(&material, zone.options.min_width_nm, canceled).map_err(|err| format!("apply minimum width: {err}"))?;
@@ -655,6 +675,11 @@ fn zone_fill(
                 if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
             let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
             templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, canceled)?;
+        }
+        for (&index, &count) in pads.iter().zip(&spokes) {
+            if count == 0 {
+                result.isolated_thermals.insert(objects[index].object.name.clone());
+            }
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), &mut problems);
     }
@@ -875,8 +900,9 @@ pub(in crate::board) fn compute_cancellable(
     check_cancel(canceled)?;
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
+    let empty_forced = BTreeSet::new();
     if view.zones().is_empty() || !view.has_dynamic_unconnected_inner() {
-        return compute_pass(view, canceled, report);
+        return compute_pass(view, &empty_forced, canceled, report);
     }
 
     // Start from bare-board contacts, never the previous display fill. A pour can
@@ -894,11 +920,12 @@ pub(in crate::board) fn compute_cancellable(
         Ok::<_, String>(work.publish(view))
     };
     let mut lands = resolve(None)?;
+    let mut forced_isolated = BTreeSet::new();
     for pass in 0..8 {
         check_cancel(canceled)?;
         let fill = {
             let _pin = Pin::new(view, Some(&lands));
-            compute_pass(view, canceled, &mut |n| {
+            compute_pass(view, &forced_isolated, canceled, &mut |n| {
                 if pass == 0 {
                     report(n);
                 }
@@ -908,12 +935,25 @@ pub(in crate::board) fn compute_cancellable(
         if next == lands {
             return Ok(fill);
         }
+        // Any thermal pad that produced zero connected spokes when its restored land was tested
+        // is forced isolated on subsequent passes so the land/fill loop settles instead of
+        // oscillating between a spoke to the barrel and zero spokes to the full land.
+        for zone in &fill.zones {
+            for pad_name in &zone.isolated_thermals {
+                forced_isolated.insert((zone.id, zone.layer, pad_name.clone()));
+            }
+        }
         lands = next;
     }
     Err("Zone fill and inner copper lands did not stabilize.".into())
 }
 
-fn compute_pass(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
+fn compute_pass(
+    view: BoardView<'_>,
+    forced_isolated: &BTreeSet<(Uuid, Uuid, String)>,
+    canceled: Option<&AtomicBool>,
+    report: &mut dyn FnMut(usize),
+) -> Result<Arc<Fill>, String> {
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
@@ -962,8 +1002,14 @@ fn compute_pass(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
         for group in batch::zone_groups(priority) {
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources =
-                ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules, solids: &solids };
+            let sources = ZoneSources {
+                objects: &objects,
+                footprint_keepouts: &footprint_keepouts,
+                pairs: &pairs,
+                zone_rules: &zone_rules,
+                solids: &solids,
+                forced_isolated,
+            };
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {

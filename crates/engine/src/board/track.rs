@@ -301,7 +301,7 @@ impl Via {
         self.pad_stack.is_some()
     }
 
-    /// Whether this via authors an `unconnected_inner` policy (requiring board format 70).
+    /// Whether this via authors an `unconnected_inner` policy (requiring board format 102).
     pub fn has_unconnected_inner(&self) -> bool {
         self.pad_stack.as_deref().is_some_and(super::padstack::ViaPadStack::has_unconnected_inner)
     }

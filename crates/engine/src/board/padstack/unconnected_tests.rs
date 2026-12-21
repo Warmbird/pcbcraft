@@ -3878,3 +3878,311 @@ fn inspect_vias_reports_through_blind_and_buried_hole_span() {
     assert_eq!(span_at(10_000_000), "blind");
     assert_eq!(span_at(15_000_000), "buried");
 }
+
+/// F1: A plated pad with `unconnected_lands: remove` inside a same-net inner-layer zone whose
+/// effective connection is `none` (set on the zone, the net class, or the pad) must settle
+/// cleanly with no inner land even when the pad's annular width exceeds the isolation gap.
+#[test]
+fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad() {
+    use crate::board::definition::PadShape;
+    use crate::board::pad_process::{Connection as PadConnection, Process};
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, UnconnectedInner};
+    use crate::board::zones::Connection as ZoneConnection;
+    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+    use std::sync::Arc;
+
+    let build_base = || {
+        let mut s = super::tests::route_edit_fixture();
+        outline(&mut s);
+        let [_front, in1, _in2, _back] = four_copper(&s);
+        s.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+        let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+        for term in ["1", "2"] {
+            s.apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": symbols[0], "terminal": term},
+                    "to": {"symbol": symbols[1], "terminal": term},
+                    "expected_revision": s.revision(),
+                }),
+            )
+            .unwrap();
+        }
+        let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": components[1],
+                "library": "original-padstack",
+                "definition": "dual-face",
+                "definition_revision": 1,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        s.apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": components[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+        let fp_id = view(&s).footprints().next().unwrap().id;
+        let pad1_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+        let pad1_net = view(&s).net_class_target_for_copper(&format!("{fp_id}:1")).unwrap().unwrap();
+
+        // Give pad 1 a large 2.4 mm inner land (annular width > 0.30 mm default isolation gap)
+        // with `unconnected_inner: None` so an unguarded zone contact check would oscillate.
+        let mut th_pad = view(&s).pad_properties(&fp_id, "1").unwrap().effective.clone();
+        th_pad.opposite_copper = None;
+        th_pad.process = None;
+        th_pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Inner { index: 1 },
+                feature: LayerFeature::Shape {
+                    land: OffsetLand {
+                        geometry: LandGeometry {
+                            width_nm: 2_400_000,
+                            height_nm: 2_400_000,
+                            rotation: 0,
+                            shape: PadShape::Circle,
+                            corner_radius_nm: 0,
+                        },
+                        offset: pt(0, 0),
+                    },
+                },
+            }],
+            unconnected_inner: Some(UnconnectedInner::None),
+            ..PadStack::default()
+        }));
+        s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": s.revision()})).unwrap();
+        (s, in1, fp_id, pad1_center, pad1_net)
+    };
+
+    let zone_points = |c: Point| {
+        vec![
+            pt(c.x_nm - 4_000_000, c.y_nm - 4_000_000),
+            pt(c.x_nm + 4_000_000, c.y_nm - 4_000_000),
+            pt(c.x_nm + 4_000_000, c.y_nm + 4_000_000),
+            pt(c.x_nm - 4_000_000, c.y_nm + 4_000_000),
+        ]
+    };
+
+    // Case 1: `connection: none` set on the zone itself.
+    {
+        let (mut s, in1, fp_id, pad1_center, pad1_net) = build_base();
+        let mut opts = ZoneOptions::default();
+        opts.connection = ZoneConnection::None;
+        s.apply(
+            ADD_ZONE,
+            &json!({"layer": in1, "target": pad1_net, "options": opts, "points": zone_points(pad1_center), "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let fill = crate::board::fill::compute(view(&s)).expect("zone connection=none must stabilize");
+        assert!(!fill.zones[0].islands.is_empty());
+        s.execute(REFILL_ZONES, &json!({})).unwrap();
+        let pad_view = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+        assert!(pad_view.copper_land_on(in1).is_none(), "zone connection=none must leave In1 land removed");
+        // Bulk preview/apply must also succeed cleanly.
+        s.execute(
+            SET_VIA_PAD_STACK,
+            &json!({"pads": [{"footprint": fp_id, "pad": "1"}], "unconnected_lands": "remove", "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    }
+
+    // Case 2: `connection: none` set on the pad's net class.
+    {
+        let (mut s, in1, fp_id, pad1_center, pad1_net) = build_base();
+        s.apply(
+            ADD_ZONE,
+            &json!({
+                "layer": in1,
+                "target": pad1_net,
+                "options": ZoneOptions::default(),
+                "points": zone_points(pad1_center),
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let created = s
+            .apply(
+                "net_classes.create",
+                &json!({"name": "IsolatedInner", "thermal": {"connection": "none"}, "expected_revision": s.revision()}),
+            )
+            .unwrap();
+        let class_id = created["class"]["id"].as_str().unwrap().to_owned();
+        s.apply(
+            "net_classes.assign",
+            &json!({"class": class_id, "target": pad1_net, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let fill = crate::board::fill::compute(view(&s)).expect("net class connection=none must stabilize");
+        assert!(!fill.zones[0].islands.is_empty());
+        s.execute(REFILL_ZONES, &json!({})).unwrap();
+        let pad_view = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+        assert!(pad_view.copper_land_on(in1).is_none(), "net class connection=none must leave In1 land removed");
+    }
+
+    // Case 3: `connection: none` set on the pad's own process definition.
+    {
+        let (mut s, in1, fp_id, pad1_center, pad1_net) = build_base();
+        s.apply(
+            ADD_ZONE,
+            &json!({
+                "layer": in1,
+                "target": pad1_net,
+                "options": ZoneOptions::default(),
+                "points": zone_points(pad1_center),
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let mut snapshot = s.snapshot().unwrap().as_ref().clone();
+        let board = Arc::make_mut(&mut snapshot.board);
+        for definition in board.definitions.values_mut() {
+            let definition = Arc::make_mut(definition);
+            if let Some(pad) = definition.pads.iter_mut().find(|p| p.number == "1") {
+                pad.process = Some(Process { zone_connection: Some(PadConnection::None), ..Process::default() });
+            }
+        }
+        let board_view = snapshot.boards().next().unwrap();
+        let fill = crate::board::fill::compute(board_view).expect("pad process connection=none must stabilize");
+        assert!(!fill.zones[0].islands.is_empty());
+        let resolved = super::inner_lands::InnerLandResolution::for_fill(board_view, Some(&fill));
+        assert!(
+            resolved.pad_land_on(&(fp_id, "1".to_owned()), in1).is_none(),
+            "pad process connection=none must leave In1 land removed"
+        );
+    }
+}
+
+/// F1 (thermal variant): A plated pad with `unconnected_lands: remove` inside a same-net thermal
+/// zone where foreign keepouts block all four spokes from reaching the restored land must settle
+/// cleanly instead of oscillating until the 8-pass limit returns an error.
+#[test]
+fn thermal_pad_with_no_spokes_stabilizes_in_land_fill_loop() {
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, UnconnectedInner};
+    use crate::board::zones::Connection as ZoneConnection;
+    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+
+    let mut s = super::tests::route_edit_fixture();
+    outline(&mut s);
+    let [_front, in1, _in2, _back] = four_copper(&s);
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    for term in ["1", "2"] {
+        s.apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[0], "terminal": term},
+                "to": {"symbol": symbols[1], "terminal": term},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    }
+    let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": components[1],
+            "library": "original-padstack",
+            "definition": "dual-face",
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"component": components[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let pad1_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let pad1_net = view(&s).net_class_target_for_copper(&format!("{fp_id}:1")).unwrap().unwrap();
+
+    let mut th_pad = view(&s).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad.opposite_copper = None;
+    th_pad.process = None;
+    th_pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Inner { index: 1 },
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry {
+                        width_nm: 2_400_000,
+                        height_nm: 2_400_000,
+                        rotation: 0,
+                        shape: PadShape::Circle,
+                        corner_radius_nm: 0,
+                    },
+                    offset: pt(0, 0),
+                },
+            },
+        }],
+        unconnected_inner: Some(UnconnectedInner::None),
+        ..PadStack::default()
+    }));
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": s.revision()})).unwrap();
+
+    // Place four pour keepouts along the cardinal spoke axes (+X, -X, +Y, -Y) just outside the
+    // barrel clearance so spokes to the restored 2.4 mm land are completely blocked while the
+    // surrounding pour still fills on the diagonals.
+    let mut opts = ZoneOptions::default();
+    opts.connection = ZoneConnection::Thermal;
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "layer": in1,
+            "target": pad1_net,
+            "options": opts,
+            "points": [
+                pt(pad1_center.x_nm - 5_000_000, pad1_center.y_nm - 5_000_000),
+                pt(pad1_center.x_nm + 5_000_000, pad1_center.y_nm - 5_000_000),
+                pt(pad1_center.x_nm + 5_000_000, pad1_center.y_nm + 5_000_000),
+                pt(pad1_center.x_nm - 5_000_000, pad1_center.y_nm + 5_000_000),
+            ],
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    for (idx, (dx0, dy0, dx1, dy1)) in [
+        (750_000, -400_000, 2_200_000, 400_000),
+        (-2_200_000, -400_000, -750_000, 400_000),
+        (-400_000, 750_000, 400_000, 2_200_000),
+        (-400_000, -2_200_000, 400_000, -750_000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.apply(
+            "pcb.add_rule_area",
+            &json!({
+                "name": format!("block-spoke-{idx}"),
+                "layers": [in1],
+                "disallow": ["pours"],
+                "points": [
+                    pt(pad1_center.x_nm + dx0, pad1_center.y_nm + dy0),
+                    pt(pad1_center.x_nm + dx1, pad1_center.y_nm + dy0),
+                    pt(pad1_center.x_nm + dx1, pad1_center.y_nm + dy1),
+                    pt(pad1_center.x_nm + dx0, pad1_center.y_nm + dy1),
+                ],
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    }
+
+    let fill = crate::board::fill::compute(view(&s)).expect("thermal pad with zero spokes must stabilize");
+    assert!(!fill.zones[0].islands.is_empty());
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let pad_view = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
+    assert!(pad_view.copper_land_on(in1).is_none(), "thermal pad with zero spokes must settle with In1 land removed");
+}

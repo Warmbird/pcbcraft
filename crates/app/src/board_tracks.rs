@@ -1228,7 +1228,7 @@ pub(super) fn copper_choices(
         .rev()
         .filter(move |via| {
             let diameter = via_diameters.get(&via.id).copied().unwrap_or(via.diameter_nm);
-            active.is_none_or(|layer| via.reaches(layer)) && kinds.via(via) && hit_via_diameter(pointer, camera, rect, via, diameter)
+            kinds.via(via) && hit_via_diameter(pointer, camera, rect, via, diameter)
         })
         .map(|via| via.id)
         .chain(track_hits(true))
@@ -2894,8 +2894,9 @@ pub(super) enum Pass {
 /// matching pads and avoiding a second brightening of selected copper. Optional names come
 /// from the view's immutable connectivity cache; paint never traverses schematic connectivity.
 /// Names go to the caller's `labels`, so later copper can suppress obscured names as whole words.
-/// With `dim_inactive`, tracks and arcs off the active layer are dimmed; vias reach every
-/// copper layer and keep full strength.
+/// With `dim_inactive`, tracks and arcs off the active layer are dimmed; vias keep full strength,
+/// showing their plated barrel without a copper ring on layers where the land is removed or outside
+/// the via's span.
 ///
 /// The canvas calls this once per [`Pass`], with inactive-layer pads and the active layer's fill
 /// painted between the two calls. Each call collects only its own strokes.
@@ -3098,7 +3099,7 @@ pub(super) fn paint(
     let via_diameters = view.resolve_all_via_display_diameters(active_layer);
     let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     let centers = shove_ink(visible_moves, immediate_vias, draft.map_or(&[], |d| d.via_moves.as_slice()), |m| m.via, hatch_unconfirmed_previews);
-    for item in view.vias().iter().filter(|item| active_layer.is_none_or(|layer| item.reaches(layer))) {
+    for item in view.vias() {
         let selected = state.selected.contains(&item.id);
         let variants = centers.get(&item.id);
         let displaced = variants.and_then(|moves| moves.last());
@@ -3109,28 +3110,27 @@ pub(super) fn paint(
         let diameter = via_diameters.get(&item.id).copied().unwrap_or(item.diameter_nm);
         let radius = width_px(camera, rect, diameter) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
+        let barrel_only = diameter == item.drill_nm;
+        let paint_via = |at: Pos2, preview: bool, ink: pcbcraft_chrome::board::PreviewState| {
+            if barrel_only {
+                pcbcraft_chrome::board::via_barrel_with_state(&painter, at, drill, selected, preview, emphasized, ink);
+            } else {
+                pcbcraft_chrome::board::via_with_state(&painter, at, radius, drill, selected, preview, emphasized, ink);
+            }
+        };
         labels.cover_disc(screen, radius);
-        if diameter == item.drill_nm {
-            painter.circle_filled(screen, drill.max(0.5), pcbcraft_chrome::canvas_scheme::active().plated_hole);
-            continue;
-        }
         if let Some(moves) = variants {
             for &(movement, ink) in moves.iter().take(moves.len() - 1) {
                 let at = camera.screen(movement.at, rect);
                 labels.cover_disc(at, radius);
-                pcbcraft_chrome::board::via_with_state(&painter, at, radius, drill, selected, true, emphasized, ink);
+                paint_via(at, true, ink);
             }
         }
         let is_preview_via =
             displaced.is_some() || (shift.is_some() && selected) || (preview_selection && selected) || preview_tracks.contains(&item.id);
-        pcbcraft_chrome::board::via_with_state(
-            &painter,
+        paint_via(
             screen,
-            radius,
-            drill,
-            selected,
             displaced.is_some(),
-            emphasized,
             displaced.map_or(pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews && is_preview_via), |(_, ink)| *ink),
         );
         let visible = view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
@@ -3979,5 +3979,153 @@ mod tests {
             _ => false,
         });
         assert!(dim_tail_via, "deferred trailing via renders dimmed unhatched");
+    }
+    /// F2 & F3: A selected via on a layer where its inner land is removed draws no copper ring
+    /// while preserving selection highlight and net label; a blind via remains visible (barrel
+    /// only) and pickable when the active layer is outside its span.
+    #[test]
+    fn removed_inner_land_via_retains_selection_and_label_and_blind_via_stays_pickable_off_span() {
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        let target = session.project().unwrap().boards().next().unwrap().target;
+        session
+            .apply(
+                "pcb.set_layer_count",
+                &json!({"copper_layers": 4, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let copper_layers: Vec<Uuid> = session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .copper_order();
+        let [front, in1, in2, _back] = [copper_layers[0], copper_layers[1], copper_layers[2], copper_layers[3]];
+
+        // Through via with `unconnected_lands: remove` (no inner track on In2).
+        let through_at = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+        session
+            .apply(
+                "pcb.add_via",
+                &json!({
+                    "at": through_at,
+                    "via_diameter_nm": 1_200_000,
+                    "via_drill_nm": 400_000,
+                    "pad_stack": {"unconnected_lands": "remove"},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        // Blind via spanning Front..In1 (does NOT reach In2).
+        let blind_at = Point { x_nm: 20_000_000, y_nm: 10_000_000 };
+        session
+            .apply(
+                "pcb.add_via",
+                &json!({
+                    "at": blind_at,
+                    "via_diameter_nm": 1_000_000,
+                    "via_drill_nm": 300_000,
+                    "span": {"start": front, "end": in1},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let view = session.project().unwrap().board_view(target).unwrap();
+        let through_id = view.vias().iter().find(|v| v.at == through_at).unwrap().id;
+        let blind_id = view.vias().iter().find(|v| v.at == blind_at).unwrap().id;
+
+        let mut camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        camera.fit(rect, [0.0, 0.0, 30_000_000.0, 20_000_000.0]);
+        let hidden = BTreeSet::new();
+        let in2_str = in2.to_string();
+
+        // F3: Blind via stays pickable when active layer is In2 (outside its span).
+        let blind_screen = camera.screen(blind_at, rect);
+        assert_eq!(
+            copper_at(blind_screen, &camera, rect, view, &hidden, Kinds::default(), Some(&in2_str)),
+            Some(blind_id),
+            "blind via must remain pickable when active layer is outside its span"
+        );
+
+        // F2 & F3: Paint with active layer = In2 and through_via selected.
+        let mut state = State::default();
+        state.selected.insert(through_id);
+        let appearance = Appearance::default();
+        let names = std::collections::BTreeMap::from([(through_id, "NET_A".to_owned())]);
+        let preview_tracks = BTreeSet::new();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let scheme = pcbcraft_chrome::canvas_scheme::active();
+        let mut labels = pcbcraft_chrome::board::TrackLabels::default();
+        let mut guides = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint(
+                ui,
+                rect,
+                &camera,
+                view,
+                &state,
+                Some(&in2_str),
+                &hidden,
+                &appearance,
+                None,
+                None,
+                &[],
+                Some(&names),
+                None,
+                false,
+                Pass::Active,
+                &mut labels,
+                false,
+                false,
+                &preview_tracks,
+                &mut guides,
+            );
+            labels.finish(&ui.painter().with_clip_rect(rect));
+        });
+        output.textures_delta.clear();
+
+        let through_screen = camera.screen(through_at, rect);
+        let through_drill_r = (width_px(&camera, rect, 400_000) / 2.0).max(0.5);
+        let through_ring_r = width_px(&camera, rect, 1_200_000) / 2.0;
+        let through_circles: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.center.distance(through_screen) < 0.5 => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            through_circles.iter().all(|c| (c.radius - through_ring_r).abs() > 1.0),
+            "removed inner land via must not paint a copper ring on In2: {through_circles:?}"
+        );
+        assert!(
+            through_circles.iter().any(|c| (c.radius - through_drill_r).abs() < 0.5
+                && c.fill == scheme.plated_hole
+                && c.stroke.color == scheme.selection),
+            "selected barrel-only via must draw its plated hole with a selection outline: {through_circles:?}"
+        );
+
+        let blind_drill_r = (width_px(&camera, rect, 300_000) / 2.0).max(0.5);
+        let blind_ring_r = width_px(&camera, rect, 1_000_000) / 2.0;
+        let blind_circles: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.center.distance(blind_screen) < 0.5 => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            blind_circles.iter().any(|c| (c.radius - blind_drill_r).abs() < 0.5 && c.fill == scheme.plated_hole),
+            "blind via must still paint its barrel when active layer is outside its span: {blind_circles:?}"
+        );
+        assert!(
+            blind_circles.iter().all(|c| (c.radius - blind_ring_r).abs() > 1.0),
+            "blind via must not paint a copper ring outside its span: {blind_circles:?}"
+        );
     }
 }
