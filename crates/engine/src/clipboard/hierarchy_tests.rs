@@ -82,22 +82,22 @@ fn hierarchy_copy_carries_ranges_and_flat_copy_uses_the_destination() {
     assert_eq!(unranged_envelope["format"], "pcbcraft-clipboard/2");
     assert!(unranged_envelope["root_sheet"].is_string());
     assert!(Fragment::from_text(unranged_text).unwrap().has_hierarchy());
-    unranged_envelope["format"] = json!("pcbcraft-clipboard/17");
+    unranged_envelope["format"] = json!("pcbcraft-clipboard/18");
     assert!(matches!(
         Fragment::from_text(&unranged_envelope.to_string()),
-        Err(CommandError::InvalidParams(message)) if message.contains("Clipboard format 17 requires saved annotation ranges")
+        Err(CommandError::InvalidParams(message)) if message.contains("Clipboard format 18 requires saved annotation ranges")
     ));
     apply(&mut s, rules, json!({"sheet":child.id(),"ranges":range(130,139)}));
     let clipboard = s.execute(COPY, &selection(&s, false)).unwrap();
     let text = clipboard["clipboard"].as_str().unwrap();
     let mut envelope: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(envelope["format"], "pcbcraft-clipboard/17");
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/18");
     assert!(envelope["root_sheet"].is_string());
     let mut downgraded = envelope.clone();
     downgraded["format"] = json!("pcbcraft-clipboard/2");
     assert!(matches!(
         Fragment::from_text(&downgraded.to_string()),
-        Err(CommandError::InvalidParams(message)) if message.contains("Saved annotation ranges require clipboard format 17")
+        Err(CommandError::InvalidParams(message)) if message.contains("Saved annotation ranges require clipboard format 18")
     ));
     envelope.as_object_mut().unwrap().remove("root_sheet");
     assert!(matches!(
@@ -433,6 +433,57 @@ fn complete_subtree_copy_preserves_interfaces_and_excludes_siblings() {
     assert_eq!(bytes, encode_documents(decode_documents(&bytes).unwrap()).unwrap());
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// A decoupling tie between a root part and a part on a copied child sheet is pasted between
+/// their copies, although each sheet is placed on its own.
+#[test]
+fn subtree_copy_keeps_ties_across_sheets() {
+    let mut s = fixture();
+    let (root, capacitor, part) = {
+        let p = s.project().unwrap();
+        let power = p.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+        (p.sheet_target(), p.symbols()[0].component, p.for_sheet(power).unwrap().symbols()[0].component)
+    };
+    let tie = json!({"capacitor":format!("component-{capacitor}"),"part":format!("component-{part}"),"pins":["1"]});
+    apply(&mut s, crate::decoupling::EDIT, json!({"ties":[tie]}));
+    let high = s.project().unwrap().allocation_high_water();
+    let text = s.execute(COPY, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    s.apply(PASTE, &paste(&s, &text, root)).unwrap();
+    let ties = &s.project().unwrap().decoupling().ties;
+    assert_eq!(ties.len(), 2, "{ties:?}");
+    assert!(ties[1].capacitor > high && ties[1].part > high, "{ties:?}");
+}
+
+/// Relocating a Cut keeps the current ties of the kept child parts: one removed after Cut stays
+/// removed, and one to the cut root part follows that part's copy. The cut root capacitor's tie
+/// goes with its copy.
+#[test]
+fn cut_relocation_keeps_current_ties_of_kept_parts() {
+    let mut s = fixture();
+    let (other, root_part, power_part, sense_part) = {
+        let p = s.project().unwrap();
+        let sheet = |name| p.sheets().find(|sheet| sheet.name == name).unwrap().target;
+        let part = |name| p.for_sheet(sheet(name)).unwrap().symbols()[0].component;
+        (sheet("Other"), p.symbols()[0].component, part("Power"), part("Sense"))
+    };
+    let id = |component: u64| format!("component-{component}");
+    let tie = |capacitor, part| json!({"capacitor":id(capacitor),"part":id(part),"pins":["1"]});
+    let ties = json!([tie(root_part, power_part), tie(power_part, sense_part), tie(sense_part, root_part)]);
+    apply(&mut s, crate::decoupling::EDIT, json!({"ties":ties}));
+    let text = s.execute(CUT, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    apply(&mut s, crate::decoupling::EDIT, json!({"remove":[id(power_part)]}));
+    let high = s.project().unwrap().allocation_high_water();
+    let mut args = paste(&s, &text, other);
+    args["reuse_sheets"] = json!(true);
+    s.apply(PASTE, &args).unwrap();
+    let ties = &s.project().unwrap().decoupling().ties;
+    assert!(ties.iter().all(|tie| tie.capacitor != power_part), "a tie removed after Cut stays removed: {ties:?}");
+    let sense = ties.iter().find(|tie| tie.capacitor == sense_part).unwrap();
+    assert!(sense.part > high, "the kept tie follows the copied root part: {ties:?}");
+    let copied = ties.iter().find(|tie| tie.capacitor > high).unwrap();
+    assert_eq!((copied.capacitor, copied.part), (sense.part, power_part), "{ties:?}");
+    assert_eq!(ties.len(), 2, "{ties:?}");
 }
 
 /// A hierarchy Cut retains child content and the exact unselected parent route at its old

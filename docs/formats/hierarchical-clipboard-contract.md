@@ -20,15 +20,16 @@ including with inspection suppressed.
 Without saved annotation ranges, if any retained STEP file contains non-UTF-8 bytes, flat and hierarchical
 selections use `pcbcraft-clipboard/16`. This version accepts `binary_steps`,
 and it takes precedence even when the selection includes designator locks,
-pinned holes, plated slots or device supply ranges.
+pinned holes, plated slots, device supply ranges or swap groups.
 
-For other selections without locks, pinned holes or rated parts, flat data stays
+For other selections without swap groups, locks, pinned holes or rated parts, flat data stays
 `pcbcraft-clipboard/1`; a rooted hierarchy/interface payload uses
-`pcbcraft-clipboard/2`. Pinned circular non-plated holes use `/6` and plated
-slots use `/7` in either scope. A payload carrying a
+`pcbcraft-clipboard/2`. Without swap groups, pinned circular non-plated holes use `/6` and plated
+slots use `/7` in either scope, and a payload carrying a
 [device supply range](../libraries/part-schema.md#device-supply-range) uses `/8`, or `/10`
-when it also carries plated slots. All have `kind: "schematic"`, an anchor and
-native `documents`.
+when it also carries plated slots. Without binary STEP files, pinned symbols with swap groups require
+`pcbcraft-clipboard/17`, which supports all of those records in either scope.
+All have `kind: "schematic"`, an anchor and native `documents`.
 Rooted payloads also carry an explicit `root_sheet` UUID and may carry
 `cut_sheets` metadata. Native document display order
 never determines the clipboard root. Native codecs qualify records, definitions,
@@ -37,17 +38,17 @@ owners, orphan sheets/components, empty roots and a hierarchy disguised as a
 legacy flat payload. The 8 MiB bound applies before JSON parsing. Older clients
 reject unsupported versions; source project paths and runtime providers are not required.
 A payload that needs an envelope solely for part-instance designator locks uses
-`pcbcraft-clipboard/3`. The envelopes for binary STEP files, pinned holes and supply ranges also
+`pcbcraft-clipboard/3`. The envelopes for binary STEP files, swap groups, pinned holes and supply ranges also
 carry locks in the native documents. These formats use flat scope when
 `root_sheet` is omitted or null. Hierarchy requires an explicit non-nil root
 UUID. Copy and Cut relocation preserve locks
 under the same scope and authority checks. Earlier envelopes refuse locks instead
 of dropping them. See [clipboard](../schematic/clipboard.md).
 Hierarchical fragments whose copied child sheets have saved annotation ranges
-use `pcbcraft-clipboard/17`, with `pcbcraft-sheet/21` for ranged child sheets.
+use `pcbcraft-clipboard/18`, with `pcbcraft-sheet/21` for ranged child sheets.
 The root never carries ranges. A duplicated descendant keeps its local ranges;
-relocation keeps the actual sheet’s current ranges. Format 17 also supports the
-features of earlier schematic envelopes, including optional `binary_steps`; those envelopes refuse saved ranges.
+relocation keeps the actual sheet’s current ranges. Format 18 also supports the
+features of earlier schematic envelopes, including swap groups and optional `binary_steps`; those envelopes refuse saved ranges.
 
 Default paste creates fresh child UUIDs and numeric object/component/interface
 IDs. Existing names are retained when free, otherwise bounded copy names are
