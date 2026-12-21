@@ -151,15 +151,35 @@ fn four_layer_two_net_board() -> Session {
 
 #[test]
 fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use_format_102() {
-    // 1. Through-only board keeps pcbcraft-board/59 with identical bytes before/after detach + clear.
+    // 1. Through-only board keeps pcbcraft-board/59 with identical bytes before/after apply + detach + clear.
     let mut s = board_with_layers(4);
     let ids = copper_ids(&s);
-    s.apply(ADD_VIA, &json!({"at": {"x_nm": 2_000_000, "y_nm": 2_000_000}, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
+    let thru_reply = s
+        .execute(
+            ADD_VIA,
+            &json!({
+                "at": {"x_nm": 2_000_000, "y_nm": 2_000_000},
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+    let thru_via_id = thru_reply["via_id"].as_str().unwrap().to_owned();
     let through_only = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&through_only);
     assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/59");
     let raw_thru: Value = serde_json::from_slice(&through_only[&path]).unwrap();
     assert!(raw_thru["vias"][0].get("via_type_id").is_none());
+    let init_types = via_types_for(&ids);
+    let thru_type_id = init_types[0]["id"].as_str().unwrap().to_owned();
+    set_types(&mut s, json!({"via_types": init_types})).unwrap();
+    s.execute(APPLY_VIA_TYPE, &json!({"vias": [thru_via_id], "via_type_id": thru_type_id, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
+    s.execute(APPLY_VIA_TYPE, &json!({"vias": [thru_via_id], "via_type_id": null, "expected_revision": s.revision()})).unwrap();
+    set_types(&mut s, json!({"via_types": []})).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/59");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), through_only);
 
     // 2. Custom blind via (no via_type_id) keeps pcbcraft-board/99 and preserves unmatched geometry across reopen.
     let custom_blind_reply = s
@@ -503,6 +523,84 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.vias.iter().find(|v| v.id == placed_ids[1]).unwrap().via_type_id, Some(blind_id));
     assert_eq!(reopened.board.vias.iter().find(|v| v.id == custom_id).unwrap().via_type_id, None);
+}
+
+#[test]
+fn manual_noop_span_and_size_edits_preserve_modified_via_type_and_mixed_selection() {
+    let mut s = board_with_layers(4);
+    let ids = copper_ids(&s);
+    let mut types = via_types_for(&ids);
+    let thru_id: Uuid = serde_json::from_value(types[0]["id"].clone()).unwrap();
+    let blind_id: Uuid = serde_json::from_value(types[1]["id"].clone()).unwrap();
+    set_types(&mut s, json!({"via_types": types})).unwrap();
+
+    let v_keep: Uuid = serde_json::from_value(
+        s.execute(ADD_VIA, &json!({"at": {"x_nm": 2_000_000, "y_nm": 4_000_000}, "via_type_id": blind_id, "expected_revision": s.revision()}))
+            .unwrap()["via_id"]
+            .clone(),
+    )
+    .unwrap();
+    let v_other: Uuid = serde_json::from_value(
+        s.execute(ADD_VIA, &json!({"at": {"x_nm": 8_000_000, "y_nm": 4_000_000}, "via_type_id": thru_id, "expected_revision": s.revision()}))
+            .unwrap()["via_id"]
+            .clone(),
+    )
+    .unwrap();
+
+    // Edit both definitions so the placed vias stay modified (preserving explicit geometry & provenance).
+    types[0]["diameter_nm"] = json!(660_000);
+    types[1]["diameter_nm"] = json!(620_000);
+    types[1]["drill_nm"] = json!(260_000);
+    set_types(&mut s, json!({"via_types": types})).unwrap();
+
+    // 1. Wholly unchanged size and span setters must be true no-ops: preserve modified via_type_id,
+    //    leave revision unchanged, and push no undo step.
+    let rev = s.revision();
+    s.apply(SET_VIA_SIZE, &json!({"vias": [v_keep], "via_diameter_nm": 500_000, "via_drill_nm": 200_000, "expected_revision": rev})).unwrap();
+    assert_eq!(s.revision(), rev);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == v_keep).unwrap().via_type_id, Some(blind_id));
+
+    for span_arg in [json!({"start": ids[0], "end": ids[1]}), json!({"start": ids[1], "end": ids[0]})] {
+        s.apply(SET_VIA_SPAN, &json!({"vias": [v_keep], "span": span_arg, "expected_revision": rev})).unwrap();
+        assert_eq!(s.revision(), rev);
+        assert_eq!(view(&s).vias().iter().find(|v| v.id == v_keep).unwrap().via_type_id, Some(blind_id));
+    }
+
+    for thru_span in [json!(null), json!({"start": ids[0], "end": ids[3]}), json!({"start": ids[3], "end": ids[0]})] {
+        s.apply(SET_VIA_SPAN, &json!({"vias": [v_other], "span": thru_span, "expected_revision": rev})).unwrap();
+        assert_eq!(s.revision(), rev);
+        assert_eq!(view(&s).vias().iter().find(|v| v.id == v_other).unwrap().via_type_id, Some(thru_id));
+    }
+
+    // 2. Mixed selection for SET_VIA_SIZE: unchanged modified via keeps its ID; genuinely changed via detaches.
+    s.apply(SET_VIA_SIZE, &json!({"vias": [v_keep, v_other], "via_diameter_nm": 500_000, "via_drill_nm": 200_000, "expected_revision": rev}))
+        .unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    let keep_after_size = view(&s).vias().iter().find(|v| v.id == v_keep).unwrap();
+    let other_after_size = view(&s).vias().iter().find(|v| v.id == v_other).unwrap();
+    assert_eq!(keep_after_size.via_type_id, Some(blind_id));
+    assert_eq!((keep_after_size.diameter_nm, keep_after_size.drill_nm), (500_000, 200_000));
+    assert_eq!(other_after_size.via_type_id, None);
+    assert_eq!((other_after_size.diameter_nm, other_after_size.drill_nm), (500_000, 200_000));
+
+    // One undo restores v_other while v_keep remains untouched.
+    s.apply("edit.undo", &json!({})).unwrap();
+    let other_undone = view(&s).vias().iter().find(|v| v.id == v_other).unwrap();
+    assert_eq!(other_undone.via_type_id, Some(thru_id));
+    assert_eq!((other_undone.diameter_nm, other_undone.drill_nm), (600_000, 300_000));
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == v_keep).unwrap().via_type_id, Some(blind_id));
+
+    // 3. Mixed selection for SET_VIA_SPAN: unchanged modified via keeps its ID; genuinely changed via detaches.
+    let rev_before_span = s.revision();
+    s.apply(SET_VIA_SPAN, &json!({"vias": [v_keep, v_other], "span": {"start": ids[0], "end": ids[1]}, "expected_revision": rev_before_span}))
+        .unwrap();
+    assert_eq!(s.revision(), rev_before_span + 1);
+    let keep_after_span = view(&s).vias().iter().find(|v| v.id == v_keep).unwrap();
+    let other_after_span = view(&s).vias().iter().find(|v| v.id == v_other).unwrap();
+    assert_eq!(keep_after_span.via_type_id, Some(blind_id));
+    assert_eq!(other_after_span.via_type_id, None);
+    assert_eq!(other_after_span.span.as_ref().unwrap().start(), ids[0]);
+    assert_eq!(other_after_span.span.as_ref().unwrap().end(), ids[1]);
 }
 
 #[test]
