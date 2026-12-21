@@ -1424,10 +1424,9 @@ fn variant_population_and_overrides_accept_component_uuid_keys_and_refuse_collis
         .unwrap();
 
     // Unknown, wrong-kind, and duplicate handle+UUID keys are refused.
-    for (command, field, payload) in [
-        (SET_VARIANT_POPULATION, "population", json!(false)),
-        (SET_VARIANT_OVERRIDES, "overrides", json!({"value":"10k"})),
-    ] {
+    for (command, field, payload) in
+        [(SET_VARIANT_POPULATION, "population", json!(false)), (SET_VARIANT_OVERRIDES, "overrides", json!({"value":"10k"}))]
+    {
         let missing_body = map(vec![
             ("variant".into(), json!(variant)),
             (field.into(), map(vec![(missing_uuid.clone(), payload.clone())])),

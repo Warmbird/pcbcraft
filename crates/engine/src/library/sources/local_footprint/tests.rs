@@ -949,7 +949,8 @@ fn local_footprint_commands_accept_component_uuids_and_refuse_wrong_kind_or_unkn
 
     let preview_handle = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
     assert_eq!(preview_handle["part_instance"], first);
-    let preview_uuid = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
+    let preview_uuid =
+        session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
     assert_eq!(preview_uuid["part_instance"], first);
     assert_eq!(preview_uuid["applied"], false);
 

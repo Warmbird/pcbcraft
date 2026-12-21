@@ -349,9 +349,7 @@ impl Object {
     fn schema_with_symbol(symbol: impl Fn() -> Value) -> Value {
         let text = || json!({"type":"string","minLength":1,"maxLength":64});
         let single = |name: &str, value: Value| json!({"type":"object","properties":{name:value},"required":[name],"additionalProperties":false});
-        let pair = |first: &str, first_schema: Value, second: &str| {
-            json!({"type":"object","properties":{first:first_schema,second:text()},"required":[first,second],"additionalProperties":false})
-        };
+        let pair = |first: &str, first_schema: Value, second: &str| json!({"type":"object","properties":{first:first_schema,second:text()},"required":[first,second],"additionalProperties":false});
         let uuid = || json!({"type":"string","format":"uuid"});
         json!({"oneOf":[
             single("symbol", symbol()),

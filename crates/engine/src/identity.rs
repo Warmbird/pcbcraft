@@ -601,8 +601,7 @@ fn map_addresses<E>(
                     alternatives_of(property_names, &mut key_alternatives);
                 }
             }
-            let key_kinds: Vec<Kind> =
-                key_alternatives.iter().filter_map(|schema| schema.get("pattern")?.as_str()).flat_map(handle_kinds).collect();
+            let key_kinds: Vec<Kind> = key_alternatives.iter().filter_map(|schema| schema.get("pattern")?.as_str()).flat_map(handle_kinds).collect();
             let mut changed = None;
             if key_kinds.is_empty() {
                 for (name, item) in object {

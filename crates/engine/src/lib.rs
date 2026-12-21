@@ -2639,8 +2639,8 @@ fn offer_object_uuids_at(schema: &mut Value, property_name: bool) -> bool {
     match schema {
         Value::Object(object) => {
             let string_typed = object.get("type").and_then(Value::as_str) == Some("string") || (property_name && !object.contains_key("type"));
-            let handle = string_typed
-                && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
+            let handle =
+                string_typed && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
             if handle && object.get("deprecated").is_none() {
                 *schema = identity::address_schema(schema.take());
                 return true;
