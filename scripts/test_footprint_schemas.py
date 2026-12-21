@@ -5,7 +5,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,7 +13,6 @@ from referencing import Registry, Resource
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECKER = ROOT / "scripts/check-footprint-schemas.py"
-LIBRARY_CHECKER = ROOT / "scripts/check-library-schemas.py"
 
 
 class FootprintSchemaTests(unittest.TestCase):

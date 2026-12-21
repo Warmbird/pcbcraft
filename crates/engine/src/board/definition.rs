@@ -940,10 +940,10 @@ pub struct FootprintDefinition {
     /// Optional local displacement of the default reference from the automatic anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_offset: Option<Point>,
-    /// Optional assembly label defaults; formats 21 through 26 carry them.
+    /// Optional assembly label defaults; formats 21 through 27 carry them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::reference::present")]
     pub assembly_label: Option<AssemblyLabel>,
-    /// Optional assembly orientation statement. Formats 7 through 10, 14, 15 and 21 through 26 can
+    /// Optional assembly orientation statement. Formats 7 through 10, 14, 15 and 21 through 27 can
     /// carry it; earlier formats read without one keep their format and bytes.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "orientation_object")]
     pub orientation: Option<Orientation>,
@@ -1586,7 +1586,7 @@ impl FootprintDefinition {
     }
 
     /// Keep historical feature requirements while allowing any supported mix in formats 6 and
-    /// later. Formats 7 through 10, 14, 15 and 21 through 26 allow orientation; format 8 requires
+    /// later. Formats 7 through 10, 14, 15 and 21 through 27 allow orientation; format 8 requires
     /// legacy opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
     /// geometry; format 14 accepts the extended records and either land representation; format 15
     /// is format 14 that requires separate paste openings on a pad face; format 21 is format 15

@@ -197,7 +197,7 @@ every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
 exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label), or
-`pcbcraft-footprint/23` through `/26` when an opt-in footprint feature is present.
+`pcbcraft-footprint/23` through `/27` when an opt-in footprint feature is present.
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members

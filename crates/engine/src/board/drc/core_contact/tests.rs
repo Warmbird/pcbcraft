@@ -303,7 +303,7 @@ fn core_contact_same_net_is_clean() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Editable footprint drafts upgrade to /19 when marked, and return to /1 on undo or clearing.
+/// Editable footprint drafts upgrade to /21 when marked, and return to /1 on undo or clearing.
 /// Undo restores the authored content; the allocation watermark never rewinds.
 #[test]
 fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error::Error>> {

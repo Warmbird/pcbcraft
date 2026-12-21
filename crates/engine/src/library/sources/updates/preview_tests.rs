@@ -406,6 +406,21 @@ fn footprint_preview_reports_castellation_only_changes() {
     }
 }
 
+/// Toggling metal-base core contact on a pad reports only a `core_contact` change with no loose ends.
+#[test]
+fn footprint_preview_reports_core_contact_only_changes() {
+    for (initial, updated) in [(false, true), (true, false)] {
+        let (mut session, _, params) = fixture_with_original(|pad| pad.core_contact = initial, |pad| pad.core_contact = updated, false);
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pad = &report["delta"]["pads"][0];
+        assert_eq!(pad["number"], "2");
+        assert_eq!(pad["changes"], json!(["core_contact"]));
+        assert_eq!(pad["loose_ends"], json!([]));
+        assert_eq!(pad["before"]["geometry"].get("core_contact").and_then(Value::as_bool).unwrap_or(false), initial);
+        assert_eq!(pad["after"]["geometry"].get("core_contact").and_then(Value::as_bool).unwrap_or(false), updated);
+    }
+}
+
 /// A smaller centred aperture, used as a process-opening or copper override in a pad stack.
 fn inset_feature() -> LayerFeature {
     let geometry = LandGeometry { width_nm: 300_000, height_nm: 300_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };

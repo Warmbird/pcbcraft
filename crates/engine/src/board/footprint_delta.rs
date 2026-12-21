@@ -47,6 +47,7 @@ enum Change {
     CopperLayers,
     Drill,
     Castellated,
+    CoreContact,
     Mask,
     Paste,
 }
@@ -373,6 +374,7 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
         (layers, Change::CopperLayers),
         (a.drill_nm != b.drill_nm || a.plated_slot != b.plated_slot, Change::Drill),
         (a.castellated != b.castellated, Change::Castellated),
+        (a.core_contact != b.core_contact, Change::CoreContact),
         (mask, Change::Mask),
         (paste, Change::Paste),
     ]
