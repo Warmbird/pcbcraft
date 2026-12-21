@@ -1048,11 +1048,11 @@ fn castellated_net_join_joins_non_adjacent_barrel_lands_across_detached_lobe() {
             }),
         )
         .unwrap_err();
-    let detail = match err {
-        CommandError::JoinsNets { detail, .. } => detail,
+    let details = match err {
+        CommandError::JoinsNets { details, .. } => details,
         other => panic!("expected JoinsNets across unassigned castellated barrel, got {other:?}"),
     };
-    assert!(detail.is_some(), "expected located join detail across non-adjacent barrel lands");
+    assert!(details.get("obstacle").is_some(), "expected located join details across non-adjacent barrel lands: {details}");
 }
 
 #[test]
@@ -1213,8 +1213,8 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     let fp_id = view(&s).footprints().next().unwrap().id;
     s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[fp_id],"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.castellations.is_empty());
-    let inspected = s.inspect_board(&json!({})).unwrap();
-    assert!(inspected["castellations"].as_object().is_none_or(|m| m.is_empty()), "{inspected}");
+    let inspected = s.inspect();
+    assert!(inspected["project"]["boards"][0].get("castellations").is_none(), "{inspected}");
     assert!(crate::persistence::encode(s.snapshot().unwrap()).is_ok());
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 10);

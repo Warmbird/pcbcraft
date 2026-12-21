@@ -828,7 +828,7 @@ impl Board {
             return;
         }
         let footprints: std::collections::BTreeSet<u64> = self.footprints.iter().map(|f| f.id).collect();
-        let drawings: Option<std::collections::BTreeSet<Uuid>> = self.drawings.as_ref().map(|d| d.items.iter().map(|item| item.id).collect());
+        let drawings: Option<std::collections::BTreeSetuuid::Uuid> = self.drawings.as_ref().map(|d| d.items.iter().map(|item| item.id).collect());
         self.castellations.retain(|key, binding| {
             let has_footprint = key
                 .split_once(':')
