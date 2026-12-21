@@ -520,11 +520,7 @@ fn copper_layer_name(target: pcbcraft_engine::board::view::BoardView<'_>, id: uu
     target.layers().into_iter().find(|l| l.id == id).map_or_else(|| id.to_string(), |l| l.name)
 }
 
-fn span_endpoints_label(
-    target: pcbcraft_engine::board::view::BoardView<'_>,
-    start: Option<uuid::Uuid>,
-    end: Option<uuid::Uuid>,
-) -> String {
+fn span_endpoints_label(target: pcbcraft_engine::board::view::BoardView<'_>, start: Option<uuid::Uuid>, end: Option<uuid::Uuid>) -> String {
     if let (Some(s), Some(e)) = (start, end) {
         return format!("{}–{}", copper_layer_name(target, s), copper_layer_name(target, e));
     }
@@ -609,11 +605,7 @@ fn via_type(
     automation::publish(ui, &response.response, format!("{handle}:via_type"));
     ui.end_row();
     let (target_type, target_label) = chosen?;
-    Some(CopperAction::PreviewViaType {
-        vias: vias.iter().map(|via| via.id).collect(),
-        via_type_id: target_type,
-        target_label,
-    })
+    Some(CopperAction::PreviewViaType { vias: vias.iter().map(|via| via.id).collect(), via_type_id: target_type, target_label })
 }
 
 /// Show the revision-bound before/after geometry preview produced by `pcb.apply_via_type`

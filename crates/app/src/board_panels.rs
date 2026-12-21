@@ -736,15 +736,8 @@ impl PcbApp {
                 "expected_revision": revision,
             });
             let report = self.session.execute(pcbcraft_engine::APPLY_VIA_TYPE, &params).map_err(|e| e.to_string());
-            self.views.active.board.tracks.via_type_preview = Some(properties::ViaTypePreview {
-                board,
-                revision,
-                selection,
-                vias,
-                via_type_id,
-                target_label,
-                report,
-            });
+            self.views.active.board.tracks.via_type_preview =
+                Some(properties::ViaTypePreview { board, revision, selection, vias, via_type_id, target_label, report });
             self.repaint_editors(ui.ctx());
         }
         if let Some((board, captured_rev, vias, via_type_id)) = via_type_apply {

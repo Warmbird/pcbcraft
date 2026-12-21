@@ -431,15 +431,7 @@ fn backspace_in_a_focused_field_keeps_the_board_selection() {
 fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
     let mut h = routable_four_layer();
     h.state_mut().preferences.units = Unit::Mm;
-    let ids: Vec<uuid::Uuid> = h.state()
-        .session
-        .project()
-        .unwrap()
-        .board_setup()
-        .unwrap()
-        .copper_stack()
-        .map(|c| c.layer)
-        .collect();
+    let ids: Vec<uuid::Uuid> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
     assert_eq!(ids.len(), 4);
     let blind_id = uuid::Uuid::from_u128(0xE102);
     let rev = h.state().session.revision();

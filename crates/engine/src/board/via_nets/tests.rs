@@ -913,10 +913,7 @@ fn zone_net_via_profile_review_and_preview_use_inherited_class_size() {
     assert_eq!((s.revision(), view(&s).vias().len()), (rev0, count0));
 
     let placed = s
-        .execute(
-            crate::ADD_VIA,
-            &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"expected_revision":rev0}),
-        )
+        .execute(crate::ADD_VIA, &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"expected_revision":rev0}))
         .unwrap();
     let placed_id: Uuid = serde_json::from_value(placed["via_id"].clone()).unwrap();
     let placed_via = view(&s).vias().iter().find(|v| v.id == placed_id).unwrap();

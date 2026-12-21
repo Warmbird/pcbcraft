@@ -1076,9 +1076,12 @@ impl BoardFragment {
             if let Some(type_id) = copy.via_type_id {
                 let stack = super::track::copper_stack(&next);
                 let kept = next.board_setup().is_some_and(|setup| {
-                    setup.stackup().via_types.iter().find(|t| t.id == type_id).is_some_and(|t| {
-                        same_board || t.matches_geometry(copy.span.as_ref(), copy.diameter_nm, copy.drill_nm, &stack)
-                    })
+                    setup
+                        .stackup()
+                        .via_types
+                        .iter()
+                        .find(|t| t.id == type_id)
+                        .is_some_and(|t| same_board || t.matches_geometry(copy.span.as_ref(), copy.diameter_nm, copy.drill_nm, &stack))
                 });
                 if !kept {
                     copy.via_type_id = None;

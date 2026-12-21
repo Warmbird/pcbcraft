@@ -739,10 +739,12 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             "points": [r1_p1, {"x_nm": r1_p1.x_nm, "y_nm": 13_000_000}, {"x_nm": via_pt.x_nm, "y_nm": 13_000_000}, via_pt],
             "expected_revision": s4.revision()
         }),
-    ).unwrap();
+    )
+    .unwrap();
     let blind_via: Uuid = serde_json::from_value(
         s4.execute(ADD_VIA, &json!({"at": via_pt, "via_type_id": blind12_id, "expected_revision": s4.revision()})).unwrap()["via_id"].clone(),
-    ).unwrap();
+    )
+    .unwrap();
     let tracks_before_l2: std::collections::BTreeSet<_> = view(&s4).tracks().iter().map(|t| t.id).collect();
     s4.apply(
         ADD_TRACKS,
@@ -752,7 +754,8 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             "points": [via_pt, {"x_nm": 12_000_000, "y_nm": 10_000_000}],
             "expected_revision": s4.revision()
         }),
-    ).unwrap();
+    )
+    .unwrap();
     let l2_stub = view(&s4).tracks().iter().find(|t| !tracks_before_l2.contains(&t.id)).unwrap().id;
 
     // Net B: R1.2 -> through via at b_drop -> L3 track passing straight through via_pt (unreached by 1:2 via).
@@ -764,7 +767,8 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             "points": [r1_p2, {"x_nm": r1_p2.x_nm, "y_nm": 6_000_000}, b_drop],
             "expected_revision": s4.revision()
         }),
-    ).unwrap();
+    )
+    .unwrap();
     s4.apply(ADD_VIA, &json!({"at": b_drop, "expected_revision": s4.revision()})).unwrap();
     let tracks_before_l3: std::collections::BTreeSet<_> = view(&s4).tracks().iter().map(|t| t.id).collect();
     s4.apply(
@@ -775,7 +779,8 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             "points": [b_drop, via_pt, {"x_nm": 14_000_000, "y_nm": 10_000_000}],
             "expected_revision": s4.revision()
         }),
-    ).unwrap();
+    )
+    .unwrap();
     let l3_net_b = view(&s4).tracks().iter().find(|t| !tracks_before_l3.contains(&t.id)).unwrap().id;
 
     let via_drc_issues = |s: &mut Session| -> Vec<Value> {
@@ -840,7 +845,8 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
             "points": [via_pt, {"x_nm": 12_000_000, "y_nm": 10_000_000}],
             "expected_revision": s4.revision()
         }),
-    ).unwrap();
+    )
+    .unwrap();
     let in_a_track = view(&s4).tracks().iter().find(|t| !before_in_a.contains(&t.id)).unwrap().id;
     let nets_after_ins = view(&s4).copper_nets().unwrap();
     assert_eq!(nets_after_ins.get(&in_a_track), Some(&net_a), "newly spanned intermediate layer must connect to via");
@@ -850,10 +856,7 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
     // Short / clearance probe on newly spanned intermediate layer in_b: Net B track across via_pt is REFUSED as a short,
     // and a Net B track placed within clearance (at y = via_pt.y - 350um, edge-to-edge = 0 < clearance) triggers clearance refusal/DRC!
     assert!(
-        s4.apply(
-            ADD_TRACKS,
-            &json!({"layer": in_b, "width_nm": 200_000, "points": [b_drop, via_pt], "expected_revision": s4.revision()}),
-        ).is_err(),
+        s4.apply(ADD_TRACKS, &json!({"layer": in_b, "width_nm": 200_000, "points": [b_drop, via_pt], "expected_revision": s4.revision()}),).is_err(),
         "Net B track crossing via on newly spanned intermediate layer must be refused as a short"
     );
     // Unreached L3 Net B track STILL has zero DRC short/clearance violations with the blind via!
@@ -936,11 +939,8 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
     assert!(!view(&s).resolved_via_construction(orig_after_edit).unwrap().matches_type);
     let mod_clip = s.execute(COPY, &json!({"items": {"vias": [typed_thru]}, "expected_revision": s.revision()})).unwrap();
     let mod_clip_text = mod_clip["clipboard"].as_str().unwrap().to_owned();
-    s.execute(
-        PASTE,
-        &json!({"text": mod_clip_text, "x_nm": 2_000_000, "y_nm": 12_000_000, "rotation": 0, "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.execute(PASTE, &json!({"text": mod_clip_text, "x_nm": 2_000_000, "y_nm": 12_000_000, "rotation": 0, "expected_revision": s.revision()}))
+        .unwrap();
     let pasted_mod = view(&s).vias().iter().find(|v| v.at.y_nm == 12_000_000).unwrap();
     assert_eq!(pasted_mod.via_type_id, Some(thru_id), "same-board paste of modified via must preserve provenance");
     assert_eq!((pasted_mod.diameter_nm, pasted_mod.drill_nm), (600_000, 300_000));
