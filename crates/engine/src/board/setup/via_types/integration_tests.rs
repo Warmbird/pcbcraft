@@ -375,9 +375,9 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     );
 
     // Applying a through type to a blind 1:2 via sitting over an opposite-net track on L4 is refused as a short!
-    let pads: Vec<_> = view(&s).footprints().iter().flat_map(|fp| fp.pads.iter().map(move |p| (fp.id.clone(), p.clone()))).collect();
-    let r1_p1 = pads.iter().find(|(_, p)| p.name == "1").unwrap().1.at;
-    let r1_p2 = pads.iter().find(|(_, p)| p.name == "2").unwrap().1.at;
+    let pads: Vec<_> = view(&s).footprints().flat_map(|fp| fp.pads.into_iter().map(move |p| (fp.id.clone(), p))).collect();
+    let r1_p1 = pads.iter().find(|(_, p)| p.number == "1").unwrap().1.center;
+    let r1_p2 = pads.iter().find(|(_, p)| p.number == "2").unwrap().1.center;
     let cross = json!({"x_nm": 10_000_000, "y_nm": 6_000_000});
     s.apply(
         ADD_TRACKS,
@@ -760,11 +760,11 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     set_types(&mut s, json!({"via_types": types})).unwrap();
 
     // Locate pads of R1 (x≈2mm) and R2 (x≈18mm): terminal "1" = Net A, terminal "2" = Net B.
-    let fps = view(&s).footprints().to_vec();
-    let r1_p1 = fps[0].pads.iter().find(|p| p.name == "1").unwrap().at;
-    let r1_p2 = fps[0].pads.iter().find(|p| p.name == "2").unwrap().at;
-    let r2_p1 = fps[1].pads.iter().find(|p| p.name == "1").unwrap().at;
-    let r2_p2 = fps[1].pads.iter().find(|p| p.name == "2").unwrap().at;
+    let fps: Vec<_> = view(&s).footprints().collect();
+    let r1_p1 = fps[0].pads.iter().find(|p| p.number == "1").unwrap().center;
+    let r1_p2 = fps[0].pads.iter().find(|p| p.number == "2").unwrap().center;
+    let r2_p1 = fps[1].pads.iter().find(|p| p.number == "1").unwrap().center;
+    let r2_p2 = fps[1].pads.iter().find(|p| p.number == "2").unwrap().center;
 
     let via_pt = crate::board::Point { x_nm: 10_000_000, y_nm: 10_000_000 };
 
@@ -836,7 +836,7 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     // 2. Ratsnest: Net B is completely routed on L4, while Net A STILL has an airwire because the
     //    blind 1:2 via connects L1+L2 only and does NOT join the L3 track or L3 zone at via_pt!
     let rats = view(&s).ratsnest().unwrap();
-    assert_eq!(rats.airwires.len(), 1, "Net A must stay disconnected across L1:L2 vs L3: {rats:?}");
+    assert_eq!(rats.lines.len(), 1, "Net A must stay disconnected across L1:L2 vs L3: {rats:?}");
 
     // 3. Zone fill on L3 (Net A) does not connect to the blind via; zone fill on L4 (Net B) pours
     //    through via_pt without clearing around the blind via!
