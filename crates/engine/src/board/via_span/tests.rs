@@ -89,10 +89,10 @@ fn a_blind_via_keeps_drill_limits() {
     let text = String::from_utf8(saved[&path].clone()).unwrap().replace("pcbcraft-board/99", "pcbcraft-board/98");
     earlier.insert(path.clone(), text.into_bytes());
     assert!(decode_documents(&earlier).err().unwrap().contains("blind and buried vias require board format pcbcraft-board/99"));
-    // Overrides select the next header without losing the span or the limit.
+    // Overrides select format 101 without losing the span or the limit.
     run(&mut s, crate::SET_DRILL_MAP_SYMBOLS, json!({"board": board, "symbols": {"pth:300000": "P"}})).unwrap();
     let symbols = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(reopened_format(&symbols), "pcbcraft-board/100");
+    assert_eq!(reopened_format(&symbols), "pcbcraft-board/101");
     s.open_snapshot(decode_documents(&symbols).unwrap());
     run(&mut s, crate::SET_DRILL_MAP_SYMBOLS, json!({"board": board, "symbols": {}})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
