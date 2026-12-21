@@ -617,9 +617,8 @@ fn core_short_cannot_be_waived_and_stays_active_when_net_membership_expands() ->
 
     // Attempting to waive the A,A,B core short through the command is refused.
     let board = view(&s).target.board;
-    let err = s
-        .apply(WAIVE_FINDING, &json!({"board":board,"finding":before[0],"reason":"Accept A and B","expected_revision":s.revision()}))
-        .unwrap_err();
+    let err =
+        s.apply(WAIVE_FINDING, &json!({"board":board,"finding":before[0],"reason":"Accept A and B","expected_revision":s.revision()})).unwrap_err();
     assert!(matches!(err, crate::CommandError::InvalidParams(_)), "{err:?}");
     assert!(s.project().ok_or("project missing")?.board.waivers.is_empty());
 
