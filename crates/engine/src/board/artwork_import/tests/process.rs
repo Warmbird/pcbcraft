@@ -435,10 +435,11 @@ fn imported_artwork_needs_board_format_101() {
     assert_eq!(board_format(&saved), newest);
     assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
     // Earlier headers (including format 66 local nets, format 95 hatched zones and format 100 jumper waivers) refuse the track assignment.
-    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched, jumper] {
+    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched] {
         let error = decode_documents(&relabel(&saved, older)).unwrap_err();
         assert!(error.contains(&refusal), "{older}: {error}");
     }
+    assert!(decode_documents(&relabel(&saved, jumper)).is_err());
     let error = decode_documents(&relabel(&before, newest)).unwrap_err();
     assert!(error.contains("and that format requires one"), "{error}");
     s.apply("edit.undo", &json!({})).unwrap();
@@ -1072,7 +1073,7 @@ fn jumper_waiver_and_imported_artwork_work_together() {
             { "number": "2", "center": { "x_nm":  2_500_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" }
         ],
         "graphics": [],
-        "jumper_groups": [{ "id": "J1", "pads": ["1", "2"] }]
+        "jumper_groups": [{ "id": "j1", "pads": ["1", "2"] }]
     });
     let documents = json!({ "library.json": manifest.to_string(), "footprints/jumper-2.json": footprint.to_string() });
 
@@ -1098,7 +1099,7 @@ fn jumper_waiver_and_imported_artwork_work_together() {
 
     let board = view(&s).target.board;
     let report = s.check_design(&json!({})).unwrap();
-    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "jumper_nets").expect("jumper finding").clone();
+    let finding = report["violations"].as_array().unwrap().iter().find(|f| f["kind"] == "jumper_nets").expect("jumper finding").clone();
     run(&mut s, waivers::WAIVE_FINDING, json!({ "board": board, "finding": finding, "reason": "Intentional bridge" })).unwrap();
 
     let with_jumper = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -1110,7 +1111,8 @@ fn jumper_waiver_and_imported_artwork_work_together() {
         .unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&combined), crate::persistence::ARTWORK_COPPER_BOARD_FORMAT);
-    assert!(decode_documents(&relabel(&combined, crate::persistence::JUMPER_WAIVER_BOARD_FORMAT)).is_err());
+    let jumper_refusal = decode_documents(&relabel(&combined, crate::persistence::JUMPER_WAIVER_BOARD_FORMAT)).unwrap_err();
+    assert!(jumper_refusal.contains("requires board format pcbcraft-board/101"), "{jumper_refusal}");
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
     let mut check_s = Session::default();

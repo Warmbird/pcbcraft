@@ -2032,7 +2032,7 @@ fn merge_protects_zero_terminal_port_net_referenced_only_by_imported_copper_trac
     // Import an unassigned floating copper pour first: its private zone.id key must not block
     // merging an unrelated bare zero-terminal port net.
     let pour_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
-    apply(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm"}));
+    apply(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm","origin":{"x_nm":0,"y_nm":30_000_000}}));
     assert!(s.project().unwrap().board.zones.iter().all(crate::board::zones::Zone::is_floating));
 
     let main = s.project().unwrap().sheet_target();
@@ -2056,7 +2056,11 @@ fn merge_protects_zero_terminal_port_net_referenced_only_by_imported_copper_trac
     // Import an open DXF copper track assigned to ANT's persistent net (track-only assignment).
     let ant_net = s.project().unwrap().net_registry.records[0].id;
     let track_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n0\n10\n12\n20\n12\n10\n20\n20\n12\n0\nENDSEC\n0\nEOF\n";
-    apply(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"net":ant_net,"text":track_dxf,"units":"mm","stroke_nm":250_000}));
+    apply(
+        &mut s,
+        IMPORT_ARTWORK,
+        json!({"format":"dxf","layer":top,"net":ant_net,"text":track_dxf,"units":"mm","stroke_nm":250_000,"origin":{"x_nm":0,"y_nm":30_000_000}}),
+    );
     assert!(!s.project().unwrap().board.local_nets.track_assignments().is_empty());
 
     let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];

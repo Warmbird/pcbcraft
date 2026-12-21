@@ -1105,19 +1105,26 @@ fn floating_copper_artwork_pour_does_not_block_reference_check() {
         }]}}),
     );
     // Solid GND plane covering the track, plus a floating DXF copper pour on the same reference layer.
-    edit(&mut s, ADD_ZONE, json!({"layers":[layers[0]],"net":gnd,"points":rectangle(),"options":Options::new_zone()}));
+    let gnd_points = [[-1_000_000, -1_000_000], [5_000_000, -1_000_000], [5_000_000, 1_200_000], [-1_000_000, 1_200_000]]
+        .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(&mut s, ADD_ZONE, json!({"layers":[layers[0]],"net":gnd,"points":gnd_points,"options":Options::new_zone()}));
     let dxf =
-        "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n3.5\n20\n1.5\n10\n4.5\n20\n1.5\n10\n4.5\n20\n2.5\n10\n3.5\n20\n2.5\n0\nENDSEC\n0\nEOF\n";
-    edit(&mut s, crate::board::artwork_import::IMPORT_ARTWORK, json!({"format":"dxf","layer":layers[0],"text":dxf,"units":"mm"}));
+        "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n0.5\n20\n0.0\n10\n1.5\n20\n0.0\n10\n1.5\n20\n0.6\n10\n0.5\n20\n0.6\n0\nENDSEC\n0\nEOF\n";
+    edit(
+        &mut s,
+        crate::board::artwork_import::IMPORT_ARTWORK,
+        json!({"format":"dxf","layer":layers[0],"text":dxf,"units":"mm","origin":{"x_nm":0,"y_nm":2_400_000}}),
+    );
     assert!(view(&s).zones().iter().any(crate::board::zones::Zone::is_floating));
     s.execute(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
 
     let ok = s.execute(CHECK, &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision()})).unwrap();
     let row = &ok["reference_copper"]["references"][0];
-    assert_eq!(row["status"], "continuous", "{row}");
+    assert_eq!(row["status"], "evaluated", "{row}");
+    assert_eq!(row["geometry"]["state"], "covered", "{row}");
 
     // Adding a zone whose net is later retired must still report unresolved.
-    let vcc_points = [[2_500_000, 1_500_000], [3_200_000, 1_500_000], [3_200_000, 2_500_000], [2_500_000, 2_500_000]]
+    let vcc_points = [[2_500_000, 1_800_000], [3_500_000, 1_800_000], [3_500_000, 2_400_000], [2_500_000, 2_400_000]]
         .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
     edit(&mut s, ADD_ZONE, json!({"layers":[layers[0]],"net":vcc,"points":vcc_points,"options":Options::new_zone()}));
     let symbols = pins(&s);

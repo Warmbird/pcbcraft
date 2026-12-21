@@ -572,9 +572,14 @@ fn board_net_comment_locates_track_only_imported_net_and_ignores_floating_zone_k
 
     // Import an open DXF copper track assigned to that net, plus a floating copper pour.
     let track_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n0\n10\n10\n20\n10\n10\n20\n20\n10\n0\nENDSEC\n0\nEOF\n";
-    run(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"net":net_id,"text":track_dxf,"units":"mm","stroke_nm":250_000})).unwrap();
+    run(
+        &mut s,
+        IMPORT_ARTWORK,
+        json!({"format":"dxf","layer":top,"net":net_id,"text":track_dxf,"units":"mm","stroke_nm":250_000,"origin":{"x_nm":0,"y_nm":30_000_000}}),
+    )
+    .unwrap();
     let pour_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
-    run(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm"})).unwrap();
+    run(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm","origin":{"x_nm":0,"y_nm":30_000_000}})).unwrap();
     let floating_id = s.project().unwrap().board.zones[0].id;
     assert!(s.project().unwrap().board.zones[0].is_floating());
 
