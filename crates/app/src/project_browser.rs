@@ -781,7 +781,11 @@ impl Tree<'_> {
             let mut rows = Vec::new();
             let mut duplicates = HashMap::new();
             for (index, zone) in view.zones().iter().enumerate() {
-                let name = names.get(&zone.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone.net));
+                let name = if zone.is_floating() {
+                    "Unassigned".to_owned()
+                } else {
+                    names.get(&zone.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone.net))
+                };
                 let sides = layers
                     .iter()
                     .filter(|layer| zone.on_layer(layer.id))
@@ -1142,5 +1146,63 @@ mod tests {
         harness.run();
         harness.get_by_label("Symbols");
         assert_eq!(harness.state().session.revision(), 4);
+    }
+
+    /// Floating copper artwork pours appear as "Unassigned" in the Layout Zone Browser rather than
+    /// falling back to an unnamed UUID label.
+    #[test]
+    fn zone_browser_displays_floating_artwork_pour_as_unassigned() {
+        let mut app = App::default();
+        app.session.apply("project.new", &json!({"create_board": true})).unwrap();
+        let rev = app.session.revision();
+        app.session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        let outline_layer = app
+            .session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let top = app
+            .session
+            .project()
+            .unwrap()
+            .board_view(target)
+            .unwrap()
+            .setup()
+            .unwrap()
+            .copper_stack()
+            .next()
+            .unwrap()
+            .layer;
+        let rev = app.session.revision();
+        app.session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"layer": outline_layer, "closed": true, "points": [
+                    {"x_nm": 0, "y_nm": 0}, {"x_nm": 40_000_000, "y_nm": 0},
+                    {"x_nm": 40_000_000, "y_nm": 40_000_000}, {"x_nm": 0, "y_nm": 40_000_000}
+                ], "expected_revision": rev}),
+            )
+            .unwrap();
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
+        let rev = app.session.revision();
+        app.session
+            .execute(
+                pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK,
+                &json!({"format": "dxf", "layer": top, "text": dxf, "units": "mm", "expected_revision": rev}),
+            )
+            .unwrap();
+        app.set_workspace(crate::Workspace::Board);
+        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        harness.run();
+        click(&mut harness, "Expand Zones");
+        assert!(harness.query_by_label_contains("Unassigned").is_some(), "floating zone should display as Unassigned");
+        assert!(harness.query_by_label_contains("Unnamed net").is_none(), "floating zone must not show unnamed UUID");
     }
 }

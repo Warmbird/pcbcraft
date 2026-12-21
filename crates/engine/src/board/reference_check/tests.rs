@@ -1085,3 +1085,58 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     assert_eq!(transition["status"], "unavailable");
     assert!(transition["reason"].as_str().unwrap().contains("retired"));
 }
+
+/// An unassigned floating copper artwork pour on the reference layer is valid isolated copper,
+/// not an unresolved zone net; a genuinely retired zone net on the same layer still blocks.
+#[test]
+fn floating_copper_artwork_pour_does_not_block_reference_check() {
+    let (mut s, layers, [gnd, vcc, _]) = fixture();
+    add_stock(&mut s);
+    let board = view(&s).target.board;
+    let track = view(&s).tracks()[0].id;
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{"profiles":[{
+            "id":PROFILE,"name":"Single reference","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":gnd}}
+            ]
+        }]}}),
+    );
+    // Solid GND plane covering the track, plus a floating DXF copper pour on the same reference layer.
+    edit(
+        &mut s,
+        ADD_ZONE,
+        json!({"layers":[layers[0]],"net":gnd,"points":rectangle(),"options":Options::new_zone()}),
+    );
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n3.5\n20\n1.5\n10\n4.5\n20\n1.5\n10\n4.5\n20\n2.5\n10\n3.5\n20\n2.5\n0\nENDSEC\n0\nEOF\n";
+    edit(
+        &mut s,
+        crate::board::artwork_import::IMPORT_ARTWORK,
+        json!({"format":"dxf","layer":layers[0],"text":dxf,"units":"mm"}),
+    );
+    assert!(view(&s).zones().iter().any(crate::board::zones::Zone::is_floating));
+    s.execute(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+
+    let ok = s.execute(CHECK, &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision()})).unwrap();
+    let row = &ok["reference_copper"]["references"][0];
+    assert_eq!(row["status"], "continuous", "{row}");
+
+    // Adding a zone whose net is later retired must still report unresolved.
+    edit(
+        &mut s,
+        ADD_ZONE,
+        json!({"layers":[layers[0]],"net":vcc,"points":[[2_500_000,1_500_000],[3_200_000,1_500_000],[3_200_000,2_500_000],[2_500_000,2_500_000]].map(|[x_nm,y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm})),"options":Options::new_zone()}),
+    );
+    let symbols = pins(&s);
+    let selection = crate::selection::Selection {
+        symbols: [symbols[2]["symbol"].as_str().unwrap().into(), symbols[3]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    edit(&mut s, DELETE_ITEMS, json!({"items":selection}));
+    let blocked = s.execute(CHECK, &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision()})).unwrap();
+    let row = &blocked["reference_copper"]["references"][0];
+    assert_eq!(row["status"], "unavailable", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("unresolved net"), "{row}");
+}

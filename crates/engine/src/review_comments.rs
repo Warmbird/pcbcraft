@@ -475,8 +475,20 @@ impl NetPlaces {
             let present = board.schematic_nets_present();
             places.on_board = ids.iter().zip(present).filter_map(|(id, present)| id.filter(|_| present)).collect();
             let vias = project.board.vias.iter().filter_map(|via| via.net_assignment);
-            let zones = project.board.zones.iter().map(|zone| NetAddress { project: project.id, scope: project.net_scope(), net: zone.net });
-            places.on_board.extend(vias.chain(zones).filter(|address| project.via_net_state(*address) == "active").map(|address| address.net));
+            let zones = project
+                .board
+                .zones
+                .iter()
+                .filter(|zone| !zone.is_floating())
+                .map(|zone| NetAddress { project: project.id, scope: project.net_scope(), net: zone.net });
+            let tracks = project
+                .board
+                .local_nets
+                .track_assignments()
+                .values()
+                .copied()
+                .map(|net| NetAddress { project: project.id, scope: project.net_scope(), net });
+            places.on_board.extend(vias.chain(zones).chain(tracks).filter(|address| project.via_net_state(*address) == "active").map(|address| address.net));
         }
         places
     }

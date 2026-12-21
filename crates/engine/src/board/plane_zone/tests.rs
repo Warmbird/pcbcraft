@@ -668,3 +668,53 @@ fn ambiguous_foreign_zone_refuses_both_preview_and_apply() {
     assert_eq!(recovered.plan.existing_zone, Some(exact));
     assert!(!accept(&mut s, args, &recovered).created);
 }
+
+/// Floating copper artwork pours are valid isolated copper: generating a new full-board plane on
+/// that layer still refuses overwrite (describing the pour as unassigned, not unresolved), while
+/// exact reapplication of an existing full-board plane succeeds alongside the floating pour.
+#[test]
+fn floating_copper_artwork_pour_allows_exact_reapplication_and_reports_unassigned_on_overwrite() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    drawing(&mut s, &STOCK, true);
+    let [layer, _] = copper_layers(&s).try_into().unwrap();
+    for x in 0..2 {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x*25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let pin = |i: usize| json!({"symbol":s.project().unwrap().symbols()[i].id(),"terminal":"1"});
+    s.apply(crate::CONNECT_PINS, &json!({"from":pin(0),"to":pin(1),"expected_revision":s.revision()})).unwrap();
+    let net = s.project().unwrap().net_registry.records[0].id;
+    let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
+    s.apply(
+        SET_BOARD_SETUP,
+        &json!({"board":board,"expected_revision":s.revision(),"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}),
+    )
+    .unwrap();
+
+    let args = params(&s, layer, Options::default());
+    let initial = preview(&mut s, &args);
+    let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n4\n20\n2\n10\n4\n20\n4\n10\n2\n20\n4\n0\nENDSEC\n0\nEOF\n";
+    s.execute(
+        crate::board::artwork_import::IMPORT_ARTWORK,
+        &json!({"format":"dxf","layer":layer,"text":dxf,"units":"mm","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let floating_id = view(&s).zones()[0].id;
+    assert!(view(&s).zones()[0].is_floating());
+
+    // Generating a new plane zone on a layer with a floating pour still refuses overwrite,
+    // describing the pour as "(unassigned)" without claiming an unresolved net.
+    let args = params(&s, layer, Options::default());
+    let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, floating_id);
+    assert!(diagnostic.contains(&format!("{floating_id} (unassigned)")), "{diagnostic}");
+    assert!(!diagnostic.contains("is missing") && !diagnostic.contains("Review unresolved zone nets"), "{diagnostic}");
+
+    // With an exact full-board plane also present, reapplication succeeds as a no-op.
+    let exact = add_region(&mut s, layer, net, STOCK, &[], Options::default());
+    let args = params(&s, layer, Options::default());
+    let reapplied = preview(&mut s, &args);
+    assert_eq!(reapplied.plan.existing_zone, Some(exact));
+    assert!(!accept(&mut s, args, &reapplied).created);
+}

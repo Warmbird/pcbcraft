@@ -193,7 +193,7 @@ fn physical_layer_basis(view: BoardView<'_>, reference: ReferenceTarget) -> Laye
     let mut zones = view.zones().iter().filter(|zone| zone.layers.contains(&reference.layer));
     let hatched = zones.clone().any(|zone| zone.net == reference.net && zone.options.hatch.is_some());
     let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
-    if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
+    if std::iter::once(first).chain(zones).any(|zone| !matches!(view.zone_state(zone), "active" | "unassigned")) {
         LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())
     } else if hatched {
         LayerBasis::Unresolved("The reference net has a hatched zone on this layer. The check only models solid planes.".into())

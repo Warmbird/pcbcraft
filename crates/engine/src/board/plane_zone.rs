@@ -122,9 +122,9 @@ impl PlaneZonePlan {
         }
         // Retained fill cannot authorize overwriting an authored region: same-net zones may
         // connect pads differently, and another net's islands may be removed before this pours.
-        let mut blockers: Vec<_> = on_layer.map(|zone| (zone, view.zone_net_state(zone.net))).collect();
+        let mut blockers: Vec<_> = on_layer.map(|zone| (zone, view.zone_state(zone))).collect();
         if let Some(id) = exact
-            && blockers.iter().all(|&(_, state)| state == "active")
+            && blockers.iter().all(|&(_, state)| matches!(state, "active" | "unassigned"))
         {
             return Ok(Self { existing_zone: Some(id), ..plan });
         }
@@ -132,10 +132,18 @@ impl PlaneZonePlan {
             blockers.sort_unstable_by_key(|(zone, _)| zone.id);
             let ids = blockers
                 .iter()
-                .map(|&(zone, state)| if state == "active" { zone.id.to_string() } else { format!("{} (net {} is {state})", zone.id, zone.net) })
+                .map(|&(zone, state)| match state {
+                    "active" => zone.id.to_string(),
+                    "unassigned" => format!("{} (unassigned)", zone.id),
+                    _ => format!("{} (net {} is {state})", zone.id, zone.net),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let properties = if blockers.iter().any(|&(_, state)| state != "active") { " Review unresolved zone nets in Properties." } else { "" };
+            let properties = if blockers.iter().any(|&(_, state)| !matches!(state, "active" | "unassigned")) {
+                " Review unresolved zone nets in Properties."
+            } else {
+                ""
+            };
             return Err(CommandError::InvalidParams(format!(
                 "Cannot generate a full-board zone on a layer that already has copper zones. In Layout, use Place → Zone to draw the intended regions, or edit ordinary zones with explicit boundaries or holes.{properties} Existing zones: {ids}."
             )));

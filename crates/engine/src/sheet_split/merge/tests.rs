@@ -1998,3 +1998,81 @@ fn merge_refuses_moved_notes_reaching_sheet_parameters_through_project_values() 
     assert_eq!(moved.text, label.text);
     assert_eq!(merged.resolve_text(Some(main), &moved.text).text, "Label Titled");
 }
+
+/// A zero-terminal hierarchical port net referenced only by an imported DXF copper track
+/// (persistent track assignment in `local_nets`) is protected from silent retirement during sheet
+/// merge, whereas a floating copper artwork zone's private key is excluded.
+#[test]
+fn merge_protects_zero_terminal_port_net_referenced_only_by_imported_copper_track() {
+    use crate::board::{artwork_import::IMPORT_ARTWORK, setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let outline_layer = s
+        .project()
+        .unwrap()
+        .board_view(s.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[
+            {"x_nm":0,"y_nm":0},{"x_nm":40_000_000,"y_nm":0},{"x_nm":40_000_000,"y_nm":40_000_000},{"x_nm":0,"y_nm":40_000_000}
+        ]}),
+    );
+    let top = s
+        .project()
+        .unwrap()
+        .board_view(s.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .setup()
+        .unwrap()
+        .copper_stack()
+        .next()
+        .unwrap()
+        .layer;
+
+    // Import an unassigned floating copper pour first: its private zone.id key must not block
+    // merging an unrelated bare zero-terminal port net.
+    let pour_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
+    apply(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm"}));
+    assert!(s.project().unwrap().board.zones.iter().all(crate::board::zones::Zone::is_floating));
+
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"ANT","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let j1_at = Point { x_nm: 30 * GRID_NM, y_nm: 0 };
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":WireEndpoint::Label(port_id).inspect(),"to":j1_at,"bends":[]}));
+    let j1_id = *s.project().unwrap().for_sheet(child).unwrap().junctions.keys().next().unwrap();
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({"sheet":child.id(),"from":WireEndpoint::Junction(j1_id).inspect(),"to":Point { x_nm: 40 * GRID_NM, y_nm: 0 },"bends":[],"auto_heal":false}),
+    );
+
+    // Before assigning any board track, the bare zero-terminal port net is allowed to merge even
+    // with the floating copper pour present.
+    let before_track = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(before_track["can_merge"], json!(true), "{before_track}");
+
+    // Import an open DXF copper track assigned to ANT's persistent net (track-only assignment).
+    let ant_net = s.project().unwrap().net_registry.records[0].id;
+    let track_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n0\n10\n12\n20\n12\n10\n20\n20\n12\n0\nENDSEC\n0\nEOF\n";
+    apply(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"net":ant_net,"text":track_dxf,"units":"mm","stroke_nm":250_000}));
+    assert!(!s.project().unwrap().board.local_nets.track_assignments().is_empty());
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(false), "{preview}");
+    let refusal = preview["refusal"].as_str().expect("merge must protect track-only persistent port net");
+    assert!(refusal.contains("ANT") && refusal.contains("persistent net identity"), "{refusal}");
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":s.revision()})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert_eq!(err.to_string(), refusal);
+}

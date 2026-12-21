@@ -45,8 +45,10 @@ use curves::P;
 pub const IMPORT_ARTWORK: &str = "pcb.import_artwork";
 /// The largest file text accepted, in bytes.
 pub const MAX_TEXT_BYTES: usize = 4 << 20;
-/// The default chord tolerance for curves, in nanometres on the board.
-pub const DEFAULT_TOLERANCE_NM: i64 = 1_000;
+/// The default chord tolerance for curves on drawings and outlines, in nanometres on the board.
+pub const DEFAULT_TOLERANCE_NM: i64 = 10_000;
+/// The default chord tolerance for DXF copper and solder-mask imports, in nanometres on the board.
+pub const COPPER_MASK_DEFAULT_TOLERANCE_NM: i64 = 1_000;
 /// The finest chord tolerance accepted, in nanometres.
 pub const MIN_TOLERANCE_NM: i64 = 1_000;
 /// The coarsest chord tolerance accepted, in nanometres.
@@ -410,6 +412,7 @@ struct Options {
     fill: Fill,
     stroke_nm: Option<i64>,
     tolerance_nm: i64,
+    explicit_tolerance: bool,
     layers: BTreeSet<String>,
     replace_outline: bool,
     skip_unsupported: bool,
@@ -422,7 +425,7 @@ fn invalid(message: impl Into<String>) -> CommandError {
 
 impl Options {
     /// Read the parameters, applying defaults: file units, scale 1, origin (0, 0) at the file's
-    /// origin, outline fill and a 0.001 mm tolerance.
+    /// origin, outline fill and a 0.01 mm tolerance (0.001 mm for DXF on copper or solder mask).
     fn parse(params: &Value) -> Result<Self, CommandError> {
         let flag = |name: &str| match params.get(name) {
             None => Ok(false),
@@ -457,12 +460,15 @@ impl Options {
                     .ok_or_else(|| invalid("`stroke_nm` must be a supported line width in nanometres"))
             })
             .transpose()?;
-        let tolerance_nm = match params.get("tolerance_nm") {
-            None => DEFAULT_TOLERANCE_NM,
-            Some(value) => value
-                .as_i64()
-                .filter(|nm| (MIN_TOLERANCE_NM..=MAX_TOLERANCE_NM).contains(nm))
-                .ok_or_else(|| invalid("`tolerance_nm` must be from 1000 to 1000000"))?,
+        let (tolerance_nm, explicit_tolerance) = match params.get("tolerance_nm") {
+            None => (DEFAULT_TOLERANCE_NM, false),
+            Some(value) => (
+                value
+                    .as_i64()
+                    .filter(|nm| (MIN_TOLERANCE_NM..=MAX_TOLERANCE_NM).contains(nm))
+                    .ok_or_else(|| invalid("`tolerance_nm` must be from 1000 to 1000000"))?,
+                true,
+            ),
         };
         let layers = match params.get("source_layers") {
             None => BTreeSet::new(),
@@ -483,6 +489,7 @@ impl Options {
             fill,
             stroke_nm,
             tolerance_nm,
+            explicit_tolerance,
             layers,
             replace_outline: flag("replace_outline")?,
             skip_unsupported: flag("skip_unsupported")?,
@@ -1001,6 +1008,11 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         .ok_or_else(|| CommandError::NotFound("unknown layer; choose a layer from inspection".into()))?;
     let copper = record.purpose == LayerPurpose::Copper;
     let mask = record.purpose == LayerPurpose::Mask && options.format == Format::Dxf;
+    let mut resolved = options.clone();
+    if !resolved.explicit_tolerance && (copper || mask) {
+        resolved.tolerance_nm = COPPER_MASK_DEFAULT_TOLERANCE_NM;
+    }
+    let options = &resolved;
     if copper && options.format != Format::Dxf {
         return Err(invalid("Choose a non-copper layer for SVG, or supply DXF copper artwork."));
     }

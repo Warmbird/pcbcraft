@@ -458,7 +458,8 @@ fn authored_persistent_net_indices(project: &Project, before: &Connectivity) -> 
         .pairs
         .iter()
         .flat_map(|pair| [pair.positive, pair.negative])
-        .chain(project.board.zones.iter().map(|zone| zone.net))
+        .chain(project.board.zones.iter().filter(|zone| !zone.is_floating()).map(|zone| zone.net))
+        .chain(project.board.local_nets.track_assignments().values().copied())
         .chain(
             project
                 .board

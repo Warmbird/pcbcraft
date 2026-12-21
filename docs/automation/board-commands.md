@@ -895,7 +895,7 @@ optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
 `solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline
 unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
 the artwork keeps its exact size, and a passed width is noted as unused),
-`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 1000),
+`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000, or 1000 for DXF on copper or solder mask),
 `source_layers` (names of file layers to import; an empty name is SVG artwork
 outside the listed groups), `replace_outline` (Board
 Outline only), `skip_unsupported` and `dry_run`.
@@ -912,7 +912,7 @@ nor Width for DXF there. DXF ends join within 0.0001 mm in the file (before
 `scale`) on drawing and outline layers, and within 1 nm on the board on copper
 and mask, so `max_error_nm` also bounds the joins. Boards with persistent track
 net assignments, unassigned pours or filled mask drawings save as board format
-100; ordinary assigned zones alone do not upgrade the board.
+101; ordinary assigned zones alone do not upgrade the board.
 These two destinations choose fill by geometry rather than `fill`. A copper
 preview returns `tracks` (chains), `zones` (including holes) and `conflicts`
 with locations. Resolve any conflicts before applying. Success adds `track_ids`

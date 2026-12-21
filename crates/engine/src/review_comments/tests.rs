@@ -531,3 +531,74 @@ fn invalid_comment_files_are_refused() {
     unowned.insert(path.clone(), files[&path].clone());
     assert!(decode_documents(&unowned).err().unwrap().contains(&path));
 }
+
+/// Board net comments locate a net present only through a persistent DXF copper track assignment,
+/// and never treat an unassigned floating copper zone's private ID as a board net.
+#[test]
+fn board_net_comment_locates_track_only_imported_net_and_ignores_floating_zone_key() {
+    use crate::board::{artwork_import::IMPORT_ARTWORK, setup::LayerPurpose};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let outline_layer = s
+        .project()
+        .unwrap()
+        .board_view(s.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    run(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[
+            {"x_nm":0,"y_nm":0},{"x_nm":40_000_000,"y_nm":0},{"x_nm":40_000_000,"y_nm":40_000_000},{"x_nm":0,"y_nm":40_000_000}
+        ]}),
+    )
+    .unwrap();
+    let top = s
+        .project()
+        .unwrap()
+        .board_view(s.project().unwrap().board_target().unwrap())
+        .unwrap()
+        .setup()
+        .unwrap()
+        .copper_stack()
+        .next()
+        .unwrap()
+        .layer;
+
+    // Create a schematic net with no placed footprints on the board.
+    run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
+    run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0})).unwrap();
+    let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|sym| sym.id().to_owned()).collect();
+    run(
+        &mut s,
+        crate::CONNECT_PINS,
+        json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}),
+    )
+    .unwrap();
+    let net_id = s.project().unwrap().net_registry.records[0].id;
+
+    // Import an open DXF copper track assigned to that net, plus a floating copper pour.
+    let track_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n0\n10\n10\n20\n10\n10\n20\n20\n10\n0\nENDSEC\n0\nEOF\n";
+    run(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"net":net_id,"text":track_dxf,"units":"mm","stroke_nm":250_000})).unwrap();
+    let pour_dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n70\n1\n10\n2\n20\n2\n10\n6\n20\n2\n10\n6\n20\n6\n10\n2\n20\n6\n0\nENDSEC\n0\nEOF\n";
+    run(&mut s, IMPORT_ARTWORK, json!({"format":"dxf","layer":top,"text":pour_dxf,"units":"mm"})).unwrap();
+    let floating_id = s.project().unwrap().board.zones[0].id;
+    assert!(s.project().unwrap().board.zones[0].is_floating());
+
+    let at = json!({"x_nm":15_000_000,"y_nm":10_000_000});
+    let comment_id = add(&mut s, json!({"board":board,"object":{"net":net_id},"at":at}));
+    let listed = s.execute(LIST, &json!({})).unwrap();
+    let row = listed["comments"].as_array().unwrap().iter().find(|c| c["id"] == json!(comment_id)).unwrap();
+    assert_eq!(row["exists"], json!(true), "{row}");
+
+    // Floating zone's private zone.id key must not resolve as a board net.
+    let floating_anchor = Anchor { place: Place::Board(board), object: Some(Object::Net(floating_id)), at: Point { x_nm: 4_000_000, y_nm: 4_000_000 } };
+    assert!(!s.project().unwrap().locate_comment(&floating_anchor).exists);
+}

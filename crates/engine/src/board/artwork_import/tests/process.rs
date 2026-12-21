@@ -417,13 +417,14 @@ fn relabel(saved: &crate::persistence::Documents, format: &str) -> crate::persis
 }
 
 /// Imported copper on a persistent net, mask openings and unassigned pours are written as board
-/// format 100, which earlier formats (including hatched-zone format 95) refuse; format 100 also
-/// carries hatched zones and sticky `pad_override_format`, and removing the artwork returns the
-/// board to its earlier format.
+/// format 101, which earlier formats (including hatched-zone format 95 and jumper-waiver format
+/// 100) refuse; format 101 also carries hatched zones, jumper waivers and sticky
+/// `pad_override_format`, and removing the artwork returns the board to its earlier format.
 #[test]
-fn imported_artwork_needs_board_format_100() {
+fn imported_artwork_needs_board_format_101() {
     let newest = crate::persistence::ARTWORK_COPPER_BOARD_FORMAT;
     let hatched = crate::persistence::HATCHED_ZONE_BOARD_FORMAT;
+    let jumper = crate::persistence::JUMPER_WAIVER_BOARD_FORMAT;
     let refusal = format!("requires board format {newest}");
     let (mut s, top, net) = assigned_board();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -433,8 +434,8 @@ fn imported_artwork_needs_board_format_100() {
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&saved), newest);
     assert_eq!(s.snapshot().unwrap().board_write_format(), newest);
-    // Earlier headers (including format 66 local nets and format 95 hatched zones) refuse the track assignment.
-    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched] {
+    // Earlier headers (including format 66 local nets, format 95 hatched zones and format 100 jumper waivers) refuse the track assignment.
+    for older in [board_format(&before).as_str(), crate::persistence::LOCAL_NETS_BOARD_FORMAT, hatched, jumper] {
         let error = decode_documents(&relabel(&saved, older)).unwrap_err();
         assert!(error.contains(&refusal), "{older}: {error}");
     }
@@ -443,8 +444,8 @@ fn imported_artwork_needs_board_format_100() {
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-    // An ordinary assigned zone alone does not upgrade the board to format 100; adding hatched fill
-    // saves as format 95, adding persistent-net tracks upgrades it to format 100 (preserving
+    // An ordinary assigned zone alone does not upgrade the board to format 101; adding hatched fill
+    // saves as format 95, adding persistent-net tracks upgrades it to format 101 (preserving
     // pad_override_format), and undoing the tracks steps back down to format 95.
     import(&mut s, json!({"layer":top,"net":net,"format":"dxf","text":dxf_text(&[LOGO],Some("4")),"origin":pt(0,20_000_000)})).unwrap();
     let assigned_logo_only = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -1001,4 +1002,102 @@ fn hatch_with_grid_collapsing_hole_refuses_or_drops_whole_entity() {
             assert_eq!(gerber.contents.matches("G36*").count(), 1);
         }
     }
+}
+
+/// Default chord tolerance is 1 µm for DXF on copper or solder mask and stays 10 µm for
+/// unrelated imports (silkscreen, outline, SVG).
+#[test]
+fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let mask = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask).unwrap().id;
+    let silk = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let dxf_logo = dxf_text(&[LOGO], Some("4"));
+    let svg_box = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><rect x="1" y="1" width="4" height="4"/></svg>"#;
+
+    let copper_report =
+        import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"].clone();
+    assert_eq!(copper_report["tolerance_nm"], COPPER_MASK_DEFAULT_TOLERANCE_NM);
+
+    let mask_report =
+        import(&mut s, json!({"format":"dxf","layer":mask,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"].clone();
+    assert_eq!(mask_report["tolerance_nm"], COPPER_MASK_DEFAULT_TOLERANCE_NM);
+
+    let dxf_silk = import(&mut s, json!({"format":"dxf","layer":silk,"text":dxf_logo,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
+    assert_eq!(dxf_silk["tolerance_nm"], DEFAULT_TOLERANCE_NM);
+
+    let dxf_outline =
+        import(&mut s, json!({"format":"dxf","layer":outline,"text":dxf_logo,"origin":pt(5_000_000,5_000_000),"replace_outline":true,"dry_run":true}))
+            .unwrap()["artwork_import"]
+            .clone();
+    assert_eq!(dxf_outline["tolerance_nm"], DEFAULT_TOLERANCE_NM);
+
+    let svg_silk = import(&mut s, json!({"format":"svg","layer":silk,"text":svg_box,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
+    assert_eq!(svg_silk["tolerance_nm"], DEFAULT_TOLERANCE_NM);
+}
+
+/// A board with both a jumper waiver (format 100) and imported DXF copper artwork upgrades cleanly
+/// to format 101, round-trips preserving both features, refuses format 100 while artwork is
+/// present, and steps back down to format 100 when the artwork is undone.
+#[test]
+fn jumper_waiver_and_imported_artwork_work_together() {
+    use crate::board::drc::waivers;
+
+    let mut s = session();
+    drc::tests::outline(&mut s);
+    let footprint = json!({
+        "library": "test",
+        "id": "jumper-2",
+        "pads": [
+            {"id":"1","at":{"x_nm":-2_500_000,"y_nm":0},"size_nm":{"x_nm":1_200_000,"y_nm":1_200_000},"shape":"rect","side":"front"},
+            {"id":"2","at":{"x_nm":2_500_000,"y_nm":0},"size_nm":{"x_nm":1_200_000,"y_nm":1_200_000},"shape":"rect","side":"front"}
+        ],
+        "jumper_groups": [{"id":"J1","pads":["1","2"]}]
+    });
+    run(&mut s, crate::library::SAVE_FOOTPRINT, json!({"footprint":footprint})).unwrap();
+    run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
+    let sym = s.project().unwrap().symbols()[0].id().to_owned();
+    run(&mut s, crate::SET_COMPONENT_FOOTPRINT, json!({"symbol":sym,"footprint":"test:jumper-2"})).unwrap();
+    let comp = s.project().unwrap().symbols()[0].component;
+    run(&mut s, crate::ADD_NET_LABEL, json!({"name":"GND","x_nm":-25_400_000,"y_nm":0})).unwrap();
+    let gnd_label = s.project().unwrap().net_labels()[0].id;
+    run(&mut s, crate::ADD_NET_LABEL, json!({"name":"+5V","x_nm":25_400_000,"y_nm":0})).unwrap();
+    let v5_label = s.project().unwrap().net_labels()[1].id;
+    let term1 = json!({"kind":"terminal","symbol":sym,"terminal":"1"});
+    let term2 = json!({"kind":"terminal","symbol":sym,"terminal":"2"});
+    run(&mut s, crate::DRAW_WIRE, json!({"from":term1,"to":{"kind":"net_label","id":gnd_label},"bends":[]})).unwrap();
+    run(&mut s, crate::DRAW_WIRE, json!({"from":term2,"to":{"kind":"net_label","id":v5_label},"bends":[]})).unwrap();
+    run(&mut s, crate::PLACE_FOOTPRINT, json!({"component":comp,"at":pt(10_000_000,10_000_000)})).unwrap();
+    let board = view(&s).target.board;
+    let report = s.check_design(&json!({})).unwrap();
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["kind"] == "jumper_nets")
+        .expect("jumper finding")
+        .clone();
+    run(&mut s, waivers::WAIVE_FINDING, json!({"board":board,"finding":finding,"reason":"Intentional bridge"})).unwrap();
+
+    let with_jumper = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&with_jumper), crate::persistence::JUMPER_WAIVER_BOARD_FORMAT);
+
+    let top = copper_layers(&s)[0];
+    let gnd = s.project().unwrap().net_registry.records[0].id;
+    import(&mut s, json!({"layer":top,"net":gnd,"format":"dxf","text":dxf_text(&[ANTENNA],Some("4")),"stroke_nm":250_000,"origin":pt(0,20_000_000)}))
+        .unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_format(&combined), crate::persistence::ARTWORK_COPPER_BOARD_FORMAT);
+    assert!(decode_documents(&relabel(&combined, crate::persistence::JUMPER_WAIVER_BOARD_FORMAT)).is_err());
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    let mut check_s = Session::default();
+    check_s.open_snapshot(reopened);
+    let reopened_drc = check_s.check_design(&json!({})).unwrap();
+    assert_eq!(reopened_drc["waived"][0]["finding"], finding);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), with_jumper);
 }
