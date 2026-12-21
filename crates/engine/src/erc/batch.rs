@@ -1,5 +1,6 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
-//! drives it. Every visit to a project-sized collection first acquires one allowance.
+//! drives it. The graph and name passes meter individual visits; the registry evaluators
+//! for authored waivers and voltage ratings use a separate poll per synchronous call.
 mod buses;
 mod drivers;
 mod expressions;
@@ -17,7 +18,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Meter {
+pub(super) struct Meter {
     left: AtomicUsize,
     stage: AtomicUsize,
     pins: AtomicUsize,
@@ -26,7 +27,7 @@ struct Meter {
     discard: AtomicBool,
 }
 impl Meter {
-    async fn visit(&self) {
+    pub(super) async fn visit(&self) {
         poll_fn(|_| {
             let left = self.left.load(Ordering::Relaxed);
             if left == 0 {
@@ -91,8 +92,8 @@ impl ErcJob {
         };
         ErcProgress { revision: self.source.revision, stage, completed, total: 3 + RULES.len() }
     }
-    /// Visit at most `budget.max(1)` project records (including individual pins, wire ends
-    /// and junctions). This is not a wall-clock bound: lookups and bounded report details vary.
+    /// Allow `budget.max(1)` metered visits. Fingerprint checks for waived rules, voltage
+    /// ratings and final reply sizing are synchronous stages, not per-record or time bounds.
     pub fn step(&mut self, budget: usize) -> bool {
         let Some(future) = self.evaluation.as_mut() else { return true };
         self.meter.left.store(budget.max(1), Ordering::Relaxed);
@@ -142,7 +143,7 @@ type Position = (usize, i64, i64);
 fn position(sheet: usize, point: Point) -> Position {
     (sheet, point.x_nm, point.y_nm)
 }
-fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Point {
+pub(super) fn pin_position(symbol: &crate::schematic::SymbolPlacement, offset: Point) -> Point {
     let (x, y) = crate::schematic::place(offset.x_nm, offset.y_nm, symbol.turns(), symbol.is_mirrored());
     Point { x_nm: symbol.position.x_nm + x, y_nm: symbol.position.y_nm + y }
 }
@@ -396,7 +397,8 @@ impl HierarchyPairingWork {
 }
 
 #[derive(Default)]
-struct Scratch<'a> {
+pub(super) struct Scratch<'a> {
+    local: net_names::NetNamesWork,
     index: no_connect::PinConnectivity,
     contacts: Contacts<'a>,
     bus_work: buses::BusWork,
@@ -406,6 +408,21 @@ struct Scratch<'a> {
     drivers: drivers::Drivers,
 }
 impl Scratch<'_> {
+    pub(super) fn net(&self, end: WireEndpoint) -> Option<usize> {
+        self.net_names_work.net_of(end)
+    }
+    pub(super) fn local_net(&self, end: WireEndpoint) -> Option<usize> {
+        self.local.net_of(end)
+    }
+    pub(super) fn name(&self, net: usize) -> &str {
+        self.net_names_work.display_names[net].as_deref().unwrap_or("Unconnected")
+    }
+    pub(super) fn anchors(&self, net: usize) -> &BTreeSet<crate::nets::Anchor> {
+        &self.net_names_work.networks[net].anchors
+    }
+    pub(super) fn sheet(&self, id: uuid::Uuid) -> Option<usize> {
+        self.contacts.sheets.get(&id).copied()
+    }
     fn retire_one(&mut self) -> bool {
         self.index.retire_one()
             || self.contacts.expressions.retire_one()
@@ -421,17 +438,76 @@ impl Scratch<'_> {
             || self.contacts.wire_ends.pop_first().is_some()
             || self.bus_work.retire_one()
             || self.hierarchy_pairing_work.retire_one()
+            || self.local.retire_one()
             || self.drivers.retire_one()
             || self.net_names_work.retire_one()
             || self.label_names_work.retire_one()
     }
 }
 
-async fn collect<'a>(project: &'a Project, revision: u64, meter: &Meter, scratch: &mut Scratch<'a>, rules: &mut Vec<RuleRun>) {
+// Waivers are evaluated before truncation by the authoritative registry evaluator. Keep
+// unrelated rules on their resumable paths, even when a different finding has been waived.
+fn needs_screen(kind: RuleKind, project: &Project) -> bool {
+    project.erc_waivers().iter().any(|waiver| {
+        let Some((prefix, _)) = waiver.finding.key.split_once('/') else { return false };
+        match kind {
+            RuleKind::NoConnect => prefix.starts_with("no_connect_") || matches!(prefix, "unconnected_pin" | "dangling_wire"),
+            RuleKind::Bus => prefix.starts_with("bus_"),
+            RuleKind::HierarchyPairing => prefix == hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL,
+            RuleKind::UndrivenInput => prefix == undriven_input::RULE_ID,
+            RuleKind::MultiplyDriven => prefix == multiply_driven::RULE_ID,
+            RuleKind::PinConflict => prefix == pin_conflict::RULE_ID,
+            RuleKind::VoltageRating | RuleKind::ConnectedPin | RuleKind::NetNames | RuleKind::LabelNames => false,
+        }
+    })
+}
+
+async fn collect<'a>(
+    project: &'a Project,
+    revision: u64,
+    meter: &Meter,
+    scratch: &mut Scratch<'a>,
+    rules: &mut Vec<RuleRun>,
+    screen: &mut Screen<'_>,
+    conflicts: &mut pin_conflict::cooperative::Work,
+) {
     scratch.contacts.build(project, &mut scratch.index, meter).await;
     for (i, rule) in RULES.iter().enumerate() {
         meter.stage.store(2 + i, Ordering::Relaxed);
         let result = match rule.kind {
+            kind if needs_screen(kind, project) || (matches!(kind, RuleKind::VoltageRating) && !project.rating_rules.is_empty()) => {
+                if matches!(kind, RuleKind::NoConnect) {
+                    // The usual no-connect pass also prepares the driver index.
+                    for part in project.components.values() {
+                        meter.visit().await;
+                        for (order, pin) in part.definition.pins().iter().enumerate() {
+                            meter.pin().await;
+                            scratch.drivers.index(part.ordinal, order, &pin.number, project.effective_pin(part, pin).1);
+                        }
+                    }
+                }
+                meter.left.store(0, Ordering::Relaxed);
+                meter.visit().await;
+                let result = rule.screened(project, revision, screen);
+                meter.left.store(0, Ordering::Relaxed);
+                result
+            }
+            RuleKind::VoltageRating => rule.screened(project, revision, screen),
+            RuleKind::PinConflict => {
+                let mut hierarchy = false;
+                for sheet in project.sheets.iter() {
+                    meter.visit().await;
+                    hierarchy |= !sheet.labels.is_empty();
+                }
+                if hierarchy || !scratch.contacts.wired.is_empty() || !scratch.contacts.shared.is_empty() {
+                    scratch.net_names_work.ensure_graph(project, &scratch.contacts, meter).await;
+                    scratch.net_names_work.assign_display_names(project, &scratch.contacts, meter).await;
+                }
+                if hierarchy {
+                    scratch.local.build_local(project, &scratch.contacts, meter).await;
+                }
+                RuleResult::PinConflictCheck(conflicts.evaluate(project, revision, scratch, meter).await)
+            }
             RuleKind::NoConnect => {
                 let mut report = project.empty_no_connect_report(revision);
                 for part in project.components.values() {
@@ -514,14 +590,16 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     // skips all remaining evaluation, but cannot bypass retirement of the entries already built.
     let mut scratch = Scratch::default();
     let mut rules = Vec::new();
+    let mut conflicts = pin_conflict::cooperative::Work::default();
+    let mut screen = Screen::new(project.erc_waivers());
     {
-        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch, &mut rules));
+        let mut work = std::pin::pin!(collect(&project, revision, &meter, &mut scratch, &mut rules, &mut screen, &mut conflicts));
         poll_fn(|cx| if meter.discard.load(Ordering::Relaxed) { Poll::Ready(()) } else { work.as_mut().poll(cx) }).await;
     }
     meter.stage.store(2 + RULES.len(), Ordering::Relaxed);
     loop {
         meter.visit().await;
-        if !scratch.retire_one() {
+        if !scratch.retire_one() && !conflicts.retire_one() {
             break;
         }
         observe(());
@@ -529,8 +607,7 @@ async fn evaluate(project: Arc<Project>, revision: u64, meter: Arc<Meter>) -> Op
     let report = if meter.discard.load(Ordering::Relaxed) {
         retire_rules(rules, meter.clone()).await
     } else {
-        let total_findings = rules.iter().map(|r| r.total_findings).sum();
-        Some(Report { project: project.id(), revision, rules, total_findings })
+        Some(finish_report(&project, revision, rules, screen))
     };
     meter.stage.store(3 + RULES.len(), Ordering::Relaxed);
     report

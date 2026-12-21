@@ -24,6 +24,7 @@ struct Candidate {
 #[derive(Default)]
 pub(super) struct Drivers {
     pins: BTreeMap<PinId, (usize, ElectricalType)>,
+    prepared: bool,
     inputs: usize,
     drivers: usize,
     logical: BTreeMap<Order, ElectricalType>,
@@ -126,7 +127,8 @@ impl Drivers {
         let mut total_errors = 0;
         let table = ConflictTable::defaults();
         if self.needs_graph(kind) {
-            if inputs || self.inputs == 0 {
+            if !self.prepared {
+                self.prepared = true;
                 self.prepare(project, graph, meter).await;
             }
             for (row, terminals) in graph.nets.iter().enumerate() {
