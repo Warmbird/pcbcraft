@@ -471,12 +471,14 @@ fn wires_left_through_a_body_or_over_a_pin_are_listed() {
 /// ordering, and records one commit with the caller's original UUID request.
 #[test]
 fn execute_without_inspection_cleans_up_uuid_wires_like_handles() {
-    #[derive(Default)]
+    #[derive(Debug, Default)]
     struct Log(std::sync::Mutex<Vec<(String, u64, Value)>>);
 
-    impl crate::EditObserver for Log {
-        fn on_commit(&self, edit: crate::CommittedEdit<'_>) {
-            self.0.lock().unwrap().push((edit.command.to_owned(), edit.revision, edit.params.clone()));
+    impl crate::edits::EditObserver for Log {
+        fn opened(&self, _project: Arc<Project>) {}
+
+        fn committed(&self, edit: crate::edits::CommittedEdit) {
+            self.0.lock().unwrap().push((edit.command, edit.revision, edit.params));
         }
     }
 
