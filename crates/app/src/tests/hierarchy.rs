@@ -976,10 +976,7 @@ fn bus_interface_uses_literal_text_for_hit_bounds_and_parent_pin() {
     point_click(&mut h, pin_left);
     assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, bus_id)));
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::sheets::RENAME_SHEET,
-        &json!({"sheet":child.id(),"name":"LongChild","expected_revision":revision}),
-    );
+    h.state_mut().run(pcbcraft_engine::sheets::RENAME_SHEET, &json!({"sheet":child.id(),"name":"LongChild","expected_revision":revision}));
     h.run();
     assert!(text_rect(&h, "${SHEETNAME}[0..1]").is_some());
     assert!(text_rect(&h, "LongChild_SIG").is_some());

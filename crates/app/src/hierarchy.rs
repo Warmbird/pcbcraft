@@ -248,8 +248,7 @@ pub(super) fn paint(
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
-            let ink =
-                pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin_display_name(project, block, &pin), step, text_color);
+            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin_display_name(project, block, &pin), step, text_color);
             let pin_hatched = hatched || (hatch_unconfirmed_previews && moving_pin == Some((block.id, pin.label.id)));
             let width = if pin.label.bus { stroke.width * 2. } else { stroke.width };
             if pin_hatched {
