@@ -14,12 +14,15 @@ export interface CommandSignatures {
     "options"?: {
       "order"?: ("across_then_down" | "across_then_up" | "up_then_across" | "down_then_across");
       "origin"?: ("part_center" | "designator");
+      "prefix_starts"?: Record<string, number>;
       "renumber_unlocked"?: boolean;
       "reset_duplicates"?: boolean;
       "sheets"?: Record<string, {
         "start"?: number;
         "suffix"?: string;
       }>;
+      "side"?: ("top" | "bottom" | "top_then_bottom");
+      "source"?: ("schematic" | "board");
     };
     "part_instances"?: Array<string>;
     "sheet"?: string;
