@@ -562,3 +562,100 @@ fn core_contact_without_mounting_copper_matches_inspection_and_drc() -> Result<(
     assert_eq!(resumable_findings(&overridden)?, override_sync);
     Ok(())
 }
+
+/// Core shorts cannot be waived, and expanding three unchanged marked pads from A,A,B to A,C,B
+/// keeps the expanded metal-base short active in both synchronous and resumable DRC.
+#[test]
+fn core_short_cannot_be_waived_and_stays_active_when_net_membership_expands() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::drc::waivers::WAIVE_FINDING;
+    use crate::persistence::test_board_path;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true}))?;
+    let mut ed = editor()?;
+    mark(&mut ed, true)?;
+    let mut source = ed.snapshot().export_native()?;
+    source["library"] = json!("core-test");
+    let manifest = json!({"format":"pcbcraft-library/1","id":"core-test","name":"Core test","license":source["license"]});
+    s.execute(
+        crate::library::sources::LOAD,
+        &json!({"source":"core-test","documents":{
+            "library.json":manifest.to_string(),"footprints/resistor-0402.json":source.to_string()
+        }}),
+    )?;
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()}))?;
+    let metal = aluminium(&s);
+    s.apply(SET_BOARD_SETUP, &json!({"setup":metal,"expected_revision":s.revision()}))?;
+    let mut second_label_id = None;
+    let mut second_label_at = None;
+    for (index, (name, x)) in [("A", 0), ("A", 20_000_000), ("B", 40_000_000)].into_iter().enumerate() {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()}))?;
+        let project = s.project().ok_or("project missing")?;
+        let symbol = project.symbols().last().ok_or("symbol missing")?;
+        let component = format!("component-{}", symbol.component);
+        let at = project.terminal_position(symbol.terminals()[0]).ok_or("terminal missing")?;
+        s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}))?;
+        if index == 1 {
+            let label = s.project().ok_or("project missing")?.net_labels().last().ok_or("second label missing")?;
+            second_label_id = Some(label.object_id());
+            second_label_at = Some(label.at);
+        }
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":"core-test","definition":"resistor-0402",
+                "definition_revision":source["revision"],"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )?;
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()}))?;
+    }
+
+    assert!(!Kind::CoreShort.can_be_waived());
+    let before = findings(&mut s)?;
+    assert_eq!(before.len(), 1);
+    let items_before = before[0]["items"].clone();
+    assert_eq!(items_before.as_array().map(Vec::len), Some(3));
+    assert_eq!(resumable_findings(&s)?, before);
+
+    // Attempting to waive the A,A,B core short through the command is refused.
+    let board = view(&s).target.board;
+    let err = s
+        .apply(WAIVE_FINDING, &json!({"board":board,"finding":before[0],"reason":"Accept A and B","expected_revision":s.revision()}))
+        .unwrap_err();
+    assert!(matches!(err, crate::CommandError::InvalidParams(_)), "{err:?}");
+    assert!(s.project().ok_or("project missing")?.board.waivers.is_empty());
+
+    // A tampered saved board carrying a core_short waiver is also refused on decode.
+    let saved = encode_documents(s.snapshot().ok_or("missing snapshot")?)?;
+    let board_path = test_board_path(&saved);
+    let mut doc: Value = serde_json::from_slice(&saved[&board_path])?;
+    doc["waivers"] = json!([{
+        "id": uuid::Uuid::from_u128(99),
+        "kind": "core_short",
+        "items": items_before,
+        "at": before[0]["at"],
+        "reason": "Tampered"
+    }]);
+    let mut tampered = saved.clone();
+    tampered.insert(board_path, serde_json::to_vec(&doc)?);
+    assert!(decode_documents(&tampered).unwrap_err().contains("this finding cannot be waived"));
+
+    // Transition the unchanged second marked pad from A to C (A,A,B -> A,C,B).
+    let label_id = second_label_id.ok_or("missing second label id")?;
+    let label_at = second_label_at.ok_or("missing second label position")?;
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":label_id,"name":"C","style":"global","x_nm":label_at.x_nm,"y_nm":label_at.y_nm,"expected_revision":s.revision()}),
+    )?;
+
+    // Both synchronous and resumable DRC keep the expanded A,B,C short active on the same pads.
+    let sync_report = s.execute(CHECK_DESIGN, &json!({}))?;
+    assert_eq!(sync_report["design_check"]["counts"]["core_short"], json!(1));
+    assert!(sync_report["design_check"].get("waived").is_none());
+    let after = findings(&mut s)?;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["items"], items_before);
+    let net_names = after[0]["nets"].as_array().ok_or("missing nets")?.iter().filter_map(|net| net["name"].as_str()).collect::<BTreeSet<_>>();
+    assert_eq!(net_names, BTreeSet::from(["A", "B", "C"]));
+    let resumable_after = resumable_findings(&s)?;
+    assert_eq!(resumable_after, after);
+    Ok(())
+}

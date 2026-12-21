@@ -33098,7 +33098,6 @@
               },
               "kind": {
                 "enum": [
-                  "core_short",
                   "zone_disconnected",
                   "thermal_spokes",
                   "short",

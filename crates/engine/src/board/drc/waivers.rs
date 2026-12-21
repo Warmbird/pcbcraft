@@ -123,8 +123,7 @@ impl Kind {
     /// done, or that the board has no usable outline, hide other findings and cannot.
     pub fn can_be_waived(self) -> bool {
         match self {
-            Self::CoreShort
-            | Self::ZoneDisconnected
+            Self::ZoneDisconnected
             | Self::ThermalSpokes
             | Self::Short
             | Self::JumperNets
@@ -149,7 +148,8 @@ impl Kind {
             | Self::ParallelRun
             | Self::DecouplingDistance
             | Self::RuleArea => true,
-            Self::ZoneNetUnavailable
+            Self::CoreShort
+            | Self::ZoneNetUnavailable
             | Self::ZoneFillUnavailable
             | Self::ZoneFabrication
             | Self::NetClassConflict
