@@ -1027,10 +1027,10 @@ fn swap_preview_reports_estimated_length_saved() {
     let p = s.project().unwrap();
     let view = p.board_view(p.board_target().unwrap()).unwrap();
     let pad_pos = |fp: &str, pad: &str| view.footprints().find(|f| f.id == fp).unwrap().pads.iter().find(|p| p.number == pad).unwrap().center;
-    let expected_before = airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[1], "2"))
-        + airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[2], "2"));
-    let expected_after = airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[1], "2"))
-        + airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[2], "2"));
+    let expected_before =
+        airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[1], "2")) + airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[2], "2"));
+    let expected_after =
+        airwire_length_nm(pad_pos(&fps[0], "3"), pad_pos(&fps[1], "2")) + airwire_length_nm(pad_pos(&fps[0], "2"), pad_pos(&fps[2], "2"));
     assert_eq!(before_nm, expected_before);
     assert_eq!(after_nm, expected_after);
     assert_eq!(saved_nm, expected_before - expected_after);

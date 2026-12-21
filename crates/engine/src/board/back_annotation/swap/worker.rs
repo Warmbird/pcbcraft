@@ -308,15 +308,8 @@ impl TerminalSwapJob {
                     pending.push_back((path, bytes));
                 }
             }
-            self.browser.capture = CaptureState::Serializing(SerializeRequest {
-                nonce,
-                out,
-                pending,
-                binary,
-                in_binary: false,
-                current: None,
-                first: true,
-            });
+            self.browser.capture =
+                CaptureState::Serializing(SerializeRequest { nonce, out, pending, binary, in_binary: false, current: None, first: true });
             return Ok(None);
         }
         if let CaptureState::Serializing(state) = &mut self.browser.capture {
