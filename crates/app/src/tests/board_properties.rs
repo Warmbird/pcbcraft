@@ -472,7 +472,7 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
     h.run();
 
     let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
-        click(h, "Via type");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
         h.run();
         // Dropdown label includes span endpoints and sizes.
         let option = h.get_by_label_contains("Blind 1:2");
