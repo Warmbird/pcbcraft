@@ -517,16 +517,19 @@ fn run_worker_upload(job: &WidthCheckJob) -> (usize, Option<usize>, usize, usize
     let mut max_bytes = 0usize;
     loop {
         steps += 1;
+        let mut sent = 0usize;
         let done = upload
             .step(|path, bytes| {
                 if first_fragment_step.is_none() {
                     first_fragment_step = Some(steps);
                 }
+                sent += bytes.len();
                 max_bytes = max_bytes.max(bytes.len());
                 docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
                 Ok(())
             })
             .unwrap();
+        assert!(upload.last_step_units() > 0 || sent > 0 || done, "worker upload step {steps} must make forward progress");
         max_units = max_units.max(upload.last_step_units());
         max_pads = max_pads.max(upload.last_step_pads());
         if done {
@@ -684,4 +687,116 @@ fn worker_upload_matches_execute_for_unbaselined_and_explicit_via_boards() {
     assert!(max_units <= 32);
     assert!(max_bytes <= 64 * 1024);
     assert_eq!(actual.unwrap(), expected);
+}
+
+/// Oversized variable-length records (64-bend schematic wire, 512-entry footprint layer artwork,
+/// wide baseline alias lists, multi-pad mappings and multi-layer pad-stack overrides) stream in
+/// resumable chunks within the 32-unit editor-thread step budget and match headless execution.
+#[test]
+fn worker_upload_streams_oversized_records_within_step_budget() {
+    // 1. Legal 64-bend wire on an unbaselined board.
+    let mut unbaselined = routed_fixture();
+    let front = copper_layers(&unbaselined)[0];
+    let accepted_baseline = unbaselined.project().unwrap().board.baseline.clone().unwrap();
+    let unnamed = view(&unbaselined)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
+        .unwrap();
+    let (from, to) = (unnamed.from.position, unnamed.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    route(&mut unbaselined, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
+    let unnamed_pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number.as_str());
+    set_profiles(&mut unbaselined, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let mut project = (*unbaselined.snapshot().unwrap()).clone();
+    {
+        let sheets = Arc::make_mut(&mut project.sheets);
+        let wires = Arc::make_mut(&mut sheets[0].wires);
+        assert!(!wires.is_empty(), "fixture must carry at least one schematic wire");
+        wires[0].bends = Some(
+            (0..crate::wire::MAX_BENDS)
+                .map(|i| Point { x_nm: (i as i64) * 1_000_000, y_nm: ((i % 2) as i64) * 1_000_000 })
+                .collect(),
+        );
+        for sheet in sheets.iter_mut() {
+            sheet.connectivity = Arc::default();
+        }
+    }
+    Arc::make_mut(&mut project.board).baseline = None;
+    project.named_graph = Arc::default();
+    unbaselined.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":unnamed_pad,"profile":PROFILE}]});
+    let expected = unbaselined.execute(CHECK_WIDTHS, &params);
+    let job = unbaselined.prepare_impedance_width_check(&params).unwrap();
+    let (steps, first_fragment_step, max_units, max_pads, max_bytes, actual) = run_worker_upload(&job);
+    assert_eq!(first_fragment_step, Some(1));
+    assert!(steps >= 3, "64-bend wire must stream across multiple steps, got {steps}");
+    assert!(max_units <= 32, "64-bend wire upload must stay within 32 units/step, got {max_units}");
+    assert!(max_pads <= 32);
+    assert!(max_bytes <= 64 * 1024);
+    assert_eq!(actual, expected);
+
+    // 2. Maximum-artwork footprint definition (512 artwork entries), >32 baseline net names,
+    // >32 pad-stack copper overrides, and >32-pad mapping entry on a baselined board.
+    let (mut s, front, _, pad, _, _) = routed();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let fp_key = board.footprints()[0].key().expect("placed footprint definition key");
+        let def = Arc::make_mut(board.definitions.get_mut(&fp_key).expect("placed footprint definition"));
+        def.user_layers.push(crate::board::user_artwork::Layer {
+            id: "guide".into(),
+            name: "Guide".into(),
+            visibility: crate::board::user_artwork::Visibility::Board,
+        });
+        let artwork = crate::board::user_artwork::Artwork::Shape {
+            layer: crate::board::user_artwork::LayerRef::User { id: "guide".into() },
+            shape: crate::library_graphics::Graphic {
+                geometry: crate::library_graphics::Geometry::Polyline {
+                    points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 1_000_000 }],
+                    closed: true,
+                },
+                stroke_nm: 0,
+                fill: crate::library_graphics::Fill::Solid,
+            },
+        };
+        def.layer_artwork = vec![artwork; crate::board::user_artwork::MAX_ARTWORK];
+
+        let mut base_pad = def.pads[0].clone();
+        base_pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack {
+            copper: (1..=40u128)
+                .map(|i| crate::board::padstack::CopperOverride {
+                    layer: crate::board::padstack::CopperSelector::Layer(Uuid::from_u128(i)),
+                    feature: crate::board::padstack::LayerFeature::Omitted,
+                })
+                .collect(),
+            ..crate::board::padstack::PadStack::default()
+        }));
+        board.footprints[0].pad_overrides.insert(base_pad.number.clone(), base_pad);
+        let mapping = board.footprints[0].mapping.get_or_insert_with(std::collections::BTreeMap::new);
+        mapping.insert("EXTRA".into(), crate::library::parts::PadIds::Many((1..=40).map(|i| format!("X{i}")).collect()));
+
+        let baseline = Arc::make_mut(board.baseline.as_mut().expect("baselined board"));
+        baseline.nets[0].names = (0..40).map(|i| format!("ALIAS_{i}")).collect();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params);
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (steps, first_fragment_step, max_units, max_pads, max_bytes, actual) = run_worker_upload(&job);
+    assert_eq!(first_fragment_step, Some(1));
+    assert!(
+        steps >= crate::board::user_artwork::MAX_ARTWORK / 32,
+        "512 artwork entries must stream across at least 16 steps, got {steps}"
+    );
+    assert!(max_units <= 32, "max-artwork upload must stay within 32 units/step, got {max_units}");
+    assert!(max_pads <= 32);
+    assert!(max_bytes <= 64 * 1024);
+    assert_eq!(actual, expected);
 }

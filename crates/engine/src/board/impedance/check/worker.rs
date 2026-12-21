@@ -5,7 +5,9 @@ use super::*;
 use crate::Project;
 use crate::board::definition::{self, FootprintDefinition, RectPad};
 use crate::board::identity::{Ownership, Registration};
+use crate::board::impedance::{Layer as ProfileLayer, Target as ProfileTarget};
 use crate::board::local_nets::{LocalNets, Row as LocalNetRow};
+use crate::board::padstack::{CopperOverride, OffsetLand, PadStack};
 use crate::board::setup::BoardSetup;
 use crate::board::track::{Track, Via};
 use crate::board::update::{Baseline, NetOrigin, NetState, PartInstanceState, SourceCapture, TerminalKey};
@@ -37,10 +39,12 @@ pub struct Upload {
     /// Board-local nets or explicit via assignments make copper intent depend on the net
     /// registry and schematic, so those inputs are streamed even for baselined boards.
     needs_intent: bool,
+    override_pad_stream: Option<PadStream>,
     wanted_fp_defs: BTreeSet<definition::Key>,
-    current_fp_def: Option<(definition::Key, usize)>,
+    current_fp_def: Option<FpDefStream>,
     wanted_sym_defs: BTreeMap<SymDefKey, Arc<SymbolDefinition>>,
     current_sym_def: Option<SymDefStream>,
+    wire_bend_cursor: Option<usize>,
     pending: Vec<u8>,
     offset: usize,
     done: bool,
@@ -50,17 +54,35 @@ pub struct Upload {
     last_step_pads: usize,
 }
 
+struct PadStream {
+    /// 1 = pad_stack.copper, 2 = mounting_paste_openings, 3 = opposite_paste_openings.
+    stage: u8,
+    offset: usize,
+}
+
+struct FpDefStream {
+    key: definition::Key,
+    /// 0: non_plated_holes, 1: mechanical_slots, 2: user_layers, 3: layer_artwork,
+    /// 4: net_ties, 5: jumper_groups, 6: outline_cutouts, 7: outline_segments, 8: pads.
+    stage: u8,
+    index: usize,
+    inner_index: usize,
+    inner_started: bool,
+    pad_stream: Option<PadStream>,
+}
+
+impl FpDefStream {
+    fn new(key: definition::Key) -> Self {
+        Self { key, stage: 0, index: 0, inner_index: 0, inner_started: false, pad_stream: None }
+    }
+}
+
 struct SymDefStream {
     def: Arc<SymbolDefinition>,
     pin_index: usize,
     unit_index: usize,
     unit_pin_index: usize,
     unit_header_sent: bool,
-}
-
-enum StepOutcome {
-    Done { cost: usize, pads: usize },
-    Defer,
 }
 
 impl WidthCheckJob {
@@ -76,10 +98,12 @@ impl WidthCheckJob {
             key_cursor: None,
             id_cursor: None,
             needs_intent: false,
+            override_pad_stream: None,
             wanted_fp_defs: BTreeSet::new(),
             current_fp_def: None,
             wanted_sym_defs: BTreeMap::new(),
             current_sym_def: None,
+            wire_bend_cursor: None,
             pending: Vec::new(),
             offset: 0,
             done: false,
@@ -123,22 +147,17 @@ impl Upload {
             return Ok(true);
         }
         let mut budget = STEP_ITEMS;
-        let mut started = false;
         while budget > 0 && self.pending.len() < CHUNK_BYTES && !self.done {
-            match self.encode_one(budget, started)? {
-                StepOutcome::Done { cost, pads } => {
-                    let used = cost.max(1);
-                    budget = budget.saturating_sub(used);
-                    started = true;
-                    #[cfg(test)]
-                    {
-                        self.last_step_units += used;
-                        self.last_step_pads += pads;
-                    }
-                    let _ = pads;
-                }
-                StepOutcome::Defer => break,
+            let (cost, pads) = self.encode_one(budget)?;
+            let used = cost.max(1);
+            debug_assert!(used <= budget, "worker upload step exceeded remaining budget: used={used}, budget={budget}");
+            budget = budget.saturating_sub(used);
+            #[cfg(test)]
+            {
+                self.last_step_units += used;
+                self.last_step_pads += pads;
             }
+            let _ = pads;
         }
         if self.offset < self.pending.len() {
             return self.flush_chunk(send);
@@ -178,7 +197,236 @@ impl Upload {
         Ok(())
     }
 
-    fn encode_one(&mut self, budget: usize, started: bool) -> Result<StepOutcome, String> {
+    fn encode_fp_def_step(&mut self, budget: usize) -> Result<(usize, usize), String> {
+        let Some(mut stream) = self.current_fp_def.take() else {
+            return Ok((1, 0));
+        };
+        let Some(def) = self.project.board.definitions.get(&stream.key).cloned() else {
+            return Ok((1, 0));
+        };
+        loop {
+            match stream.stage {
+                0 => {
+                    if stream.index < def.non_plated_holes.len() {
+                        let end = (stream.index + budget).min(def.non_plated_holes.len());
+                        let chunk = def.non_plated_holes[stream.index..end].to_vec();
+                        let cost = chunk.len();
+                        stream.index = end;
+                        self.current_fp_def = Some(stream);
+                        self.push_record(&WireRecord::FootprintDefNonPlatedHoles(chunk))?;
+                        return Ok((cost, 0));
+                    }
+                    stream.stage = 1;
+                    stream.index = 0;
+                }
+                1 => {
+                    if stream.index < def.mechanical_slots.len() {
+                        let end = (stream.index + budget).min(def.mechanical_slots.len());
+                        let chunk = def.mechanical_slots[stream.index..end].to_vec();
+                        let cost = chunk.len();
+                        stream.index = end;
+                        self.current_fp_def = Some(stream);
+                        self.push_record(&WireRecord::FootprintDefMechanicalSlots(chunk))?;
+                        return Ok((cost, 0));
+                    }
+                    stream.stage = 2;
+                    stream.index = 0;
+                }
+                2 => {
+                    if stream.index < def.user_layers.len() {
+                        let end = (stream.index + budget).min(def.user_layers.len());
+                        let chunk = def.user_layers[stream.index..end].to_vec();
+                        let cost = chunk.len();
+                        stream.index = end;
+                        self.current_fp_def = Some(stream);
+                        self.push_record(&WireRecord::FootprintDefUserLayers(chunk))?;
+                        return Ok((cost, 0));
+                    }
+                    stream.stage = 3;
+                    stream.index = 0;
+                }
+                3 => {
+                    if stream.index < def.layer_artwork.len() {
+                        let end = (stream.index + budget).min(def.layer_artwork.len());
+                        let chunk = def.layer_artwork[stream.index..end].to_vec();
+                        let cost = chunk.len();
+                        stream.index = end;
+                        self.current_fp_def = Some(stream);
+                        self.push_record(&WireRecord::FootprintDefLayerArtwork(chunk))?;
+                        return Ok((cost, 0));
+                    }
+                    stream.stage = 4;
+                    stream.index = 0;
+                    stream.inner_index = 0;
+                    stream.inner_started = false;
+                }
+                4 => {
+                    if let Some(group) = def.net_ties.get(stream.index) {
+                        if !stream.inner_started {
+                            stream.inner_started = true;
+                            stream.inner_index = 0;
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefNetTieHeader { id: group.id.clone() })?;
+                            return Ok((1, 0));
+                        }
+                        if stream.inner_index < group.pads.len() {
+                            let end = (stream.inner_index + budget).min(group.pads.len());
+                            let chunk = group.pads[stream.inner_index..end].to_vec();
+                            let cost = chunk.len();
+                            stream.inner_index = end;
+                            if stream.inner_index >= group.pads.len() {
+                                stream.index += 1;
+                                stream.inner_started = false;
+                                stream.inner_index = 0;
+                            }
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefNetTiePads(chunk))?;
+                            return Ok((cost, 0));
+                        }
+                        stream.index += 1;
+                        stream.inner_started = false;
+                        stream.inner_index = 0;
+                        self.current_fp_def = Some(stream);
+                        return Ok((1, 0));
+                    }
+                    stream.stage = 5;
+                    stream.index = 0;
+                    stream.inner_index = 0;
+                    stream.inner_started = false;
+                }
+                5 => {
+                    if let Some(group) = def.jumper_groups.get(stream.index) {
+                        if !stream.inner_started {
+                            stream.inner_started = true;
+                            stream.inner_index = 0;
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefJumperGroupHeader { id: group.id.clone() })?;
+                            return Ok((1, 0));
+                        }
+                        if stream.inner_index < group.pads.len() {
+                            let end = (stream.inner_index + budget).min(group.pads.len());
+                            let chunk = group.pads[stream.inner_index..end].to_vec();
+                            let cost = chunk.len();
+                            stream.inner_index = end;
+                            if stream.inner_index >= group.pads.len() {
+                                stream.index += 1;
+                                stream.inner_started = false;
+                                stream.inner_index = 0;
+                            }
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefJumperGroupPads(chunk))?;
+                            return Ok((cost, 0));
+                        }
+                        stream.index += 1;
+                        stream.inner_started = false;
+                        stream.inner_index = 0;
+                        self.current_fp_def = Some(stream);
+                        return Ok((1, 0));
+                    }
+                    stream.stage = 6;
+                    stream.index = 0;
+                    stream.inner_index = 0;
+                    stream.inner_started = false;
+                }
+                6 => {
+                    if let Some(points) = def.outline_cutouts.get(stream.index) {
+                        if !stream.inner_started {
+                            stream.inner_started = true;
+                            stream.inner_index = 0;
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefOutlineCutoutHeader)?;
+                            return Ok((1, 0));
+                        }
+                        if stream.inner_index < points.len() {
+                            let end = (stream.inner_index + budget).min(points.len());
+                            let chunk = points[stream.inner_index..end].to_vec();
+                            let cost = chunk.len();
+                            stream.inner_index = end;
+                            if stream.inner_index >= points.len() {
+                                stream.index += 1;
+                                stream.inner_started = false;
+                                stream.inner_index = 0;
+                            }
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefOutlineCutoutPoints(chunk))?;
+                            return Ok((cost, 0));
+                        }
+                        stream.index += 1;
+                        stream.inner_started = false;
+                        stream.inner_index = 0;
+                        self.current_fp_def = Some(stream);
+                        return Ok((1, 0));
+                    }
+                    stream.stage = 7;
+                    stream.index = 0;
+                    stream.inner_index = 0;
+                    stream.inner_started = false;
+                }
+                7 => {
+                    if let Some(points) = def.outline_segments.get(stream.index) {
+                        if !stream.inner_started {
+                            stream.inner_started = true;
+                            stream.inner_index = 0;
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefOutlineSegmentHeader)?;
+                            return Ok((1, 0));
+                        }
+                        if stream.inner_index < points.len() {
+                            let end = (stream.inner_index + budget).min(points.len());
+                            let chunk = points[stream.inner_index..end].to_vec();
+                            let cost = chunk.len();
+                            stream.inner_index = end;
+                            if stream.inner_index >= points.len() {
+                                stream.index += 1;
+                                stream.inner_started = false;
+                                stream.inner_index = 0;
+                            }
+                            self.current_fp_def = Some(stream);
+                            self.push_record(&WireRecord::FootprintDefOutlineSegmentPoints(chunk))?;
+                            return Ok((cost, 0));
+                        }
+                        stream.index += 1;
+                        stream.inner_started = false;
+                        stream.inner_index = 0;
+                        self.current_fp_def = Some(stream);
+                        return Ok((1, 0));
+                    }
+                    stream.stage = 8;
+                    stream.index = 0;
+                    stream.pad_stream = None;
+                }
+                _ => {
+                    if let Some(pad) = def.pads.get(stream.index) {
+                        if let Some(ps) = stream.pad_stream.as_mut() {
+                            if let Some(stack) = pad.pad_stack.as_deref()
+                                && let Some((chunk, cost)) = next_pad_stack_chunk(stack, ps, budget)
+                            {
+                                self.current_fp_def = Some(stream);
+                                self.push_record(&WireRecord::FootprintDefPadStack(chunk))?;
+                                return Ok((cost, 0));
+                            }
+                            stream.pad_stream = None;
+                            stream.index += 1;
+                            self.current_fp_def = Some(stream);
+                            return Ok((1, 0));
+                        }
+                        let (stripped, has_more) = strip_pad_stack(pad);
+                        if has_more {
+                            stream.pad_stream = Some(PadStream { stage: 1, offset: 0 });
+                        } else {
+                            stream.index += 1;
+                        }
+                        self.current_fp_def = Some(stream);
+                        self.push_record(&WireRecord::FootprintDefPad(Box::new(stripped)))?;
+                        return Ok((1, 1));
+                    }
+                    return Ok((1, 0));
+                }
+            }
+        }
+    }
+
+    fn encode_one(&mut self, budget: usize) -> Result<(usize, usize), String> {
         match self.phase {
             // Phase 0: project/board metadata and independently bounded board setup.
             0 => {
@@ -204,23 +452,47 @@ impl Upload {
                 self.needs_intent = !self.project.board.local_nets.is_empty();
                 self.phase = 1;
                 self.index = 0;
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                self.subphase = 0;
+                self.sub_index = 0;
+                Ok((1, 0))
             }
-            // Phase 1: saved impedance profiles.
+            // Phase 1: saved impedance profiles, with layer rows streamed within the remaining budget.
             1 => {
                 if let Some(profile) = self.project.board.impedance_profiles.get(self.index) {
-                    let cost = 1 + profile.layers.len() / 16;
-                    if started && cost > budget {
-                        return Ok(StepOutcome::Defer);
+                    if self.subphase == 0 {
+                        let record = WireRecord::ProfileHeader {
+                            id: profile.id,
+                            name: profile.name.clone(),
+                            target: profile.target.clone(),
+                        };
+                        self.push_record(&record)?;
+                        if profile.layers.is_empty() {
+                            self.index += 1;
+                        } else {
+                            self.subphase = 1;
+                            self.sub_index = 0;
+                        }
+                        Ok((1, 0))
+                    } else {
+                        let end = (self.sub_index + budget).min(profile.layers.len());
+                        let chunk = profile.layers[self.sub_index..end].to_vec();
+                        let cost = chunk.len().max(1);
+                        self.push_record(&WireRecord::ProfileLayers(chunk))?;
+                        if end >= profile.layers.len() {
+                            self.index += 1;
+                            self.subphase = 0;
+                            self.sub_index = 0;
+                        } else {
+                            self.sub_index = end;
+                        }
+                        Ok((cost, 0))
                     }
-                    let record = WireRecord::Profile(Box::new(profile.clone()));
-                    self.push_record(&record)?;
-                    self.index += 1;
-                    Ok(StepOutcome::Done { cost, pads: 0 })
                 } else {
                     self.phase = 2;
                     self.index = 0;
-                    Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                    self.subphase = 0;
+                    self.sub_index = 0;
+                    Ok((1, 0))
                 }
             }
             // Phase 2: copper tracks.
@@ -234,7 +506,7 @@ impl Upload {
                     self.index = 0;
                     self.sub_index = 0;
                 }
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                Ok((1, 0))
             }
             // Phase 3: through vias, then board-local net rows; explicit via assignments and
             // local nets require schematic/registry input.
@@ -254,14 +526,15 @@ impl Upload {
                     self.index = 0;
                     self.subphase = 0;
                     self.key_cursor = None;
+                    self.override_pad_stream = None;
                 }
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                Ok((1, 0))
             }
-            // Phase 4: placed footprints, with mapping entries and pad overrides metered individually.
+            // Phase 4: placed footprints, with mapping pad lists and pad-stack overrides streamed in chunks.
             4 => {
                 let Some(footprint) = self.project.board.footprints().get(self.index) else {
                     self.phase = 5;
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    return Ok((1, 0));
                 };
                 match self.subphase {
                     0 => {
@@ -287,135 +560,138 @@ impl Upload {
                         self.push_record(&record)?;
                         self.subphase = 1;
                         self.key_cursor = None;
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        self.sub_index = 0;
+                        Ok((1, 0))
                     }
                     1 => {
                         if let Some((terminal, pads)) = footprint.mapping.as_ref().and_then(|map| next_str_entry(map, self.key_cursor.as_deref())) {
-                            let cost = pads.pads().len().max(1);
-                            if started && cost > budget {
-                                return Ok(StepOutcome::Defer);
-                            }
+                            let slice = pads.pads();
+                            let start = self.sub_index;
+                            let end = (start + budget).min(slice.len());
+                            let chunk = slice[start..end].to_vec();
+                            let cost = chunk.len().max(1);
                             let terminal = terminal.clone();
-                            let record = WireRecord::FootprintMapping { terminal: terminal.clone(), pads: pads.clone() };
+                            let record = WireRecord::FootprintMappingChunk { terminal: terminal.clone(), pads: chunk };
                             self.push_record(&record)?;
-                            self.key_cursor = Some(terminal);
-                            Ok(StepOutcome::Done { cost, pads: 0 })
+                            if end >= slice.len() {
+                                self.key_cursor = Some(terminal);
+                                self.sub_index = 0;
+                            } else {
+                                self.sub_index = end;
+                            }
+                            Ok((cost, 0))
                         } else {
                             self.subphase = 2;
                             self.key_cursor = None;
-                            Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                            self.sub_index = 0;
+                            self.override_pad_stream = None;
+                            Ok((1, 0))
                         }
                     }
                     _ => {
                         if let Some((pad_number, pad)) = next_str_entry(&footprint.pad_overrides, self.key_cursor.as_deref()) {
-                            let cost = pad_cost(pad);
-                            if started && cost > budget {
-                                return Ok(StepOutcome::Defer);
-                            }
                             let pad_number = pad_number.clone();
-                            let record =
-                                WireRecord::FootprintPadOverride(Box::new(WirePadOverride { pad_number: pad_number.clone(), pad: pad.clone() }));
+                            if let Some(ps) = self.override_pad_stream.as_mut() {
+                                if let Some(stack) = pad.pad_stack.as_deref()
+                                    && let Some((chunk, cost)) = next_pad_stack_chunk(stack, ps, budget)
+                                {
+                                    self.push_record(&WireRecord::FootprintPadOverrideStack { pad_number, chunk })?;
+                                    return Ok((cost, 0));
+                                }
+                                self.override_pad_stream = None;
+                                self.key_cursor = Some(pad_number);
+                                return Ok((1, 0));
+                            }
+                            let (stripped, has_more) = strip_pad_stack(pad);
+                            let record = WireRecord::FootprintPadOverride(Box::new(WirePadOverride { pad_number: pad_number.clone(), pad: stripped }));
                             self.push_record(&record)?;
-                            self.key_cursor = Some(pad_number);
-                            Ok(StepOutcome::Done { cost, pads: 1 })
+                            if has_more {
+                                self.override_pad_stream = Some(PadStream { stage: 1, offset: 0 });
+                            } else {
+                                self.key_cursor = Some(pad_number);
+                            }
+                            Ok((1, 1))
                         } else {
                             self.index += 1;
                             self.subphase = 0;
                             self.key_cursor = None;
-                            Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                            self.override_pad_stream = None;
+                            Ok((1, 0))
                         }
                     }
                 }
             }
-            // Phase 5: referenced footprint definitions streamed pad-by-pad without graphics/artwork.
+            // Phase 5: referenced footprint definitions streamed section-by-section and pad-by-pad.
             5 => {
-                if let Some((key, pad_index)) = self.current_fp_def.as_mut() {
-                    if let Some(pad) = self.project.board.definitions.get(key).and_then(|def| def.pads.get(*pad_index)) {
-                        let cost = pad_cost(pad);
-                        if started && cost > budget {
-                            return Ok(StepOutcome::Defer);
-                        }
-                        let record = WireRecord::FootprintDefPad(Box::new(pad.clone()));
-                        *pad_index += 1;
-                        self.push_record(&record)?;
-                        return Ok(StepOutcome::Done { cost, pads: 1 });
-                    }
-                    self.current_fp_def = None;
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                if self.current_fp_def.is_some() {
+                    return self.encode_fp_def_step(budget);
                 }
-                if let Some(key) = self.wanted_fp_defs.first().cloned() {
+                if let Some(key) = self.wanted_fp_defs.pop_first() {
                     let Some(def) = self.project.board.definitions.get(&key) else {
-                        self.wanted_fp_defs.pop_first();
-                        return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                        return Ok((1, 0));
                     };
-                    let cost = 1 + def_header_items(def) / 16;
-                    if started && cost > budget {
-                        return Ok(StepOutcome::Defer);
-                    }
-                    self.wanted_fp_defs.pop_first();
                     let record = WireRecord::FootprintDefHeader(Box::new(WireFootprintDefHeader {
                         format: def.format.clone(),
                         library: def.library.clone(),
                         id: def.id.clone(),
                         revision: def.revision,
                         name: def.name.clone(),
-                        non_plated_holes: def.non_plated_holes.clone(),
-                        mechanical_slots: def.mechanical_slots.clone(),
-                        user_layers: def.user_layers.clone(),
-                        layer_artwork: def.layer_artwork.clone(),
                         process: def.process,
-                        net_ties: def.net_ties.clone(),
-                        jumper_groups: def.jumper_groups.clone(),
-                        outline_cutouts: def.outline_cutouts.clone(),
-                        outline_segments: def.outline_segments.clone(),
                     }));
                     self.push_record(&record)?;
-                    self.current_fp_def = Some((key, 0));
-                    return Ok(StepOutcome::Done { cost, pads: 0 });
+                    self.current_fp_def = Some(FpDefStream::new(key));
+                    return Ok((1, 0));
                 }
                 self.phase = 6;
                 self.index = 0;
                 self.subphase = 0;
                 self.sub_index = 0;
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                Ok((1, 0))
             }
-            // Phase 6: accepted baseline nets streamed terminal-by-terminal.
+            // Phase 6: accepted baseline nets streamed name-chunk-by-chunk and terminal-by-terminal.
             6 => {
                 let Some(baseline) = &self.project.board.baseline else {
                     self.phase = 7;
                     self.index = 0;
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    return Ok((1, 0));
                 };
                 if let Some(net) = baseline.nets.get(self.index) {
                     if self.subphase == 0 {
-                        let cost = 1 + net.names.len();
-                        if started && cost > budget {
-                            return Ok(StepOutcome::Defer);
-                        }
-                        let record =
-                            WireRecord::BaselineNetHeader { display_name: net.display_name.clone(), names: net.names.clone(), origin: net.origin };
+                        let record = WireRecord::BaselineNetHeader { display_name: net.display_name.clone(), origin: net.origin };
                         self.push_record(&record)?;
-                        self.subphase = 1;
+                        self.subphase = if net.names.is_empty() { 2 } else { 1 };
                         self.sub_index = 0;
-                        Ok(StepOutcome::Done { cost, pads: 0 })
+                        Ok((1, 0))
+                    } else if self.subphase == 1 {
+                        let end = (self.sub_index + budget).min(net.names.len());
+                        let chunk = net.names[self.sub_index..end].to_vec();
+                        let cost = chunk.len().max(1);
+                        self.push_record(&WireRecord::BaselineNetNames(chunk))?;
+                        if end >= net.names.len() {
+                            self.subphase = 2;
+                            self.sub_index = 0;
+                        } else {
+                            self.sub_index = end;
+                        }
+                        Ok((cost, 0))
                     } else if let Some(term) = net.terminals.get(self.sub_index) {
                         let record = WireRecord::BaselineNetTerminal { component: term.component, terminal: term.terminal.clone() };
                         self.push_record(&record)?;
                         self.sub_index += 1;
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     } else {
                         self.index += 1;
                         self.subphase = 0;
                         self.sub_index = 0;
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                 } else if self.needs_intent {
                     self.phase = 7;
                     self.index = 0;
-                    Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                    Ok((1, 0))
                 } else {
                     self.done = true;
-                    Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                    Ok((1, 0))
                 }
             }
             // Phase 7: net registry records (for unbaselined boards or explicit via assignments).
@@ -436,7 +712,7 @@ impl Upload {
                     self.phase = 8;
                     self.id_cursor = None;
                 }
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                Ok((1, 0))
             }
             // Phase 8: schematic components (only for unbaselined boards or explicit via assignments).
             8 => {
@@ -457,7 +733,7 @@ impl Upload {
                 } else {
                     self.phase = 9;
                 }
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                Ok((1, 0))
             }
             // Phase 9: referenced symbol definitions streamed pin-by-pin without drawing strokes.
             9 => {
@@ -485,7 +761,7 @@ impl Upload {
                     if let Some(record) = next_record {
                         self.push_record(&record)?;
                     }
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    return Ok((1, 0));
                 }
                 if let Some((_key, def)) = self.wanted_sym_defs.pop_first() {
                     let record = WireRecord::SymDefHeader(Box::new(WireSymDefHeader {
@@ -500,20 +776,21 @@ impl Upload {
                     }));
                     self.push_record(&record)?;
                     self.current_sym_def = Some(SymDefStream { def, pin_index: 0, unit_index: 0, unit_pin_index: 0, unit_header_sent: false });
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    return Ok((1, 0));
                 }
                 self.phase = 10;
                 self.index = 0;
                 self.subphase = 0;
                 self.sub_index = 0;
                 self.id_cursor = None;
-                Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                self.wire_bend_cursor = None;
+                Ok((1, 0))
             }
             // Phase 10: schematic sheet connectivity elements.
             _ => {
                 let Some(sheet) = self.project.sheets.get(self.index) else {
                     self.done = true;
-                    return Ok(StepOutcome::Done { cost: 1, pads: 0 });
+                    return Ok((1, 0));
                 };
                 match self.subphase {
                     0 => {
@@ -525,7 +802,7 @@ impl Upload {
                         self.push_record(&record)?;
                         self.subphase = 1;
                         self.sub_index = 0;
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                     1 => {
                         if let Some(symbol) = sheet.symbols.get(self.sub_index) {
@@ -543,27 +820,45 @@ impl Upload {
                         } else {
                             self.subphase = 2;
                             self.sub_index = 0;
+                            self.wire_bend_cursor = None;
                         }
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                     2 => {
                         if let Some(wire) = sheet.wires.get(self.sub_index) {
-                            let cost = 1 + wire.bends.as_ref().map_or(0, Vec::len);
-                            if started && cost > budget {
-                                return Ok(StepOutcome::Defer);
+                            if let Some(start) = self.wire_bend_cursor {
+                                let bends = wire.bends.as_deref().unwrap_or(&[]);
+                                let end = (start + budget).min(bends.len());
+                                let chunk = bends[start..end].to_vec();
+                                let cost = chunk.len().max(1);
+                                self.push_record(&WireRecord::SheetWireBends(chunk))?;
+                                if end >= bends.len() {
+                                    self.wire_bend_cursor = None;
+                                    self.sub_index += 1;
+                                } else {
+                                    self.wire_bend_cursor = Some(end);
+                                }
+                                Ok((cost, 0))
+                            } else {
+                                let has_bends = wire.bends.is_some();
+                                let record = WireRecord::SheetWireHeader(Box::new(WireSheetWireHeader {
+                                    ordinal: wire.ordinal,
+                                    endpoints: [WireEnd::from(wire.endpoints[0]), WireEnd::from(wire.endpoints[1])],
+                                    has_bends,
+                                }));
+                                self.push_record(&record)?;
+                                if wire.bends.as_ref().is_some_and(|b| !b.is_empty()) {
+                                    self.wire_bend_cursor = Some(0);
+                                } else {
+                                    self.sub_index += 1;
+                                }
+                                Ok((1, 0))
                             }
-                            let record = WireRecord::SheetWire(Box::new(WireSheetWire {
-                                ordinal: wire.ordinal,
-                                endpoints: [WireEnd::from(wire.endpoints[0]), WireEnd::from(wire.endpoints[1])],
-                                bends: wire.bends.clone(),
-                            }));
-                            self.push_record(&record)?;
-                            self.sub_index += 1;
-                            Ok(StepOutcome::Done { cost, pads: 0 })
                         } else {
+                            self.wire_bend_cursor = None;
                             self.subphase = 3;
                             self.id_cursor = None;
-                            Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                            Ok((1, 0))
                         }
                     }
                     3 => {
@@ -575,7 +870,7 @@ impl Upload {
                             self.subphase = 4;
                             self.sub_index = 0;
                         }
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                     4 => {
                         if let Some(label) = sheet.labels.get(self.sub_index) {
@@ -586,7 +881,7 @@ impl Upload {
                             self.subphase = 5;
                             self.sub_index = 0;
                         }
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                     5 => {
                         if let Some(label) = sheet.net_labels.get(self.sub_index) {
@@ -597,7 +892,7 @@ impl Upload {
                             self.subphase = 6;
                             self.sub_index = 0;
                         }
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                     _ => {
                         if let Some(subsheet) = sheet.subsheets.get(self.sub_index) {
@@ -609,7 +904,7 @@ impl Upload {
                             self.subphase = 0;
                             self.sub_index = 0;
                         }
-                        Ok(StepOutcome::Done { cost: 1, pads: 0 })
+                        Ok((1, 0))
                     }
                 }
             }
@@ -617,21 +912,66 @@ impl Upload {
     }
 }
 
-fn pad_cost(pad: &RectPad) -> usize {
-    1 + pad.pad_stack.as_ref().map_or(0, |stack| stack.copper.len())
+fn strip_pad_stack(pad: &RectPad) -> (RectPad, bool) {
+    let mut stripped = pad.clone();
+    let Some(stack) = stripped.pad_stack.as_deref_mut() else {
+        return (stripped, false);
+    };
+    let has_more = !stack.copper.is_empty() || !stack.mounting_paste_openings.is_empty() || !stack.opposite_paste_openings.is_empty();
+    stack.copper.clear();
+    stack.mounting_paste_openings.clear();
+    stack.opposite_paste_openings.clear();
+    (stripped, has_more)
 }
 
-/// Mechanical, artwork and pad-group entries copied with a footprint definition header. They
-/// decide pad copper, net ties, jumpers and mechanical openings, so the worker needs them.
-fn def_header_items(def: &FootprintDefinition) -> usize {
-    def.non_plated_holes.len()
-        + def.mechanical_slots.len()
-        + def.user_layers.len()
-        + def.layer_artwork.len()
-        + def.net_ties.len()
-        + def.jumper_groups.len()
-        + def.outline_cutouts.len()
-        + def.outline_segments.len()
+fn next_pad_stack_chunk(stack: &PadStack, stream: &mut PadStream, budget: usize) -> Option<(WirePadStackChunk, usize)> {
+    loop {
+        match stream.stage {
+            1 => {
+                if stream.offset < stack.copper.len() {
+                    let end = (stream.offset + budget).min(stack.copper.len());
+                    let chunk = stack.copper[stream.offset..end].to_vec();
+                    let cost = chunk.len();
+                    stream.offset = end;
+                    return Some((WirePadStackChunk::Copper(chunk), cost));
+                }
+                stream.stage = 2;
+                stream.offset = 0;
+            }
+            2 => {
+                if stream.offset < stack.mounting_paste_openings.len() {
+                    let end = (stream.offset + budget).min(stack.mounting_paste_openings.len());
+                    let chunk = stack.mounting_paste_openings[stream.offset..end].to_vec();
+                    let cost = chunk.len();
+                    stream.offset = end;
+                    return Some((WirePadStackChunk::MountingPasteOpenings(chunk), cost));
+                }
+                stream.stage = 3;
+                stream.offset = 0;
+            }
+            3 => {
+                if stream.offset < stack.opposite_paste_openings.len() {
+                    let end = (stream.offset + budget).min(stack.opposite_paste_openings.len());
+                    let chunk = stack.opposite_paste_openings[stream.offset..end].to_vec();
+                    let cost = chunk.len();
+                    stream.offset = end;
+                    return Some((WirePadStackChunk::OppositePasteOpenings(chunk), cost));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn apply_pad_stack_chunk(pad: &mut RectPad, chunk: WirePadStackChunk) -> Result<(), String> {
+    let stack = pad.pad_stack.as_deref_mut().ok_or("pad stack chunk without pad stack")?;
+    match chunk {
+        WirePadStackChunk::Copper(items) => stack.copper.extend(items),
+        WirePadStackChunk::MountingPasteOpenings(items) => stack.mounting_paste_openings.extend(items),
+        WirePadStackChunk::OppositePasteOpenings(items) => stack.opposite_paste_openings.extend(items),
+    }
+    Ok(())
 }
 
 fn next_str_entry<'a, V>(map: &'a BTreeMap<String, V>, cursor: Option<&str>) -> Option<(&'a String, &'a V)> {
@@ -691,21 +1031,20 @@ struct WirePadOverride {
 }
 
 #[derive(Serialize, Deserialize)]
+enum WirePadStackChunk {
+    Copper(Vec<CopperOverride>),
+    MountingPasteOpenings(Vec<OffsetLand>),
+    OppositePasteOpenings(Vec<OffsetLand>),
+}
+
+#[derive(Serialize, Deserialize)]
 struct WireFootprintDefHeader {
     format: String,
     library: String,
     id: String,
     revision: u32,
     name: String,
-    non_plated_holes: Vec<definition::CircularNpth>,
-    mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
-    user_layers: Vec<crate::board::user_artwork::Layer>,
-    layer_artwork: Vec<crate::board::user_artwork::Artwork>,
     process: Option<crate::board::pad_process::Process>,
-    net_ties: Vec<crate::board::pad_groups::Group>,
-    jumper_groups: Vec<crate::board::pad_groups::Group>,
-    outline_cutouts: Vec<Vec<Point>>,
-    outline_segments: Vec<Vec<Point>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -816,25 +1155,41 @@ struct PendingSymbol {
 }
 
 #[derive(Serialize, Deserialize)]
-struct WireSheetWire {
+struct WireSheetWireHeader {
     ordinal: u64,
     endpoints: [WireEnd; 2],
-    bends: Option<Vec<Point>>,
+    has_bends: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 enum WireRecord {
     Header(Box<WireHeader>),
-    Profile(Box<Profile>),
+    ProfileHeader { id: Uuid, name: String, target: ProfileTarget },
+    ProfileLayers(Vec<ProfileLayer>),
     Track(Box<Track>),
     Via(Box<Via>),
     LocalNet(Box<LocalNetRow>),
     FootprintHeader(Box<WireFootprintHeader>),
-    FootprintMapping { terminal: String, pads: PadIds },
+    FootprintMappingChunk { terminal: String, pads: Vec<String> },
     FootprintPadOverride(Box<WirePadOverride>),
+    FootprintPadOverrideStack { pad_number: String, chunk: WirePadStackChunk },
     FootprintDefHeader(Box<WireFootprintDefHeader>),
+    FootprintDefNonPlatedHoles(Vec<definition::CircularNpth>),
+    FootprintDefMechanicalSlots(Vec<crate::board::slot::MechanicalSlot>),
+    FootprintDefUserLayers(Vec<crate::board::user_artwork::Layer>),
+    FootprintDefLayerArtwork(Vec<crate::board::user_artwork::Artwork>),
+    FootprintDefNetTieHeader { id: String },
+    FootprintDefNetTiePads(Vec<String>),
+    FootprintDefJumperGroupHeader { id: String },
+    FootprintDefJumperGroupPads(Vec<String>),
+    FootprintDefOutlineCutoutHeader,
+    FootprintDefOutlineCutoutPoints(Vec<Point>),
+    FootprintDefOutlineSegmentHeader,
+    FootprintDefOutlineSegmentPoints(Vec<Point>),
     FootprintDefPad(Box<RectPad>),
-    BaselineNetHeader { display_name: Option<String>, names: Vec<String>, origin: Option<NetOrigin> },
+    FootprintDefPadStack(WirePadStackChunk),
+    BaselineNetHeader { display_name: Option<String>, origin: Option<NetOrigin> },
+    BaselineNetNames(Vec<String>),
     BaselineNetTerminal { component: u64, terminal: String },
     NetRecord(Box<WireNetRecord>),
     Component(Box<WireComponent>),
@@ -844,7 +1199,8 @@ enum WireRecord {
     SymDefUnitPin(Box<WirePin>),
     SheetHeader { sheet_id: Uuid, sheet_name: String, occurrence_id: Option<Uuid> },
     SheetSymbol(Box<PendingSymbol>),
-    SheetWire(Box<WireSheetWire>),
+    SheetWireHeader(Box<WireSheetWireHeader>),
+    SheetWireBends(Vec<Point>),
     SheetJunction { id: u64, at: Point },
     SheetLabel(Box<crate::hierarchy::Label>),
     SheetNetLabel(Box<crate::net_labels::Label>),
@@ -901,7 +1257,11 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 }
                 header = Some(*h);
             }
-            WireRecord::Profile(profile) => profiles.push(*profile),
+            WireRecord::ProfileHeader { id, name, target } => profiles.push(Profile { id, name, target, layers: Vec::new() }),
+            WireRecord::ProfileLayers(layers) => {
+                let profile = profiles.last_mut().ok_or("profile layers without profile header")?;
+                profile.layers.extend(layers);
+            }
             WireRecord::Track(track) => tracks.push(*track),
             WireRecord::Via(via) => vias.push(*via),
             WireRecord::LocalNet(row) => local_rows.push(*row),
@@ -935,14 +1295,29 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                     pad_overrides: BTreeMap::new(),
                 });
             }
-            WireRecord::FootprintMapping { terminal, pads } => {
+            WireRecord::FootprintMappingChunk { terminal, pads } => {
                 let footprint = footprints.last_mut().ok_or("footprint mapping without footprint header")?;
-                footprint.mapping.get_or_insert_with(BTreeMap::new).insert(terminal, pads);
+                let map = footprint.mapping.get_or_insert_with(BTreeMap::new);
+                match map.get_mut(&terminal) {
+                    None => {
+                        map.insert(terminal, PadIds::from(pads));
+                    }
+                    Some(existing) => {
+                        let mut combined = existing.pads().to_vec();
+                        combined.extend(pads);
+                        *existing = PadIds::from(combined);
+                    }
+                }
             }
             WireRecord::FootprintPadOverride(entry) => {
                 let entry = *entry;
                 let footprint = footprints.last_mut().ok_or("pad override without footprint header")?;
                 footprint.pad_overrides.insert(entry.pad_number, entry.pad);
+            }
+            WireRecord::FootprintPadOverrideStack { pad_number, chunk } => {
+                let footprint = footprints.last_mut().ok_or("pad override stack without footprint header")?;
+                let pad = footprint.pad_overrides.get_mut(&pad_number).ok_or("pad override stack without pad override")?;
+                apply_pad_stack_chunk(pad, chunk)?;
             }
             WireRecord::FootprintDefHeader(h) => {
                 let h = *h;
@@ -958,20 +1333,20 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                         license: String::new(),
                         source: definition::Source { kind: String::new(), reference: String::new(), locator: String::new() },
                         pads: Vec::new(),
-                        non_plated_holes: h.non_plated_holes,
-                        mechanical_slots: h.mechanical_slots,
-                        user_layers: h.user_layers,
-                        layer_artwork: h.layer_artwork,
+                        non_plated_holes: Vec::new(),
+                        mechanical_slots: Vec::new(),
+                        user_layers: Vec::new(),
+                        layer_artwork: Vec::new(),
                         fields: Vec::new(),
                         process: h.process,
-                        net_ties: h.net_ties,
-                        jumper_groups: h.jumper_groups,
+                        net_ties: Vec::new(),
+                        jumper_groups: Vec::new(),
                         rule_areas: Vec::new(),
                         assets: Vec::new(),
                         imported_body_models: Vec::new(),
                         reference_images: Vec::new(),
-                        outline_cutouts: h.outline_cutouts,
-                        outline_segments: h.outline_segments,
+                        outline_cutouts: Vec::new(),
+                        outline_segments: Vec::new(),
                         graphics: Vec::new(),
                         artwork: Vec::new(),
                         silkscreen: Vec::new(),
@@ -983,13 +1358,75 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                     },
                 ));
             }
+            WireRecord::FootprintDefNonPlatedHoles(items) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint holes without definition header")?;
+                def.non_plated_holes.extend(items);
+            }
+            WireRecord::FootprintDefMechanicalSlots(items) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint slots without definition header")?;
+                def.mechanical_slots.extend(items);
+            }
+            WireRecord::FootprintDefUserLayers(items) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint user layers without definition header")?;
+                def.user_layers.extend(items);
+            }
+            WireRecord::FootprintDefLayerArtwork(items) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint artwork without definition header")?;
+                def.layer_artwork.extend(items);
+            }
+            WireRecord::FootprintDefNetTieHeader { id } => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint net tie without definition header")?;
+                def.net_ties.push(crate::board::pad_groups::Group { id, pads: Vec::new() });
+            }
+            WireRecord::FootprintDefNetTiePads(pads) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint net tie pads without definition header")?;
+                let group = def.net_ties.last_mut().ok_or("footprint net tie pads without net tie header")?;
+                group.pads.extend(pads);
+            }
+            WireRecord::FootprintDefJumperGroupHeader { id } => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint jumper group without definition header")?;
+                def.jumper_groups.push(crate::board::pad_groups::Group { id, pads: Vec::new() });
+            }
+            WireRecord::FootprintDefJumperGroupPads(pads) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint jumper group pads without definition header")?;
+                let group = def.jumper_groups.last_mut().ok_or("footprint jumper group pads without jumper header")?;
+                group.pads.extend(pads);
+            }
+            WireRecord::FootprintDefOutlineCutoutHeader => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint outline cutout without definition header")?;
+                def.outline_cutouts.push(Vec::new());
+            }
+            WireRecord::FootprintDefOutlineCutoutPoints(points) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint outline cutout points without definition header")?;
+                let outline = def.outline_cutouts.last_mut().ok_or("footprint outline cutout points without cutout header")?;
+                outline.extend(points);
+            }
+            WireRecord::FootprintDefOutlineSegmentHeader => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint outline segment without definition header")?;
+                def.outline_segments.push(Vec::new());
+            }
+            WireRecord::FootprintDefOutlineSegmentPoints(points) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint outline segment points without definition header")?;
+                let outline = def.outline_segments.last_mut().ok_or("footprint outline segment points without segment header")?;
+                outline.extend(points);
+            }
             WireRecord::FootprintDefPad(pad) => {
                 let (_, def) = fp_defs.last_mut().ok_or("footprint pad without definition header")?;
                 def.pads.push(*pad);
             }
-            WireRecord::BaselineNetHeader { display_name, names, origin } => {
+            WireRecord::FootprintDefPadStack(chunk) => {
+                let (_, def) = fp_defs.last_mut().ok_or("footprint pad stack without definition header")?;
+                let pad = def.pads.last_mut().ok_or("footprint pad stack without pad")?;
+                apply_pad_stack_chunk(pad, chunk)?;
+            }
+            WireRecord::BaselineNetHeader { display_name, origin } => {
                 let base = baseline.as_mut().ok_or("baseline net without baseline header")?;
-                base.nets.push(NetState { display_name, terminals: Vec::new(), names, origin });
+                base.nets.push(NetState { display_name, terminals: Vec::new(), names: Vec::new(), origin });
+            }
+            WireRecord::BaselineNetNames(names) => {
+                let base = baseline.as_mut().ok_or("baseline net names without baseline header")?;
+                let net = base.nets.last_mut().ok_or("baseline net names without net header")?;
+                net.names.extend(names);
             }
             WireRecord::BaselineNetTerminal { component, terminal } => {
                 let base = baseline.as_mut().ok_or("baseline terminal without baseline header")?;
@@ -1066,16 +1503,21 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 let sheet = raw_sheets.last_mut().ok_or("sheet symbol without sheet header")?;
                 sheet.symbols.push(*symbol);
             }
-            WireRecord::SheetWire(wire) => {
+            WireRecord::SheetWireHeader(wire) => {
                 let wire = *wire;
                 let [a, b] = wire.endpoints;
                 let sheet = raw_sheets.last_mut().ok_or("sheet wire without sheet header")?;
                 sheet.wires.push(Wire {
                     ordinal: wire.ordinal,
                     endpoints: [a.into_endpoint()?, b.into_endpoint()?],
-                    bends: wire.bends,
+                    bends: wire.has_bends.then(Vec::new),
                     locked: false,
                 });
+            }
+            WireRecord::SheetWireBends(bends) => {
+                let sheet = raw_sheets.last_mut().ok_or("sheet wire bends without sheet header")?;
+                let wire = sheet.wires.last_mut().ok_or("sheet wire bends without wire header")?;
+                wire.bends.get_or_insert_with(Vec::new).extend(bends);
             }
             WireRecord::SheetJunction { id, at } => {
                 let sheet = raw_sheets.last_mut().ok_or("sheet junction without sheet header")?;
