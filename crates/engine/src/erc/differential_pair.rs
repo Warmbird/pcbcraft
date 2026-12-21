@@ -200,10 +200,8 @@ impl CheckState {
             }
         };
         if screen.watches() {
-            let resolver = &mut self.resolver;
-            let mut present_cache: Option<(Option<Uuid>, Option<String>)> = None;
+            let (present_net, present_net_name) = present(&mut self.resolver);
             let circuit = || {
-                let (present_net, present_net_name) = present_cache.get_or_insert_with(|| present(resolver));
                 vec![
                     pair.id.to_string(),
                     missing_label.to_owned(),
@@ -214,8 +212,7 @@ impl CheckState {
                 ]
             };
             if screen.covers(&key, None, circuit, || {
-                let present_val = present_cache.take().unwrap_or_else(|| present(resolver));
-                waivers::Finding::DifferentialPair(build(key.clone(), present_val))
+                waivers::Finding::DifferentialPair(build(key.clone(), (present_net, present_net_name.clone())))
             }) {
                 return;
             }
@@ -224,8 +221,7 @@ impl CheckState {
                 self.report.truncated = true;
                 return;
             }
-            let present_val = present_cache.unwrap_or_else(|| present(resolver));
-            self.report.push(build(key, present_val));
+            self.report.push(build(key, (present_net, present_net_name)));
             return;
         }
         let present_val = present(&mut self.resolver);

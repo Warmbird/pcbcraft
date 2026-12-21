@@ -143,7 +143,7 @@ impl Screen {
         circuit: impl FnOnce() -> Vec<String>,
         finding: impl FnOnce() -> Finding,
     ) -> bool {
-        let probed = self.probe.is_some_and(|id| id.names(key, sheet));
+        let probed = self.probe.as_ref().is_some_and(|id| id.names(key, sheet));
         let named = self.open.iter().position(|(waiver, _)| waiver.finding.names(key, sheet));
         if !probed && named.is_none() {
             return false;
