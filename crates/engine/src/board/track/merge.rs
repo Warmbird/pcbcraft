@@ -96,6 +96,8 @@ pub(crate) struct Plan {
     removed: Vec<Uuid>,
     /// Addressed segments left alone because they are locked, in UUID order.
     locked: Vec<Uuid>,
+    /// Surviving track IDs that inherit a board-local net from an absorbed segment.
+    carried: BTreeMap<Uuid, Uuid>,
 }
 
 impl Plan {
@@ -131,6 +133,8 @@ struct Span {
     high_t: i128,
     low: Point,
     high: Point,
+    /// Original track ID carrying a board-local net assignment for this merged run, if any.
+    local_net_carrier: Option<Uuid>,
 }
 
 impl Span {
@@ -294,7 +298,16 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
         let (key, start_t, end_t) = line(track);
         let forward = start_t < end_t;
         let (low, high) = if forward { (track.start, track.end) } else { (track.end, track.start) };
-        lines.entry(key).or_default().push(Span { id: track.id, forward, low_t: start_t.min(end_t), high_t: start_t.max(end_t), low, high });
+        let local_net_carrier = project.board.local_nets.copper(track.id).map(|_| track.id);
+        lines.entry(key).or_default().push(Span {
+            id: track.id,
+            forward,
+            low_t: start_t.min(end_t),
+            high_t: start_t.max(end_t),
+            low,
+            high,
+            local_net_carrier,
+        });
     }
     let mut obstacles = None;
     let mut removed = BTreeSet::new();
@@ -318,6 +331,11 @@ async fn plan(project: &Project, view: BoardView<'_>, selected: &BTreeSet<Uuid>)
     let mut plan = Plan { locked, removed: removed.into_iter().collect(), ..Plan::default() };
     for span in survivors {
         yield_unit().await;
+        if let Some(carrier) = span.local_net_carrier
+            && project.board.local_nets.copper(span.id).is_none()
+        {
+            plan.carried.insert(span.id, carrier);
+        }
         let Some(track) = original(&span.id) else { continue };
         let merged = span.track(track);
         if merged != *track {
@@ -361,13 +379,14 @@ impl Join<'_> {
             for span in spans.drain(..) {
                 yield_unit().await;
                 if !kept.is_empty() {
-                    if span.high_t <= kept[furthest].high_t {
+                    if span.high_t <= kept[furthest].high_t && self.compatible_local_nets(&kept[furthest], &span) {
                         self.absorb(&mut kept[furthest], span, ends, removed);
                         merged = true;
                         continue;
                     }
                     if let Some(&idx) = by_high.get(&span.low_t)
                         && continues_straight(kept[idx].low, kept[idx].high, span.high)
+                        && self.compatible_local_nets(&kept[idx], &span)
                         && self.free_end(kept[idx].high, ends).await
                     {
                         by_high.remove(&span.low_t);
@@ -420,11 +439,23 @@ impl Join<'_> {
         for end in [into.low, into.high] {
             *ends.entry((self.layer, end.x_nm, end.y_nm)).or_default() += 1;
         }
+        into.local_net_carrier = into.local_net_carrier.or(other.local_net_carrier);
         if other.id < into.id {
             removed.insert(into.id);
             (into.id, into.forward) = (other.id, other.forward);
         } else {
             removed.insert(other.id);
+        }
+    }
+
+    /// Whether two spans do not carry conflicting board-local net assignments.
+    fn compatible_local_nets(&self, a: &Span, b: &Span) -> bool {
+        match (
+            a.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id)),
+            b.local_net_carrier.and_then(|id| self.project.board.local_nets.copper(id)),
+        ) {
+            (Some(na), Some(nb)) => na == nb,
+            _ => true,
         }
     }
 }
@@ -512,6 +543,14 @@ async fn build_candidate(project: &Project, plan: &Plan) -> Result<(Option<Proje
     let board = Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if !plan.carried.is_empty()
+        && let Some(nets) = board.local_nets.with_track_fragments_async(&plan.carried, 64).await
+    {
+        board.local_nets = Arc::new(nets);
+    }
+    if let Some(nets) = board.local_nets.without_deleted_objects(board) {
+        board.local_nets = Arc::new(nets);
+    }
     protect_locked(project, &next)?;
     let added: BTreeSet<Uuid> = plan.after.iter().map(|track| track.id).collect();
     Ok((Some(next), added))

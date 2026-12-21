@@ -724,7 +724,6 @@ impl<'a> GlossContext<'a> {
             return Ok(false);
         }
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
-        let anchor_nets = self.query.objects().get(first_src).map_or(&[][..], |obj| obj.intended_nets.as_slice());
         for (index, decision) in results.decisions.iter().enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
@@ -737,8 +736,7 @@ impl<'a> GlossContext<'a> {
             if !object.mechanical && !decision.conflicting_nets && object_island == chain_island {
                 continue;
             }
-            let same_net = anchor_nets.len() == 1 && anchor_nets == object.intended_nets.as_slice();
-            if decision.conflicting_nets || decision.clearance_violation || (decision.touches && !same_net) {
+            if decision.conflicting_nets || decision.clearance_violation || decision.touches {
                 return Ok(false);
             }
         }
@@ -973,7 +971,12 @@ impl<'a> GlossContext<'a> {
 
 /// Apply planned deletions and reshapes atomically to a private board copy, validating track
 /// geometry and lock protection without committing intermediate relation stages.
-async fn apply_edits_to_project(project: &Arc<Project>, removed: &[Uuid], reshaped: &[(Uuid, Point, Point)]) -> Result<Arc<Project>, CommandError> {
+async fn apply_edits_to_project(
+    project: &Arc<Project>,
+    removed: &[Uuid],
+    reshaped: &[(Uuid, Point, Point)],
+    carried: &BTreeMap<Uuid, Uuid>,
+) -> Result<Arc<Project>, CommandError> {
     let mut removed_set = BTreeSet::new();
     for (index, &id) in removed.iter().enumerate() {
         if index > 0 && index.is_multiple_of(WORK_CHUNK) {
@@ -1009,6 +1012,14 @@ async fn apply_edits_to_project(project: &Arc<Project>, removed: &[Uuid], reshap
     let board = Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if !carried.is_empty()
+        && let Some(nets) = board.local_nets.with_track_fragments_async(carried, WORK_CHUNK).await
+    {
+        board.local_nets = Arc::new(nets);
+    }
+    if let Some(nets) = board.local_nets.without_deleted_objects(board) {
+        board.local_nets = Arc::new(nets);
+    }
     protect_locked(project, &next)?;
     Ok(Arc::new(next))
 }
@@ -1041,12 +1052,13 @@ async fn apply_gloss_sweep(
         }
         yield_unit().await;
     };
-    let (removed, reshaped) = {
+    let (removed, reshaped, carried) = {
         let view = current.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let chains = decompose_chains(view, active).await;
         let mut ctx = GlossContext::new(&query, view).await;
         let mut removed = Vec::new();
         let mut reshaped = Vec::new();
+        let mut carried = BTreeMap::new();
         for chain in &chains {
             yield_unit().await;
             let Some(final_verts) = ctx.gloss_chain(chain, strength).await? else {
@@ -1054,6 +1066,18 @@ async fn apply_gloss_sweep(
             };
             let pool = merge_sort_by_key_async(chain.track_ids.clone(), |&id| id).await;
             let new_count = final_verts.len().saturating_sub(1);
+            let local = &current.board.local_nets;
+            let carrier = pool.iter().copied().find(|&id| local.copper(id).is_some());
+            if let Some(carrier) = carrier
+                && pool[..new_count].iter().all(|&id| local.copper(id).is_none())
+            {
+                for (idx, &id) in pool[..new_count].iter().enumerate() {
+                    if idx > 0 && idx.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    carried.insert(id, carrier);
+                }
+            }
             for idx in 0..new_count {
                 if idx > 0 && idx.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
@@ -1074,14 +1098,14 @@ async fn apply_gloss_sweep(
                 removed.push(id);
             }
         }
-        (removed, reshaped)
+        (removed, reshaped, carried)
     };
     if removed.is_empty() && reshaped.is_empty() {
         return Ok(false);
     }
     let removed = merge_sort_by_key_async(removed, |&id| id).await;
     let reshaped = merge_sort_by_key_async(reshaped, |&(id, ..)| id).await;
-    *current = apply_edits_to_project(current, &removed, &reshaped).await?;
+    *current = apply_edits_to_project(current, &removed, &reshaped, &carried).await?;
     for (index, id) in removed.iter().enumerate() {
         if index > 0 && index.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
@@ -1176,15 +1200,40 @@ async fn prepare(
                 original_tracks.insert(track.id, track.clone());
             }
         }
-        let length_before_nm = total_length_nm(view, &unlocked).await;
         let chains_before = decompose_chains(view, &unlocked).await;
         let mut corners_before = 0usize;
+        let mut mixed_local_tracks = BTreeSet::new();
         for (index, chain) in chains_before.iter().enumerate() {
             if index > 0 && index.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            corners_before = corners_before.saturating_add(chain.vertices.len().saturating_sub(2));
+            let mut local_ids = BTreeSet::new();
+            for (member_index, &id) in chain.track_ids.iter().enumerate() {
+                if member_index > 0 && member_index.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let Some(net) = source.snapshot.board.local_nets.copper(id) {
+                    local_ids.insert(net);
+                }
+            }
+            if local_ids.len() > 1 {
+                mixed_local_tracks.extend(&chain.track_ids);
+            } else {
+                corners_before = corners_before.saturating_add(chain.vertices.len().saturating_sub(2));
+            }
         }
+        if !mixed_local_tracks.is_empty() {
+            let entry = skipped.entry("local_nets").or_default();
+            for (index, id) in mixed_local_tracks.into_iter().enumerate() {
+                if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                unlocked.remove(&id);
+                original_tracks.remove(&id);
+                entry.push(id);
+            }
+        }
+        let length_before_nm = total_length_nm(view, &unlocked).await;
         (unlocked, locked, skipped, original_tracks, length_before_nm, corners_before)
     };
 

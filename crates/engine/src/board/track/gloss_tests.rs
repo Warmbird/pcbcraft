@@ -1083,3 +1083,117 @@ fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() 
     assert_eq!(tests::view(&s).tracks().iter().filter(|t| detour.contains(&t.id)).count(), 3);
     assert!(joined(&s));
 }
+
+/// Assign board-local nets to tracks: each entry is `(net_id, name, track_ids)`.
+fn assign_local_nets(session: &mut Session, nets: &[(u32, &str, &[Uuid])]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut project = session.project().unwrap().clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    let mut rows = Vec::new();
+    for &(id, name, tracks) in nets {
+        rows.push(Row::Net { id, name: name.into() });
+        rows.extend(tracks.iter().map(|&object| Row::Copper { object, net: id }));
+    }
+    board.local_nets = std::sync::Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    session.open_snapshot(std::sync::Arc::new(project));
+}
+
+/// Regression (F1): when a chain's only `board.local_nets` assignment lives on a higher-UUID
+/// segment removed by glossing or collinear merging, the surviving lower-UUID track inherits that
+/// local net across sweeps, apply, and Undo.
+#[test]
+fn gloss_preserves_board_local_net_from_removed_higher_uuid_segment() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    // 3-segment U-detour shortened to 1 segment by strong gloss.
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 10 * MM), at(0, 14 * MM), at(6 * MM, 14 * MM), at(6 * MM, 10 * MM)]);
+    let detour = all_tracks(&s);
+    assert_eq!(detour.len(), 3);
+    // 2-segment collinear run merged into 1 segment by `strength: "off"` (`merge::apply_to_project`).
+    let before_collinear: BTreeSet<Uuid> = detour.iter().copied().collect();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 20 * MM), at(3 * MM, 20 * MM), at(6 * MM, 20 * MM)]);
+    let collinear: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_collinear.contains(id)).collect();
+    assert_eq!(collinear.len(), 2);
+
+    // Put each local net ONLY on the highest-UUID segment that will be removed.
+    assign_local_nets(&mut s, &[(1, "LOCAL_GLOSS", &detour[2..3]), (2, "LOCAL_MERGE", &collinear[1..2])]);
+    let gloss_net = s.project().unwrap().board.local_nets.copper(detour[2]).unwrap();
+    let merge_net = s.project().unwrap().board.local_nets.copper(collinear[1]).unwrap();
+    assert!(s.project().unwrap().board.local_nets.copper(detour[0]).is_none());
+    assert!(s.project().unwrap().board.local_nets.copper(collinear[0]).is_none());
+
+    let gloss_report = gloss(&mut s, &detour, "strong", false);
+    assert_eq!(gloss_report["changed"], true, "{gloss_report}");
+    assert_eq!(s.project().unwrap().board.local_nets.copper(detour[0]), Some(gloss_net));
+    assert!(s.project().unwrap().board.local_nets.copper(detour[2]).is_none());
+
+    let merge_report = gloss(&mut s, &collinear, "off", false);
+    assert_eq!(merge_report["changed"], true, "{merge_report}");
+    assert_eq!(s.project().unwrap().board.local_nets.copper(collinear[0]), Some(merge_net));
+    assert!(s.project().unwrap().board.local_nets.copper(collinear[1]).is_none());
+
+    // Undo restores the collinear run and then the detour with their original local-net owners.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.local_nets.copper(collinear[1]), Some(merge_net));
+    assert!(s.project().unwrap().board.local_nets.copper(collinear[0]).is_none());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.local_nets.copper(detour[2]), Some(gloss_net));
+    assert!(s.project().unwrap().board.local_nets.copper(detour[0]).is_none());
+}
+
+/// Regression (F1): `pcb.gloss_tracks` skips chains whose segments carry conflicting
+/// `board.local_nets` assignments and reports them in `skipped` with reason `"local_nets"`.
+#[test]
+fn gloss_skips_chain_with_conflicting_board_local_nets() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 10 * MM), at(0, 14 * MM), at(6 * MM, 14 * MM), at(6 * MM, 10 * MM)]);
+    let detour = all_tracks(&s);
+    assert_eq!(detour.len(), 3);
+    assign_local_nets(&mut s, &[(1, "LOCAL_A", &detour[0..1]), (2, "LOCAL_B", &detour[2..3])]);
+    let net_a = s.project().unwrap().board.local_nets.copper(detour[0]).unwrap();
+    let net_b = s.project().unwrap().board.local_nets.copper(detour[2]).unwrap();
+    let history = (s.revision(), s.undo.len());
+
+    let report = gloss(&mut s, &detour, "strong", false);
+    assert_eq!(report["changed"], false, "{report}");
+    assert_eq!(report["skipped"], json!([{"reason": "local_nets", "tracks": detour}]));
+    assert_eq!((s.revision(), s.undo.len()), history);
+    assert_eq!(s.project().unwrap().board.local_nets.copper(detour[0]), Some(net_a));
+    assert_eq!(s.project().unwrap().board.local_nets.copper(detour[2]), Some(net_b));
+}
+
+/// Regression (F2): `pcb.gloss_tracks` must not touch or bridge a separate copper island of the
+/// same net lying directly on the shortcut line between two connected vias.
+#[test]
+fn gloss_does_not_bridge_separate_same_net_island_on_shortcut_path() {
+    let mut s = tests::routed_fixture();
+    let (_, _, target) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let front = tests::copper_layers(&s)[0];
+    let mut vias = Vec::new();
+    for x in [0, 10, 5] {
+        let before: Vec<_> = tests::view(&s).vias().iter().map(|via| via.id).collect();
+        let via = json!({"at": at(x * MM, 40 * MM), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()});
+        s.apply(crate::ADD_VIA, &via).unwrap();
+        vias.extend(tests::view(&s).vias().iter().filter(|via| !before.contains(&via.id)).map(|via| via.id));
+    }
+    let [via_a, via_b, via_c] = [vias[0], vias[1], vias[2]];
+    s.apply(crate::SET_VIA_NET, &json!({"vias": vias, "target": target, "expected_revision": s.revision()})).unwrap();
+
+    // U-detour connecting `via_a` and `via_b`; `via_c` sits on the straight shortcut line `y = 40 mm`
+    // as a separate same-net copper island (on the swept loop boundary, not strictly inside it).
+    let before_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 40 * MM), at(0, 46 * MM), at(10 * MM, 46 * MM), at(10 * MM, 40 * MM)]);
+    let detour: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_tracks.contains(id)).collect();
+    assert_eq!(detour.len(), 3);
+
+    let copper_before = tests::view(&s).copper().unwrap();
+    assert_eq!(copper_before.vias[&via_a], copper_before.vias[&via_b]);
+    assert_ne!(copper_before.vias[&via_c], copper_before.vias[&via_a]);
+
+    let _report = gloss(&mut s, &detour, "strong", false);
+    let copper_after = tests::view(&s).copper().unwrap();
+    assert_eq!(copper_after.vias[&via_a], copper_after.vias[&via_b], "connected endpoints must stay joined");
+    assert_ne!(copper_after.vias[&via_c], copper_after.vias[&via_a], "separate same-net island on the shortcut line must not be bridged");
+    assert_clearance_and_short_clean(&mut s);
+}

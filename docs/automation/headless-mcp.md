@@ -315,7 +315,8 @@ UUIDs). `scope` defaults to `selected`; `strength` is `off` (merge only), `weak`
 45° postures and respect outline and copper clearance rules. A chain with a
 physical attachment away from its retained ends is not shortened, even when
 that attachment touches the middle of a segment. Locked tracks, differential
-pairs and length-matched nets or paths are excluded and reported in `skipped`;
+pairs, length-matched nets or paths and chains with conflicting board-local nets
+(`local_nets`) are excluded and reported in `skipped`;
 an unresolvable matching-group path refuses with `unavailable` without edits.
 Strong gloss revisits chains until a full sweep makes no changes, so repeating it
 on the surviving selection is a no-op. Boards containing circular arc tracks or
