@@ -654,6 +654,10 @@ fn digest_via_refs(mut sorted: Vec<&Via>) -> Result<String, CommandError> {
             hasher.update(span.start().as_bytes());
             hasher.update(span.end().as_bytes());
         }
+        if let Some(type_id) = via.via_type_id {
+            hasher.update(b"via_type_id");
+            hasher.update(type_id.as_bytes());
+        }
     }
     Ok(finalize_hex(hasher))
 }

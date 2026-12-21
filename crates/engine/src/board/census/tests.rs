@@ -527,3 +527,81 @@ fn census_zone_digest_detects_hatch_changes() {
     let restored = fixture.session.snapshot_census(target).unwrap().census;
     assert_eq!(restored.digests.zones, solid.digests.zones);
 }
+
+/// Via digests detect `via_type_id` attach and detach even when physical geometry is unchanged,
+/// and return to the exact original digest once `via_type_id` is cleared.
+#[test]
+fn census_via_digest_detects_via_type_id_attach_and_detach() {
+    let mut fixture = census_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let via = fixture.session.project().unwrap().board.vias[0].clone();
+    fixture
+        .session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": fixture.board,
+                "vias": [via.id],
+                "locked": false,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let type_id = Uuid::from_u128(0xC001);
+    fixture
+        .session
+        .execute(
+            crate::SET_VIA_TYPES,
+            &json!({
+                "via_types": [{
+                    "id": type_id,
+                    "name": "Matching Through",
+                    "kind": "through",
+                    "start": fixture.front,
+                    "end": fixture.back,
+                    "diameter_nm": via.diameter_nm,
+                    "drill_nm": via.drill_nm,
+                }],
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let untyped = fixture.session.snapshot_census(target).unwrap().census;
+
+    // Attaching a matching via type changes only `via_type_id` (no geometry or count change).
+    fixture
+        .session
+        .execute(
+            crate::APPLY_VIA_TYPE,
+            &json!({
+                "board": fixture.board,
+                "vias": [via.id],
+                "via_type_id": type_id,
+                "dry_run": false,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let typed = fixture.session.snapshot_census(target).unwrap().census;
+    assert_eq!(typed.by_kind, untyped.by_kind);
+    assert_eq!(typed.by_layer, untyped.by_layer);
+    assert_eq!(typed.digests.tracks, untyped.digests.tracks);
+    assert_ne!(typed.digests.vias, untyped.digests.vias, "attaching via_type_id must change via digest");
+
+    // Detaching restores the exact original untyped via digest.
+    fixture
+        .session
+        .execute(
+            crate::APPLY_VIA_TYPE,
+            &json!({
+                "board": fixture.board,
+                "vias": [via.id],
+                "via_type_id": null,
+                "dry_run": false,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
+    let detached = fixture.session.snapshot_census(target).unwrap().census;
+    assert_eq!(detached.digests.vias, untyped.digests.vias, "detaching via_type_id must restore original via digest");
+}

@@ -778,6 +778,7 @@ impl State {
             self.via_target = None;
             self.via_choices = None;
             self.via_type_preview = None;
+            self.preparation.cancel_via_type_preview();
         }
         let reset = target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some());
         if reset || self.rules_source.is_none() {
@@ -862,6 +863,7 @@ impl State {
         self.via_target = None;
         self.via_choices = None;
         self.via_type_preview = None;
+        self.preparation.cancel_via_type_preview();
         self.draft = None;
         self.reduced_corners = Default::default();
         self.take_key_requests();
@@ -1072,7 +1074,17 @@ impl State {
     }
     /// Property controls remain read-only until the accepted copper edit is published or canceled.
     pub(super) fn committing(&self) -> bool {
-        self.preparation.committing() || self.planning.committing()
+        (self.preparation.committing() && !self.preparation.is_via_type_preview()) || self.planning.committing()
+    }
+    /// Clear the Properties via-type preview state and cancel any in-flight preview worker.
+    pub(super) fn cancel_via_type_preview(&mut self) {
+        self.via_type_preview = None;
+        self.preparation.cancel_via_type_preview();
+    }
+    /// Whether a Properties `pcb.apply_via_type` dry-run preview is currently active on the worker.
+    #[cfg(test)]
+    pub(crate) fn via_type_preview_active(&self) -> bool {
+        self.preparation.is_via_type_preview()
     }
     /// Whether a finished copper edit is prepared and held back by [`Self::pause_publication`].
     #[cfg(test)]

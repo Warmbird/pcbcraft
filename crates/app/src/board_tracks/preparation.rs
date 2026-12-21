@@ -218,6 +218,16 @@ impl Preparation {
     pub(super) fn committing_params(&self) -> Option<&Value> {
         self.wanted.as_ref().filter(|wanted| wanted.commit).map(|wanted| &wanted.key.params)
     }
+    /// Whether the active copper preparation request is a Properties `pcb.apply_via_type` dry-run preview.
+    pub(crate) fn is_via_type_preview(&self) -> bool {
+        self.wanted.as_ref().is_some_and(|w| w.key.command == pcbcraft_engine::APPLY_VIA_TYPE && w.key.params["dry_run"].as_bool() == Some(true))
+    }
+    /// Cancel any in-flight Properties `pcb.apply_via_type` dry-run preview without disturbing other copper edits.
+    pub(crate) fn cancel_via_type_preview(&mut self) {
+        if self.is_via_type_preview() {
+            self.cancel();
+        }
+    }
     /// Only a prepared result for the current request may contribute drag geometry.
     pub(super) fn drag_displacements(&self) -> (&[Replacement], &[ViaMove]) {
         self.ready
@@ -438,10 +448,19 @@ impl PcbApp {
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
+        tracks.preparation.cancel_via_type_preview();
         let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
         if let Err(error) = tracks.preparation.request(edit, self.views.active.board.active_layer.clone(), sizes, true) {
             self.message = Some(error.into());
         }
+    }
+    /// Route a Properties `pcb.apply_via_type` dry-run preview through budgeted copper preparation,
+    /// superseding any earlier in-flight via-type preview without blocking the UI thread.
+    pub(crate) fn prepare_via_type_preview(&mut self, edit: Command) -> Result<(), &'static str> {
+        let tracks = &mut self.views.active.board.tracks;
+        tracks.preparation.cancel_via_type_preview();
+        let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
+        tracks.preparation.request(edit, self.views.active.board.active_layer.clone(), sizes, true)
     }
     /// Publish only current view-owned prepared commands through the shared session transaction.
     /// Polling never waits on a worker, and a source change invalidates other views' pending edits.
@@ -463,6 +482,9 @@ impl PcbApp {
                 tracks.preparation.cancel();
                 tracks.retry_route = None;
                 tracks.committed = None;
+                if tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()) {
+                    tracks.via_type_preview = None;
+                }
             }
             let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
@@ -535,8 +557,32 @@ impl PcbApp {
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
                 });
+            let via_type_preview_job = tracks.preparation.is_via_type_preview();
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
-            if let Some(completion) = completion {
+            if via_type_preview_job {
+                if let Some(completion) = completion {
+                    let report_result = completion.and_then(|completion| {
+                        let Completion { source: input, edit, .. } = completion;
+                        if Some(input) != source {
+                            return Err("route input changed before publication".into());
+                        }
+                        let (_, report) = self.session.commit_copper_edit_with_report(edit).map_err(|e| e.to_string())?;
+                        report.ok_or_else(|| "via type preview returned no report".into())
+                    });
+                    if let Some(board) = target.map(|t| t.board) {
+                        let revision = self.session.revision();
+                        if let Some(preview) = tracks.via_type_preview.as_mut()
+                            && preview.matches(board, revision, &tracks.selected)
+                            && preview.report.is_none()
+                        {
+                            preview.report = Some(report_result);
+                        }
+                    }
+                    ctx.request_repaint();
+                } else if !tracks.preparation.is_via_type_preview() && tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()) {
+                    tracks.via_type_preview = None;
+                }
+            } else if let Some(completion) = completion {
                 let mut route = None;
                 let result = completion.and_then(|completion| {
                     let Completion { source: input, command, edit, route: captured } = completion;
