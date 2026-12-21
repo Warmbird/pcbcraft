@@ -146,7 +146,7 @@ mod tests {
             name: None,
             electrical_type: ElectricalType::Passive,
             partner_terminal_id: None,
-                role: None,
+            role: None,
             alternates: Vec::new(),
             at,
             appearance: Some(PinAppearance { orientation, ..Default::default() }),

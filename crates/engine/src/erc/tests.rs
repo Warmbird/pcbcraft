@@ -1370,8 +1370,16 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
 
     // 1. Wire LINK_P -> pin 1 (role positive, misleading name D-) and LINK_N -> pin 2 (role negative, misleading name D+):
     // correct physical partner and correct explicit roles -> 0 findings!
-    s.apply(crate::net_labels::ADD, &json!({"name": "LINK_P", "style": "local", "x_nm": pins[0].x_nm, "y_nm": pins[0].y_nm, "expected_revision": s.revision()})).unwrap();
-    s.apply(crate::net_labels::ADD, &json!({"name": "LINK_N", "style": "local", "x_nm": pins[1].x_nm, "y_nm": pins[1].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "LINK_P", "style": "local", "x_nm": pins[0].x_nm, "y_nm": pins[0].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"name": "LINK_N", "style": "local", "x_nm": pins[1].x_nm, "y_nm": pins[1].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let pos_label = s.project().unwrap().net_labels()[0].object_id();
     let neg_label = s.project().unwrap().net_labels()[1].object_id();
     let pair = declare_pair_with_policy(&mut s, 9120, "LINK", "LINK_P", "LINK_N", Some(crate::nets::PolarityPolicy::Required));
@@ -1379,7 +1387,11 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
 
     // 2. Move LINK_N to pin 4 (role negative, partner 3): no polarity swap, but wrong physical partner!
     // Must be an error under ALL three policies.
-    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[3].x_nm, "y_nm": pins[3].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[3].x_nm, "y_nm": pins[3].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     for policy in ["unspecified", "required", "inversion_allowed"] {
         s.apply(
             crate::nets::UPDATE_PAIR,
@@ -1398,12 +1410,28 @@ fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metada
 
     // 3. Move LINK_P to pin 6 (broken one-sided) and LINK_N to pin 10 (broken self-link) or pin 5 (absent metadata):
     // checker must skip invalid/absent metadata and emit 0 findings under all policies.
-    s.apply(crate::net_labels::SET, &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[5].x_nm, "y_nm": pins[5].y_nm, "expected_revision": s.revision()})).unwrap();
-    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[9].x_nm, "y_nm": pins[9].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[5].x_nm, "y_nm": pins[5].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[9].x_nm, "y_nm": pins[9].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
 
-    s.apply(crate::net_labels::SET, &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[7].x_nm, "y_nm": pins[7].y_nm, "expected_revision": s.revision()})).unwrap();
-    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[4].x_nm, "y_nm": pins[4].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[7].x_nm, "y_nm": pins[7].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[4].x_nm, "y_nm": pins[4].y_nm, "expected_revision": s.revision()}),
+    )
+    .unwrap();
     assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
 }
 

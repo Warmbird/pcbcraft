@@ -160,7 +160,12 @@ impl Edit {
     /// Do not switch records over an unsaved draft; Cancel discards it explicitly.
     fn changed(&self) -> bool {
         self.current().map_or_else(
-            || !self.name.is_empty() || self.positive.is_some() || self.negative.is_some() || self.polarity_policy != nets::PolarityPolicy::Unspecified,
+            || {
+                !self.name.is_empty()
+                    || self.positive.is_some()
+                    || self.negative.is_some()
+                    || self.polarity_policy != nets::PolarityPolicy::Unspecified
+            },
             |pair| {
                 self.name != pair.name
                     || self.positive != Some(pair.positive)

@@ -2331,7 +2331,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional polarity policy on a differential pair (Part of #1774).
             crate::nets::CREATE_PAIR | crate::nets::UPDATE_PAIR => {
-                assert_eq!(props.remove("polarity_policy"), Some(json!({"type": "string", "enum": ["unspecified", "required", "inversion_allowed"]})), "{name}");
+                assert_eq!(
+                    props.remove("polarity_policy"),
+                    Some(json!({"type": "string", "enum": ["unspecified", "required", "inversion_allowed"]})),
+                    "{name}"
+                );
             }
             // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {

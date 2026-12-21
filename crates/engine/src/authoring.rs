@@ -730,7 +730,7 @@ impl Item {
                     name: Some("IN".into()),
                     electrical_type: ElectricalType::Passive,
                     partner_terminal_id: None,
-                role: None,
+                    role: None,
                     alternates: Vec::new(),
                     at: point(-5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance::default()),
@@ -744,7 +744,7 @@ impl Item {
                     name: Some("OUT".into()),
                     electrical_type: ElectricalType::Passive,
                     partner_terminal_id: None,
-                role: None,
+                    role: None,
                     alternates: Vec::new(),
                     at: point(5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance { orientation: crate::schematic::PinOrientation::Left, ..Default::default() }),
@@ -869,7 +869,7 @@ impl Item {
                         name: pin.name.clone(),
                         electrical_type: pin.electrical_type,
                         partner_terminal_id: pin.partner_terminal_id.clone(),
-                    role: pin.role,
+                        role: pin.role,
                         alternates: pin.alternates.clone(),
                         at: pin.offset,
                         appearance: pin.appearance.clone().or_else(|| fork.then(|| operations::legacy_pin(unit, pin, &mut consumed)).flatten()),
@@ -2644,7 +2644,7 @@ mod tests {
                         name,
                         electrical_type,
                         partner_terminal_id: None,
-                role: None,
+                        role: None,
                         alternates: Vec::new(),
                         at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
@@ -2657,7 +2657,8 @@ mod tests {
     }
     /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
     fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
-        let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, appearance, .. } = s.snapshot().objects[&1].clone()
+        let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, appearance, .. } =
+            s.snapshot().objects[&1].clone()
         else {
             panic!("pin expected")
         };

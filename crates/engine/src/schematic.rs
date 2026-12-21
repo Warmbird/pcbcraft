@@ -282,10 +282,7 @@ pub fn diagnose_differential_terminals(pins: &[PinDefinition]) -> Vec<Differenti
                         terminal: pin.number.clone(),
                         partner_terminal_id: Some(partner_id.to_owned()),
                         kind: DifferentialTerminalIssueKind::SameRole,
-                        message: format!(
-                            "Terminals {id} and {partner_id} declare the same differential role ({}).",
-                            role.as_str()
-                        ),
+                        message: format!("Terminals {id} and {partner_id} declare the same differential role ({}).", role.as_str()),
                     });
                 }
             }

@@ -19,7 +19,7 @@ fn pin(number: &str, at: Point, orientation: pcbcraft_engine::schematic::PinOrie
         name: None,
         electrical_type: ElectricalType::Passive,
         partner_terminal_id: None,
-            role: None,
+        role: None,
         alternates: Vec::new(),
         at,
         appearance: Some(pcbcraft_engine::schematic::PinAppearance { orientation, ..Default::default() }),

@@ -209,14 +209,8 @@ fn package_completion_matches_declared_differential_polarity() {
     let saved_after = encode_documents(after.clone()).unwrap();
     assert_eq!(after.components().count(), 1);
     let moved_pins = after.symbols()[1].unit_definition().pins();
-    assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "7").unwrap().role,
-        Some(crate::schematic::DifferentialPolarity::Positive)
-    );
-    assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "8").unwrap().role,
-        Some(crate::schematic::DifferentialPolarity::Negative)
-    );
+    assert_eq!(moved_pins.iter().find(|pin| pin.number == "7").unwrap().role, Some(crate::schematic::DifferentialPolarity::Positive));
+    assert_eq!(moved_pins.iter().find(|pin| pin.number == "8").unwrap().role, Some(crate::schematic::DifferentialPolarity::Negative));
 
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved_before);

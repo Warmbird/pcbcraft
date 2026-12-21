@@ -680,8 +680,14 @@ fn designator_lock_composes_with_net_appearance() {
                     .collect();
                 let positive = labels[0];
                 let negative = labels[1];
-                let pair =
-                    Pair { id: uuid::Uuid::from_u128(9000), positive, negative, name: "Signal".into(), state: PairState::Active {}, polarity_policy: None };
+                let pair = Pair {
+                    id: uuid::Uuid::from_u128(9000),
+                    positive,
+                    negative,
+                    name: "Signal".into(),
+                    state: PairState::Active {},
+                    polarity_policy: None,
+                };
                 let mut candidate = crate::Project::clone(&session.snapshot().unwrap());
                 Arc::make_mut(&mut candidate.net_registry).pairs = Arc::new(vec![Arc::new(pair)]);
                 session.change(candidate).unwrap();
