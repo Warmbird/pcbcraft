@@ -350,4 +350,93 @@ mod tests {
 
         assert_eq!(*log.1.lock().unwrap(), [comment_params, decoupling_params]);
     }
+
+    /// `schematic.place_fields`, `schematic.label_pins`, and `schematic.route_wire` report the
+    /// caller's exact original UUID request JSON to the edit observer through both `execute` and
+    /// `apply`, while keeping dry runs silent.
+    #[test]
+    fn specialized_schematic_uuid_requests_keep_their_received_parameters() {
+        let setup_place_fields = || {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({"name":"Observed Place Fields"})).unwrap();
+            let grid = crate::schematic::GRID_NM;
+            for i in 0..4 {
+                let place = json!({"definition":"capacitor","x_nm":i * 4 * grid,"y_nm":0,"rotation":90,"expected_revision":s.revision()});
+                s.apply(PLACE_SYMBOL, &place).unwrap();
+                let id = s.project().unwrap().symbols().last().unwrap().id();
+                s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":id,"value":"100nF","expected_revision":s.revision()})).unwrap();
+            }
+            let project = s.snapshot().unwrap();
+            let uuids: Vec<String> = project
+                .symbols()
+                .iter()
+                .map(|sym| project.object_uuid(crate::identity::Kind::Symbol, sym.ordinal).unwrap().to_string())
+                .collect();
+            (s, json!({"symbols": uuids}))
+        };
+
+        let setup_label_pins = || {
+            let mut s = Session::default();
+            s.apply("project.new", &json!({"name":"Observed Label Pins"})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let project = s.snapshot().unwrap();
+            let sym_uuid = project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+            (s, json!({"symbol": sym_uuid, "style": "local", "pins": [{"pin": "1", "name": "SIG1"}, {"pin": "2", "name": "SIG2"}]}))
+        };
+
+        let setup_route_wire = || {
+            let grid = crate::schematic::GRID_NM;
+            let mut s = Session::default();
+            s.apply("project.new", &json!({"name":"Observed Route Wire"})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"rotation":0,"expected_revision":s.revision()})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":20 * grid,"y_nm":0,"rotation":0,"expected_revision":s.revision()})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":10 * grid,"y_nm":0,"rotation":90,"expected_revision":s.revision()})).unwrap();
+            let project = s.snapshot().unwrap();
+            let left = &project.symbols()[0];
+            let right = &project.symbols()[1];
+            let left_uuid = project.object_uuid(crate::identity::Kind::Symbol, left.ordinal).unwrap().to_string();
+            let right_uuid = project.object_uuid(crate::identity::Kind::Symbol, right.ordinal).unwrap().to_string();
+            let from_term = left.terminals()[1].number().to_owned();
+            let to_term = right.terminals()[0].number().to_owned();
+            (s, json!({"from": {"symbol": left_uuid, "terminal": from_term}, "to": {"symbol": right_uuid, "terminal": to_term}}))
+        };
+
+        let cases: Vec<(&str, Box<dyn Fn() -> (Session, Value)>)> = vec![
+            (crate::schematic::place_fields::PLACE_FIELDS, Box::new(setup_place_fields)),
+            (crate::schematic::label_pins::LABEL_PINS, Box::new(setup_label_pins)),
+            (crate::wire::route::ROUTE_WIRE, Box::new(setup_route_wire)),
+        ];
+
+        for (command, build) in cases {
+            for via_execute in [true, false] {
+                let (mut session, base_params) = build();
+                let log = Arc::new(Log::default());
+                session.observe_edits(Some(log.clone()));
+                let rev = session.revision();
+
+                let mut dry = base_params.clone();
+                dry["dry_run"] = json!(true);
+                dry["expected_revision"] = json!(rev);
+                if via_execute {
+                    session.execute(command, &dry).unwrap();
+                } else {
+                    session.apply(command, &dry).unwrap();
+                }
+                assert_eq!(session.revision(), rev, "{command} dry_run must not advance revision");
+                assert!(log.0.lock().unwrap().is_empty(), "{command} dry_run must not notify observer");
+
+                let mut request = base_params.clone();
+                request["expected_revision"] = json!(rev);
+                let after = if via_execute {
+                    session.execute(command, &request).unwrap();
+                    session.revision()
+                } else {
+                    session.apply(command, &request).unwrap()
+                };
+                assert!(after > rev, "{command} effective edit must advance revision");
+                assert_eq!(*log.0.lock().unwrap(), [(command.to_owned(), after)], "{command} via_execute={via_execute}");
+                assert_eq!(*log.1.lock().unwrap(), [request], "{command} via_execute={via_execute}");
+            }
+        }
+    }
 }

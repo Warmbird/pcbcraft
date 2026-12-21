@@ -410,6 +410,9 @@ impl Session {
     pub(crate) fn label_pins(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(LABEL_PINS)?;
         self.refuse_stale(LABEL_PINS, params)?;
+        let request = params;
+        let resolved = self.resolve_object_uuids(LABEL_PINS, request)?;
+        let params = resolved.as_ref();
         self.validate_project_command(LABEL_PINS, params)?;
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -432,7 +435,7 @@ impl Session {
             crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
             if !dry_run {
                 self.publish_change(candidate, transaction.revision);
-                self.report_committed(LABEL_PINS, params);
+                self.report_committed(LABEL_PINS, request);
                 first_id = Some(first);
             }
         }

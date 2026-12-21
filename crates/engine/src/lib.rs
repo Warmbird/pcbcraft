@@ -10282,9 +10282,6 @@ impl Session {
         if id == JOIN_WIRES {
             return self.join_wires(params);
         }
-        let request_params = params;
-        let resolved = self.resolve_object_uuids(id, params)?;
-        let params = resolved.as_ref();
         if id == schematic::place_fields::PLACE_FIELDS {
             return self.place_fields(params);
         }
@@ -10294,6 +10291,9 @@ impl Session {
         if id == wire::route::ROUTE_WIRE {
             return self.route_wire(params);
         }
+        let request_params = params;
+        let resolved = self.resolve_object_uuids(id, params)?;
+        let params = resolved.as_ref();
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
@@ -10954,8 +10954,11 @@ impl Session {
             return Ok(Value::Object(result));
         }
         if id == wire::cleanup::CLEAN_UP {
-            let revision = self.apply(id, params)?;
-            return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(params)?}));
+            self.authorize_command(id)?;
+            self.refuse_stale(id, params)?;
+            let resolved = self.resolve_object_uuids(id, params)?;
+            let revision = self.apply_observed(id, resolved.as_ref(), params)?;
+            return Ok(json!({"revision":revision,"wire_cleanup":self.wire_cleanup_reply(resolved.as_ref())?}));
         }
         if schematic::net_changes::reports_net_changes(id) {
             let net_changes = self.move_reporting_net_changes(id, params)?;
@@ -11159,6 +11162,18 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::place_fields::PLACE_FIELDS {
+            self.place_fields(params)?;
+            return Ok(self.revision);
+        }
+        if id == schematic::label_pins::LABEL_PINS {
+            self.label_pins(params)?;
+            return Ok(self.revision);
+        }
+        if id == wire::route::ROUTE_WIRE {
+            self.route_wire(params)?;
+            return Ok(self.revision);
+        }
         if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
             self.validate_project_command(id, params)?;
             self.block_candidate(params, false)?;
@@ -11174,18 +11189,6 @@ impl Session {
 
     /// Dispatch normalized addresses but retain the caller's request for observers.
     fn apply_observed(&mut self, id: &str, params: &Value, request_params: &Value) -> Result<u64, CommandError> {
-        if id == schematic::place_fields::PLACE_FIELDS {
-            self.place_fields(params)?;
-            return Ok(self.revision);
-        }
-        if id == schematic::label_pins::LABEL_PINS {
-            self.label_pins(params)?;
-            return Ok(self.revision);
-        }
-        if id == wire::route::ROUTE_WIRE {
-            self.route_wire(params)?;
-            return Ok(self.revision);
-        }
         if board::track::preparation::can_prepare_copper_edit(id, request_params) {
             self.edit_tracks(id, request_params)?;
             return Ok(self.revision);

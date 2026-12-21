@@ -465,3 +465,62 @@ fn wires_left_through_a_body_or_over_a_pin_are_listed() {
     let compact = s.execute_without_inspection(CLEAN_UP, &json!({"items":items,"expected_revision":revision})).unwrap();
     assert_eq!(compact, json!({"revision":revision,"wire_cleanup":{"obstructed":report["obstructed"],"skipped_locked_wires":[]}}));
 }
+
+/// `execute_without_inspection` with permanent wire UUIDs reroutes identically to a handle
+/// control, reports the same compact cleanup summary and revision, preserves stale-revision
+/// ordering, and records one commit with the caller's original UUID request.
+#[test]
+fn execute_without_inspection_cleans_up_uuid_wires_like_handles() {
+    #[derive(Default)]
+    struct Log(std::sync::Mutex<Vec<(String, u64, Value)>>);
+
+    impl crate::EditObserver for Log {
+        fn on_commit(&self, edit: crate::CommittedEdit<'_>) {
+            self.0.lock().unwrap().push((edit.command.to_owned(), edit.revision, edit.params.clone()));
+        }
+    }
+
+    let fixture = || {
+        let mut s = session();
+        let jogged = draw(&mut s, p(0, 0), &[p(4, 0), p(4, 2), p(6, 2), p(6, 0)], p(10, 0));
+        let _fixed = draw(&mut s, p(5, 8), &[], p(5, 14));
+        let crossing = draw(&mut s, p(0, 10), &[], p(10, 10));
+        (s, jogged, crossing)
+    };
+
+    let (mut handle_session, jogged_h, crossing_h) = fixture();
+    let (mut uuid_session, jogged_u, crossing_u) = fixture();
+    let before = uuid_session.snapshot().unwrap();
+    let revision = uuid_session.revision();
+    assert_eq!(handle_session.revision(), revision);
+
+    let project = uuid_session.snapshot().unwrap();
+    let uuid_of = |handle: &str| {
+        let ordinal = project.wires().iter().find(|wire| wire.id() == handle).unwrap().ordinal;
+        project.object_uuid(crate::identity::Kind::Wire, ordinal).unwrap().to_string()
+    };
+    let uuid_items = wires(&[&uuid_of(&jogged_u), &uuid_of(&crossing_u)]);
+    let handle_items = wires(&[&jogged_h, &crossing_h]);
+
+    let log = Arc::new(Log::default());
+    uuid_session.observe_edits(Some(log.clone()));
+
+    let stale = uuid_session.execute_without_inspection(CLEAN_UP, &json!({"items":uuid_items,"expected_revision":revision - 1}));
+    assert!(matches!(stale, Err(CommandError::StaleRevision { .. })));
+    assert_eq!(uuid_session.revision(), revision);
+    assert!(log.0.lock().unwrap().is_empty());
+
+    let uuid_request = json!({"items":uuid_items,"expected_revision":revision});
+    let uuid_reply = uuid_session.execute_without_inspection(CLEAN_UP, &uuid_request).unwrap();
+    let handle_reply = handle_session.execute_without_inspection(CLEAN_UP, &json!({"items":handle_items,"expected_revision":revision})).unwrap();
+
+    assert_eq!(uuid_reply, handle_reply);
+    assert_eq!(uuid_reply["revision"], json!(revision + 1));
+    assert_eq!(uuid_session.revision(), revision + 1);
+    assert_eq!(route(&uuid_session, &jogged_u), route(&handle_session, &jogged_h));
+    assert_eq!(route(&uuid_session, &crossing_u), route(&handle_session, &crossing_h));
+    assert_eq!(*log.0.lock().unwrap(), [(CLEAN_UP.to_owned(), revision + 1, uuid_request)]);
+
+    uuid_session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &uuid_session.snapshot().unwrap()));
+}

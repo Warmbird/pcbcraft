@@ -664,6 +664,9 @@ impl Session {
     pub(crate) fn place_fields(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(PLACE_FIELDS)?;
         self.refuse_stale(PLACE_FIELDS, params)?;
+        let request = params;
+        let resolved = self.resolve_object_uuids(PLACE_FIELDS, request)?;
+        let params = resolved.as_ref();
         self.validate_project_command(PLACE_FIELDS, params)?;
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -683,7 +686,7 @@ impl Session {
             let candidate = self.retain_allocation_watermark(Arc::new(transaction.open_project()?.clone()));
             crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
             self.publish_change(candidate, transaction.revision);
-            self.report_committed(PLACE_FIELDS, params);
+            self.report_committed(PLACE_FIELDS, request);
         }
         let mut reply = json!({"revision": self.revision, "field_placement": plan.report});
         if dry_run {

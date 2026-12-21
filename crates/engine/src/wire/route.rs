@@ -627,6 +627,9 @@ impl Session {
     pub(crate) fn route_wire(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(ROUTE_WIRE)?;
         self.refuse_stale(ROUTE_WIRE, params)?;
+        let request = params;
+        let resolved = self.resolve_object_uuids(ROUTE_WIRE, request)?;
+        let params = resolved.as_ref();
         self.validate_project_command(ROUTE_WIRE, params)?;
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -655,7 +658,7 @@ impl Session {
                 .for_sheet(target)
                 .and_then(|sheet| sheet.wires.iter().find(|wire| wire.endpoints == ends || wire.endpoints == [ends[1], ends[0]]).map(Wire::id));
             self.publish_change(candidate, transaction.revision);
-            self.report_committed(ROUTE_WIRE, params);
+            self.report_committed(ROUTE_WIRE, request);
             reply["wire"] = json!(wire);
         }
         reply["revision"] = json!(self.revision);
