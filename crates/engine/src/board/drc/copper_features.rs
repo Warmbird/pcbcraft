@@ -58,14 +58,12 @@ const SLIVER_SEARCH_STEPS: u8 = 10;
 const WIDTH_TOL_NM: f64 = 0.5;
 /// Maximum distinct edge-normal directions tested by the exact slab-width pre-check.
 const ISOLATED_SLAB_DIRS: usize = 32;
-/// Maximum cell splits in [`isolated_below_limit`] so spatial search is strictly bounded.
+/// Maximum cell splits in [`isolated_below_limit`] before switching to the exact eroded-core
+/// medial-axis clearance check.
 const ISOLATED_SEARCH_CAP: usize = 2048;
-/// Maximum cell splits in the eroded-core fallback of [`isolated_below_limit`].
-const ISOLATED_FALLBACK_CAP: usize = 512;
-/// Maximum eroded-core boundary/interior sample probes in [`isolated_below_limit`].
-const ISOLATED_FALLBACK_SAMPLES: usize = 256;
-/// Maximum eroded-core parts refined by local pattern search in [`isolated_below_limit`].
-const ISOLATED_FALLBACK_REFINES: usize = 8;
+/// Inward erosion safety margin (in nanometres, 100× kernel tolerance) for isolating the
+/// remaining core before exact medial-axis maximum evaluation.
+const CORE_EROSION_MARGIN_NM: f64 = 10.0;
 
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
@@ -1894,9 +1892,9 @@ async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     Some(false)
 }
 
-/// Local pattern search around an eroded-core seed point to climb to the true medial ridge
-/// (9 dyadic step scales × 8 directions = at most 72 evaluations, yielding before each).
-/// Returns `Some(true)` if a disk of radius `required` fits inside `island`.
+/// Local pattern search around a near-limit medial-axis candidate to absorb sub-nanometre
+/// eroded-core offset tolerance and land on the exact medial maximum of `island`
+/// (6 dyadic step scales × 8 directions = at most 48 evaluations, yielding before each).
 async fn refine_inscribed_center(island: &Regions, mut best_pt: [f64; 2], mut best_r: f64, required: f64) -> Option<bool> {
     if best_r >= required {
         return Some(true);
@@ -1911,7 +1909,7 @@ async fn refine_inscribed_center(island: &Regions, mut best_pt: [f64; 2], mut be
         [std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2],
         [-std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2],
     ];
-    for step in [16.0_f64, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625] {
+    for step in [2.0_f64, 1.0, 0.5, 0.25, 0.125, 0.0625] {
         let base = best_pt;
         for dir in DIRS {
             yield_unit().await;
@@ -1929,17 +1927,600 @@ async fn refine_inscribed_center(island: &Regions, mut best_pt: [f64; 2], mut be
     Some(best_r >= required)
 }
 
-/// Bounded geometric fallback when [`isolated_below_limit`] reaches [`ISOLATED_SEARCH_CAP`]
-/// with unresolved cells remaining. Unresolved cells are never treated as a legal-disk
-/// witness: this routine proves thinness via strictly-inside-limit exact erosion or searches
-/// the eroded core for a genuine fitting-disk witness.
+#[derive(Clone, Copy)]
+enum MedialSiteKind {
+    /// Infinite supporting line `n · p = d` (`|n| = 1`) with segment endpoints `(a, b)`.
+    Line { a: [f64; 2], b: [f64; 2], n: [f64; 2], d: f64 },
+    /// Supporting circle `(center, radius)` of a circular arc, or a boundary vertex (`radius == 0`).
+    Circle { center: [f64; 2], radius: f64, arc_span: Option<(f64, f64)> },
+}
+
+#[derive(Clone, Copy)]
+struct MedialSite {
+    kind: MedialSiteKind,
+    bounds: [f64; 4],
+}
+
+#[derive(Clone, Copy)]
+struct SweepEntry {
+    min_x: f64,
+    index: usize,
+}
+
+impl PartialEq for SweepEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.min_x.to_bits() == other.min_x.to_bits() && self.index == other.index
+    }
+}
+
+impl Eq for SweepEntry {}
+
+impl PartialOrd for SweepEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SweepEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Min-heap by `min_x`, deterministic tie-break by `index`.
+        other.min_x.total_cmp(&self.min_x).then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+struct MedialProbeCtx<'a> {
+    island: &'a Regions,
+    required: f64,
+    min_r: f64,
+    max_r: f64,
+    bounds: [f64; 4],
+}
+
+fn edge_bounds_nm(edge: GeomEdge) -> [f64; 4] {
+    match edge {
+        GeomEdge::Line(a, b) => [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+        GeomEdge::Arc { center, radius, start_angle, sweep, start, end } => {
+            let mut min_x = start[0].min(end[0]);
+            let mut min_y = start[1].min(end[1]);
+            let mut max_x = start[0].max(end[0]);
+            let mut max_y = start[1].max(end[1]);
+            if arc_accepts([1.0, 0.0], start_angle, sweep) {
+                max_x = max_x.max(center[0] + radius);
+            }
+            if arc_accepts([-1.0, 0.0], start_angle, sweep) {
+                min_x = min_x.min(center[0] - radius);
+            }
+            if arc_accepts([0.0, 1.0], start_angle, sweep) {
+                max_y = max_y.max(center[1] + radius);
+            }
+            if arc_accepts([0.0, -1.0], start_angle, sweep) {
+                min_y = min_y.min(center[1] - radius);
+            }
+            [min_x, min_y, max_x, max_y]
+        }
+    }
+}
+
+fn solve_quadratic(a: f64, b: f64, c: f64, out: &mut [f64; 2]) -> usize {
+    if a.abs() <= 1e-12 {
+        if b.abs() <= 1e-12 {
+            return 0;
+        }
+        out[0] = -c / b;
+        return 1;
+    }
+    let disc = b * b - 4.0 * a * c;
+    let tol = 1e-9 * (b * b).max(1.0);
+    if disc < -tol {
+        return 0;
+    }
+    let root = disc.max(0.0).sqrt();
+    let inv = 0.5 / a;
+    out[0] = (-b - root) * inv;
+    out[1] = (-b + root) * inv;
+    2
+}
+
+/// Exact 2-site medial-axis maxima (parallel line-line overlap midpoint, circle-line,
+/// and circle-circle including concentric arcs and circle-vertex pairs).
+fn medial_pair_candidates(s1: MedialSiteKind, s2: MedialSiteKind, out: &mut Vec<([f64; 2], f64)>) {
+    out.clear();
+    match (s1, s2) {
+        (MedialSiteKind::Line { a: a1, b: b1, n: n1, d: d1 }, MedialSiteKind::Line { a: a2, b: b2, n: n2, d: d2 }) => {
+            if cross(n1, n2).abs() > 1e-6 {
+                return;
+            }
+            let d2 = if dot(n1, n2) < 0.0 { -d2 } else { d2 };
+            let r = (d1 - d2).abs() * 0.5;
+            let mid_d = (d1 + d2) * 0.5;
+            let u = [-n1[1], n1[0]];
+            let t1a = dot(u, a1);
+            let t1b = dot(u, b1);
+            let t2a = dot(u, a2);
+            let t2b = dot(u, b2);
+            let lo = t1a.min(t1b).max(t2a.min(t2b));
+            let hi = t1a.max(t1b).min(t2a.max(t2b));
+            if hi >= lo {
+                let t = 0.5 * (lo + hi);
+                out.push(([n1[0] * mid_d + u[0] * t, n1[1] * mid_d + u[1] * t], r));
+            }
+        }
+        (MedialSiteKind::Circle { center, radius, .. }, MedialSiteKind::Line { n, d, .. })
+        | (MedialSiteKind::Line { n, d, .. }, MedialSiteKind::Circle { center, radius, .. }) => {
+            if radius <= 0.0 {
+                return;
+            }
+            let sd = dot(n, center) - d;
+            let q = [center[0] - n[0] * sd, center[1] - n[1] * sd];
+            for sign in [-1.0_f64, 1.0_f64] {
+                let c_pt = [center[0] + n[0] * (sign * radius), center[1] + n[1] * (sign * radius)];
+                let mid = [(q[0] + c_pt[0]) * 0.5, (q[1] + c_pt[1]) * 0.5];
+                out.push((mid, (sd + sign * radius).abs() * 0.5));
+            }
+        }
+        (
+            MedialSiteKind::Circle { center: c1, radius: r1, arc_span: span1 },
+            MedialSiteKind::Circle { center: c2, radius: r2, arc_span: span2 },
+        ) => {
+            if r1 <= 0.0 && r2 <= 0.0 {
+                return;
+            }
+            let v = sub(c2, c1);
+            let d = hypot(v);
+            if d <= 1e-6 {
+                if r1 > 0.0
+                    && r2 > 0.0
+                    && let (Some((s1, w1)), Some((s2, w2))) = (span1, span2)
+                    && let Some(mid_angle) = concentric_arc_overlap_midpoint(s1, w1, s2, w2)
+                {
+                    let r_mid = 0.5 * (r1 + r2);
+                    let pt = [c1[0] + r_mid * mid_angle.cos(), c1[1] + r_mid * mid_angle.sin()];
+                    out.push((pt, 0.5 * (r1 - r2).abs()));
+                }
+                return;
+            }
+            let u = [v[0] / d, v[1] / d];
+            let s1_list: &[f64] = if r1 > 0.0 { &[-1.0, 1.0] } else { &[0.0] };
+            let s2_list: &[f64] = if r2 > 0.0 { &[-1.0, 1.0] } else { &[0.0] };
+            for &sg1 in s1_list {
+                let q1 = [c1[0] + u[0] * (sg1 * r1), c1[1] + u[1] * (sg1 * r1)];
+                for &sg2 in s2_list {
+                    let q2 = [c2[0] + u[0] * (sg2 * r2), c2[1] + u[1] * (sg2 * r2)];
+                    out.push(([(q1[0] + q2[0]) * 0.5, (q1[1] + q2[1]) * 0.5], dist(q1, q2) * 0.5));
+                }
+            }
+        }
+    }
+}
+
+/// Exact 3-line Voronoi vertices (incenter and excenters, including 2 parallel + 1 crossing).
+fn medial_lll(n1: [f64; 2], d1: f64, n2: [f64; 2], d2: f64, n3: [f64; 2], d3: f64, out: &mut Vec<([f64; 2], f64)>) {
+    for (s1, s2, s3) in [(1.0, 1.0, 1.0), (1.0, 1.0, -1.0), (1.0, -1.0, 1.0), (-1.0, 1.0, 1.0)] {
+        // Solve [n1.x, n1.y, -s1; n2.x, n2.y, -s2; n3.x, n3.y, -s3] * [x, y, r]^T = [d1, d2, d3]^T.
+        let det = n1[0] * (n2[1] * (-s3) - (-s2) * n3[1]) - n1[1] * (n2[0] * (-s3) - (-s2) * n3[0]) + (-s1) * (n2[0] * n3[1] - n2[1] * n3[0]);
+        if det.abs() <= 1e-12 {
+            continue;
+        }
+        let dx = d1 * (n2[1] * (-s3) - (-s2) * n3[1]) - n1[1] * (d2 * (-s3) - (-s2) * d3) + (-s1) * (d2 * n3[1] - n2[1] * d3);
+        let dy = n1[0] * (d2 * (-s3) - (-s2) * d3) - d1 * (n2[0] * (-s3) - (-s2) * n3[0]) + (-s1) * (n2[0] * d3 - d2 * n3[0]);
+        let dr = n1[0] * (n2[1] * d3 - d2 * n3[1]) - n1[1] * (n2[0] * d3 - d2 * n3[0]) + d1 * (n2[0] * n3[1] - n2[1] * n3[0]);
+        out.push(([dx / det, dy / det], (dr / det).abs()));
+    }
+}
+
+/// Exact 2-line + 1-circle (or vertex when `radius == 0`) Voronoi vertices.
+fn medial_llc(n1: [f64; 2], d1: f64, n2: [f64; 2], d2: f64, c: [f64; 2], radius: f64, out: &mut Vec<([f64; 2], f64)>) {
+    let mut bisectors: [([f64; 2], [f64; 2], f64, f64); 2] = [([0.0; 2], [0.0; 2], 0.0, 0.0); 2];
+    let mut nb = 0_usize;
+    let cr = cross(n1, n2);
+    if cr.abs() <= 1e-8 {
+        let d2a = if dot(n1, n2) < 0.0 { -d2 } else { d2 };
+        let u = [-n1[1], n1[0]];
+        let mid_d = 0.5 * (d1 + d2a);
+        let t_c = dot(u, c);
+        let o = [n1[0] * mid_d + u[0] * t_c, n1[1] * mid_d + u[1] * t_c];
+        bisectors[0] = (o, u, 0.5 * (d1 - d2a).abs(), 0.0);
+        nb = 1;
+    } else {
+        let o = [(d1 * n2[1] - n1[1] * d2) / cr, (n1[0] * d2 - d1 * n2[0]) / cr];
+        for sign in [-1.0_f64, 1.0_f64] {
+            let m = [n1[0] - sign * n2[0], n1[1] - sign * n2[1]];
+            let m_len = hypot(m);
+            if m_len <= 1e-12 {
+                continue;
+            }
+            let u = [-m[1] / m_len, m[0] / m_len];
+            let b = dot(n1, u).abs();
+            bisectors[nb] = (o, u, 0.0, b);
+            nb += 1;
+        }
+    }
+    let sc_list: &[f64] = if radius > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let mut roots = [0.0_f64; 2];
+    for &(o, u, a0, b0) in &bisectors[..nb] {
+        let w = sub(o, c);
+        let wu = dot(w, u);
+        let ww = dot(w, w);
+        let b_signs: &[f64] = if b0 > 1e-12 { &[b0, -b0] } else { &[0.0] };
+        for &b in b_signs {
+            for &sc in sc_list {
+                let k = a0 + sc * radius;
+                let qa = 1.0 - b * b;
+                let qb = 2.0 * (wu - b * k);
+                let qc = ww - k * k;
+                let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
+                for &t in &roots[..n_roots] {
+                    let r = a0 + b * t;
+                    if r >= -1e-9 && r + sc * radius >= -1e-9 {
+                        out.push(([o[0] + u[0] * t, o[1] + u[1] * t], r.max(0.0)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact 1-line + 2-circle (or vertex) Voronoi vertices.
+fn medial_lcc(n: [f64; 2], d: f64, c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, out: &mut Vec<([f64; 2], f64)>) {
+    let u = [-n[1], n[0]];
+    let tc1 = dot(u, c1);
+    let o = [n[0] * d + u[0] * tc1, n[1] * d + u[1] * tc1];
+    let x2 = dot(sub(c2, o), u);
+    let s1_list: &[f64] = if r1 > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let s2_list: &[f64] = if r2 > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let mut roots = [0.0_f64; 2];
+    for &s_line in &[1.0_f64, -1.0_f64] {
+        let nc = [n[0] * s_line, n[1] * s_line];
+        let y1 = dot(sub(c1, o), nc);
+        let y2 = dot(sub(c2, o), nc);
+        let c1_const = y1 * y1 - r1 * r1;
+        let gamma = x2 * x2 + y2 * y2 - r2 * r2 - c1_const;
+        let alpha = -2.0 * x2;
+        for &s1 in s1_list {
+            let k1 = y1 + s1 * r1;
+            for &s2 in s2_list {
+                let k2 = y2 + s2 * r2;
+                let beta = 2.0 * (k1 - k2);
+                if beta.abs() >= alpha.abs() && beta.abs() > 1e-12 {
+                    // y = -(alpha * x + gamma) / beta
+                    let qa = 1.0;
+                    let qb = 2.0 * k1 * alpha / beta;
+                    let qc = 2.0 * k1 * gamma / beta + c1_const;
+                    let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
+                    for &x in &roots[..n_roots] {
+                        let y = -(alpha * x + gamma) / beta;
+                        if y >= -1e-9 && y + s1 * r1 >= -1e-9 && y + s2 * r2 >= -1e-9 {
+                            out.push(([o[0] + u[0] * x + nc[0] * y, o[1] + u[1] * x + nc[1] * y], y.max(0.0)));
+                        }
+                    }
+                } else if alpha.abs() > 1e-12 {
+                    // x = -(beta * y + gamma) / alpha
+                    let ba = beta / alpha;
+                    let ga = gamma / alpha;
+                    let qa = ba * ba;
+                    let qb = 2.0 * (ba * ga - k1);
+                    let qc = ga * ga + c1_const;
+                    let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
+                    for &y in &roots[..n_roots] {
+                        if y >= -1e-9 && y + s1 * r1 >= -1e-9 && y + s2 * r2 >= -1e-9 {
+                            let x = -(beta * y + gamma) / alpha;
+                            out.push(([o[0] + u[0] * x + nc[0] * y, o[1] + u[1] * x + nc[1] * y], y.max(0.0)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact 3-circle (Apollonius, including vertices with `radius == 0`) Voronoi vertices.
+fn medial_ccc(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, c3: [f64; 2], r3: f64, out: &mut Vec<([f64; 2], f64)>) {
+    let p2 = sub(c2, c1);
+    let p3 = sub(c3, c1);
+    let det = 4.0 * (p2[0] * p3[1] - p2[1] * p3[0]);
+    let s1_list: &[f64] = if r1 > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let s2_list: &[f64] = if r2 > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let s3_list: &[f64] = if r3 > 0.0 { &[1.0, -1.0] } else { &[1.0] };
+    let e2_const = dot(p2, p2) + r1 * r1 - r2 * r2;
+    let e3_const = dot(p3, p3) + r1 * r1 - r3 * r3;
+    let mut roots = [0.0_f64; 2];
+    if det.abs() <= 1e-12 {
+        // Collinear circle centers: solve 2×2 linear system in `(x_along, r)` then `y_perp`.
+        let v = if hypot(p2) >= hypot(p3) { p2 } else { p3 };
+        let v_len = hypot(v);
+        if v_len <= 1e-9 {
+            return;
+        }
+        let u = [v[0] / v_len, v[1] / v_len];
+        let w = [-u[1], u[0]];
+        let u2 = dot(p2, u);
+        let u3 = dot(p3, u);
+        for &s1 in s1_list {
+            for &s2 in s2_list {
+                let m2 = 2.0 * (s2 * r2 - s1 * r1);
+                for &s3 in s3_list {
+                    let m3 = 2.0 * (s3 * r3 - s1 * r1);
+                    let cdet = 2.0 * u2 * m3 - m2 * 2.0 * u3;
+                    if cdet.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let x = (e2_const * m3 - m2 * e3_const) / cdet;
+                    let r = (2.0 * u2 * e3_const - e2_const * 2.0 * u3) / cdet;
+                    if r < -1e-9 || r + s1 * r1 < -1e-9 || r + s2 * r2 < -1e-9 || r + s3 * r3 < -1e-9 {
+                        continue;
+                    }
+                    let rad1 = r + s1 * r1;
+                    let y_sq = rad1 * rad1 - x * x;
+                    if y_sq < -1e-6 * (rad1 * rad1).max(1.0) {
+                        continue;
+                    }
+                    let y = y_sq.max(0.0).sqrt();
+                    let r_out = r.max(0.0);
+                    out.push(([c1[0] + u[0] * x + w[0] * y, c1[1] + u[1] * x + w[1] * y], r_out));
+                    if y > 1e-9 {
+                        out.push(([c1[0] + u[0] * x - w[0] * y, c1[1] + u[1] * x - w[1] * y], r_out));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let inv_det = 1.0 / det;
+    let ax = (e2_const * (2.0 * p3[1]) - (2.0 * p2[1]) * e3_const) * inv_det;
+    let ay = ((2.0 * p2[0]) * e3_const - e2_const * (2.0 * p3[0])) * inv_det;
+    for &s1 in s1_list {
+        for &s2 in s2_list {
+            let f2 = 2.0 * (s1 * r1 - s2 * r2);
+            for &s3 in s3_list {
+                let f3 = 2.0 * (s1 * r1 - s3 * r3);
+                let bx = (f2 * (2.0 * p3[1]) - (2.0 * p2[1]) * f3) * inv_det;
+                let by = ((2.0 * p2[0]) * f3 - f2 * (2.0 * p3[0])) * inv_det;
+                let qa = bx * bx + by * by - 1.0;
+                let qb = 2.0 * (ax * bx + ay * by - s1 * r1);
+                let qc = ax * ax + ay * ay - r1 * r1;
+                let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
+                for &r in &roots[..n_roots] {
+                    if r >= -1e-9 && r + s1 * r1 >= -1e-9 && r + s2 * r2 >= -1e-9 && r + s3 * r3 >= -1e-9 {
+                        out.push(([c1[0] + ax + bx * r, c1[1] + ay + by * r], r.max(0.0)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact 3-site Voronoi vertices over any triple of line, arc, or vertex sites.
+fn medial_triple_candidates(s1: MedialSiteKind, s2: MedialSiteKind, s3: MedialSiteKind, out: &mut Vec<([f64; 2], f64)>) {
+    out.clear();
+    let mut lines: [([f64; 2], f64); 3] = [([0.0; 2], 0.0); 3];
+    let mut circles: [([f64; 2], f64); 3] = [([0.0; 2], 0.0); 3];
+    let mut nl = 0_usize;
+    let mut nc = 0_usize;
+    for s in [s1, s2, s3] {
+        match s {
+            MedialSiteKind::Line { n, d, .. } => {
+                lines[nl] = (n, d);
+                nl += 1;
+            }
+            MedialSiteKind::Circle { center, radius, .. } => {
+                circles[nc] = (center, radius);
+                nc += 1;
+            }
+        }
+    }
+    match (nl, nc) {
+        (3, 0) => medial_lll(lines[0].0, lines[0].1, lines[1].0, lines[1].1, lines[2].0, lines[2].1, out),
+        (2, 1) => medial_llc(lines[0].0, lines[0].1, lines[1].0, lines[1].1, circles[0].0, circles[0].1, out),
+        (1, 2) => medial_lcc(lines[0].0, lines[0].1, circles[0].0, circles[0].1, circles[1].0, circles[1].1, out),
+        (0, 3) => medial_ccc(circles[0].0, circles[0].1, circles[1].0, circles[1].1, circles[2].0, circles[2].1, out),
+        _ => {}
+    }
+}
+
+async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved: f64, refined: &mut Vec<[f64; 2]>) -> Option<bool> {
+    if !pt[0].is_finite() || !pt[1].is_finite() || !r_solved.is_finite() {
+        return Some(false);
+    }
+    if r_solved < ctx.min_r || r_solved > ctx.max_r || !point_in_bounds(pt, ctx.bounds, 1.0) {
+        return Some(false);
+    }
+    yield_unit().await;
+    let r_island = -ctx.island.signed_point_margin_nm(pt).ok().flatten()?;
+    if r_island >= ctx.required {
+        return Some(true);
+    }
+    if r_island >= ctx.required - 2.0 && !refined.iter().any(|&prev| dist(prev, pt) <= 1.0) {
+        refined.push(pt);
+        if refine_inscribed_center(ctx.island, pt, r_island, ctx.required).await? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Resumable exact medial-axis maximum check over all 0/1/2/3-site boundary configurations
+/// of `core` (lines, circular arcs, and vertices across outer and hole loops).
+/// Returns `Some(true)` if a disk of radius `required` fits inside `island`, `Some(false)`
+/// if no medial-axis maximum of `core` reaches `required`.
+async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, delta: f64, max_core_r: f64) -> Option<bool> {
+    yield_unit().await;
+    let core_bounds = core.bounds_nm()?;
+    let ctx = MedialProbeCtx { island, required, min_r: (delta - 1.0).max(0.0), max_r: max_core_r + 1.0, bounds: core_bounds };
+    let mut refined: Vec<[f64; 2]> = Vec::new();
+
+    // 0-site check: interior point of each connected core component.
+    yield_unit().await;
+    for part in core.islands() {
+        yield_unit().await;
+        if let Some(pt) = interior_point(&part).await {
+            yield_unit().await;
+            let r_island = -island.signed_point_margin_nm(pt).ok().flatten()?;
+            if r_island >= required {
+                return Some(true);
+            }
+            if r_island >= required - 2.0 && !refined.iter().any(|&prev| dist(prev, pt) <= 1.0) {
+                refined.push(pt);
+                if refine_inscribed_center(island, pt, r_island, required).await? {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    // Extract all line, arc, and vertex sites from outer and hole boundaries of `core`.
+    yield_unit().await;
+    let boundaries = core.boundaries().ok()?;
+    let mut sites: Vec<MedialSite> = Vec::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for lp in std::iter::once(&boundary.outer).chain(&boundary.holes) {
+            yield_unit().await;
+            for edge in GeomEdge::from_boundary_loop(lp) {
+                yield_unit().await;
+                let v = edge.start();
+                sites.push(MedialSite {
+                    kind: MedialSiteKind::Circle { center: v, radius: 0.0, arc_span: None },
+                    bounds: [v[0], v[1], v[0], v[1]],
+                });
+                match edge {
+                    GeomEdge::Line(a, b) => {
+                        let d_vec = sub(b, a);
+                        let len = hypot(d_vec);
+                        if len > 1e-6 {
+                            let n = [-d_vec[1] / len, d_vec[0] / len];
+                            sites.push(MedialSite {
+                                kind: MedialSiteKind::Line { a, b, n, d: dot(n, a) },
+                                bounds: edge_bounds_nm(edge),
+                            });
+                        }
+                    }
+                    GeomEdge::Arc { center, radius, start_angle, sweep, .. } => {
+                        if radius > 1e-6 {
+                            sites.push(MedialSite {
+                                kind: MedialSiteKind::Circle { center, radius, arc_span: Some((start_angle, sweep)) },
+                                bounds: edge_bounds_nm(edge),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+
+    // 1-site check: centers of circular arcs.
+    for site in &sites {
+        yield_unit().await;
+        if let MedialSiteKind::Circle { center, radius, .. } = site.kind
+            && radius > 0.0
+            && probe_medial_candidate(&ctx, center, radius, &mut refined).await?
+        {
+            return Some(true);
+        }
+    }
+
+    // Resumable sweep-and-prune on `min_x` to collect mutually-nearby site pairs within
+    // `neighbor_reach = 2 * max_core_r + 2 nm` (yielding before every heap and active check).
+    let neighbor_reach = 2.0 * max_core_r + 2.0;
+    let mut sweep: BinaryHeap<SweepEntry> = BinaryHeap::new();
+    for (index, site) in sites.iter().enumerate() {
+        yield_unit().await;
+        sweep.push(SweepEntry { min_x: site.bounds[0], index });
+    }
+    let mut active: Vec<usize> = Vec::new();
+    let mut higher_neighbors: Vec<Vec<usize>> = vec![Vec::new(); sites.len()];
+    while let Some(SweepEntry { min_x, index }) = sweep.pop() {
+        yield_unit().await;
+        let mut pos = 0_usize;
+        while pos < active.len() {
+            yield_unit().await;
+            let other = active[pos];
+            if sites[other].bounds[2] < min_x - neighbor_reach {
+                active.swap_remove(pos);
+                continue;
+            }
+            if boxes_within(sites[index].bounds, sites[other].bounds, neighbor_reach) {
+                let (lo, hi) = if index < other { (index, other) } else { (other, index) };
+                higher_neighbors[lo].push(hi);
+            }
+            pos += 1;
+        }
+        active.push(index);
+    }
+
+    let mut cands: Vec<([f64; 2], f64)> = Vec::new();
+
+    // 2-site check: all nearby pairs `(i, j)` with `i < j`.
+    for (site_i, nbrs) in sites.iter().zip(&higher_neighbors) {
+        for &j in nbrs {
+            yield_unit().await;
+            medial_pair_candidates(site_i.kind, sites[j].kind, &mut cands);
+            for &(pt, r_solved) in &cands {
+                if probe_medial_candidate(&ctx, pt, r_solved, &mut refined).await? {
+                    return Some(true);
+                }
+            }
+        }
+    }
+
+    // 3-site check: all mutually-nearby triples `(i, j, k)` with `i < j < k`.
+    for (site_i, nbrs) in sites.iter().zip(&higher_neighbors) {
+        for (a, &j) in nbrs.iter().enumerate() {
+            for &k in &nbrs[(a + 1)..] {
+                yield_unit().await;
+                if !boxes_within(sites[j].bounds, sites[k].bounds, neighbor_reach) {
+                    continue;
+                }
+                medial_triple_candidates(site_i.kind, sites[j].kind, sites[k].kind, &mut cands);
+                for &(pt, r_solved) in &cands {
+                    if probe_medial_candidate(&ctx, pt, r_solved, &mut refined).await? {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+    }
+
+    Some(false)
+}
+
+/// Decisive eroded-core medial-axis check when [`isolated_below_limit`] reaches
+/// [`ISOLATED_SEARCH_CAP`] with unresolved cells remaining.
+///
+/// 1. An upper-bound inward erosion (`required + 10 nm`) either produces an immediate
+///    verified disk witness or proves that every point in the lower eroded core has
+///    clearance `< 22 nm` to the core boundary.
+/// 2. Lower-bound inward erosions (`required - 50 nm`, `required - 10 nm`) either vanish
+///    (proving thinness) or isolate the remaining core where every qualifying disk center
+///    must reside.
+/// 3. [`medial_axis_witness`] evaluates every 0/1/2/3-site medial-axis maximum over the
+///    core's line, arc, and vertex sites against `island.signed_point_margin_nm`.
 async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Option<bool> {
-    // Eroding by `r <= required - margin` (with `margin >= 10 nm = 100 * TOLERANCE_NM`)
-    // preserves at least a 10 nm radius disk around every qualifying disk center.
-    // Therefore an empty eroded core proves no disk of radius `required` fits.
-    let mut core: Option<Regions> = None;
+    let r_hi = (required + CORE_EROSION_MARGIN_NM).ceil() as i64;
+    let mut hi_empty = false;
+    if r_hi >= 1 {
+        yield_unit().await;
+        match island.offset_line_arc(-r_hi) {
+            Ok(eroded_hi) if eroded_hi.is_empty() => hi_empty = true,
+            Ok(eroded_hi) => {
+                yield_unit().await;
+                for part in eroded_hi.islands() {
+                    yield_unit().await;
+                    if let Some(pt) = interior_point(&part).await {
+                        yield_unit().await;
+                        if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    let mut core: Option<(Regions, i64)> = None;
     let mut prev_r = 0_i64;
-    for margin in [50.0_f64, 10.0_f64] {
+    for margin in [50.0_f64, CORE_EROSION_MARGIN_NM] {
         let r = (required - margin).floor() as i64;
         if r < 1 || r <= prev_r {
             continue;
@@ -1948,121 +2529,25 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
         yield_unit().await;
         match island.offset_line_arc(-r) {
             Ok(eroded) if eroded.is_empty() => return Some(true),
-            Ok(eroded) => core = Some(eroded),
+            Ok(eroded) => core = Some((eroded, r)),
             Err(_) => {}
         }
     }
-    let Some(core) = core else {
-        return Some(true);
+
+    let (core_ref, r_core) = match &core {
+        Some((eroded, r)) => (eroded, *r),
+        None => (island, 0),
     };
-
-    let eval = |radius: f64, rect: [f64; 4]| {
-        let reach = (rect[2] - rect[0]).hypot(rect[3] - rect[1]) * 0.5;
-        (radius, reach, radius + reach)
+    let delta = (required - r_core as f64).max(0.0);
+    let max_core_r = if hi_empty {
+        (r_hi - r_core).max(1) as f64 + 1.0
+    } else {
+        yield_unit().await;
+        let b = core_ref.bounds_nm()?;
+        (b[2] - b[0]).hypot(b[3] - b[1]) * 0.5
     };
-
-    let mut fallback_heap = BinaryHeap::new();
-    let mut samples = 0_usize;
-    let mut refines = 0_usize;
-    yield_unit().await;
-    let mut found_witness = false;
-    for part in core.islands() {
-        yield_unit().await;
-        if samples < ISOLATED_FALLBACK_SAMPLES
-            && let Some(pt) = interior_point(&part).await
-        {
-            samples += 1;
-            yield_unit().await;
-            let r = -island.signed_point_margin_nm(pt).ok().flatten()?;
-            if r >= required {
-                found_witness = true;
-                break;
-            }
-            if refines < ISOLATED_FALLBACK_REFINES {
-                refines += 1;
-                if refine_inscribed_center(island, pt, r, required).await? {
-                    found_witness = true;
-                    break;
-                }
-            }
-        }
-        if fallback_heap.len() < ISOLATED_FALLBACK_CAP {
-            yield_unit().await;
-            if let Some(rect) = part.bounds_nm() {
-                let center = [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5];
-                yield_unit().await;
-                let (radius, reach, upper) = eval(-island.signed_point_margin_nm(center).ok().flatten()?, rect);
-                if radius >= required || (upper >= required && reach <= 0.001) {
-                    found_witness = true;
-                    break;
-                }
-                if upper >= required {
-                    fallback_heap.push(SearchCell { upper, rect });
-                }
-            }
-        }
-    }
-    if found_witness {
-        return Some(false);
-    }
-
-    if samples < ISOLATED_FALLBACK_SAMPLES {
-        yield_unit().await;
-        if let Ok(boundaries) = core.boundaries() {
-            'sample_core: for boundary in &boundaries {
-                yield_unit().await;
-                for edge in GeomEdge::from_boundary_loop(&boundary.outer) {
-                    yield_unit().await;
-                    for pt in [edge.start(), edge.sample(0.5)] {
-                        if samples >= ISOLATED_FALLBACK_SAMPLES {
-                            break 'sample_core;
-                        }
-                        samples += 1;
-                        yield_unit().await;
-                        if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
-                            found_witness = true;
-                            break 'sample_core;
-                        }
-                    }
-                }
-            }
-            release_boundaries(boundaries).await;
-        }
-    }
-    if found_witness {
-        return Some(false);
-    }
-
-    for _ in 0..ISOLATED_FALLBACK_CAP {
-        let Some(SearchCell { rect: [left, bottom, right, top], .. }) = fallback_heap.pop() else {
-            return Some(true);
-        };
-        let dx = right - left;
-        let dy = top - bottom;
-        let x = (left + right) * 0.5;
-        let y = (bottom + top) * 0.5;
-        let children = if dx >= dy && left < x && x < right {
-            [[left, bottom, x, top], [x, bottom, right, top]]
-        } else if bottom < y && y < top {
-            [[left, bottom, right, y], [left, y, right, top]]
-        } else {
-            return Some(false);
-        };
-        for child in children {
-            yield_unit().await;
-            let center = [(child[0] + child[2]) * 0.5, (child[1] + child[3]) * 0.5];
-            let (radius, reach, upper) = eval(-island.signed_point_margin_nm(center).ok().flatten()?, child);
-            if upper < required {
-                continue;
-            }
-            if radius >= required || reach <= 0.001 {
-                return Some(false);
-            }
-            fallback_heap.push(SearchCell { upper, rect: child });
-        }
-    }
-    // Unresolved cells after bounded fallback are not a legal-disk witness.
-    Some(true)
+    let found_witness = medial_axis_witness(island, core_ref, required, delta, max_core_r).await?;
+    Some(!found_witness)
 }
 
 /// An eroded core can collapse to a point or split before the final integer offset.

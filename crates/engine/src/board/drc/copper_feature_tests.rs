@@ -1346,3 +1346,42 @@ fn many_edge_isolated_island_budget_one_bounds_slab_candidates() {
     assert!(total >= n + 32, "expected at least {} candidate steps, got {total}", n + 32);
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
 }
+
+/// Six-point 160 mm stepped retained solid zone with a legal 100 µm end (60 µm long) and a
+/// narrower 159.94 mm run (both 99.990 µm and 99.999 µm): the decisive eroded-core medial-axis
+/// check must emit zero `copper_sliver` findings at `min_copper_sliver_nm = 100_000` and one
+/// finding at `min_copper_sliver_nm = 100_001` in both `check_design` and budget-1 `CheckJob`.
+#[test]
+fn long_stepped_zone_with_legal_end_passes_at_limit_and_flags_above() {
+    let ox = 5 * MM;
+    let oy = 5 * MM;
+    for thin_h_nm in [99_990_i64, 99_999_i64] {
+        let (mut s, target) = board_with_net_sized(200 * MM, 40 * MM);
+        let top = copper_layers(&s)[0];
+        let pts = [
+            [ox, oy],
+            [ox + 160 * MM, oy],
+            [ox + 160 * MM, oy + thin_h_nm],
+            [ox + 60_000, oy + thin_h_nm],
+            [ox + 60_000, oy + 100_000],
+            [ox, oy + 100_000],
+        ];
+        add_zone(
+            &mut s,
+            top,
+            &target,
+            &pts,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        for (limit_nm, expected) in [(100_000_i64, 0_usize), (100_001_i64, 1_usize)] {
+            let params = json!({"min_copper_sliver_nm":limit_nm});
+            let report = check(&s, params.clone());
+            let found = findings(&report, "copper_sliver");
+            assert_eq!(found.len(), expected, "thin_h_nm={thin_h_nm}, limit_nm={limit_nm}: {report:#}");
+            let mut job = s.design_check_job(&params).unwrap();
+            while !job.step(1) {}
+            assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+        }
+    }
+}
