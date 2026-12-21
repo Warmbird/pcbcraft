@@ -580,8 +580,7 @@ fn single_bound_step_placement_colliding_with_enclosure_reports_reference_violat
         return;
     }
     let tall_step =
-        pcbcraft_geometry::write_step("u1", &[pcbcraft_geometry::Body::cuboid("u1", [0, 0, 0], [1_000_000, 1_000_000, 2_000_000]).unwrap()])
-            .unwrap();
+        pcbcraft_geometry::write_step("u1", &[pcbcraft_geometry::Body::cuboid("u1", [0, 0, 0], [1_000_000, 1_000_000, 2_000_000]).unwrap()]).unwrap();
     let enclosure_step = pcbcraft_geometry::write_step(
         "enclosure",
         &[pcbcraft_geometry::Body::cuboid("enclosure", [-2_000_000, -2_000_000, 1_500_000], [6_000_000, 6_000_000, 1_000_000]).unwrap()],

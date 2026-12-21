@@ -913,11 +913,7 @@ fn build_reference_report<'a>(
 
     if let Some(outcome) = evaluate_labeled_pair("board", board_geometry, &reference.id, reference_geometry, rule, false, false) {
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ReferenceClearanceFinding {
-            subject: ReferenceSubjectIdentity::Board { board },
-            reference: reference.clone(),
-            outcome,
-        });
+        findings.push(ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Board { board }, reference: reference.clone(), outcome });
     }
 
     for (identity, &geom) in components.iter().zip(geometries.iter()) {
@@ -1691,13 +1687,8 @@ mod tests {
         let exact_axis = vec![cuboid("b", [MM + 500_000, 0, 0], [MM, MM, MM])];
 
         let run = |vertical, b: &[Body]| {
-            let rule = ComponentClearanceRule {
-                min_clearance_nm: 500_000,
-                vertical,
-                max_height_nm: None,
-                first: ComponentScope::default(),
-                second: None,
-            };
+            let rule =
+                ComponentClearanceRule { min_clearance_nm: 500_000, vertical, max_height_nm: None, first: ComponentScope::default(), second: None };
             board
                 .check_component_clearance(rule, |_, id| {
                     if id == ids[0] {
@@ -1716,12 +1707,7 @@ mod tests {
             assert!(
                 matches!(
                     sub.findings[0].outcome,
-                    PairOutcome::Violation {
-                        relation: ContactRelation::Separated,
-                        horizontal_distance_nm: 500_000,
-                        required_nm: 500_000,
-                        ..
-                    }
+                    PairOutcome::Violation { relation: ContactRelation::Separated, horizontal_distance_nm: 500_000, required_nm: 500_000, .. }
                 ),
                 "sub-threshold diagonal must fail in {mode:?}, got {:?}",
                 sub.findings[0].outcome
@@ -1791,18 +1777,12 @@ mod tests {
         assert_eq!(ref_report.counts.get(&PairOutcomeKind::Violation), Some(&1));
         assert_eq!(ref_report.findings[0].subject, ReferenceSubjectIdentity::Board { board: board.target });
         assert_eq!(ref_report.findings[0].reference, reference);
-        assert!(matches!(
-            ref_report.findings[0].outcome,
-            PairOutcome::VerifiedClear { distance_nm: 2_500_000, vertical_gap_nm: 2_500_000, .. }
-        ));
+        assert!(matches!(ref_report.findings[0].outcome, PairOutcome::VerifiedClear { distance_nm: 2_500_000, vertical_gap_nm: 2_500_000, .. }));
         assert!(matches!(
             &ref_report.findings[1].subject,
             ReferenceSubjectIdentity::Component(c) if c.footprint == ids[0]
         ));
-        assert!(matches!(
-            ref_report.findings[1].outcome,
-            PairOutcome::Violation { relation: ContactRelation::Penetrating, distance_nm: 0, .. }
-        ));
+        assert!(matches!(ref_report.findings[1].outcome, PairOutcome::Violation { relation: ContactRelation::Penetrating, distance_nm: 0, .. }));
         let heights = ref_report.height_checks.as_ref().unwrap();
         assert_eq!(heights.len(), 1);
         assert_eq!(heights[0].outcome, HeightOutcome::ExceedsLimit { height_nm: 3 * MM as u64, max_height_nm: 2 * MM as u64 });
