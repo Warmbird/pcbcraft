@@ -353,15 +353,33 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
         library(&[cube_step.as_slice(), refused.as_slice()]),
         Arc::default(),
     );
-    // Declare a 1.6 mm board stackup so bottom-side world poses are defined.
-    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"finished_thickness_nm":1_600_000}));
+    // Initialize board setup and move bottom-b to the back side first without declaring finished thickness:
+    // bottom-side world pose must report `missing` rather than fabricating t = 0.
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
     let fps: Vec<String> = session.project().unwrap().board.footprints().iter().map(|f| format!("footprint-{}", f.id)).collect();
     // Place bottom-b directly underneath top-a at (0, 0) on the back side:
     // top-a spans X=[0..1mm], Y=[-1..0mm], Z=[0..1mm];
     // bottom-b (rotated 180 deg about Y at Z=-1.6mm) spans X=[-1..0mm], Y=[-1..0mm], Z=[-2.6..-1.6mm].
     // Shift bottom-b to X=+1mm so it overlaps top-a's XY footprint completely ([0..1mm] x [-1..0mm])
     // with a 1.6 mm vertical Z gap across the board thickness.
-    apply(&mut session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fps[1],"x_nm":1_000_000,"y_nm":0,"rotation":0,"bottom":true}));
+    apply(&mut session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fps[1],"x_nm":1_000_000,"y_nm":0,"rotation":0,"side":"back"}));
+
+    let no_thickness = session
+        .execute(
+            CHECK_COMPONENT_CLEARANCE,
+            &json!({
+                "min_clearance_nm": 500_000,
+                "first": {"side": "front", "area": {"min": {"x_nm": -1_000_000, "y_nm": -1_000_000}, "max": {"x_nm": 2_000_000, "y_nm": 1_000_000}}},
+                "second": {"side": "back"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(no_thickness["component_clearance"]["findings"][0]["outcome"], "missing", "{no_thickness}");
+
+    // Now declare a 1.6 mm finished board thickness so bottom-side world poses are defined.
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":setup}));
 
     // Scoped to the two bound STEP components via first={side:front}, second={side:back}.
     let finite_params = json!({

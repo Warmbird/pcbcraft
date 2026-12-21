@@ -1259,21 +1259,17 @@ mod tests {
         let mut session = routed_fixture();
         let board_id = view(&session).target.board;
         let ids: Vec<String> = view(&session).footprint_ids().collect();
-        let group = session
-            .execute(
-                part_groups::CREATE,
-                &json!({"name":"Tall","members":[view(&session).placement(&ids[0]).unwrap().schematic_owner().map(|c| format!("component-{c}")).unwrap()]}),
-            )
-            .unwrap()["part_group"]["id"]
-            .as_str()
-            .unwrap()
-            .parse::<Uuid>()
-            .unwrap();
-        // Move ids[2] to the back side and ensure board setup declares a 1.6 mm finished thickness.
+        let first_component = view(&session).placement(&ids[0]).unwrap().schematic_owner().map(|c| format!("component-{c}")).unwrap();
+        session.apply(part_groups::CREATE, &json!({"name":"Tall","expected_revision":session.revision()})).unwrap();
+        let group = session.project().unwrap().part_groups().groups[0].id;
         session
-            .execute(
+            .apply(part_groups::SET_GROUPS, &json!({"part_instance":first_component,"groups":[group],"expected_revision":session.revision()}))
+            .unwrap();
+        // Move ids[2] to the back side.
+        session
+            .apply(
                 SET_FOOTPRINT_TRANSFORM,
-                &json!({"board":board_id,"footprint":ids[2],"x_nm":20_000_000,"y_nm":20_000_000,"rotation":0,"bottom":true}),
+                &json!({"board":board_id,"footprint":ids[2],"x_nm":20_000_000,"y_nm":20_000_000,"rotation":0,"side":"back","expected_revision":session.revision()}),
             )
             .unwrap();
 
