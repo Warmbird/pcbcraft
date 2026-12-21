@@ -758,7 +758,7 @@ fn grouped_boards_use_a_header_above_format_85() {
     ));
     assert!(matches!(
         relabel(&grouped, "pcbcraft-board/101"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/101; this version reads formats up to pcbcraft-board/99")
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/101; this version reads formats up to pcbcraft-board/100")
     ));
 }
 
