@@ -239,3 +239,11 @@ fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
     assert!(over.is_size_limit());
     assert!(!mesh::estimate_horizontal_within_vertical_gap(&mesh(1), &mesh(0), MM, None).unwrap_err().is_size_limit());
 }
+
+#[test]
+fn horizontal_clearance_within_vertical_gap_validates_inputs() {
+    assert_eq!(horizontal_clearance_within_vertical_gap(Missing, Missing, -1, MM).unwrap_err().code(), ErrorCode::InvalidParams);
+    assert_eq!(horizontal_clearance_within_vertical_gap(Missing, Missing, MM, -1).unwrap_err().code(), ErrorCode::InvalidParams);
+    assert_eq!(horizontal_clearance_within_vertical_gap(Missing, Unsupported, MM, MM).unwrap(), Some(Distance::Missing));
+    assert_eq!(horizontal_clearance_within_vertical_gap(Unsupported, Unsupported, MM, MM).unwrap(), Some(Distance::Unsupported));
+}
