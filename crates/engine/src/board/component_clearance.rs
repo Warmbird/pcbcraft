@@ -688,7 +688,7 @@ fn evaluate_component_pair(
     }
 
     let (ComponentGeometry::Bodies(bodies_a), ComponentGeometry::Bodies(bodies_b)) = (first_geom, second_geom) else {
-        unreachable!("handled NoBody, Missing, Unsupported and empty slices above");
+        return None;
     };
 
     let mut worst: Option<PairOutcome> = None;
@@ -708,7 +708,7 @@ fn evaluate_component_pair(
             }
         }
     }
-    let mut result = worst.expect("non-empty body slices yield at least one outcome");
+    let mut result = worst?;
     // A multi-body component with any mesh-estimated sub-body must never certify VerifiedClear.
     if any_approximate
         && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
@@ -730,11 +730,15 @@ fn evaluate_component_height(
         ComponentGeometry::Unsupported(reason) => HeightOutcome::Unsupported { reason: reason.to_owned() },
         ComponentGeometry::Bodies([]) => HeightOutcome::Missing { reason: "no solid geometry".into() },
         ComponentGeometry::Bodies(bodies) => {
-            if identity.side == Side::Back && declared_thickness_nm.is_none() {
-                return HeightOutcome::Missing {
-                    reason: "declare the finished board thickness in Board Setup to measure bottom-side height".into(),
-                };
-            }
+            let bottom_surface_z = match (identity.side, declared_thickness_nm) {
+                (Side::Front, _) => 0_i128,
+                (Side::Back, Some(thickness)) => -i128::from(thickness),
+                (Side::Back, None) => {
+                    return HeightOutcome::Missing {
+                        reason: "declare the finished board thickness in Board Setup to measure bottom-side height".into(),
+                    };
+                }
+            };
             let mut height_nm = 0_u64;
             for body in bodies {
                 let bbox = match body.bounding_box() {
@@ -743,10 +747,7 @@ fn evaluate_component_height(
                 };
                 let extent = match identity.side {
                     Side::Front => i128::from(bbox.max_nm[2]).max(0) as u64,
-                    Side::Back => {
-                        let bottom_surface_z = -i128::from(declared_thickness_nm.expect("checked above"));
-                        (bottom_surface_z - i128::from(bbox.min_nm[2])).max(0) as u64
-                    }
+                    Side::Back => (bottom_surface_z - i128::from(bbox.min_nm[2])).max(0) as u64,
                 };
                 height_nm = height_nm.max(extent);
             }
@@ -828,7 +829,8 @@ impl BoardView<'_> {
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> =
             selection.components.iter().map(|c| geometry(board.target, &c.footprint)).collect();
-        Ok(build_report(board, rule, &selection, &geometries, declared_thickness_nm, None).expect("uncanceled report"))
+        build_report(board, rule, &selection, &geometries, declared_thickness_nm, None)
+            .ok_or_else(|| "component clearance check canceled".into())
     }
 }
 
