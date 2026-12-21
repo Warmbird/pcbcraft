@@ -351,8 +351,16 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
         expected.push((target, inspected));
         click(&mut h, "Cancel");
     }
-    // Update actual component metadata while preserving the previously accepted board.
     let app = h.state_mut();
+    let a: Uuid = serde_json::from_value(expected[0].1["resolution"]["classes"][0].clone()).unwrap();
+    let b: Uuid = serde_json::from_value(expected[1].1["resolution"]["classes"][0].clone()).unwrap();
+    app.run(
+        pcbcraft_engine::creepage::SET_REQUIREMENT,
+        &json!({"class_a":a,"class_b":b,"requirement":{"insulation":"basic"},"expected_revision":app.session.revision()}),
+    );
+    let intent = app.session.project().unwrap().inspect_insulation_requirement(a, b).unwrap();
+    assert_eq!(intent["requirement"]["insulation"], "basic");
+    // Update actual component metadata while preserving the previously accepted board.
     app.run(
         pcbcraft_engine::SET_SYMBOL_FIELDS,
         &json!({"symbol":symbols[0],"reference":"R1","value":"2k","expected_revision":app.session.revision()}),
@@ -368,6 +376,7 @@ fn two_classes_reach_pcb_update_split_and_native_reopen() {
     click(&mut h, "Split editor views");
     let project = h.state().session.project().unwrap();
     let board = project.board_view(project.board_target().unwrap()).unwrap();
+    assert_eq!(project.inspect_insulation_requirement(a, b).unwrap(), intent);
     for (target, inspected) in &expected {
         assert_eq!(&project.inspect_net_classes(target).unwrap(), inspected);
         let class: Uuid = serde_json::from_value(inspected["resolution"]["classes"][0].clone()).unwrap();
@@ -732,6 +741,50 @@ fn working_voltage_references_offer_only_named_nets() {
     let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
+}
+
+#[test]
+fn insulation_distinguishes_same_name_classes_with_matching_uuid_prefixes() {
+    use pcbcraft_engine::persistence::ENTRY_POINT;
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for name in ["Power", "Power", "Signal"] {
+        app.run(net_classes::CREATE, &json!({"name": name, "rules": {}, "expected_revision": app.session.revision()}));
+    }
+    // Give the two Power classes deterministic IDs differing only in the last digit.
+    let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let mut project: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+    let definitions = project["net_classes"]["definitions"].as_array_mut().unwrap();
+    let [first, second, signal] = [1, 2, 3].map(Uuid::from_u128);
+    definitions.sort_by_key(|class| class["name"] == "Signal");
+    for (class, id) in definitions.iter_mut().zip([first, second, signal]) {
+        class["id"] = json!(id);
+    }
+    docs.insert(ENTRY_POINT.to_owned(), serde_json::to_vec_pretty(&project).unwrap());
+    app.session.open_snapshot(decode_documents(&docs).unwrap());
+    app.views.active.bind_opened_project(&app.session);
+    h.run();
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "Insulation requirements");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Second net class").click();
+    h.run();
+    click(&mut h, "Signal");
+    for id in [first, second] {
+        h.get_by_role_and_label(egui::Role::ComboBox, "First net class").click();
+        h.run();
+        click(&mut h, &format!("Power · {id}"));
+        assert!(h.query_by_label(&id.to_string()).is_some());
+        assert!(h.query_by_label(&signal.to_string()).is_some());
+        click(&mut h, "Declare insulation requirement");
+        click(&mut h, "Save insulation requirement");
+    }
+    click(&mut h, &format!("Power · {first} ↔ Signal · Basic"));
+    click(&mut h, "Declare insulation requirement");
+    click(&mut h, "Save insulation requirement");
+    let project = h.state().session.project().unwrap();
+    assert!(project.insulation_requirement(first, signal).is_none());
+    assert!(project.insulation_requirement(second, signal).is_some());
 }
 
 /// The Insulation requirements tab authors, inspects, clears and undoes pairwise class
