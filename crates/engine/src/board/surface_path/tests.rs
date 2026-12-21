@@ -6,7 +6,10 @@ use crate::{
         arc::Direction,
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         definition::basic_components,
-        track::tests::{copper_layers, route, view},
+        track::{
+            ADD_TRACKS,
+            tests::{copper_layers, route, view},
+        },
         update::INITIALIZE_BASELINE,
     },
     creepage::{MEASURE_SURFACE_PATHS, SET_REQUIREMENT},
@@ -383,4 +386,256 @@ fn refusals_name_the_missing_input() {
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
     let error = measure_command(&mut f.session, json!({"layer":Uuid::from_u128(0x5eed)})).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
+}
+
+/// Square copper pad contour centred at `(cx, cy)` mm with side `side_mm`.
+fn square_pad_item(cx_mm: f64, cy_mm: f64, side_mm: f64) -> Arc<CopperItem> {
+    let half = (side_mm * MM / 2.0).round() as i64;
+    let (cx, cy) = ((cx_mm * MM).round() as i64, (cy_mm * MM).round() as i64);
+    Arc::new(CopperItem::Contour(Contour::quadrilateral([
+        at(cx - half, cy - half),
+        at(cx + half, cy - half),
+        at(cx + half, cy + half),
+        at(cx - half, cy + half),
+    ])))
+}
+
+/// Round-ended track contour between `(x0, y0)` and `(x1, y1)` mm with width `width_mm`.
+fn track_item(x0_mm: f64, y0_mm: f64, x1_mm: f64, y1_mm: f64, width_mm: f64) -> Arc<CopperItem> {
+    let start = at((x0_mm * MM).round() as i64, (y0_mm * MM).round() as i64);
+    let end = at((x1_mm * MM).round() as i64, (y1_mm * MM).round() as i64);
+    Arc::new(CopperItem::Contour(Contour::segment(start, end, (width_mm * MM).round() as i64).unwrap()))
+}
+
+/// A 1 mm square pad centred inside a 5 mm square pad on a rectangular board is at distance zero,
+/// not the 2 mm separation between their outer boundaries.
+#[test]
+fn nested_square_pads_report_zero_distance() {
+    let board = surface(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
+    let mut board_region = None;
+    let outer = [square_pad_item(10.0, 10.0, 5.0)];
+    let inner = [square_pad_item(10.0, 10.0, 1.0)];
+    let clipped_outer = clip_to_surface(&board, &mut board_region, &outer, &mut budget()).unwrap();
+    let clipped_inner = clip_to_surface(&board, &mut board_region, &inner, &mut budget()).unwrap();
+    let measured = measure_clipped(&board, &clipped_outer, &clipped_inner, &mut budget()).unwrap().unwrap();
+    assert_eq!(measured.route, Route::Direct);
+    assert_eq!(measured.distance_nm, 0.0);
+    let swapped = measure_clipped(&board, &clipped_inner, &clipped_outer, &mut budget()).unwrap().unwrap();
+    assert_eq!(swapped, measured);
+}
+
+/// Filled regions detect containment in solid copper while respecting interior voids.
+#[test]
+fn filled_region_containment_and_voids() {
+    let board = surface(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
+    let mut board_region = None;
+    let outer_square = Regions::polygon(&[[5_000_000, 5_000_000], [15_000_000, 5_000_000], [15_000_000, 15_000_000], [5_000_000, 15_000_000]]).unwrap();
+    let hole_square = Regions::polygon(&[[8_000_000, 8_000_000], [12_000_000, 8_000_000], [12_000_000, 12_000_000], [8_000_000, 12_000_000]]).unwrap();
+    let poured = [Arc::new(CopperItem::Region(outer_square.boolean(&hole_square, Operation::Difference).unwrap()))];
+    let clipped_pour = clip_to_surface(&board, &mut board_region, &poured, &mut budget()).unwrap();
+
+    // Pad completely inside the solid copper of the filled region -> distance 0.
+    let in_copper = [square_pad_item(6.5, 6.5, 1.0)];
+    let clipped_in_copper = clip_to_surface(&board, &mut board_region, &in_copper, &mut budget()).unwrap();
+    let overlap = measure_clipped(&board, &clipped_pour, &clipped_in_copper, &mut budget()).unwrap().unwrap();
+    assert_eq!(overlap.route, Route::Direct);
+    assert_eq!(overlap.distance_nm, 0.0);
+
+    // Pad centred inside the 4 mm void -> positive 1.5 mm gap to the void boundary.
+    let in_void = [square_pad_item(10.0, 10.0, 1.0)];
+    let clipped_in_void = clip_to_surface(&board, &mut board_region, &in_void, &mut budget()).unwrap();
+    let cleared = measure_clipped(&board, &clipped_pour, &clipped_in_void, &mut budget()).unwrap().unwrap();
+    assert_eq!(cleared.route, Route::Direct);
+    assert!((cleared.distance_nm - 1_500_000.0).abs() <= 2.0, "{cleared:?}");
+}
+
+/// Tracks crossing the outline with neither endpoint inside, and tracks whose width expansion
+/// crosses the outline, are clipped to the outer surface and measured accurately.
+#[test]
+fn crossing_track_and_expansion_are_clipped_to_board_surface() {
+    let board = surface(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+    let mut board_region = None;
+
+    // Track from (-1, 5) to (11, 5) mm (width 0.2 mm) has neither endpoint inside [0, 10]^2,
+    // yet crosses the board 0.8 mm away from the (3, 6)-(7, 6) mm track.
+    let crossing = [track_item(-1.0, 5.0, 11.0, 5.0, 0.2)];
+    let interior = [track_item(3.0, 6.0, 7.0, 6.0, 0.2)];
+    let clipped_a = clip_to_surface(&board, &mut board_region, &crossing, &mut budget()).unwrap();
+    let clipped_b = clip_to_surface(&board, &mut board_region, &interior, &mut budget()).unwrap();
+    let measured = measure_clipped(&board, &clipped_a, &clipped_b, &mut budget()).unwrap().unwrap();
+    assert_eq!(measured.route, Route::Direct);
+    assert!((measured.distance_nm - 800_000.0).abs() <= 2.0, "{measured:?}");
+
+    // Track at y = -0.05 mm (width 0.2 mm) has its centreline outside the board, but its
+    // expansion reaches y = +0.05 mm inside the board: 0.85 mm from a 0.2 mm track at y = 1.0 mm.
+    let edge_grazing = [track_item(2.0, -0.05, 8.0, -0.05, 0.2)];
+    let inside = [track_item(2.0, 1.0, 8.0, 1.0, 0.2)];
+    let clipped_edge = clip_to_surface(&board, &mut board_region, &edge_grazing, &mut budget()).unwrap();
+    let clipped_inside = clip_to_surface(&board, &mut board_region, &inside, &mut budget()).unwrap();
+    let measured = measure_clipped(&board, &clipped_edge, &clipped_inside, &mut budget()).unwrap().unwrap();
+    assert_eq!(measured.route, Route::Direct);
+    assert!((measured.distance_nm - 850_000.0).abs() <= 2.0, "{measured:?}");
+}
+
+/// Copper extending outside the board cannot supply a shortcut or false contact.
+#[test]
+fn off_board_portions_cannot_supply_a_shortcut() {
+    // Two circular copper pads overlapping off-board at x = -0.08 mm (radius 0.1 mm, centres 0.15 mm
+    // apart) have disjoint on-board slivers at x >= 0: y in [4.94, 5.06] and [5.09, 5.21] -> 0.03 mm.
+    let board = surface(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+    let mut board_region = None;
+    let pad_a = [track_item(-0.08, 5.0, -0.08, 5.0, 0.2)];
+    let pad_b = [track_item(-0.08, 5.15, -0.08, 5.15, 0.2)];
+    let clipped_a = clip_to_surface(&board, &mut board_region, &pad_a, &mut budget()).unwrap();
+    let clipped_b = clip_to_surface(&board, &mut board_region, &pad_b, &mut budget()).unwrap();
+    let measured = measure_clipped(&board, &clipped_a, &clipped_b, &mut budget()).unwrap().unwrap();
+    assert_eq!(measured.route, Route::Direct);
+    assert!((measured.distance_nm - 30_000.0).abs() <= 200.0, "{measured:?}");
+
+    // A track protruding from the left arm into a notch is clipped at x = 11 mm so the off-board
+    // stub cannot shorten the detour around the notch corners.
+    let notch_board = notched(12.0);
+    let mut notch_region = None;
+    let stub = [track_item(5.0, 5.0, 11.8, 5.0, 0.2)];
+    let right = [track_item(13.0, 5.0, 20.0, 5.0, 0.2)];
+    let clipped_stub = clip_to_surface(&notch_board, &mut notch_region, &stub, &mut budget()).unwrap();
+    let clipped_right = clip_to_surface(&notch_board, &mut notch_region, &right, &mut budget()).unwrap();
+    let detour = measure_clipped(&notch_board, &clipped_stub, &clipped_right, &mut budget()).unwrap().unwrap();
+    assert_eq!(detour.route, Route::AroundBoardEdge);
+    // Clipped left edge stops at x = 11, y = 5.1 (distance 6.9 mm vertically to (11, 12)),
+    // then 1 mm across to (12, 12), then hypot(1, 7) - 0.1 mm to the right track at (13, 5).
+    let expected = 6_900_000.0 + 1_000_000.0 + (1_000_000f64).hypot(7_000_000.0) - 100_000.0;
+    assert!((detour.distance_nm - expected).abs() <= 200.0, "{detour:?} vs {expected}");
+}
+
+/// Command-level regression: a 0.2 mm track crossing a 10 mm square board with neither endpoint
+/// inside is measured at 0.8 mm from an interior 0.2 mm track and reports a 1 mm limit violation.
+#[test]
+fn command_crossing_track_with_outside_endpoints_reports_gap_and_finding() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = basic_components("resistor-0402").unwrap();
+    // Place Mains resistors outside the [0, 10] mm board; place SELV resistors near y = 8 mm inside it.
+    let positions = [(-5_000_000, 5_000_000), (-8_000_000, 5_000_000), (3_000_000, 8_000_000), (7_000_000, 8_000_000)];
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(
+            &mut session,
+            PLACE_ASSIGNED_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"x_nm":positions[index].0,"y_nm":positions[index].1}),
+        );
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+
+    let front = copper_layers(&session)[0];
+    let mains_pad = pad(&session, 0, "1");
+    let selv_pad = pad(&session, 2, "1");
+    // Mains track crosses [0, 10] mm from (-1, 5) to (11, 5) mm with neither endpoint inside the board.
+    apply(
+        &mut session,
+        ADD_TRACKS,
+        json!({"layer":front,"width_nm":200_000,"points":[mains_pad, at(-1_000_000, 5_000_000), at(11_000_000, 5_000_000)]}),
+    );
+    // SELV track runs from (3, 6) to (7, 6) mm, 0.8 mm away from the Mains track on the board.
+    apply(
+        &mut session,
+        ADD_TRACKS,
+        json!({"layer":front,"width_nm":200_000,"points":[selv_pad, at(3_000_000, 6_000_000), at(7_000_000, 6_000_000)]}),
+    );
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[at(0, 0), at(10_000_000, 0), at(10_000_000, 10_000_000), at(0, 10_000_000)]}),
+    );
+
+    let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":1_000_000}]);
+    let report = measure_command(&mut session, json!({"limits":limits,"layer":front})).unwrap();
+    let face = &report["pairs"][0]["faces"][0];
+    assert_eq!(face["state"], "measured", "{report}");
+    assert_eq!(face["distance_nm"], 800_000, "{report}");
+    assert_eq!(face["below_required_creepage"], true);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert!(findings[0]["message"].as_str().unwrap().contains("surface path 0.8 mm of 1 mm required creepage"), "{report}");
+}
+
+/// Command-level regression: a smaller pad strictly inside a larger pad of the other class reports
+/// distance 0 and triggers a below-limit finding.
+#[test]
+fn command_nested_pads_report_zero_and_finding() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let large = basic_components("resistor-1206").unwrap();
+    let small = basic_components("resistor-0402").unwrap();
+    let large_p1 = large.pads.iter().find(|p| p.number == "1").unwrap();
+    let small_p1 = small.pads.iter().find(|p| p.number == "1").unwrap();
+    assert!(small_p1.width_nm < large_p1.width_nm && small_p1.height_nm < large_p1.height_nm);
+    // Place R3 so its pad 1 sits at the exact centre of R1 pad 1 (strictly contained, no boundary crossing).
+    let r3_pos = (10_000_000 + large_p1.center.x_nm - small_p1.center.x_nm, 10_000_000 + large_p1.center.y_nm - small_p1.center.y_nm);
+    for (index, def, pos) in [
+        (0, &large, (10_000_000, 10_000_000)),
+        (1, &large, (20_000_000, 10_000_000)),
+        (2, &small, r3_pos),
+        (3, &small, (25_000_000, 10_000_000)),
+    ] {
+        let component = symbols[index].1;
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":def.library,"definition":def.id,
+            "definition_revision":def.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":pos.0,"y_nm":pos.1}));
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    assert_eq!(pad(&session, 2, "1"), pad(&session, 0, "1"));
+
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[at(0, 0), at(30_000_000, 0), at(30_000_000, 20_000_000), at(0, 20_000_000)]}),
+    );
+    let front = copper_layers(&session)[0];
+    let limits = json!([{"class_a":mains,"class_b":selv,"required_creepage_nm":1_000_000}]);
+    let report = measure_command(&mut session, json!({"limits":limits,"layer":front})).unwrap();
+    let face = &report["pairs"][0]["faces"][0];
+    assert_eq!(face["state"], "measured", "{report}");
+    assert_eq!(face["distance_nm"], 0, "{report}");
+    assert_eq!(face["below_required_creepage"], true);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert!(findings[0]["message"].as_str().unwrap().contains("surface path 0 mm of 1 mm required creepage"), "{report}");
 }

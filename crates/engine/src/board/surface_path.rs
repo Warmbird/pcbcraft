@@ -19,14 +19,13 @@
 //! Only outer closed contours bound the surface. Cut-outs, slots and non-plated holes are not
 //! obstacles yet, so the reported distance can be shorter than the true surface path; it is a
 //! distance finding against a caller-supplied creepage distance, not a compliance verdict.
-//! One request draws every geometric step (outline nesting, containment and visibility tests,
-//! capsule pair distances, sorting and the corner search) from one [`STEP_BUDGET`]. Besides the
-//! copper capsules and outline it has read, the search holds at most `2 * DIRECT_BATCH` capsule
-//! pairs and working lists no longer than one group or twice the outline at once.
-//! A larger measurement is refused with `cap_exceeded`, never truncated.
+//! Outline nesting, surface clipping checks, filled-copper containment, visibility tests,
+//! capsule pair distances, sorting and the corner search share one [`STEP_BUDGET`]. The direct
+//! search retains at most `2 * DIRECT_BATCH` (8,192) candidate pairs at a time and returns
+//! `cap_exceeded` if the budget runs out.
 
 use super::{
-    arc::geometry::ArcGeometry,
+    arc::{Direction, geometry::ArcGeometry},
     class_rules::NetRules,
     clearance::BoardGeometry,
     drc::ContourEdge,
@@ -35,10 +34,16 @@ use super::{
     view::BoardView,
 };
 use crate::{CommandError, Project, Session, creepage::canonical_pair, schematic::Point};
-use pcbcraft_geometry::planar::{Edge, Regions};
+use pcbcraft_geometry::{
+    planar::{Edge, Operation, Regions},
+    substrate::{BoardPoint, OutlinePath, planar_outline},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Largest sagitta of a chord standing for a Board Outline arc, in nanometres.
@@ -271,6 +276,42 @@ impl Surface {
         self.points.iter().copied().zip(self.points.iter().copied().cycle().skip(1))
     }
 
+    /// Resolve this outer contour polyline as planar material for exact copper clipping.
+    fn to_region(&self) -> Result<Regions, CommandError> {
+        let mut points: Vec<BoardPoint> = self.points.iter().map(|&(x, y)| BoardPoint([x.round() as i64, y.round() as i64])).collect();
+        points.dedup();
+        while points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        planar_outline(&[OutlinePath { points, closed: true }])
+            .map_err(|error| CommandError::Unavailable(format!("Board outline could not be resolved for clipping: {error}")))
+    }
+
+    /// Whether the closed capsule `atom` lies strictly inside `self` with at least
+    /// [`ON_OUTLINE_NM`] clearance from every outline edge.
+    fn encloses_atom(&self, atom: Atom, budget: &mut Budget) -> Result<bool, CommandError> {
+        let margin = atom.radius + ON_OUTLINE_NM;
+        let [left, top, right, bottom] = self.bounds;
+        if atom.a.0.min(atom.b.0) < left + margin
+            || atom.a.0.max(atom.b.0) > right - margin
+            || atom.a.1.min(atom.b.1) < top + margin
+            || atom.a.1.max(atom.b.1) > bottom - margin
+        {
+            return Ok(false);
+        }
+        budget.spend(self.points.len() as u64)?;
+        let mut inside = false;
+        for (e0, e1) in self.edges() {
+            if closest_points(atom.a, atom.b, e0, e1).0 <= margin {
+                return Ok(false);
+            }
+            if (e0.1 > atom.a.1) != (e1.1 > atom.a.1) && atom.a.0 < e0.0 + (atom.a.1 - e0.1) * (e1.0 - e0.0) / (e1.1 - e0.1) {
+                inside = !inside;
+            }
+        }
+        Ok(inside)
+    }
+
     /// Whether `p` lies inside the contour or within [`ON_OUTLINE_NM`] of it.
     fn contains(&self, p: Xy, budget: &mut Budget) -> Result<bool, CommandError> {
         let [left, top, right, bottom] = self.bounds;
@@ -447,6 +488,289 @@ fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Bu
     }
 }
 
+/// Tolerance for boundary membership in polygon containment checks.
+const BOUNDARY_EPSILON_NM: f64 = 1e-6;
+
+/// Point-in-ring test. When `include_boundary` is true, points on an edge count as inside; when
+/// false (used for voids/holes), points on the hole boundary count as outside the void (in copper).
+fn ring_contains(ring: &[Xy], p: Xy, include_boundary: bool) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().copied().zip(ring.iter().copied().cycle().skip(1)) {
+        if point_segment_distance(p, a, b) <= BOUNDARY_EPSILON_NM {
+            return include_boundary;
+        }
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Filled copper interior on the board face, respecting any voids/holes.
+#[derive(Clone, Debug)]
+pub(crate) enum Filled {
+    /// A simple polygon interior (optionally with holes), tested by ray-casting.
+    Polygon { outer: Vec<Xy>, holes: Vec<Vec<Xy>>, bounds: [f64; 4] },
+    /// Exact planar material (including curved boundaries and voids), tested via the kernel.
+    Region { region: Regions, bounds: [f64; 4], edge_count: u64 },
+}
+
+impl Filled {
+    /// Build a filled polygon from an outer ring and optional holes; `None` if degenerate.
+    pub(crate) fn from_polygon(mut outer: Vec<Xy>, holes: Vec<Vec<Xy>>) -> Option<Self> {
+        outer.dedup();
+        while outer.len() > 1 && outer.first() == outer.last() {
+            outer.pop();
+        }
+        if outer.len() < 3 {
+            return None;
+        }
+        let area: f64 = outer.iter().zip(outer.iter().cycle().skip(1)).map(|(a, b)| cross(*a, *b)).sum();
+        if area == 0.0 {
+            return None;
+        }
+        let bounds = outer.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+            [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
+        });
+        let holes = holes
+            .into_iter()
+            .filter_map(|mut hole| {
+                hole.dedup();
+                while hole.len() > 1 && hole.first() == hole.last() {
+                    hole.pop();
+                }
+                (hole.len() >= 3).then_some(hole)
+            })
+            .collect();
+        Some(Self::Polygon { outer, holes, bounds })
+    }
+
+    /// Wrap nonempty resolved planar material for interior containment queries.
+    pub(crate) fn from_region(region: Regions) -> Result<Option<Self>, CommandError> {
+        if region.is_empty() {
+            return Ok(None);
+        }
+        let Some(bounds) = region.bounds_nm() else {
+            return Ok(None);
+        };
+        let edge_count = region
+            .boundary_edge_count()
+            .map_err(|error| CommandError::Unavailable(format!("Copper outline could not be read: {error}")))? as u64;
+        Ok(Some(Self::Region { region, bounds, edge_count: edge_count.max(1) }))
+    }
+
+    /// Whether `p` lies in or on the filled copper material (excluding any interior voids).
+    fn contains(&self, p: Xy, budget: &mut Budget) -> Result<bool, CommandError> {
+        let [left, top, right, bottom] = match self {
+            Self::Polygon { bounds, .. } | Self::Region { bounds, .. } => *bounds,
+        };
+        if p.0 < left - BOUNDARY_EPSILON_NM
+            || p.0 > right + BOUNDARY_EPSILON_NM
+            || p.1 < top - BOUNDARY_EPSILON_NM
+            || p.1 > bottom + BOUNDARY_EPSILON_NM
+        {
+            return Ok(false);
+        }
+        match self {
+            Self::Polygon { outer, holes, .. } => {
+                let steps = outer.len() as u64 + holes.iter().map(|hole| hole.len() as u64).sum::<u64>();
+                budget.spend(steps)?;
+                Ok(ring_contains(outer, p, true) && !holes.iter().any(|hole| ring_contains(hole, p, false)))
+            }
+            Self::Region { region, edge_count, .. } => {
+                budget.spend(*edge_count)?;
+                let margin = region
+                    .signed_point_margin_nm([p.0, p.1])
+                    .map_err(|error| CommandError::Unavailable(format!("Copper interior could not be tested: {error}")))?;
+                Ok(margin.is_some_and(|margin| margin <= 0.0))
+            }
+        }
+    }
+}
+
+/// Copper of one declared class after clipping to one outer board surface.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClippedGroup {
+    pub(crate) atoms: Vec<Atom>,
+    pub(crate) filled: Vec<Filled>,
+}
+
+/// One placed copper contour or poured island on a face, before clipping to a surface.
+#[derive(Clone, Debug)]
+pub(crate) enum CopperItem {
+    Contour(Contour),
+    Region(Regions),
+}
+
+impl CopperItem {
+    fn bounds(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::Contour(contour) => {
+                let bounds = contour.bounds();
+                bounds.iter().all(|value| value.is_finite()).then_some(bounds)
+            }
+            Self::Region(region) => region.bounds_nm(),
+        }
+    }
+
+    fn to_region(&self) -> Result<Regions, CommandError> {
+        match self {
+            Self::Region(region) => Ok(region.clone()),
+            Self::Contour(contour) => contour_to_region(contour),
+        }
+    }
+}
+
+fn bounds_overlap(a: [f64; 4], b: [f64; 4], margin: f64) -> bool {
+    a[2] >= b[0] - margin && a[0] <= b[2] + margin && a[3] >= b[1] - margin && a[1] <= b[3] + margin
+}
+
+/// Resolve any supported copper contour to exact planar material for surface clipping.
+fn contour_to_region(contour: &Contour) -> Result<Regions, CommandError> {
+    if let Some(regions) = contour.resolved_regions() {
+        return Ok(regions.clone());
+    }
+    if let Some(arc) = contour.arc_geometry() {
+        let (x, y) = arc.center();
+        let sweep = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+        let mut stroke = Regions::circular_stroke([x.round() as i64, y.round() as i64], arc.radius(), arc.start_angle(), sweep, arc.half_width())
+            .map_err(|error| CommandError::Unavailable(format!("Copper arc could not be resolved for clipping: {error}")))?;
+        if arc.has_off_circle_end() {
+            let end = arc.end_point();
+            let cap = Regions::rounded_core(&[[end.x_nm, end.y_nm]], arc.half_width())
+                .map_err(|error| CommandError::Unavailable(format!("Copper arc end could not be resolved for clipping: {error}")))?;
+            stroke = stroke
+                .boolean(&cap, Operation::Union)
+                .map_err(|error| CommandError::Unavailable(format!("Copper arc end could not be united for clipping: {error}")))?;
+        }
+        return Ok(stroke);
+    }
+    contour
+        .planar_region(|p| [p.x_nm, p.y_nm], 0)
+        .map_err(|error| CommandError::Unavailable(format!("Copper contour could not be resolved for clipping: {error}")))
+}
+
+/// Intersect a class's copper items with one outer board surface. Items strictly inside the
+/// outline keep their fast capsule + filled representation; items crossing or touching the outline
+/// are clipped to exact planar material inside the surface so off-board portions cannot supply
+/// shortcuts and crossing tracks/expansions are retained accurately.
+pub(crate) fn clip_to_surface(
+    surface: &Surface,
+    surface_region: &mut Option<Regions>,
+    items: &[Arc<CopperItem>],
+    budget: &mut Budget,
+) -> Result<ClippedGroup, CommandError> {
+    budget.spend(items.len() as u64)?;
+    let mut group = ClippedGroup::default();
+    for item in items {
+        let Some(bounds) = item.bounds() else {
+            continue;
+        };
+        if !bounds_overlap(bounds, surface.bounds, ON_OUTLINE_NM) {
+            continue;
+        }
+        let mut raw_atoms = Vec::new();
+        match item.as_ref() {
+            CopperItem::Contour(contour) => contour_atoms(contour, &mut raw_atoms)?,
+            CopperItem::Region(region) => region_atoms(region, &mut raw_atoms)?,
+        }
+        if raw_atoms.is_empty() {
+            continue;
+        }
+        let mut strictly_inside = true;
+        for &atom in &raw_atoms {
+            if !surface.encloses_atom(atom, budget)? {
+                strictly_inside = false;
+                break;
+            }
+        }
+        if strictly_inside {
+            group.atoms.extend(raw_atoms);
+            match item.as_ref() {
+                CopperItem::Region(region) => {
+                    if let Some(filled) = Filled::from_region(region.clone())? {
+                        group.filled.push(filled);
+                    }
+                }
+                CopperItem::Contour(contour) => {
+                    if let Some(region) = contour.resolved_regions() {
+                        if let Some(filled) = Filled::from_region(region.clone())? {
+                            group.filled.push(filled);
+                        }
+                    } else if contour.arc_geometry().is_none() {
+                        let pts: Vec<Xy> = contour.vertices().iter().copied().map(xy).collect();
+                        if let Some(filled) = Filled::from_polygon(pts, Vec::new()) {
+                            group.filled.push(filled);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let board_region = match surface_region {
+            Some(region) => region,
+            None => surface_region.insert(surface.to_region()?),
+        };
+        budget.spend(surface.points.len() as u64 + raw_atoms.len() as u64)?;
+        let copper_region = item.to_region()?;
+        if copper_region.is_empty() {
+            continue;
+        }
+        let clipped = copper_region
+            .boolean(board_region, Operation::Intersection)
+            .map_err(|error| CommandError::Unavailable(format!("Copper could not be clipped to the board surface: {error}")))?;
+        if clipped.is_empty() {
+            continue;
+        }
+        region_atoms(&clipped, &mut group.atoms)?;
+        if let Some(filled) = Filled::from_region(clipped)? {
+            group.filled.push(filled);
+        }
+    }
+    Ok(group)
+}
+
+/// Whether either clipped group has a boundary/core point inside the other's filled copper
+/// (respecting any voids in filled regions).
+fn overlaps_filled(group_a: &ClippedGroup, group_b: &ClippedGroup, budget: &mut Budget) -> Result<bool, CommandError> {
+    let checks = (group_a.atoms.len() as u64)
+        .saturating_mul(group_b.filled.len() as u64)
+        .saturating_add((group_b.atoms.len() as u64).saturating_mul(group_a.filled.len() as u64));
+    budget.spend(checks)?;
+    for atom in &group_a.atoms {
+        for shape in &group_b.filled {
+            if shape.contains(atom.a, budget)? {
+                return Ok(true);
+            }
+        }
+    }
+    for atom in &group_b.atoms {
+        for shape in &group_a.filled {
+            if shape.contains(atom.a, budget)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Shortest surface distance between two clipped copper groups on one contour, checking filled
+/// interior containment (respecting voids) before positive boundary distances.
+pub(crate) fn measure_clipped(
+    surface: &Surface,
+    group_a: &ClippedGroup,
+    group_b: &ClippedGroup,
+    budget: &mut Budget,
+) -> Result<Option<Measured>, CommandError> {
+    if group_a.atoms.is_empty() || group_b.atoms.is_empty() {
+        return Ok(None);
+    }
+    if overlaps_filled(group_a, group_b, budget)? {
+        return Ok(Some(Measured { distance_nm: 0.0, route: Route::Direct }));
+    }
+    measure(surface, &group_a.atoms, &group_b.atoms, budget)
+}
+
 /// Shortest surface distance between two capsule sets on one contour, or `None` when no path
 /// joins them on that contour.
 pub(crate) fn measure(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Budget) -> Result<Option<Measured>, CommandError> {
@@ -617,16 +941,16 @@ struct Face {
 /// The copper of one face, grouped by declared class.
 #[derive(Default)]
 struct FaceCopper {
-    /// Capsules per class.
-    atoms: BTreeMap<Uuid, Vec<Atom>>,
+    /// Placed copper contours and poured islands per class, before clipping to a surface.
+    pieces: BTreeMap<Uuid, Vec<Arc<CopperItem>>>,
     /// Copper items per class (pads, tracks, vias, arcs, poured islands).
     items: BTreeMap<Uuid, usize>,
 }
 
 impl FaceCopper {
-    fn add(&mut self, classes: &BTreeSet<Uuid>, atoms: &[Atom]) {
+    fn add(&mut self, classes: &BTreeSet<Uuid>, item: Arc<CopperItem>) {
         for class in classes {
-            self.atoms.entry(*class).or_default().extend_from_slice(atoms);
+            self.pieces.entry(*class).or_default().push(Arc::clone(&item));
             *self.items.entry(*class).or_default() += 1;
         }
     }
@@ -670,7 +994,7 @@ impl BoardView<'_> {
         Ok(faces)
     }
 
-    /// Capsules of declared-class copper on each face: placed copper and current poured islands.
+    /// Declared-class copper on each face: placed copper contours and current poured islands.
     fn face_copper(self, faces: &[Face], classes: &BTreeSet<Uuid>) -> Result<Vec<FaceCopper>, CommandError> {
         self.require_no_teardrops().map_err(CommandError::Unavailable)?;
         self.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
@@ -689,13 +1013,11 @@ impl BoardView<'_> {
             if member.is_empty() {
                 continue;
             }
-            let mut atoms = Vec::new();
+            let mut item: Option<Arc<CopperItem>> = None;
             for (face, copper) in faces.iter().zip(&mut copper) {
                 if object.layers.contains(&face.layer) {
-                    if atoms.is_empty() {
-                        contour_atoms(&object.contour, &mut atoms)?;
-                    }
-                    copper.add(&member, &atoms);
+                    let shared = item.get_or_insert_with(|| Arc::new(CopperItem::Contour(object.contour.clone())));
+                    copper.add(&member, Arc::clone(shared));
                 }
             }
         }
@@ -732,9 +1054,7 @@ impl BoardView<'_> {
                     continue;
                 }
                 for island in &zone.islands {
-                    let mut atoms = Vec::new();
-                    region_atoms(&island.region, &mut atoms)?;
-                    copper.add(&member, &atoms);
+                    copper.add(&member, Arc::new(CopperItem::Region(island.region.clone())));
                 }
             }
         }
@@ -745,9 +1065,10 @@ impl BoardView<'_> {
     fn measure_surface_paths(self, pairs: &[PairRequest], layer: Option<Uuid>) -> Result<Value, CommandError> {
         let project = self.project();
         let faces = self.outer_faces(layer)?;
-        // One budget for the whole request: outline nesting and every measurement draw on it.
+        // One budget for the whole request: outline nesting, clipping checks, and path search draw on it.
         let mut budget = Budget::new(STEP_BUDGET);
         let (surfaces, cut_outs) = surfaces(self, &mut budget)?;
+        let mut surface_regions: Vec<Option<Regions>> = vec![None; surfaces.len()];
         let classes: BTreeSet<Uuid> = pairs.iter().flat_map(|pair| [pair.class_a, pair.class_b]).collect();
         let copper = if pairs.is_empty() { Vec::new() } else { self.face_copper(&faces, &classes)? };
         let name = |class: Uuid| project.net_classes.get(class).map(|definition| definition.name.clone()).unwrap_or_default();
@@ -757,23 +1078,14 @@ impl BoardView<'_> {
             let mut face_reports = Vec::new();
             for (face, copper) in faces.iter().zip(&copper) {
                 let empty = Vec::new();
-                let group_a = copper.atoms.get(&pair.class_a).unwrap_or(&empty);
-                let group_b = copper.atoms.get(&pair.class_b).unwrap_or(&empty);
+                let group_a = copper.pieces.get(&pair.class_a).unwrap_or(&empty);
+                let group_b = copper.pieces.get(&pair.class_b).unwrap_or(&empty);
                 let mut best: Option<Measured> = None;
                 if !group_a.is_empty() && !group_b.is_empty() {
-                    for surface in &surfaces {
-                        let on = |atoms: &[Atom], budget: &mut Budget| -> Result<Vec<Atom>, CommandError> {
-                            budget.spend(atoms.len() as u64)?;
-                            let mut kept = Vec::new();
-                            for atom in atoms {
-                                if surface.contains(atom.a, budget)? || surface.contains(atom.b, budget)? {
-                                    kept.push(*atom);
-                                }
-                            }
-                            Ok(kept)
-                        };
-                        let (on_a, on_b) = (on(group_a, &mut budget)?, on(group_b, &mut budget)?);
-                        if let Some(found) = measure(surface, &on_a, &on_b, &mut budget)?
+                    for (surface, surface_region) in surfaces.iter().zip(&mut surface_regions) {
+                        let on_a = clip_to_surface(surface, surface_region, group_a, &mut budget)?;
+                        let on_b = clip_to_surface(surface, surface_region, group_b, &mut budget)?;
+                        if let Some(found) = measure_clipped(surface, &on_a, &on_b, &mut budget)?
                             && best.is_none_or(|best| found.distance_nm < best.distance_nm)
                         {
                             best = Some(found);
