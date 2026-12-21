@@ -621,7 +621,7 @@ impl Edit {
         let tokens = pcbcraft_chrome::Tokens::get();
         let retained_color = tokens.schematic_wire;
         let removed_color = tokens.error;
-        let excluded_color = tokens.warning;
+        let excluded_color = tokens.schematic_highlight;
         let scale = camera.unit_step() / GRID_NM as f32;
 
         // Model-space viewport AABB for zero-allocation off-screen culling.
@@ -946,6 +946,7 @@ impl PcbApp {
 
         let busy = edit.queue.busy() || ready.is_some();
         let scope = edit.scope();
+        let dismiss_target = edit.dismiss_target();
         let canvas_copper = self.selected_board_copper_for_keep(edit.board);
         let eligible = edit.eligible_count();
         let selected_count = edit.selected.len();
@@ -1156,7 +1157,7 @@ impl PcbApp {
                     if controls::named_button(ui, can_apply, "Apply", format!("{scope}:apply")).clicked() {
                         state.action = Some(Action::Apply);
                     }
-                    state.cancel = controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
+                    state.cancel = controls::named_button(ui, true, "Cancel", dismiss_target.clone()).clicked();
                 });
             },
         );
