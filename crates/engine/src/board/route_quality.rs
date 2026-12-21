@@ -654,8 +654,10 @@ impl<'a> BoardView<'a> {
                 let Some(member) = pad.net_membership.filter(|member| nets.contains_key(member)) else { continue };
                 let (number, center) = (pad.number.clone(), pad.center);
                 // The lands copper connectivity builds: per-layer overrides, and the
-                // plated barrel on layers whose land is omitted.
-                let lands = split_lands(&footprint.id, pad).map(|land| (land.layers.clone(), land.contour())).collect();
+                // plated barrel on layers whose land is omitted. Detached castellation
+                // lobes are electrically isolated from the plated barrel.
+                let lands =
+                    split_lands(&footprint.id, pad).filter(|land| land.barrel_connected).map(|land| (land.layers.clone(), land.contour())).collect();
                 if let Some(net) = nets.get_mut(&member) {
                     net.pads.push(NetPad::new(footprint.id.clone(), number, center, lands));
                 }

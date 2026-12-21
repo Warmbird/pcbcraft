@@ -475,6 +475,15 @@ type Key = (Kind, i64, i64, Vec<String>, usize);
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
 /// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
 /// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
+#[derive(Clone, Debug)]
+struct PendingCrossing {
+    name: String,
+    at: Point,
+    distance: f64,
+    crosses: bool,
+    limit_nm: i64,
+}
+
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<Key, Violation>,
@@ -482,7 +491,7 @@ struct Findings {
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     // Layer groups of a pad are consecutive, but may straddle job steps.
     last_unresolved: Option<String>,
-    last_crossing: Option<String>,
+    pending_crossing: Option<PendingCrossing>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
@@ -503,6 +512,20 @@ impl Findings {
     /// Collect findings for one page, setting aside those the board's waivers cover.
     fn with_waivers(page: Page, view: BoardView<'_>) -> Self {
         Self { waivers: waivers::Applied::new(view), ..Self::new(page) }
+    }
+
+    /// Emit any aggregated worst-layer crossing violation for a bound castellated pad.
+    fn flush_pending_crossing(&mut self) {
+        let Some(pending) = self.pending_crossing.take() else { return };
+        self.push(Violation {
+            kind: Kind::EdgeClearance,
+            message: "Castellated pad violates clearance to another board edge".into(),
+            at: pending.at,
+            items: vec![pending.name],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure { crosses: pending.crosses, ..Measure::new(pending.distance, pending.limit_nm) }),
+        });
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -1064,6 +1087,7 @@ impl BoardView<'_> {
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
         Self::check_outline(&self.outline_edges(), items, &geometry.lands, rules, class_rules.as_ref(), &mut found);
+        found.flush_pending_crossing();
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
@@ -1716,38 +1740,44 @@ impl BoardView<'_> {
             });
         }
         for (i, item) in items.iter().enumerate() {
+            if found.pending_crossing.as_ref().is_some_and(|pending| pending.name != item.name) {
+                found.flush_pending_crossing();
+            }
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some(land) = lands.get(i)
                 && let Some((bound, _)) = &land.contact
             {
                 let plated = land.plated_contour();
-                if found.last_crossing.as_ref() != Some(&item.name) {
-                    let mut worst: Option<(f64, bool)> = None;
-                    for (index, edge) in edges.iter().enumerate() {
-                        if index == *bound {
-                            continue;
-                        }
-                        let (gap, crosses) = edge.measure(&plated);
-                        if crosses || gap < rules.edge_clearance_nm as f64 {
-                            worst = Some(match worst {
-                                Some((best_gap, true)) if !crosses => (best_gap, true),
-                                Some((best_gap, best_crosses)) if best_crosses == crosses && best_gap <= gap => (best_gap, best_crosses),
-                                _ => (gap, crosses),
-                            });
-                        }
+                let mut worst: Option<(f64, bool)> = None;
+                for (index, edge) in edges.iter().enumerate() {
+                    if index == *bound {
+                        continue;
                     }
-                    if let Some((distance, crosses)) = worst {
-                        found.last_crossing = Some(item.name.clone());
-                        found.push(Violation {
-                            kind: Kind::EdgeClearance,
-                            message: "Castellated pad violates clearance to another board edge".into(),
-                            at: item.at,
-                            items: vec![item.name.clone()],
-                            clearance: None,
-                            nets: Vec::new(),
-                            measure: Some(Measure { crosses, ..Measure::new(distance, rules.edge_clearance_nm) }),
+                    let (gap, crosses) = edge.measure(&plated);
+                    if crosses || gap < rules.edge_clearance_nm as f64 {
+                        worst = Some(match worst {
+                            Some((best_gap, true)) if !crosses => (best_gap, true),
+                            Some((best_gap, best_crosses)) if best_crosses == crosses && best_gap <= gap => (best_gap, best_crosses),
+                            _ => (gap, crosses),
                         });
+                    }
+                }
+                if let Some((distance, crosses)) = worst {
+                    match &mut found.pending_crossing {
+                        Some(pending) if pending.name == item.name => {
+                            let worse = (crosses && !pending.crosses) || (crosses == pending.crosses && distance < pending.distance);
+                            if worse {
+                                pending.distance = distance;
+                                pending.crosses = crosses;
+                                pending.at = item.at;
+                                pending.limit_nm = rules.edge_clearance_nm;
+                            }
+                        }
+                        _ => {
+                            found.pending_crossing =
+                                Some(PendingCrossing { name: item.name.clone(), at: item.at, distance, crosses, limit_nm: rules.edge_clearance_nm });
+                        }
                     }
                 }
                 continue;

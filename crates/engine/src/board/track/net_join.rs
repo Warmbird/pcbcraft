@@ -100,10 +100,22 @@ impl NetJoin {
                 && a.touches(b)
         };
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
-        // Barrel-connected lands of one pad are adjacent in node order.
-        for i in 1..nodes.len() {
-            if land(i - 1).zip(land(i)).is_some_and(|(a, b)| a.barrel_connected && b.barrel_connected && a.key == b.key) {
-                join(&mut parent, i - 1, i);
+        // Barrel-connected lands of one pad share a plated barrel; skip detached lobes between them.
+        let mut active: Option<(&(String, String), usize)> = None;
+        for i in 0..nodes.len() {
+            let Some(current) = land(i) else {
+                active = None;
+                continue;
+            };
+            if !current.barrel_connected {
+                continue;
+            }
+            if let Some((key, first)) = active
+                && *key == current.key
+            {
+                join(&mut parent, first, i);
+            } else {
+                active = Some((&current.key, i));
             }
         }
         // Sweep the island by bounds so a large island does not test every pair.

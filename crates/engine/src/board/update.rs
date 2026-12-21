@@ -994,6 +994,7 @@ fn install_candidate(project: &Project, proposed: &Baseline, preserve_intent: bo
     let board = Arc::make_mut(&mut next.board);
     board.footprints.retain(|footprint| footprint.schematic_owner().is_none_or(|owner| proposed.components.contains_key(&owner)));
     board.reindex_footprints();
+    board.prune_castellations();
     for footprint in &mut board.footprints {
         let Some(owner) = footprint.schematic_owner() else { continue };
         let package = proposed.components.get(&owner).and_then(|component| component.package.as_ref()).ok_or("missing accepted package")?;

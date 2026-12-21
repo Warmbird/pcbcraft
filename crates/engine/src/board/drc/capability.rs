@@ -409,6 +409,7 @@ impl BoardView<'_> {
         }
         if edge {
             Self::check_outline(&self.outline_edges(), &geometry.items, &geometry.lands, rules, None, &mut found);
+            found.flush_pending_crossing();
         }
         if let Some(clearance) = get(Limit::SilkscreenClearance) {
             let mut silk = silkscreen::Capture::new(self);

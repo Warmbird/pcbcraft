@@ -1292,13 +1292,7 @@ impl Session {
             project.clone()
         };
         if !next.board.castellations.is_empty() && (!selection.footprints.is_empty() || !selection.drawings.is_empty()) {
-            let mut castellations = next.board.castellations.clone();
-            castellations.retain(|key, binding| {
-                key.split_once(':').is_none_or(|(fp, _)| !selection.footprints.contains(fp)) && !selection.drawings.contains(&binding.drawing())
-            });
-            if castellations != next.board.castellations {
-                Arc::make_mut(&mut next.board).castellations = castellations;
-            }
+            Arc::make_mut(&mut next.board).prune_castellations();
         }
         if !remaining_arcs.is_empty() || !next.board.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs = remaining_arcs;

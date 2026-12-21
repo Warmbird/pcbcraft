@@ -658,6 +658,7 @@ impl Session {
             let board = std::sync::Arc::make_mut(&mut next.board);
             board.outline = None;
             board.drawings = Some(data);
+            board.prune_castellations();
             self.change(next)?;
             return Ok(created);
         }

@@ -980,6 +980,7 @@ pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
             .flat_map(|footprint| footprint.pads)
             .filter(|pad| pad.number == number)
             .flat_map(|pad| split_lands(id, pad))
+            .filter(|land| land.barrel_connected)
             .collect::<Vec<_>>()
     };
     let old = groups(before);
@@ -1250,6 +1251,8 @@ pub(super) fn comparison_islands(lands: &[Land], tracks: &[Track], vias: &[Via],
             candidates += 1;
             // Only direct pad contacts can be intentional ties, never a routed bridge.
             if let (Some(a), Some(b)) = (lands.get(i), lands.get(j))
+                && a.barrel_connected
+                && b.barrel_connected
                 && allows_direct_pad_tie(ties.member(&a.key), ties.member(&b.key))
             {
                 continue;

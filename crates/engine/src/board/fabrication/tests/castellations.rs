@@ -762,3 +762,464 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     let pair_drc = view(&s).check_design(Rules { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Default::default() });
     assert!(!pair_drc.counts.contains_key(&Kind::EdgeClearance), "{pair_drc:?}");
 }
+
+#[test]
+fn castellated_pad_copper_artwork_clips_to_board_outline() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let mut s = bound();
+    let mut next = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -2_000_000, y_nm: 1_000_000 }, max: Point { x_nm: 500_000, y_nm: 1_540_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    s.open_snapshot(next);
+    let fp = view(&s).footprints().next().unwrap();
+    assert!(fp.pad_copper_error.is_none(), "{:?}", fp.pad_copper_error);
+    let front = copper_layers(&s)[0];
+    let lands = track::lands(view(&s));
+    let pad1_key = (fp.id, "1".to_owned());
+    let probe = |id: u128, x_nm: i64| track::Track {
+        id: Uuid::from_u128(id),
+        locked: false,
+        layer: front,
+        width_nm: 150_000,
+        start: Point { x_nm, y_nm: 1_270_000 },
+        end: Point { x_nm, y_nm: 1_370_000 },
+    };
+    let outside = probe(1, -1_500_000);
+    let inside = probe(2, 400_000);
+    let (islands, _) = track::islands(&lands, &[outside.clone(), inside.clone()], &[]);
+    let pad_island = islands.pads[&pad1_key];
+    assert_ne!(islands.tracks[&outside.id], pad_island, "pad-owned copper outside profile must stay disconnected");
+    assert_eq!(islands.tracks[&inside.id], pad_island, "pad-owned copper inside profile stays connected");
+    let report = view(&s).check_design(Default::default());
+    assert!(!report.counts.contains_key(&Kind::OutsideBoard), "{report:?}");
+    assert!(!report.counts.contains_key(&Kind::EdgeClearance), "{report:?}");
+}
+
+#[test]
+fn castellated_comparison_islands_does_not_exempt_detached_lobe_tie() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        pad_groups::{DirectPadTies, Group},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| match pad.number.as_str() {
+        "9" => {
+            pad.castellated = false;
+            pad.center = p(1_000_000, 15_700_000);
+        }
+        "10" => {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+        _ => {}
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let mut next = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.net_ties.push(Group { id: "tie-1".into(), pads: vec!["9".into(), "10".into()] });
+    s.open_snapshot(next);
+    let board_id = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board_id,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let lands = track::lands(view(&s));
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let pad9 = lands.iter().position(|land| land.key == (fp_id.clone(), "9".into())).unwrap();
+    let pad10_barrel = lands.iter().position(|land| land.key == (fp_id.clone(), "10".into()) && land.barrel_connected).unwrap();
+    let pad10_detached =
+        lands.iter().position(|land| land.key == (fp_id.clone(), "10".into()) && !land.barrel_connected && land.layers == vec![front]).unwrap();
+    let ties = DirectPadTies::capture(view(&s));
+    let (groups, _) = track::comparison_islands(&lands, &[], &[], &ties);
+    assert!(
+        groups.iter().any(|group| group.contains(&pad9) && group.contains(&pad10_detached)),
+        "detached castellation lobe touching paired net-tie pad must not be exempted: {groups:?}"
+    );
+    assert!(
+        !groups.iter().any(|group| group.contains(&pad9) && group.contains(&pad10_barrel)),
+        "barrel-connected land stays separate from detached lobe: {groups:?}"
+    );
+}
+
+#[test]
+fn castellated_pad_edit_rejects_moving_contact_onto_detached_lobe() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        padstack::SET_PAD_PROPERTIES,
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "10" {
+            let tall = LandGeometry { width_nm: 3_000_000, height_nm: 7_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+            let land = OffsetLand { geometry: tall, offset: p(0, 0) };
+            let copper = vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }];
+            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({
+            "layer":front,"width_nm":150_000,
+            "points":[{"x_nm":1_000_000,"y_nm":15_700_000},{"x_nm":2_000_000,"y_nm":15_700_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let detached_override = LandGeometry {
+        width_nm: 1_500_000,
+        height_nm: 1_500_000,
+        rotation: 0,
+        shape: PadShape::Compound { geometry: std::sync::Arc::new(u_shape), offset_nm: 0, paste_anchor_height_nm: None },
+        corner_radius_nm: 0,
+    };
+    let props = PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry: detached_override, offset: p(0, 0) } },
+        }],
+        ..Default::default()
+    };
+    let err = s
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp_id,"pad":"10","properties":props,"expected_revision":s.revision()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("disconnect existing copper"), "expected lost-contact refusal, got: {err}");
+}
+
+#[test]
+fn castellated_net_join_joins_non_adjacent_barrel_lands_across_detached_lobe() {
+    use crate::{
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::basic_components,
+            setup::LayerPurpose,
+        },
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
+        if pad.number == "10" {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+            let back_circle = LandGeometry { width_nm: 1_500_000, height_nm: 1_500_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+            let copper = vec![CopperOverride {
+                layer: CopperSelector::Opposite,
+                feature: LayerFeature::Shape { land: OffsetLand { geometry: back_circle, offset: p(0, 0) } },
+            }];
+            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
+        }
+    });
+    let definition = item.footprint().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated barrel join fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"castellated-join-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}),
+    )
+    .unwrap();
+    for x in [0_i64, 10_000_000, 20_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
+    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "1" && pad.number != "2").map(|pad| &pad.number).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"unconnected_pads":unused,"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let peer_def = basic_components("resistor-0402").unwrap();
+    for (_, component) in &symbols[1..] {
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component":component,"library":peer_def.library,"definition":peer_def.id,
+                "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+    }
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":19_000_000,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"component":symbols[2].1,"x_nm":5_000_000,"y_nm":23_000_000,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":outline_layer,"closed":true,
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":26_000_000},{"x_nm":0,"y_nm":26_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let fp_id = view(&s).footprints().find(|f| f.position == p(0, 0)).unwrap().id;
+    let pad10_flags: Vec<_> =
+        track::lands(view(&s)).into_iter().filter(|land| land.key == (fp_id.clone(), "10".into())).map(|land| land.barrel_connected).collect();
+    assert_eq!(pad10_flags, vec![true, false, true], "detached land must sit between the two barrel-connected lands");
+    let r1_pad1 = view(&s).footprints().find(|f| f.position == p(5_000_000, 19_000_000)).unwrap().pads[0].center;
+    let r2_pad1 = view(&s).footprints().find(|f| f.position == p(5_000_000, 23_000_000)).unwrap().pads[0].center;
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({
+            "layer":front,"width_nm":150_000,
+            "points":[r1_pad1, {"x_nm":500_000,"y_nm":19_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let err = s
+        .apply(
+            crate::ADD_TRACKS,
+            &json!({
+                "layer":back,"width_nm":150_000,
+                "points":[r2_pad1, {"x_nm":500_000,"y_nm":19_000_000}],
+                "expected_revision":s.revision()
+            }),
+        )
+        .unwrap_err();
+    let detail = match err {
+        CommandError::JoinsNets { detail, .. } => detail,
+        other => panic!("expected JoinsNets across unassigned castellated barrel, got {other:?}"),
+    };
+    assert!(detail.is_some(), "expected located join detail across non-adjacent barrel lands");
+}
+
+#[test]
+fn castellated_route_quality_reports_dangling_stub_on_detached_lobe() {
+    use crate::{
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::basic_components,
+            setup::LayerPurpose,
+        },
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
+        if pad.number == "10" {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+    });
+    let definition = item.footprint().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated stub fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"castellated-stub-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}),
+    )
+    .unwrap();
+    for x in [0_i64, 10_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
+    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "10").map(|pad| &pad.number).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"10"},"unconnected_pads":unused,"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let peer_def = basic_components("resistor-0402").unwrap();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[1].1,"library":peer_def.library,"definition":peer_def.id,
+            "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
+        .unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":outline_layer,"closed":true,
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":25_000_000},{"x_nm":0,"y_nm":25_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let r1_pad1 = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap().pads[0].center;
+    s.apply(
+        crate::ADD_TRACKS,
+        &json!({
+            "layer":front,"width_nm":150_000,
+            "points":[r1_pad1, {"x_nm":1_000_000,"y_nm":22_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let report = s.route_quality_query(&json!({})).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|finding| finding["kind"] == "dangling_stub"),
+        "track ending on detached castellation lobe must report dangling_stub: {report}"
+    );
+}
+
+#[test]
+fn castellated_drc_reports_worst_crossing_across_later_layer_groups() {
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "1" {
+            let large_back = LandGeometry { width_nm: 2_600_000, height_nm: 2_600_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+            let copper = vec![CopperOverride {
+                layer: CopperSelector::Opposite,
+                feature: LayerFeature::Shape { land: OffsetLand { geometry: large_back, offset: Point { x_nm: 0, y_nm: 0 } } },
+            }];
+            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    // F.Cu (radius 750 um) has 120 um gap (< 300 um clearance, crosses = false);
+    // B.Cu (radius 1300 um) crosses y = 400 um (crosses = true).
+    move_edge(&mut s, 0, 400_000);
+    let report = view(&s).check_design(Default::default());
+    let crossings: Vec<_> = report.violations.iter().filter(|v| v.message.contains("another board edge")).collect();
+    assert_eq!(crossings.len(), 1, "{crossings:?}");
+    assert!(crossings[0].measure.as_ref().is_some_and(|m| m.crosses), "later layer crossing must override earlier clearance: {crossings:?}");
+    check_in_steps(&s);
+}
+
+#[test]
+fn castellated_press_fit_rejected_by_binding_drc_and_fabrication() {
+    use crate::board::{drc::castellation::Binding, finished_hole::FinishedHole};
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "1" {
+            pad.finished_hole = Some(FinishedHole { tolerance: None, press_fit: true });
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let board = view(&s).target.board;
+    let err = s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap_err().to_string();
+    assert!(err.contains("press-fit"), "expected press-fit binding refusal, got: {err}");
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let outline_id = view(&s).authored_outline()[0].id;
+    let mut next = s.snapshot().unwrap();
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board).castellations.insert(format!("{fp_id}:1"), Binding::new(outline_id, 3));
+    s.open_snapshot(next);
+    let report = view(&s).check_design(Default::default());
+    let unresolved = report
+        .violations
+        .iter()
+        .find(|v| v.message.contains("Unresolved castellated pad") && v.items.iter().any(|item| item == &format!("{fp_id}:1")));
+    assert!(unresolved.is_some_and(|v| v.measure.is_none()), "press-fit castellation must be unresolved and unwaivable: {report:?}");
+    assert!(view(&s).fabrication_outputs().is_err());
+}
+
+#[test]
+fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
+    let mut s = bound();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 10);
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[fp_id],"expected_revision":s.revision()})).unwrap();
+    assert!(s.project().unwrap().board.castellations.is_empty());
+    let inspected = s.inspect_board(&json!({})).unwrap();
+    assert!(inspected["castellations"].as_object().is_none_or(|m| m.is_empty()), "{inspected}");
+    assert!(crate::persistence::encode(s.snapshot().unwrap()).is_ok());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 10);
+    let outline_id = view(&s).authored_outline()[0].id;
+    s.apply(crate::DELETE_DRAWING, &json!({"drawing":outline_id,"expected_revision":s.revision()})).unwrap();
+    assert!(s.project().unwrap().board.castellations.is_empty());
+    assert!(crate::persistence::encode(s.snapshot().unwrap()).is_ok());
+}

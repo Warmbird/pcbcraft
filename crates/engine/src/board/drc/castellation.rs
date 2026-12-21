@@ -35,7 +35,12 @@ impl Outline {
     /// A tangent, endpoint, arc, nested contour or second intersection is not a half-hole.
     /// Require intersection at both design and written tool diameters.
     fn candidate(&self, pad: &PadView) -> Option<(Binding, usize)> {
-        if !pad.through_hole || pad.plated_slot.is_some() || !self.ambiguous.is_empty() || self.cutout_error.is_some() {
+        if !pad.through_hole
+            || pad.plated_slot.is_some()
+            || pad.finished_hole.is_some_and(|hole| hole.press_fit)
+            || !self.ambiguous.is_empty()
+            || self.cutout_error.is_some()
+        {
             return None;
         }
         let diameter = pad.drill_nm?;
@@ -113,6 +118,9 @@ impl Session {
         for placement in view.footprints() {
             for pad in placement.pads.iter().filter(|pad| pad.castellated) {
                 let key = format!("{}:{}", placement.id, pad.number);
+                if pad.finished_hole.is_some_and(|hole| hole.press_fit) {
+                    return Err(CommandError::InvalidParams(format!("Unresolved castellated pad {key}: press-fit holes cannot be castellated.")));
+                }
                 let (binding, edge) = outline
                     .candidate(pad)
                     .ok_or_else(|| CommandError::InvalidParams(format!("Unresolved castellated pad {key}: expected one straight exterior edge.")))?;

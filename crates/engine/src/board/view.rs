@@ -1010,7 +1010,7 @@ impl<'a> BoardView<'a> {
                         });
                         let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
                         let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
-                        let mut placed_pad = PadView {
+                        PadView {
                             contact: None,
                             number: pad.as_str().to_owned(),
                             center,
@@ -1033,21 +1033,7 @@ impl<'a> BoardView<'a> {
                             castellated: physical.is_some_and(|p| p.castellated),
                             net,
                             net_membership,
-                        };
-                        if placed_pad.castellated && !self.project.board.castellations.is_empty() {
-                            let (outline, stock) = profile.get_or_insert_with(|| {
-                                let outline = self.outline_edges();
-                                let stock = outline.closed_material().ok().map(|(stock, _)| AnalyticLand::new(stock));
-                                (outline, stock)
-                            });
-                            let key = format!("footprint-{}:{}", footprint.id, placed_pad.number);
-                            if let Some(stock) = stock
-                                && let Some(index) = outline.bound_edge(&self.project.board.castellations, &key, &placed_pad)
-                            {
-                                placed_pad.contact = super::track::clip_contact(&placed_pad, stock, index);
-                            }
                         }
-                        placed_pad
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
@@ -1070,6 +1056,24 @@ impl<'a> BoardView<'a> {
                 pad_copper_error: None,
             };
             placed.pad_copper_error = attach_pad_copper(&mut placed).err();
+            if placed.pad_copper_error.is_none() && !self.project.board.castellations.is_empty() {
+                for placed_pad in &mut placed.pads {
+                    if !placed_pad.castellated {
+                        continue;
+                    }
+                    let (outline, stock) = profile.get_or_insert_with(|| {
+                        let outline = self.outline_edges();
+                        let stock = outline.closed_material().ok().map(|(stock, _)| AnalyticLand::new(stock));
+                        (outline, stock)
+                    });
+                    let key = format!("{}:{}", placed.id, placed_pad.number);
+                    if let Some(stock) = stock
+                        && let Some(index) = outline.bound_edge(&self.project.board.castellations, &key, placed_pad)
+                    {
+                        placed_pad.contact = super::track::clip_contact(placed_pad, stock, index);
+                    }
+                }
+            }
             Some(placed)
         })
     }

@@ -157,9 +157,8 @@ deterministic tool order and can be overridden per board with
 values 1–3 uppercase ASCII alphanumerics starting with a letter). Use the written
 XNC tool diameter in nanometres: a 1,000,400 nm via and a 1,000,000 nm plated
 pad drill share `pth:1000000`, but retain distinct Gerber aperture functions.
-Exporting with
 Ordinary and castellated rows with the same plating and diameter share an explicit
-symbol override; the chart method distinguishes the rows.
+symbol override; the chart method distinguishes the rows. Exporting with
 `drill_maps: true` refuses if two distinct active tool keys map to the same symbol, if two
 hits share exact coordinates, if adjacent hits are too close to separate their
 symbols cleanly, or if a saved recipe disables drill output. Default exports

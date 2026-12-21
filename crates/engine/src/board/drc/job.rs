@@ -397,6 +397,7 @@ impl CheckJob {
                     if end < g.items.len() {
                         return false;
                     }
+                    self.found.flush_pending_crossing();
                     self.outline = None;
                 }
                 self.cursor = (0, 1);
