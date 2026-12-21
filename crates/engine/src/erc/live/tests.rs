@@ -156,3 +156,57 @@ fn random_sequences_with_names_fall_back_and_still_match() {
     assert!(runs.full > 1);
     assert_eq!(runs.full + runs.incremental, 1_000);
 }
+
+/// Active and stale ERC waivers on pin, wire-end and marker findings match a full run byte for
+/// byte while keeping incremental no-connect reuse across waiver and circuit edits.
+#[test]
+fn waivers_match_a_full_run_across_incremental_edits() {
+    let mut s = fixture(1, 2);
+    let pin0 = s.project().unwrap().symbols()[0].terminals()[0];
+    let pin1 = s.project().unwrap().symbols()[0].terminals()[1];
+    let other0 = s.project().unwrap().symbols()[1].terminals()[0];
+    let at = s.project().unwrap().terminal_position(pin0).unwrap();
+    s.apply(
+        DRAW_WIRE,
+        &json!({
+            "from": pin0.inspect(),
+            "to": {"x_nm": at.x_nm - 10_160_000, "y_nm": at.y_nm},
+            "bends": [],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    let mut live = Live::default();
+    let check_parity = |live: &mut Live, s: &Session| {
+        let p = s.project().unwrap();
+        let incremental = serde_json::to_string(&live.run(p, s.revision())).unwrap();
+        let full = serde_json::to_string(&run(p, s.revision())).unwrap();
+        assert_eq!(incremental, full);
+    };
+    check_parity(&mut live, &s);
+
+    let baseline = run(s.project().unwrap(), s.revision());
+    let nc = baseline.no_connect().unwrap();
+    let pin_key = nc.findings.iter().find(|f| f.target.terminal == pin1.number()).unwrap().key.clone();
+    let wire_key = nc.wire_findings[0].key.clone();
+
+    s.apply(crate::erc::waivers::WAIVE, &json!({"finding": {"key": pin_key}, "reason": "unused pin", "expected_revision": s.revision()})).unwrap();
+    check_parity(&mut live, &s);
+    s.apply(crate::erc::waivers::WAIVE, &json!({"finding": {"key": wire_key}, "reason": "open stub", "expected_revision": s.revision()})).unwrap();
+    check_parity(&mut live, &s);
+
+    // Connect another pin to the waived stub's net so the wire waiver becomes stale (Changed).
+    s.apply(CONNECT_PINS, &json!({"from": other0.inspect(), "to": pin0.inspect(), "expected_revision": s.revision()})).unwrap();
+    check_parity(&mut live, &s);
+
+    // Undo and redo both preserve byte-for-byte parity with a full run.
+    s.apply("edit.undo", &json!({})).unwrap();
+    check_parity(&mut live, &s);
+    s.apply("edit.redo", &json!({})).unwrap();
+    check_parity(&mut live, &s);
+
+    let runs = live.no_connect_runs();
+    assert_eq!(runs.full, 1);
+    assert_eq!(runs.incremental, 5);
+}
