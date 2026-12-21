@@ -183,6 +183,32 @@ fn warnings_fail_only_when_asked() {
     assert!(text(&summary).contains("\n  note: 1 finding waived\n"), "{}", text(&summary));
 }
 
+/// A part with no assigned footprint fails ERC with exit code 3 and prints its finding line in
+/// the text summary rather than counting it as unlisted.
+#[test]
+fn footprint_findings_fail_and_print_in_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 1 error, 2 warnings\n  error: missing footprint · R1, sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+    assert!(!summary.contains("more; use --json"), "{summary}");
+
+    let json_out = run(dir.path(), &["check", "board.pc", "--json", "-"]);
+    assert_eq!(json_out.status.code(), Some(3), "{}", text(&json_out.stderr));
+    let report: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!((&report["errors"], &report["warnings"]), (&json!(1), &json!(2)));
+    let fp = report["erc"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == "footprint").unwrap();
+    assert_eq!(fp["result"]["footprint_check"]["findings"][0]["rule"], "missing_footprint");
+    assert_eq!(fp["result"]["footprint_check"]["findings"][0]["target"]["reference"], "R1");
+}
+
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
 /// with or without `--erc` and in either order, and no report is written; only the default
 /// passes on ERC alone.
