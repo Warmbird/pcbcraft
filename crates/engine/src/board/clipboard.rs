@@ -799,9 +799,7 @@ impl BoardFragment {
                 let Some(fp_id) = crate::schematic::wiring::parse_id(fp, "footprint-").filter(|id| fp == format!("footprint-{id}")) else {
                     return Err(invalid("invalid copied castellation binding footprint"));
                 };
-                if pad.is_empty()
-                    || !numeric.contains(&fp_id)
-                    || outline_drawings.get(&binding.drawing()).is_none_or(|&len| binding.segment() >= len)
+                if pad.is_empty() || !numeric.contains(&fp_id) || outline_drawings.get(&binding.drawing()).is_none_or(|&len| binding.segment() >= len)
                 {
                     return Err(invalid("copied castellation binding must reference a copied footprint and closed outline segment"));
                 }

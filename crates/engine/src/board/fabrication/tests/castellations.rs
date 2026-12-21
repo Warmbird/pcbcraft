@@ -397,9 +397,8 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     let mut moved = bound();
     let moved_fp = view(&moved).footprints().next().unwrap().id;
     let moved_outline = view(&moved).authored_outline()[0].id;
-    let cut = moved
-        .execute(CUT, &json!({"items":{"footprints":[moved_fp],"drawings":[moved_outline]},"expected_revision":moved.revision()}))
-        .unwrap();
+    let cut =
+        moved.execute(CUT, &json!({"items":{"footprints":[moved_fp],"drawings":[moved_outline]},"expected_revision":moved.revision()})).unwrap();
     assert!(moved.project().unwrap().board.castellations.is_empty());
     moved
         .apply(
