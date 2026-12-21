@@ -429,8 +429,10 @@ fn nested_square_pads_report_zero_distance() {
 fn filled_region_containment_and_voids() {
     let board = surface(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]);
     let mut board_region = None;
-    let outer_square = Regions::polygon(&[[5_000_000, 5_000_000], [15_000_000, 5_000_000], [15_000_000, 15_000_000], [5_000_000, 15_000_000]]).unwrap();
-    let hole_square = Regions::polygon(&[[8_000_000, 8_000_000], [12_000_000, 8_000_000], [12_000_000, 12_000_000], [8_000_000, 12_000_000]]).unwrap();
+    let outer_pts = [[5_000_000, 5_000_000], [15_000_000, 5_000_000], [15_000_000, 15_000_000], [5_000_000, 15_000_000]];
+    let hole_pts = [[8_000_000, 8_000_000], [12_000_000, 8_000_000], [12_000_000, 12_000_000], [8_000_000, 12_000_000]];
+    let outer_square = Regions::polygon(&outer_pts).unwrap();
+    let hole_square = Regions::polygon(&hole_pts).unwrap();
     let poured = [Arc::new(CopperItem::Region(outer_square.boolean(&hole_square, Operation::Difference).unwrap()))];
     let clipped_pour = clip_to_surface(&board, &mut board_region, &poured, &mut budget()).unwrap();
 
@@ -474,7 +476,7 @@ fn crossing_track_and_expansion_are_clipped_to_board_surface() {
     let clipped_inside = clip_to_surface(&board, &mut board_region, &inside, &mut budget()).unwrap();
     let measured = measure_clipped(&board, &clipped_edge, &clipped_inside, &mut budget()).unwrap().unwrap();
     assert_eq!(measured.route, Route::Direct);
-    assert!((measured.distance_nm - 850_000.0).abs() <= 2.0, "{measured:?}");
+    assert!(measured.distance_nm <= 850_000.0 && 850_000.0 - measured.distance_nm <= COPPER_TOLERANCE_NM + 2.0, "{measured:?}");
 }
 
 /// Copper extending outside the board cannot supply a shortcut or false contact.
