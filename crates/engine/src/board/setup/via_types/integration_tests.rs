@@ -919,8 +919,8 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
 
     // 4. DRC: zero shorts and zero clearance/hole violations between blind 1:2 via and L3/L4 copper!
     let drc = s.execute(CHECK_DESIGN, &json!({})).unwrap();
-    let findings = drc["design_check"]["findings"].as_array().unwrap();
-    let bad_drc: Vec<_> = findings
+    let violations = drc["design_check"]["violations"].as_array().unwrap();
+    let bad_drc: Vec<_> = violations
         .iter()
         .filter(|f| {
             let k = f["kind"].as_str().unwrap_or("");

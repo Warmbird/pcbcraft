@@ -1764,7 +1764,13 @@ impl CopperEditJob {
                 self.candidate = candidate.map(Arc::new);
                 if matches!(
                     self.command,
-                    ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | APPLY_VIA_TYPE | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | super::bundle_route::ROUTE_BUNDLE
+                    ADD_TRACKS
+                        | ADD_VIA
+                        | ADD_VIA_ARRAY
+                        | APPLY_VIA_TYPE
+                        | REPLACE_TRACK_PATH
+                        | super::pair_route::ROUTE_PAIR
+                        | super::bundle_route::ROUTE_BUNDLE
                 ) && let Some(candidate) = &self.candidate
                 {
                     let view =

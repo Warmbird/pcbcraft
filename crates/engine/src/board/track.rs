@@ -2950,8 +2950,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     let mut detached = via.clone();
                     detached.via_type_id = None;
                     let resolved = detached.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
-                    let single =
-                        super::setup::via_types::review_construction(&format!("via {}", via.id), &resolved, setup, p).map_err(CommandError::InvalidParams)?;
+                    let single = super::setup::via_types::review_construction(&format!("via {}", via.id), &resolved, setup, p)
+                        .map_err(CommandError::InvalidParams)?;
                     review.errors.extend(single.errors);
                     review.conflicts.extend(single.conflicts);
                     review.unverified.extend(single.unverified);
