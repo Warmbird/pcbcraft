@@ -895,11 +895,7 @@ fn clipped_pour_reports_witness_on_actual_clipped_patch() {
         )
         .unwrap();
     }
-    s.apply(
-        crate::board::INITIALIZE_BOARD_SETUP,
-        &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     drc::tests::outline(&mut s);
     let top = copper_layers(&s)[0];
@@ -977,12 +973,8 @@ fn hatch_with_grid_collapsing_hole_refuses_or_drops_whole_entity() {
         assert!(refused.contains("hatch boundary loop collapsed at board resolution"), "{refused}");
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
-        let applied = import(
-            &mut s,
-            json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000),"skip_unsupported":true}),
-        )
-        .unwrap()["artwork_import"]
-            .clone();
+        let params = json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000),"skip_unsupported":true});
+        let applied = import(&mut s, params).unwrap()["artwork_import"].clone();
         let rows = applied["entities"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0]["status"], "dropped", "{rows:?}");
