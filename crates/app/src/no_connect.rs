@@ -698,7 +698,7 @@ impl PcbApp {
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
                     let Some(Row { target, label, summary, position, removable, waiver }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
+                    ui.add(egui::Label::new(summary.as_str()).truncate());
                     ui.horizontal(|ui| {
                         // A stale waiver has no finding to show.
                         let show = input.is_some() && position.is_some();
