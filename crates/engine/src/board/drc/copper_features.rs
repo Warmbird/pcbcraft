@@ -64,6 +64,8 @@ const ISOLATED_SEARCH_CAP: usize = 2048;
 const ISOLATED_FALLBACK_CAP: usize = 512;
 /// Maximum eroded-core boundary/interior sample probes in [`isolated_below_limit`].
 const ISOLATED_FALLBACK_SAMPLES: usize = 256;
+/// Maximum eroded-core parts refined by local pattern search in [`isolated_below_limit`].
+const ISOLATED_FALLBACK_REFINES: usize = 8;
 
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
@@ -1892,6 +1894,41 @@ async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     Some(false)
 }
 
+/// Local pattern search around an eroded-core seed point to climb to the true medial ridge
+/// (9 dyadic step scales × 8 directions = at most 72 evaluations, yielding before each).
+/// Returns `Some(true)` if a disk of radius `required` fits inside `island`.
+async fn refine_inscribed_center(island: &Regions, mut best_pt: [f64; 2], mut best_r: f64, required: f64) -> Option<bool> {
+    if best_r >= required {
+        return Some(true);
+    }
+    const DIRS: [[f64; 2]; 8] = [
+        [1.0, 0.0],
+        [-1.0, 0.0],
+        [0.0, 1.0],
+        [0.0, -1.0],
+        [std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+        [-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2],
+        [std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2],
+        [-std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2],
+    ];
+    for step in [16.0_f64, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625] {
+        let base = best_pt;
+        for dir in DIRS {
+            yield_unit().await;
+            let cand = [base[0] + dir[0] * step, base[1] + dir[1] * step];
+            let r = -island.signed_point_margin_nm(cand).ok().flatten()?;
+            if r >= required {
+                return Some(true);
+            }
+            if r > best_r {
+                best_r = r;
+                best_pt = cand;
+            }
+        }
+    }
+    Some(best_r >= required)
+}
+
 /// Bounded geometric fallback when [`isolated_below_limit`] reaches [`ISOLATED_SEARCH_CAP`]
 /// with unresolved cells remaining. Unresolved cells are never treated as a legal-disk
 /// witness: this routine proves thinness via strictly-inside-limit exact erosion or searches
@@ -1926,6 +1963,7 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
 
     let mut fallback_heap = BinaryHeap::new();
     let mut samples = 0_usize;
+    let mut refines = 0_usize;
     yield_unit().await;
     let mut found_witness = false;
     for part in core.islands() {
@@ -1935,9 +1973,17 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
         {
             samples += 1;
             yield_unit().await;
-            if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
+            let r = -island.signed_point_margin_nm(pt).ok().flatten()?;
+            if r >= required {
                 found_witness = true;
                 break;
+            }
+            if refines < ISOLATED_FALLBACK_REFINES {
+                refines += 1;
+                if refine_inscribed_center(island, pt, r, required).await? {
+                    found_witness = true;
+                    break;
+                }
             }
         }
         if fallback_heap.len() < ISOLATED_FALLBACK_CAP {
