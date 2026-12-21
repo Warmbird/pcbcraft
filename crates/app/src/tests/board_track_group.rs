@@ -933,16 +933,40 @@ fn conflicting_impedance_pair_gaps_require_explicit_pair_gap() {
     h.run();
     previewed(&mut h, above);
     assert!(group(&h).requested().unwrap().get("pair_gap_nm").and_then(Value::as_i64).is_some());
+}
 
-    // Multi-profile binding on a paired net with explicit width still requires an explicit Pair gap.
-    h.key_press(Key::Escape);
-    h.run();
-    h.key_press(Key::Escape);
-    h.run();
+/// Multi-profile binding on a paired net with an explicit track width still refuses Track Group
+/// routing until an explicit Pair gap is chosen.
+#[test]
+fn multi_profile_pair_with_explicit_width_requires_explicit_pair_gap() {
+    let mut h = pair_board(true);
+    let class_a = create_empty_class(&mut h, "USB_A");
+    let class_b = create_empty_class(&mut h, "USB_B");
     assign_net_classes(&mut h, 0, &[class_a, class_b]);
+    assign_net_classes(&mut h, 1, &[class_b]);
+    let top = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[
+            {"id":"00000000-0000-0000-0000-000000000045","name":"USB_A","classes":[class_a],
+             "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":240000}}]},
+            {"id":"00000000-0000-0000-0000-000000000046","name":"USB_B","classes":[class_b],
+             "target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":10000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":320000}}]}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
     h.key_press_modifiers(Modifiers::SHIFT, Key::X);
     h.run();
     h.state_mut().views.active.board.tracks.bundle.select(Size::Width, 200_000).unwrap();
+    let left = footprint_at(&h, 0);
+    let pad1 = pad_center(&h, &left, "1");
+    let pad2 = pad_center(&h, &left, "2");
+    let above = p(0, -2_540_000);
     click_board(&mut h, pad1);
     assert_eq!(h.state().message, None);
     click_board(&mut h, pad2);
