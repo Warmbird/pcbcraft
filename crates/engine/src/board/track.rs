@@ -1058,12 +1058,8 @@ pub(super) fn via_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>
                 return true;
             }
         }
-        let old_pad_keys: BTreeSet<&(String, String)> = old_lands
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| old_index.routed_contact(*idx, old_via))
-            .map(|(_, land)| &land.key)
-            .collect();
+        let old_pad_keys: BTreeSet<&(String, String)> =
+            old_lands.iter().enumerate().filter(|(idx, _)| old_index.routed_contact(*idx, old_via)).map(|(_, land)| &land.key).collect();
         for key in old_pad_keys {
             if !new_lands.iter().enumerate().any(|(idx, land)| &land.key == key && new_index.routed_contact(idx, new_via)) {
                 return true;

@@ -3249,11 +3249,6 @@ fn set_via_pad_stack_rejects_missing_operation_without_clearing_custom_via() {
     assert_eq!(save_board(&session).0, before_bytes);
 
     // Explicit `pad_stack: null` clears the custom stack as documented.
-    session
-        .apply(
-            SET_VIA_PAD_STACK,
-            &json!({"vias": [via_uuid], "pad_stack": null, "expected_revision": session.revision()}),
-        )
-        .unwrap();
+    session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_uuid], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
     assert!(view(&session).vias()[0].pad_stack.is_none());
 }
