@@ -650,7 +650,7 @@ already-current project, such as adding paper to a sheet without any, do not
 trigger a write on their own; they are written together once the session saves
 an edit. A project saved in an older format (including pre-UUID
 `pcbcraft-project/85` and earlier) is rewritten in the current
-`pcbcraft-project/86` format with its adopted schematic object IDs by its first
+`pcbcraft-project/87` format with its adopted schematic object IDs by its first
 `file.save` even without edits, as the desktop editor's Save does, while
 unrelated documents keep their bytes. A second unedited `file.save` writes nothing.
 The reply gives the written `path`, its `format` (`folder` or `archive`; Save

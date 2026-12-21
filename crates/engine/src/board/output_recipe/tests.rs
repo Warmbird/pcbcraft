@@ -765,7 +765,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     set(&mut session, ID, &base_content).unwrap();
     let without_columns = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&without_columns[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert!(entry["output_recipes"][0]["content"].get("placement_columns").is_none(), "omitted when default");
     session.open_snapshot(decode_documents(&without_columns).unwrap());
     assert!(session.project().unwrap().output_recipes()[0].content.placement_columns.is_none());
@@ -783,7 +783,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     set(&mut session, ID, &with_columns).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert!(entry.get("comments").is_none());
     assert!(!crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/83");
@@ -820,14 +820,14 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     session.open_snapshot(decode_documents(&combined).unwrap());
     let both = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
     let downgraded = replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/80"));
     assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
     set(&mut session, ID, &base_content).unwrap();
     let restored = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
 
     // Page references remain optional in /83, and keep their value after reset.
@@ -836,7 +836,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     set(&mut session, ID, &base_content).unwrap();
     let restored = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&restored[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(entry["page_references"], json!({"limit":5}));
     let downgraded = replace_entry(&combined, |entry| entry["format"] = json!("pcbcraft-project/78"));
     assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
@@ -856,7 +856,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/83");
     let with_comments = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&with_comments[ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/87"), &json!(true)));
     assert!(crate::persistence::project_owns_comments(&with_comments[ENTRY_POINT]));
     let reopened = decode_documents(&with_comments).unwrap();
     assert_eq!(reopened.review_comments().len(), 1);
@@ -873,7 +873,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     set(&mut session, ID, &base_content).unwrap();
     let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(entry["comments"], true);
     assert!(crate::persistence::project_owns_comments(&comments_only[ENTRY_POINT]));
     assert!(comments_only.contains_key(&format!("comments/{comment_id}.json")));

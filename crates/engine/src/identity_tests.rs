@@ -963,16 +963,33 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format (project/86); older formats including
-    // 68, 75 and 79 refuse them, and format 87 is refused as saved by a newer PCBCraft.
+    // Component UUIDs require the current project format (project/87); older formats including
+    // 68, 75 and 79 refuse them, format 86 is reserved for BOM-only parts and refused explicitly,
+    // and format 88 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
     for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79"] {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/87"));
+    let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/86"));
     assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/87; this version reads formats up to pcbcraft-project/86."),
+        reserved.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
+        "{reserved}"
+    );
+    let reserved_bom = edit(ENTRY_POINT, &|value| {
+        value["format"] = json!("pcbcraft-project/86");
+        for part in value["components"].as_array_mut().unwrap() {
+            part.as_object_mut().unwrap().remove("uuid");
+        }
+        value["components"][0]["bom_parts"] = json!([{"mpn": "HEATSINK-1"}]);
+    });
+    assert!(
+        reserved_bom.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
+        "{reserved_bom}"
+    );
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/88"));
+    assert!(
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/88; this version reads formats up to pcbcraft-project/87."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -981,15 +998,15 @@ fn malformed_saved_object_ids_are_refused() {
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid in project/86 is refused because project/86 requires them.
+    // Removing every component uuid in project/87 is refused because project/87 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/86 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/87 requires a uuid on every component"), "{error}");
 
-    // Labeling a UUID-less document set as project/86 is also refused.
+    // Labeling a UUID-less document set as project/87 is also refused.
     let mut mislabeled = documents.clone();
     let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
     entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);

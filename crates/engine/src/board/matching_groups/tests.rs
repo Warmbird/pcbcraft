@@ -734,7 +734,7 @@ fn schematic_groups_move_to_the_first_board() {
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/85");
     let authored = save(&session);
     let entry = String::from_utf8(authored[ENTRY_POINT].clone()).unwrap();
-    assert!(entry.contains("\"format\": \"pcbcraft-project/86\""), "{entry}");
+    assert!(entry.contains("\"format\": \"pcbcraft-project/87\""), "{entry}");
     assert_eq!(entry.lines().filter(|line| line.contains("RGMII RX")).count(), 1);
     let reopened = decode_documents(&authored).unwrap();
     assert_eq!(reopened.matching_groups(), session.project().unwrap().matching_groups());
@@ -769,7 +769,7 @@ fn schematic_groups_keep_the_review_comments() {
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/85");
     let saved = save(&session);
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+    assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/87"), &json!(true)));
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.review_comments().len(), 1);
     assert_eq!(save_project(reopened), saved);
@@ -786,7 +786,7 @@ fn schematic_groups_keep_class_drill_limits() {
     let created = session.execute(CREATE, &group(&session, &nets)).unwrap()["matching_group"].clone();
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/85");
     let saved = save(&session);
-    assert!(String::from_utf8(saved[ENTRY_POINT].clone()).unwrap().contains("pcbcraft-project/86"));
+    assert!(String::from_utf8(saved[ENTRY_POINT].clone()).unwrap().contains("pcbcraft-project/87"));
     let reopened = decode_documents(&saved).unwrap();
     assert!(reopened.net_classes.has_hole_limits());
     assert_eq!(save_project(reopened), saved);

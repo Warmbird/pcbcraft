@@ -177,5 +177,5 @@ component in the same edit: it is one undo step. Reordering the list changes the
 [BOM columns](../manufacturing/bom-and-placement.md#columns) and nothing on the
 board. Project inspection lists `alternates` on each component that has them.
 Saves keep the order and notes, under
-[`pcbcraft-project/86`](../formats/native-project-storage.md#alternate-part-records).
+[`pcbcraft-project/87`](../formats/native-project-storage.md#alternate-part-records).
 This command does not check that an alternate fits the same footprint and pin map.

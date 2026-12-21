@@ -202,7 +202,7 @@ fn waivers_are_saved_with_the_project() {
     waive(&mut session, &wire, "Open on purpose").unwrap();
     let saved = encoded(&session);
     let entry = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(entry.contains("\"format\": \"pcbcraft-project/86\""), "{entry}");
+    assert!(entry.contains("\"format\": \"pcbcraft-project/87\""), "{entry}");
     assert_eq!(entry.lines().filter(|line| line.contains("\"circuit\"")).count(), 2);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.erc_waivers(), session.project().unwrap().erc_waivers());
@@ -261,7 +261,7 @@ fn waivers_and_review_comments_are_saved_together() {
     let path = format!("comments/{id}.json");
     let saved = save(&session);
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/82");
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/87"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -300,6 +300,6 @@ fn waivers_and_review_comments_are_saved_together() {
 
     apply(&mut session, REMOVE, json!({"finding":{"key":pin}})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/86"), Some(&json!(true))));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/87"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }

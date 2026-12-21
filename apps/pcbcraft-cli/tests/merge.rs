@@ -414,7 +414,7 @@ fn matching_group_count(project: std::sync::Arc<pcbcraft_engine::Project>) -> us
 /// Three byte-identical legacy `/85` copies (containing a component, symbol, net labels and a
 /// boardless matching group) merge cleanly with zero conflicts: replacing `ours.pc` is a no-op
 /// that preserves the exact `/85` package bytes, while writing a new output folder or package
-/// adopts permanent `/86` IDs once and leaves every input untouched. Independent normal opens of
+/// adopts permanent `/87` IDs once and leaves every input untouched. Independent normal opens of
 /// the legacy package still allocate distinct fresh UUID sets.
 #[test]
 fn identical_legacy_85_inputs_merge_cleanly_and_preserve_noop_package() {
@@ -434,7 +434,7 @@ fn identical_legacy_85_inputs_merge_cleanly_and_preserve_noop_package() {
     assert_eq!(document_format(&raw_ours.documents[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/85"));
     assert!(!raw_ours.project.saves_object_ids());
 
-    // Writing to a new package upgrades once to /86 with stable IDs and keeps all inputs intact.
+    // Writing to a new package upgrades once to /87 with stable IDs and keeps all inputs intact.
     let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "merged.pc"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let merged_packed = decode_packed(&fs::read(path("merged.pc")).unwrap()).unwrap();
@@ -446,7 +446,7 @@ fn identical_legacy_85_inputs_merge_cleanly_and_preserve_noop_package() {
         assert_eq!(fs::read(path(name)).unwrap(), original, "{name}");
     }
 
-    // Identical /85 folders merge cleanly into a new /86 folder without mutating input folders.
+    // Identical /85 folders merge cleanly into a new /87 folder without mutating input folders.
     for name in ["base", "ours", "theirs"] {
         write_folder_documents(&legacy, &path(name));
     }
@@ -469,7 +469,7 @@ fn identical_legacy_85_inputs_merge_cleanly_and_preserve_noop_package() {
 }
 
 /// Disjoint edits in legacy `/85` packed and folder copies merge without spurious UUID conflicts
-/// and adopt permanent `/86` object IDs once when saving the merged result (both for new outputs
+/// and adopt permanent `/87` object IDs once when saving the merged result (both for new outputs
 /// and for in-place package replacement).
 #[test]
 fn disjoint_edits_in_legacy_85_folder_and_packed_copies_merge_and_adopt_ids_once() {
@@ -500,7 +500,7 @@ fn disjoint_edits_in_legacy_85_folder_and_packed_copies_merge_and_adopt_ids_once
     assert_eq!(fs::read(path("ours.pc")).unwrap(), ours_bytes);
     assert_eq!(fs::read(path("theirs.pc")).unwrap(), theirs_bytes);
 
-    // Packed copies -> in-place replacement of ours.pc adopts IDs once and writes /86.
+    // Packed copies -> in-place replacement of ours.pc adopts IDs once and writes /87.
     let output = run(dir.path(), &["merge", "base.pc", "ours.pc", "theirs.pc", "ours.pc"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let replaced = decode_packed(&fs::read(path("ours.pc")).unwrap()).unwrap();
@@ -529,7 +529,7 @@ fn disjoint_edits_in_legacy_85_folder_and_packed_copies_merge_and_adopt_ids_once
     }
 }
 
-/// Already-saved `/86` schematic UUIDs stay intact through packed and folder merges, including on
+/// Already-saved `/87` schematic UUIDs stay intact through packed and folder merges, including on
 /// newly added objects of `theirs` whose internal numeric counters were renumbered.
 #[test]
 fn merge_preserves_already_saved_object_uuids() {

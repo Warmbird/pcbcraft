@@ -802,11 +802,11 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
     let limits = edited(&base, |session| {
         apply(session, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_plated_drill_nm":400_000}}));
     });
-    assert_eq!(parse(&comments).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+    assert_eq!(parse(&comments).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
     for (ours, theirs) in [(&comments, &limits), (&limits, &comments)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/86");
+        assert_eq!(entry["format"], "pcbcraft-project/87");
         assert_eq!(entry["comments"], true);
         assert_eq!(entry["net_classes"], parse(&limits).unwrap()[ENTRY_POINT]["net_classes"]);
         let session = open(&merged);
@@ -889,14 +889,14 @@ fn first_comment_and_custom_placement_columns_merge_in_either_order() {
     let commented = edited(&base, |session| {
         comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
     });
-    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+    assert_eq!(parse(&commented).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
     assert!(parse(&layout).unwrap()[ENTRY_POINT].get("comments").is_none());
     let expected = decode_documents(&layout).unwrap();
     let comments = decode_documents(&commented).unwrap();
     for (ours, theirs) in [(&layout, &commented), (&commented, &layout)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!(entry["format"], "pcbcraft-project/86");
+        assert_eq!(entry["format"], "pcbcraft-project/87");
         assert_eq!(entry["comments"], true);
         let project = decode_documents(&merged).unwrap();
         assert_eq!(project.review_comments(), comments.review_comments());

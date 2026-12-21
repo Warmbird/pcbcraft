@@ -851,7 +851,7 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// a sheet without any or permanent schematic object IDs. Keeping both the raw on-disk snapshot
 /// and the opening-upgraded one lets an unedited `file.save` write nothing on already-current
 /// files (for example, sheet paper adoption alone), while any older-format project (including
-/// pre-UUID `pcbcraft-project/68`–`/76` or `/78`–`/85` upgrading to `pcbcraft-project/86`) is upgraded with its
+/// pre-UUID `pcbcraft-project/68`–`/76` or `/78`–`/85` upgrading to `pcbcraft-project/87`) is upgraded with its
 /// adopted object IDs on the first `file.save` even without edits, and any later edit publishes
 /// all opening upgrades atomically against the true on-disk baseline.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
@@ -1925,7 +1925,7 @@ mod tests {
     fn headless_save_of_an_unedited_opened_project_changes_no_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        // Write the fixture's sheet with object IDs adopted (current project/86) but without
+        // Write the fixture's sheet with object IDs adopted (current project/87) but without
         // sheet paper, so opening only applies the paper upgrade.
         let (unprepared, _) = pcbcraft_storage::in_place::open(&source_project(&root)).unwrap();
         let current_without_paper = pcbcraft_engine::persistence::adopt_object_ids(unprepared).unwrap();
@@ -1980,18 +1980,18 @@ mod tests {
         }
         let (raw, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
         assert!(!raw.saves_object_ids(), "fixture must start without schematic object UUIDs");
-        assert!(baseline.needs_upgrade(), "pre-UUID project/68 fixture must need format upgrade to project/86");
+        assert!(baseline.needs_upgrade(), "pre-UUID project/68 fixture must need format upgrade to project/87");
         path
     }
 
     /// Saving a pre-UUID project via headless `file.save` upgrades all schematic documents
-    /// atomically to `pcbcraft-project/86` with the session's adopted object UUIDs, both when
+    /// atomically to `pcbcraft-project/87` with the session's adopted object UUIDs, both when
     /// saved immediately without edits (with a subsequent unedited save writing nothing) and
     /// when saved after a single-document edit (`project.rename` or `schematic.move_symbol`).
     #[test]
     fn headless_save_of_pre_uuid_project_writes_object_ids_consistently() {
         for encoding in [Encoding::Json, Encoding::Zip] {
-            // 1. An unedited `file.save` writes the adopted UUIDs and upgrades to project/86.
+            // 1. An unedited `file.save` writes the adopted UUIDs and upgrades to project/87.
             {
                 let dir = tempfile::tempdir().unwrap();
                 let root = std::fs::canonicalize(dir.path()).unwrap();

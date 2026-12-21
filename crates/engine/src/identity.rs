@@ -10,8 +10,9 @@
 //! ordered by creation.
 //!
 //! Opening a project that has no saved schematic UUIDs allocates random IDs once for that
-//! open. Saving upgrades the project to `pcbcraft-project/86`, which requires a `uuid` on each
-//! component and sheet schematic object. Sheet and board instance format numbers do not change
+//! open. Saving upgrades the project to `pcbcraft-project/87`, which requires a `uuid` on each
+//! component and sheet schematic object. Format `pcbcraft-project/86` is reserved for BOM-only
+//! parts and is refused by this build. Sheet and board instance format numbers do not change
 //! for this upgrade. Opening a saved project keeps its recorded IDs.
 
 use std::collections::{BTreeMap, BTreeSet};

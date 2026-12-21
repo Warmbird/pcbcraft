@@ -45,7 +45,8 @@ pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_DOCUMENTS: usize = 4096;
 /// Project/85 with optional boardless matching groups and required UUIDs on every component and
 /// sheet schematic object record. The first save of an opened older project upgrades it.
-pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/86";
+/// Format `pcbcraft-project/86` is reserved for BOM-only parts and is refused by this build.
+pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/87";
 /// The pre-UUID base project entry-point version. Read-only for modern opens (upgraded to
 /// `CURRENT_PROJECT_FORMAT` on save); emitted only by internal pre-UUID helpers.
 pub(crate) const PRE_OBJECT_ID_PROJECT_FORMAT: &str = "pcbcraft-project/68";
@@ -101,6 +102,9 @@ pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/84";
 /// required `matching_groups` list. Written only while a project without a board has matching
 /// groups; a registered board saves them in its own document.
 pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
+/// Reserved for BOM-only parts (tracked separately from schematic UUIDs). Explicitly refused by
+/// this build rather than parsed as an older or newer project format.
+pub(crate) const RESERVED_BOM_PARTS_PROJECT_FORMAT: &str = "pcbcraft-project/86";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -493,8 +497,8 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/86`. `/74` claims it without
-/// the field, and other formats cannot hold a setup.
+/// `simulation_setup` field, true when present: `/75`, `/76`, `/78` to `/85`, and `/87`. `/74`
+/// claims it without the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
         format,
@@ -513,7 +517,7 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/86` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` to `/85`, and `/87` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -528,8 +532,8 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/86` do when their `comments` field is true. In other projects that folder
-/// belongs to the user.
+/// does, and `/80` to `/85` and `/87` do when their `comments` field is true. In other projects
+/// that folder belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -569,7 +573,7 @@ struct EnvelopeNeeds {
     matching_groups: bool,
 }
 
-/// Identified snapshots use project/86. Raw pre-upgrade snapshots keep their feature-selected envelope.
+/// Identified snapshots use project/87. Raw pre-upgrade snapshots keep their feature-selected envelope.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
     if needs.object_ids {
         CURRENT_PROJECT_FORMAT
@@ -727,7 +731,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Required in project/85, optional in project/86: the matching groups of a project without a board.
+    /// Required in project/85, optional in project/87: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -742,7 +746,7 @@ struct ProjectDocument {
 }
 
 /// The shared reader accepts a missing `uuid` for legacy projects. Envelope validation requires
-/// it on every component and sheet schematic object in project/86 and forbids it in older formats.
+/// it on every component and sheet schematic object in project/87 and forbids it in older formats.
 /// Reading it separately preserves the record's own unknown-field checks.
 struct Identified<T> {
     record: T,
@@ -1307,8 +1311,9 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// the earlier board fields.
 /// Project/17 requires a nonempty validated net registry in the sole instance home;
 /// older project/instance headers refuse that vocabulary instead of discarding it.
-/// Project/86 requires a `uuid` on every component and sheet schematic object record;
-/// earlier project headers refuse these fields.
+/// Project/87 requires a `uuid` on every component and sheet schematic object record;
+/// earlier project headers refuse these fields. Project/86 is reserved for BOM-only parts
+/// and is explicitly refused by this build.
 /// Project/24 and project/39 require a nonempty part-group catalog. Expanded memberships use
 /// board-owned instances/5, and compact memberships use instances/7 with a bounded UUID dictionary.
 /// Project/36 requires pinned assembly profiles and allows either group membership encoding.
@@ -1596,7 +1601,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     if requires_columns && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
-    // Schematic object UUIDs are required in project/86 and forbidden in earlier formats.
+    // Schematic object UUIDs are required in project/87 and forbidden in earlier formats.
     if object_id_format {
         if saved_uuids.iter().any(|(_, uuid)| uuid.is_none()) {
             return Err(format!("{ENTRY_POINT}: {CURRENT_PROJECT_FORMAT} requires a uuid on every component"));
@@ -3817,6 +3822,9 @@ pub(crate) const UNUSED_DOCUMENT: &str = "unexpected or unused project document"
 /// `pcbcraft-board/N`, say. `None` for a tag without a number or of another kind than the project,
 /// instances, sheet and board documents.
 pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
+    if format == RESERVED_BOM_PARTS_PROJECT_FORMAT {
+        return None;
+    }
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
     // Merge may try alternate feature envelopes, but never change the UUID contract.
     if format.starts_with("pcbcraft-project/") && format != CURRENT_PROJECT_FORMAT {
@@ -3830,6 +3838,9 @@ pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
 /// instances, sheet or board document without any record that needs a later one. Formats below
 /// it are only read, some with an older vocabulary. `None` as for [`newest_format`].
 pub(crate) fn oldest_written_format(format: &str) -> Option<&'static str> {
+    if format == RESERVED_BOM_PARTS_PROJECT_FORMAT {
+        return None;
+    }
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
     if format == CURRENT_PROJECT_FORMAT {
         return Some(CURRENT_PROJECT_FORMAT);
@@ -3885,12 +3896,24 @@ trait Versioned {
     const NEWEST: &'static str;
     /// The stored format tag.
     fn format(&self) -> &str;
+    /// Refuse a reserved format tag in this family that this build does not read.
+    fn refuse_reserved(_path: &str, _format: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl Versioned for ProjectDocument {
     const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
+    }
+    fn refuse_reserved(path: &str, format: &str) -> Result<(), String> {
+        if format == RESERVED_BOM_PARTS_PROJECT_FORMAT {
+            return Err(format!(
+                "{path}: project format {RESERVED_BOM_PARTS_PROJECT_FORMAT} is reserved for BOM-only parts and is not supported by this version."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -3922,28 +3945,34 @@ fn parse_versioned<T: serde::de::DeserializeOwned + Versioned>(documents: &Docum
     read_versioned(path, bytes)
 }
 
-/// Parse versioned bytes. A newer format is refused first, so neither a later release's
-/// fields nor its rules are reported in its place. When the typed parse fails, only the tag is
-/// read again; a document that is not newer keeps its own parse error.
+/// Parse versioned bytes. Reserved and newer formats are refused first, so neither an unsupported
+/// format's fields nor its rules are reported in their place. When the typed parse fails, only the
+/// tag is read again; a document that is neither reserved nor newer keeps its own parse error.
 fn read_versioned<T: serde::de::DeserializeOwned + Versioned>(path: &str, bytes: &[u8]) -> Result<T, String> {
     match serde_json::from_slice::<T>(bytes) {
-        Ok(document) => refuse_newer_format(path, document.format(), T::NEWEST).map(|()| document),
+        Ok(document) => {
+            T::refuse_reserved(path, document.format())?;
+            refuse_newer_format(path, document.format(), T::NEWEST).map(|()| document)
+        }
         Err(error) => {
-            refuse_newer_tag(path, bytes, T::NEWEST)?;
+            refuse_reserved_or_newer_tag::<T>(path, bytes)?;
             Err(format!("{path}: {error}"))
         }
     }
 }
 
-/// Read only the format tag of a document that failed its full parse, refusing it when newer.
-/// Unreadable JSON or a missing tag is left to the caller's own error.
-fn refuse_newer_tag(path: &str, bytes: &[u8], newest: &str) -> Result<(), String> {
+/// Read only the format tag of a document that failed its full parse, refusing it when reserved or
+/// newer. Unreadable JSON or a missing tag is left to the caller's own error.
+fn refuse_reserved_or_newer_tag<T: Versioned>(path: &str, bytes: &[u8]) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Tag {
         format: String,
     }
     match serde_json::from_slice::<Tag>(bytes) {
-        Ok(tag) => refuse_newer_format(path, &tag.format, newest),
+        Ok(tag) => {
+            T::refuse_reserved(path, &tag.format)?;
+            refuse_newer_format(path, &tag.format, T::NEWEST)
+        }
         Err(_) => Ok(()),
     }
 }
@@ -4287,7 +4316,7 @@ impl DocumentsEncoder {
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
-    /// In project/86 each component and sheet schematic object carries its required `uuid`.
+    /// In project/87 each component and sheet schematic object carries its required `uuid`.
     /// An expanded membership home that exceeds a byte limit restarts once using
     /// compact membership records. Only disposable encoding state changes; no project edit or Save refusal is
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.

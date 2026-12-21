@@ -307,7 +307,7 @@ fn rules_are_validated_saved_and_undone() {
 
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = String::from_utf8(saved[ENTRY_POINT].to_vec()).unwrap();
-    assert!(text.contains("\"format\": \"pcbcraft-project/86\""), "{text}");
+    assert!(text.contains("\"format\": \"pcbcraft-project/87\""), "{text}");
     assert_eq!(text.lines().filter(|line| line.contains("\"percent\":50")).count(), 1);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.rating_rules(), session.project().unwrap().rating_rules());
@@ -447,7 +447,7 @@ fn rules_and_review_comments_are_saved_together() {
     let path = format!("comments/{id}.json");
     let saved = save(&session);
     crate::identity_tests::check_legacy_upgrade(&session, "pcbcraft-project/81");
-    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/87"), &json!(true)));
     assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -486,7 +486,7 @@ fn rules_and_review_comments_are_saved_together() {
 
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let left = save(&session);
-    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/86"), Some(&json!(true))));
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/87"), Some(&json!(true))));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
 
@@ -503,7 +503,7 @@ fn rules_and_decoupling_are_saved_together() {
     apply(&mut session, SET, rules(50)).unwrap();
     let saved = save(&session);
     let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], json!("pcbcraft-project/86"));
+    assert_eq!(entry["format"], json!("pcbcraft-project/87"));
     assert_eq!(entry["decoupling"], json!({"max_distance_nm":3_000_000}));
     let opened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &opened));
@@ -511,5 +511,5 @@ fn rules_and_decoupling_are_saved_together() {
     assert_eq!(encode_documents(opened).unwrap(), saved);
     apply(&mut session, SET, json!({"rules":[]})).unwrap();
     let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
-    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/86"), json!("pcbcraft-project/86")));
+    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/87"), json!("pcbcraft-project/87")));
 }
