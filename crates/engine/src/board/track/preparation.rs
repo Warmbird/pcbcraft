@@ -311,7 +311,7 @@ pub struct CopperEditJob {
     unroute: Option<unroute::Planner>,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
-    /// The zone fills a straightening asks the browser for while it is planned.
+    /// The zone fills a straightening, gloss or retrace asks the browser for while it is planned.
     host_fill: super::host_fill::HostFill,
     /// The zone fill an isolated browser worker is calculating for this edit.
     fill_worker: Option<crate::board::fill::FillJob>,
@@ -837,7 +837,9 @@ impl CopperEditJob {
         let source = &self.context.source;
         let report_budget = self.gloss_report_budget;
         let sweep_limit = self.gloss_sweep_limit;
-        let planner = self.gloss.get_or_insert_with(|| gloss::Planner::new(source.clone(), self.params.clone(), report_budget, sweep_limit));
+        let planner = self.gloss.get_or_insert_with(|| {
+            gloss::Planner::new(source.clone(), self.params.clone(), report_budget, sweep_limit, self.canceled.clone(), self.host_fill.clone())
+        });
         let prepared = planner.step(budget);
         self.work = planner.completed();
         let Some(prepared) = prepared else { return Ok(false) };
@@ -883,12 +885,12 @@ impl CopperEditJob {
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
             self.retrace = Some(retrace::Planner::new(
-                source.snapshot.clone(),
-                source.target(),
-                source.revision(),
+                source.clone(),
                 query,
                 self.params.clone(),
                 self.retrace_report_budget,
+                self.canceled.clone(),
+                self.host_fill.clone(),
             ));
         }
         let planner = self.retrace.as_mut().ok_or_else(|| CommandError::Unavailable("Retrace planner unavailable.".into()))?;
@@ -962,7 +964,7 @@ impl CopperEditJob {
     /// # Errors
     /// Why the board could not be encoded for the worker.
     pub fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
-        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+        if matches!(self.command, super::straighten::STRAIGHTEN_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
             self.host_fill.serve();
             return None;
         }
@@ -1015,7 +1017,7 @@ impl CopperEditJob {
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
         let mut job = self.fill_worker.take().ok_or("No isolated zone fill was requested.")?;
         let fill = job.accept_worker_fill(response)?;
-        if self.command == super::straighten::STRAIGHTEN_TRACKS {
+        if matches!(self.command, super::straighten::STRAIGHTEN_TRACKS | GLOSS_TRACKS | RETRACE_TRACKS) {
             self.host_fill.answer(Some(fill));
         } else {
             self.worker_fill = Some(fill);
@@ -1116,6 +1118,9 @@ impl CopperEditJob {
     /// Finish a cancelled job: drop pending work and any result, so `take_result` returns
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
+        self.merge = None;
+        self.gloss = None;
+        self.retrace = None;
         self.fanout = None;
         self.fill_worker = None;
         self.worker_fill = None;

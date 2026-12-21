@@ -22,7 +22,9 @@
 //! policy), and published as one undo step; `dry_run` returns the same diff without changing
 //! revision or history.
 use super::{
+    host_fill::HostFill,
     merge::{Obstacles, report_fits, selected_ids},
+    straighten::{has_active_zones, zones_still_join},
     *,
 };
 use crate::board::{
@@ -37,7 +39,7 @@ use std::{
     future::Future,
     ops::Bound,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     task::{Context, Poll, Waker},
 };
 
@@ -91,8 +93,15 @@ pub(super) struct Planner {
 
 impl Planner {
     /// Capture only owned inputs; the first planning unit runs when polled.
-    pub(super) fn new(source: Source, params: Arc<Value>, report_budget: usize, sweep_limit: usize) -> Self {
-        Self { work: Box::pin(async move { prepare(source, &params, report_budget, sweep_limit).await }), completed: 0 }
+    pub(super) fn new(
+        source: Source,
+        params: Arc<Value>,
+        report_budget: usize,
+        sweep_limit: usize,
+        canceled: Arc<AtomicBool>,
+        host: HostFill,
+    ) -> Self {
+        Self { work: Box::pin(async move { prepare(source, &params, report_budget, sweep_limit, canceled, host).await }), completed: 0 }
     }
 
     /// Consume at most `budget` units, retaining sweep and chain state between polls.
@@ -1089,7 +1098,14 @@ async fn apply_gloss_sweep(
 /// mutating live state or running intermediate relation finalizations. Yields across
 /// selection validation, chain decomposition, sweeps, candidate updates, and report sizing
 /// so worker cancellation stays responsive.
-async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_limit: usize) -> Result<PreparedGloss, CommandError> {
+async fn prepare(
+    source: Source,
+    params: &Value,
+    report_budget: usize,
+    sweep_limit: usize,
+    canceled: Arc<AtomicBool>,
+    host: HostFill,
+) -> Result<PreparedGloss, CommandError> {
     let target = source.target;
     let revision = source.revision;
     let scope = params.get("scope").and_then(Value::as_str).unwrap_or("selected");
@@ -1290,6 +1306,12 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
     yield_unit().await;
     if !report_fits(&report, report_budget) {
         return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
+    }
+    if changed && has_active_zones(&source.snapshot, target) {
+        let mut before_fill = None;
+        if !zones_still_join(&source.snapshot, target, &current, &mut before_fill, &canceled, &host, "Glossing was canceled.").await? {
+            return Err(CommandError::InvalidParams("Glossing would disconnect copper joined by a filled zone.".into()));
+        }
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});
     let mut added = BTreeSet::new();

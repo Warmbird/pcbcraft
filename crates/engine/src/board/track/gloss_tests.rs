@@ -973,3 +973,97 @@ fn gloss_protects_differential_pair_member() {
     let pair_after: Vec<Track> = tests::view(&f.s).tracks().iter().filter(|t| pair_tracks.contains(&t.id)).cloned().collect();
     assert_eq!(pair_after, pair_before, "differential pair member must remain untouched");
 }
+
+/// Regression (F1): `pcb.gloss_tracks` refuses a shortcut across a filled zone that would sever
+/// the zone-only connection between two distant same-net vias (in both preview and apply, and via
+/// the browser worker fill bridge) with unchanged revision and history; once an alternate path
+/// connects those vias, preview and apply succeed and one Undo restores the detour.
+#[test]
+fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() {
+    let mut s = tests::routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (_, _, target) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let [front, back] = tests::copper_layers(&s)[..] else { panic!("two copper layers") };
+    let mut vias = Vec::new();
+    for x in [0, 20] {
+        let before: Vec<_> = tests::view(&s).vias().iter().map(|via| via.id).collect();
+        let via = json!({"at":at(x * MM, 40 * MM),"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()});
+        s.apply(crate::ADD_VIA, &via).unwrap();
+        vias.extend(tests::view(&s).vias().iter().filter(|via| !before.contains(&via.id)).map(|via| via.id));
+    }
+    s.apply(crate::SET_VIA_NET, &json!({"vias":vias,"target":target,"expected_revision":s.revision()})).unwrap();
+    let outline = [at(-2 * MM, 38 * MM), at(22 * MM, 38 * MM), at(22 * MM, 42 * MM), at(-2 * MM, 42 * MM)];
+    s.apply(crate::board::zones::ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"expected_revision":s.revision()})).unwrap();
+    let before_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(10 * MM, 34 * MM), at(26 * MM, 34 * MM), at(26 * MM, 46 * MM), at(10 * MM, 46 * MM)]);
+    let detour: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_tracks.contains(id)).collect();
+    assert_eq!(detour.len(), 3);
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(tests::view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(joined(&s));
+
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    for dry_run in [true, false] {
+        let params = json!({
+            "board": board(&s),
+            "tracks": detour,
+            "scope": "selected",
+            "strength": "strong",
+            "dry_run": dry_run,
+            "expected_revision": s.revision(),
+        });
+        assert!(
+            matches!(s.execute(GLOSS_TRACKS, &params), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
+            "expected filled-zone refusal for dry_run={dry_run}"
+        );
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(history, (s.revision(), s.undo.len()));
+    }
+
+    // Browser worker fill bridge runs the same check without blocking the UI thread.
+    let preview_params = json!({
+        "board": board(&s),
+        "tracks": detour,
+        "scope": "selected",
+        "strength": "strong",
+        "dry_run": true,
+        "expected_revision": s.revision(),
+    });
+    let mut job = s.prepare_copper_edit(GLOSS_TRACKS, &preview_params).unwrap();
+    assert!(job.browser_fill_request().is_none());
+    let mut worker_fills = 0usize;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            worker_fills += 1;
+            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
+        }
+    }
+    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
+    assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // With an alternate back-copper path between the vias, glossing across the zone is safe.
+    add(&mut s, back, DEFAULT_WIDTH_NM, &[at(0, 40 * MM), at(20 * MM, 40 * MM)]);
+    let rev_before = s.revision();
+    let undo_before = s.undo.len();
+    let preview = gloss(&mut s, &detour, "strong", true);
+    assert_eq!(preview["changed"], true, "{preview}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before, undo_before));
+
+    let applied = gloss(&mut s, &detour, "strong", false);
+    assert_eq!(applied["changed"], true, "{applied}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
+    assert!(tests::view(&s).tracks().iter().any(|t| {
+        let ends = [t.start, t.end];
+        ends == [at(10 * MM, 34 * MM), at(10 * MM, 46 * MM)] || ends == [at(10 * MM, 46 * MM), at(10 * MM, 34 * MM)]
+    }));
+    assert!(joined(&s));
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(tests::view(&s).tracks().iter().filter(|t| detour.contains(&t.id)).count(), 3);
+    assert!(joined(&s));
+}

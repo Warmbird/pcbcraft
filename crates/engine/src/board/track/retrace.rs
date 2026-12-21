@@ -1,5 +1,5 @@
 //! Width planning at fixed centerlines, using the same physical contours and rule resolution as routing.
-use super::{MAX_WIDTH_NM, MIN_WIDTH_NM, RETRACE_REPORT_MAX_BYTES, Track, locks::protect_locked, merge::report_fits};
+use super::{MAX_WIDTH_NM, MIN_WIDTH_NM, RETRACE_REPORT_MAX_BYTES, Track, host_fill::HostFill, locks::protect_locked, merge::report_fits};
 use crate::{
     CommandError, Project, Session,
     board::{
@@ -7,8 +7,7 @@ use crate::{
         drc::Outline,
         footprint_rule_area::Restriction,
         geometry::Contour,
-        view::BoardTarget,
-        work::yield_unit,
+        work::{Source, yield_unit},
     },
     schematic::Point,
 };
@@ -20,7 +19,7 @@ use std::{
     f64::consts::{PI, TAU},
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     task::{Context, Poll, Waker},
 };
 use uuid::Uuid;
@@ -715,14 +714,14 @@ pub(super) struct Planner {
 impl Planner {
     /// Capture immutable inputs and a prepared clearance query; planning advances per `step`.
     pub(super) fn new(
-        snapshot: Arc<Project>,
-        target: BoardTarget,
-        revision: u64,
+        source: Source,
         query: Arc<ClearanceQuery>,
         params: Arc<Value>,
         report_budget: usize,
+        canceled: Arc<AtomicBool>,
+        host: HostFill,
     ) -> Self {
-        Self { work: Box::pin(async move { prepare(&snapshot, target, revision, &query, &params, report_budget).await }), completed: 0 }
+        Self { work: Box::pin(async move { prepare(&source, &query, &params, report_budget, &canceled, &host).await }), completed: 0 }
     }
 
     /// Consume at most `budget` logical units, keeping overlay and round state between polls.
@@ -746,13 +745,16 @@ impl Planner {
 /// Plan fixed-centerline rule retracing and optional widening against one immutable snapshot
 /// and prepared clearance query, yielding regularly for responsive cancellation.
 async fn prepare(
-    snapshot: &Arc<Project>,
-    target: BoardTarget,
-    revision: u64,
+    source: &Source,
     query: &ClearanceQuery,
     params: &Value,
     report_budget: usize,
+    canceled: &AtomicBool,
+    host: &HostFill,
 ) -> Result<PreparedRetrace, CommandError> {
+    let snapshot = &source.snapshot;
+    let target = source.target;
+    let revision = source.revision;
     let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board".into()))?;
     let mut memberships = BTreeSet::new();
     let all = params["all_routes"] == true;
@@ -903,7 +905,19 @@ async fn prepare(
             }
         }
         protect_locked(snapshot, &next)?;
-        Some(next)
+        let next = Arc::new(next);
+        if super::straighten::has_active_zones(snapshot, target) {
+            let mut before = None;
+            if !super::straighten::zones_still_join(snapshot, target, &next, &mut before, canceled, host, "Retracing was canceled.").await? {
+                let message = if params["dry_run"] == true {
+                    "Retracing would disconnect copper joined by a filled zone."
+                } else {
+                    "Reviewed set would disconnect copper joined by a filled zone."
+                };
+                return Err(CommandError::InvalidParams(message.into()));
+            }
+        }
+        Some(Arc::unwrap_or_clone(next))
     };
     let envelope = json!({"revision": revision, "retrace_tracks": report});
     Ok(PreparedRetrace { candidate, report: envelope })

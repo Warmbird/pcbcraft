@@ -1125,3 +1125,164 @@ fn retrace_and_widen_respect_analytic_and_compact_pad_land_caps() {
         assert_eq!(rw["segments"][0]["stop"]["blocker"], pad_name, "{label}: {rw}");
     }
 }
+
+/// Two same-net vias in opposite ends of a 2 mm front-copper zone strip, matching the
+/// `straighten::tests` bridge pattern.
+fn zone_bridge_fixture(preferred: i64) -> (Session, Uuid, Uuid, Uuid, Vec<Uuid>) {
+    let mut s = super::tests::routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let board = view(&s).target.board;
+    let [front, back] = super::tests::copper_layers(&s)[..] else { panic!("two copper layers") };
+    let rules = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: preferred, clearance_nm: 130_000, ..RuleValues::default() };
+    s.apply(SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":rules})).unwrap();
+    let (_, _, target) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let mut vias = Vec::new();
+    for x_nm in [0, 20_000_000] {
+        let before: Vec<_> = view(&s).vias().iter().map(|via| via.id).collect();
+        let via = json!({"at":{"x_nm":x_nm,"y_nm":40_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()});
+        s.apply(ADD_VIA, &via).unwrap();
+        vias.extend(view(&s).vias().iter().filter(|via| !before.contains(&via.id)).map(|via| via.id));
+    }
+    s.apply(crate::SET_VIA_NET, &json!({"vias":vias,"target":target,"expected_revision":s.revision()})).unwrap();
+    let outline = [
+        Point { x_nm: -2_000_000, y_nm: 39_000_000 },
+        Point { x_nm: 22_000_000, y_nm: 39_000_000 },
+        Point { x_nm: 22_000_000, y_nm: 41_000_000 },
+        Point { x_nm: -2_000_000, y_nm: 41_000_000 },
+    ];
+    s.apply(crate::board::zones::ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"expected_revision":s.revision()})).unwrap();
+    (s, board, front, back, vias)
+}
+
+/// Widening a foreign track that ends across most of a narrow zone neck is refused in both
+/// preview and apply (and through the browser worker fill bridge) when its expanded clearance
+/// cutout severs the zone-only connection between distant vias; once an alternate connection
+/// exists, preview and apply succeed and Undo restores the original width.
+#[test]
+fn retrace_refuses_widening_that_severs_zone_bridge_until_alternate_path_exists() {
+    let (mut s, b, front, back, vias) = zone_bridge_fixture(800_000);
+    let ids = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)]);
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(joined(&s));
+
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    for largest_fit in [false, true] {
+        let preview = json!({"board":b,"tracks":ids,"largest_fit":largest_fit,"dry_run":true,"expected_revision":s.revision()});
+        assert!(
+            matches!(s.execute(RETRACE_TRACKS, &preview), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
+            "expected filled-zone refusal for largest_fit={largest_fit}"
+        );
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(history, (s.revision(), s.undo.len()));
+    }
+
+    let change = json!({"revision": s.revision(), "old_width_nm": 200_000, "requested_width_nm": 800_000, "new_width_nm": 800_000});
+    let apply = json!({
+        "board": b,
+        "tracks": ids,
+        "dry_run": false,
+        "expected_revision": s.revision(),
+        "reviewed": {(ids[0].to_string()): change},
+    });
+    assert!(
+        matches!(s.execute(RETRACE_TRACKS, &apply), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
+        "apply must refuse a widening that severs filled-zone connectivity"
+    );
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Browser worker fill bridge runs the same check without freezing the UI thread.
+    let preview = json!({"board":b,"tracks":ids,"dry_run":true,"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(RETRACE_TRACKS, &preview).unwrap();
+    assert!(job.browser_fill_request().is_none());
+    let mut worker_fills = 0usize;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            worker_fills += 1;
+            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
+        }
+    }
+    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
+    assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Add an alternate back-copper path between the two vias: widening now keeps connectivity.
+    add(&mut s, b, back, 200_000, &[(0, 40_000_000), (20_000_000, 40_000_000)]);
+    let rev_before = s.revision();
+    let undo_before = s.undo.len();
+    let preview = json!({"board":b,"tracks":ids,"dry_run":true,"expected_revision":rev_before});
+    let shown = s.execute(RETRACE_TRACKS, &preview).unwrap()["retrace_tracks"].clone();
+    assert_eq!(shown["changed"], true, "{shown}");
+    assert_eq!(shown["segments"][0]["new_width_nm"], 800_000, "{shown}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before, undo_before));
+
+    let apply = json!({"board":b,"tracks":ids,"dry_run":false,"reviewed":shown["changes"],"expected_revision":rev_before});
+    let applied = s.execute(RETRACE_TRACKS, &apply).unwrap()["retrace_tracks"].clone();
+    assert_eq!(applied, shown);
+    assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
+    assert_eq!(track(&s, ids[0]).width_nm, 800_000);
+    assert!(joined(&s));
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(track(&s, ids[0]).width_nm, 200_000);
+    assert!(joined(&s));
+}
+
+/// A full preview that both shrinks one foreign track and widens another across a zone neck
+/// keeps the pour connected, so preview succeeds; submitting a reviewed subset that keeps only
+/// the widening and excludes the shrink severs the neck and must be refused without edits.
+#[test]
+fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
+    let (mut s, b, front, _back, vias) = zone_bridge_fixture(600_000);
+    let shrink = add(&mut s, b, front, 1_200_000, &[(10_000_000, 45_000_000), (10_000_000, 41_100_000)])[0];
+    let widen = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_000_000)])[0];
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(joined(&s));
+
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    let preview_params = json!({"board":b,"tracks":[shrink, widen],"match_preferred":true,"dry_run":true,"expected_revision":s.revision()});
+    let preview = s.execute(RETRACE_TRACKS, &preview_params).unwrap()["retrace_tracks"].clone();
+    assert_eq!(preview["changed"], true, "{preview}");
+    let changes = preview["changes"].as_object().unwrap();
+    assert_eq!(changes.len(), 2, "{preview}");
+    assert_eq!(changes[&shrink.to_string()]["new_width_nm"], 600_000);
+    assert_eq!(changes[&widen.to_string()]["new_width_nm"], 600_000);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Excluding the shrink leaves only the widening: direct clearance holds, but refill splits the zone.
+    let subset = json!({(widen.to_string()): changes[&widen.to_string()]});
+    let unsafe_apply =
+        json!({"board":b,"tracks":[shrink, widen],"match_preferred":true,"dry_run":false,"reviewed":subset,"expected_revision":s.revision()});
+    assert!(
+        matches!(s.execute(RETRACE_TRACKS, &unsafe_apply), Err(CommandError::InvalidParams(message)) if message.contains("filled zone")),
+        "reviewed subset that severs a zone bridge must be refused"
+    );
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Applying the full reviewed set keeps both vias joined in one Undo step.
+    let safe_apply = json!({
+        "board": b,
+        "tracks": [shrink, widen],
+        "match_preferred": true,
+        "dry_run": false,
+        "reviewed": preview["changes"],
+        "expected_revision": s.revision(),
+    });
+    let applied = s.execute(RETRACE_TRACKS, &safe_apply).unwrap()["retrace_tracks"].clone();
+    assert_eq!(applied["changed"], true, "{applied}");
+    assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+    assert_eq!(track(&s, shrink).width_nm, 600_000);
+    assert_eq!(track(&s, widen).width_nm, 600_000);
+    assert!(joined(&s));
+}

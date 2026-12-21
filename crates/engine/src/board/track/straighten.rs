@@ -797,19 +797,25 @@ fn still_joined(before: &Copper, after: &Copper) -> bool {
         && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
 }
 
+/// Whether the board carries at least one zone whose net is active and therefore fills.
+pub(super) fn has_active_zones(project: &Project, target: BoardTarget) -> bool {
+    project.board_view(target).is_some_and(|view| view.zones().iter().any(|zone| project.zone_net_state(zone.net) == "active"))
+}
+
 /// Whether the zones, filled around the copper of `next`, join everything they join now. A board
 /// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
 /// fill for the next call. `host` calculates the fills in the browser.
 ///
 /// # Errors
 /// `Unavailable` when the job is canceled, which the fill samples while it runs.
-async fn zones_still_join(
+pub(super) async fn zones_still_join(
     project: &Arc<Project>,
     target: BoardTarget,
     next: &Arc<Project>,
     before: &mut Option<Arc<Fill>>,
     canceled: &AtomicBool,
     host: &HostFill,
+    canceled_message: &str,
 ) -> Result<bool, CommandError> {
     let fill = async |board: &Arc<Project>| match host.request(board).await {
         Some(fill) => fill.ok(),
@@ -823,7 +829,7 @@ async fn zones_still_join(
     }
     let after = if before.is_some() { fill(next).await } else { None };
     if canceled.load(Ordering::Acquire) {
-        return Err(CommandError::Unavailable("Straightening was canceled.".into()));
+        return Err(CommandError::Unavailable(canceled_message.into()));
     }
     Ok(before.as_ref().zip(after.as_ref()).is_some_and(|(before, after)| still_joined(&before.copper, &after.copper)))
 }
@@ -923,7 +929,7 @@ pub(super) async fn prepare(
                 cutting.insert(routes[index].unit);
             }
         }
-        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host).await? {
+        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host, "Straightening was canceled.").await? {
             break (edit, Some(next));
         }
         let (held, left): (BTreeSet<usize>, _) = selected.into_iter().partition(|&index| cutting.contains(&chains.owner[index]));
