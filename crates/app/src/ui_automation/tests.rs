@@ -4910,7 +4910,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
 
     let mut h = ready();
     let revision = h.state().session.revision();
-    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":revision})).unwrap();
+    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":revision})).unwrap();
     let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();
     assert_eq!(parts.len(), 2);
     for part in &parts {
