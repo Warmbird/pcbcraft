@@ -145,10 +145,12 @@ every earlier record optional too and a required `rating_rules` list of `categor
 [waived ERC findings](../schematic/erc-waivers.md), with the rating rules optional too and a
 required `erc_waivers` list with one waiver per line, `pcbcraft-project/83` while any output
 recipe stores custom placement columns, `pcbcraft-project/84` while a net class overrides
-a plated drill or slot width limit, or `pcbcraft-project/85` while it has no board
-and has [matching groups](matching-groups.md#groups-before-there-is-a-board), each with every earlier
-record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
-its groups in its own document instead),
+a plated drill or slot width limit, `pcbcraft-project/85` while it has no board
+and has [matching groups](matching-groups.md#groups-before-there-is-a-board), or
+`pcbcraft-project/86` while any differential pair stores an explicit `polarity_policy`
+(`required` or `inversion_allowed`), each with every earlier record optional. The `/85`
+`matching_groups` list is required, with one group per line; a board saves its groups
+in its own document instead),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the

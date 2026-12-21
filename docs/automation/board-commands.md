@@ -409,13 +409,15 @@ The rules, in this order, are:
   `waived` and `not_checked`).
 - `differential_pair`: `result.differential_pair_check` reports a `missing_positive_net`
   or `missing_negative_net` error for each member of an explicit net-registry pair
-  that no longer resolves to an active net. It reports `polarity_swapped` in
-  `polarity_findings` when an active member reaches a pin whose
-  [explicit polarity](../libraries/symbol-schema.md#differential-polarity) is the
-  opposite one; the message names the net, the pin and the part. A polarity finding
-  is an `error`, or a `note` when the pair's `inversion` is `allowed`; with
-  `inversion` `waived` it is left out and counted in `waived_findings`. Names alone
-  never declare pairs or polarity. The two arrays share one limit of 256 detailed
+  that no longer resolves to an active net. For valid reciprocal `pcbcraft-symbol/13`
+  fixed-function differential terminals, it reports `polarity_swapped` in
+  `polarity_findings` when an active member reaches a pin whose explicit `role` is the
+  opposite one (severity `warning` under `unspecified`, `error` under `required`,
+  `information` under `inversion_allowed`) and `wrong_physical_partner` (always `error`)
+  when the pair's other member connects to a different terminal on the same part instead
+  of the declared `partner_terminal_id`. Names and incomplete or invalid metadata never
+  establish errors. Individual findings can be waived independently via
+  `schematic.waive_erc_finding`. The two arrays share one limit of 256 detailed
   findings; `total_findings` and `total_errors` are exact.
 
 Two runs on one revision return identical bytes.

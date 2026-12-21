@@ -21,6 +21,7 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/10` | [Version 10](../schemas/symbol-v10.schema.json) | An optional `simulation` model and ordered terminal mapping |
 | `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
 | `pcbcraft-symbol/12` | [Version 12](../schemas/symbol-v12.schema.json) | At least one explicit pin or gate swap group; optional alternate functions |
+| `pcbcraft-symbol/13` | [Version 13](../schemas/symbol-v13.schema.json) | Optional fixed-function differential terminal metadata (`partner_terminal_id`, `role`); optional swap groups |
 
 [The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
