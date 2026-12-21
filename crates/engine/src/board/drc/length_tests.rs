@@ -178,6 +178,43 @@ fn check_both(session: &Session) -> Report {
     direct
 }
 
+/// The full route belongs in the finding, but not in the continuation key. Replay both
+/// checkers' serialized cursors across the measured and unchecked findings.
+#[test]
+fn long_length_route_cursor_round_trips() {
+    let (mut session, nets) = two_nets();
+    let [a, b] = nets[0].ends;
+    let layer = copper_layers(&session)[0];
+    let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm - 199_000_000 };
+    for end in [a, b] {
+        let mut points: Vec<_> = (0..=199).map(|i| Point { x_nm: end.x_nm, y_nm: end.y_nm - i * 1_000_000 }).collect();
+        points.push(middle);
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    for net in &nets {
+        limit(&mut session, net, json!({"max_length_nm":25_000_000}));
+    }
+    let full = session.check_design(&json!({})).unwrap();
+    let findings = full["violations"].as_array().unwrap();
+    let start = findings.iter().position(|v| v["kind"] == "net_length").unwrap();
+    assert_eq!(findings[start]["items"].as_array().unwrap().len(), 402);
+    assert_eq!(findings[start + 1]["kind"], "net_length_unchecked");
+    let mut params = json!({"offset":start,"limit":1});
+    for (index, expected) in findings.iter().enumerate().skip(start).take(2) {
+        let direct = session.check_design(&params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(1000) {}
+        let resumed = json!(job.take_report().unwrap());
+        assert_eq!(resumed, direct);
+        assert_eq!(direct["offset"], index);
+        assert_eq!(direct["violations"], json!([expected]));
+        if index == start {
+            assert!(resumed["next"].as_str().unwrap().len() <= super::MAX_CURSOR_LEN);
+            params = json!({"after":resumed["next"],"limit":1});
+        }
+    }
+}
+
 /// A semicircle exceeds its chord. Comparing the chord would miss this finding.
 #[test]
 fn length_limits_use_the_swept_arc_centerline() {

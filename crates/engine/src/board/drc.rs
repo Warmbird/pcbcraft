@@ -54,7 +54,7 @@ pub const MAX_PAGE_OFFSET: u64 = (MAX_RETAINED - MAX_LISTED) as u64;
 /// Longest accepted `after` cursor text, bounding what one request can make the check compare.
 pub const MAX_CURSOR_LEN: usize = 16 * 1024;
 
-/// Which window of the canonical finding order (kind, position, items, discovery order) one
+/// Which window of the canonical finding order (kind, position, items or length rule, discovery order) one
 /// report lists: `limit` findings from canonical position `offset`, or the `limit` findings
 /// after an earlier report's `next` cursor. The same board, rules, copper pour state and page
 /// always list the same findings, so consecutive pages neither overlap nor skip. Removing or
@@ -481,8 +481,8 @@ pub struct Report {
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Canonical finding order: kind, position, items, then discovery order, which makes every key
-/// unique and matches the synchronous stable sort.
+/// Canonical finding order: kind, position, items (net and bound for length rules), then
+/// discovery order, which makes every key unique.
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
@@ -532,7 +532,15 @@ impl Findings {
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let Some(violation) = self.waivers.take(violation) else { return };
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
+        // A length finding identifies one bound on one net. Order by that fixed-size identity
+        // rather than copying a potentially cursor-sized route or pad names into the key.
+        let items = if let Some(length) = &violation.length {
+            let LengthTarget::Net { address } = length.rule.target;
+            vec![address.net.to_string(), length.rule.kind.as_str().to_owned()]
+        } else {
+            violation.items.clone()
+        };
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -949,7 +957,7 @@ impl BoardView<'_> {
     }
 
     /// Check this board against `rules`, counting every finding and listing the first
-    /// [`MAX_LISTED`] in canonical order (kind, position, items).
+    /// [`MAX_LISTED`] in canonical order (kind, position, items or length rule).
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
