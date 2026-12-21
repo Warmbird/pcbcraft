@@ -129,7 +129,9 @@ fn nets(cases: &mut Cases) {
     }
     let state = seed(&mut s, "schematic.delete_items", json!({"items":{"symbols":["symbol-2","symbol-3"],"wires":[]}}));
     let registry = &state["project"]["net_registry"];
-    let branch = registry["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["object"] == 4).unwrap();
+    let symbols = state["project"]["schematic"]["symbols"].as_array().unwrap();
+    let owner = &symbols.iter().find(|symbol| symbol["id"] == "symbol-4").unwrap()["uuid"];
+    let branch = registry["nets"].as_array().unwrap().iter().find(|net| net["anchor"]["object"] == *owner).unwrap();
     let resolved =
         cases.edit(&s, "nets.resolve_ambiguity", json!({"net":source,"anchor":branch["anchor"],"expected_revision":null}), |before, after| {
             let retired = after["project"]["net_registry"]["records"].as_array().unwrap().iter().find(|record| record["id"] == branch["id"]).unwrap();

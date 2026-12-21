@@ -3252,7 +3252,7 @@ fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     let page = body(&call(&mut server, "inspect_project_page", json!({"kind":"terminal","page_size":1})));
     let row = &page["items"][0];
     assert_eq!(row["sheet"], inspected["project"]["sheets"][0]["id"]);
-    assert_eq!(row["endpoint"], terminal);
+    assert_eq!(row["endpoint"], json!({"symbol":placed["project"]["schematic"]["symbols"][0]["id"],"terminal":"1"}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":row["endpoint"]}))), json!({"pad":pad}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":pad}))), json!({"terminal":terminal}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-3","pad":"2"}}))), json!({"terminal":terminal}));
