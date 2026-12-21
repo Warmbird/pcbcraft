@@ -102,10 +102,10 @@ fn earlier_headers_with_solder_mask_entries_open_and_save_as_format_72() {
     assert!(decode_documents(&unmasked).unwrap_err().contains("format 72 requires a front or back solder mask entry"));
     assert!(decode_documents(&with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/43")).unwrap_err().contains("solder mask"));
     // Format 99 is the newest header, for blind and buried vias, so the newer-release probe uses 100.
-    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/102");
+    let newer_header = with_board_header(&saved, SOLDER_MASK_BOARD_FORMAT, "pcbcraft-board/103");
     assert_eq!(
         decode_documents(&newer_header).unwrap_err(),
-        newer(&path, "pcbcraft-board/102", super::super::documents::UNCONNECTED_INNER_BOARD_FORMAT)
+        newer(&path, "pcbcraft-board/103", super::super::documents::UNCONNECTED_INNER_BOARD_FORMAT)
     );
 }
 

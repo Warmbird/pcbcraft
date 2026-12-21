@@ -21,7 +21,7 @@ use crate::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/100";
+const VIA_PADSTACK_BOARD_FORMAT: &str = "pcbcraft-board/101";
 const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
@@ -154,10 +154,10 @@ fn per_layer_via_pad_stack_format_100_round_trip_and_strict_gating() {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replacen(VIA_PADSTACK_BOARD_FORMAT, older, 1).into_bytes());
         let error = decode_documents(&downgraded).unwrap_err();
-        assert!(error.contains("require board format 100"), "unexpected error for {older}: {error}");
+        assert!(error.contains("require board format 101"), "unexpected error for {older}: {error}");
     }
 
-    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 100 alone is refused.
+    // Clearing the via pad stack returns to CURRENT_BOARD_FORMAT, and format 101 alone is refused.
     let via_id = view(&session).vias()[0].id;
     session.apply(SET_VIA_PAD_STACK, &json!({"vias": [via_id], "pad_stack": null, "expected_revision": session.revision()})).unwrap();
     let (plain, path, board) = save_board(&session);
@@ -165,7 +165,7 @@ fn per_layer_via_pad_stack_format_100_round_trip_and_strict_gating() {
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let mut raised = plain.clone();
     raised.insert(path, plain_text.replacen(CURRENT_BOARD_FORMAT, VIA_PADSTACK_BOARD_FORMAT, 1).into_bytes());
-    assert!(decode_documents(&raised).unwrap_err().contains("format 100 requires one"));
+    assert!(decode_documents(&raised).unwrap_err().contains("format 101 requires one"));
 }
 
 /// Gerber export flashes each layer's resolved copper diameter, omits suppressed inner lands,

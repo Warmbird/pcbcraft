@@ -272,7 +272,7 @@ fn collect_shorts<'a>(query: &ClearanceQuery, view: BoardView<'_>, islands: impl
         via_groups: resolved_groups.as_deref(),
     };
     let intent = view.project().board_intent_memberships();
-    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), found);
+    view.collect_shorts(copper, islands, &intent, |i| (geometry.items[i].name.clone(), geometry.items[i].at), false, found);
 }
 
 #[cfg(test)]
