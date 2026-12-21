@@ -10,11 +10,15 @@
 
 use crate::{
     Project,
-    erc::ConflictSeverity,
+    erc::{
+        ConflictSeverity,
+        waivers::{self, Screen},
+    },
     no_connect::{Appearance, Target},
     schematic::ElectricalType,
 };
 use serde::Serialize;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -78,6 +82,11 @@ impl Project {
     /// and internal shared symbol contacts with no external wire or label yield no warning.
     /// Read-only and deterministic.
     pub fn check_unspecified_pins(&self, revision: u64) -> Report {
+        self.screen_unspecified_pins(revision, &mut Screen::default())
+    }
+
+    /// The same check, leaving findings covered by `screen` out of the list and every total.
+    pub(crate) fn screen_unspecified_pins(&self, revision: u64, screen: &mut Screen) -> Report {
         let electrical = self.borrowed_electrical_connectivity();
         let mut wired_nets: Option<BTreeSet<usize>> = None;
         let mut unspecified_by_part: BTreeMap<u64, BTreeMap<&str, usize>> = BTreeMap::new();
@@ -127,31 +136,49 @@ impl Project {
             }
         }
 
-        let total_findings = connected.len();
-        let mut findings = Vec::with_capacity(total_findings.min(MAX_FINDINGS));
+        let mut total_findings = 0;
+        let mut findings = Vec::with_capacity(connected.len().min(MAX_FINDINGS));
         if !connected.is_empty() {
             let net_ids = self.persistent_net_ids().unwrap_or_default();
-            for ((part_ordinal, pin_index), (net_index, appearances)) in connected.into_iter().take(MAX_FINDINGS) {
+            for ((part_ordinal, pin_index), (net_index, appearances)) in connected {
                 let Some(part) = self.components.get(&part_ordinal) else {
                     continue;
                 };
                 let Some(pin) = part.definition.pins().get(pin_index) else {
                     continue;
                 };
+                let listed = findings.len() < MAX_FINDINGS;
+                if !listed && !screen.watches() {
+                    total_findings += 1;
+                    continue;
+                }
                 let (name, _) = self.effective_pin(part, pin);
                 let target = Target { part: part.id(), terminal: pin.number.clone() };
-                findings.push(Finding {
-                    key: format!("{RULE_ID}/{}/{}", target.part, target.terminal),
+                let key = format!("{RULE_ID}/{}/{}", target.part, target.terminal);
+                let circuit = || {
+                    let mut parts = vec![json!(self.effective_pin(part, pin)).to_string()];
+                    parts.extend(waivers::counted(electrical.net_names(net_index), waivers::pins_on_net(self, electrical, net_index)));
+                    parts
+                };
+                let build = |appearances| Finding {
+                    key: key.clone(),
                     rule: RULE_ID,
                     severity: ConflictSeverity::Warning,
-                    target,
+                    target: target.clone(),
                     reference: part.reference().to_owned(),
                     name: name.map(str::to_owned),
                     net_id: net_ids.get(net_index).copied().flatten(),
                     net: electrical.net_name(net_index),
                     reason: REASON,
                     appearances,
-                });
+                };
+                if screen.covers(&key, None, circuit, || waivers::Finding::UnspecifiedPin(build(appearances.clone()))) {
+                    continue;
+                }
+                total_findings += 1;
+                if listed {
+                    findings.push(build(appearances));
+                }
             }
         }
         let truncated = total_findings > findings.len();

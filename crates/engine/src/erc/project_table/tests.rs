@@ -135,7 +135,7 @@ fn previews_no_ops_and_refusals_create_no_history() {
     }
 }
 
-/// A default table writes nothing. The first change adds the block and selects project/81;
+/// A default table writes nothing. The first change adds the block and selects project/86;
 /// another edit of the same cell changes exactly that line. Reset restores the original bytes.
 /// Folder and packed saves both reopen the table; the diagnostic single-file writer refuses it.
 #[test]
@@ -147,7 +147,7 @@ fn table_is_stored_as_sorted_lines_and_round_trips() {
 
     set(&mut session, "output:output", "warning");
     let first = encode_documents(session.snapshot().unwrap()).unwrap();
-    let (removed, added) = changed_lines(&original_entry.replace(CURRENT_PROJECT_FORMAT, "pcbcraft-project/81"), &entry(&first));
+    let (removed, added) = changed_lines(&original_entry.replace(CURRENT_PROJECT_FORMAT, "pcbcraft-project/86"), &entry(&first));
     assert!(removed.is_empty(), "the first edit only adds a field: {removed:?}");
     assert_eq!(added, ["  \"erc_pin_conflicts\": {", "    \"output:output\": \"warning\"", "  },"]);
     assert!(encode(session.snapshot().unwrap()).unwrap_err().contains("ERC pin-conflict tables require split documents"));
@@ -187,7 +187,7 @@ fn custom_table_preserves_page_references() {
     assert!(entry(&shown).contains("pcbcraft-project/78"));
     set(&mut session, "output:output", "warning");
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert!(entry(&saved).contains("pcbcraft-project/81"));
+    assert!(entry(&saved).contains("pcbcraft-project/86"));
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.page_reference_settings(), session.project().unwrap().page_reference_settings());
     assert_eq!(encode_documents(reopened).unwrap(), saved);
@@ -210,7 +210,7 @@ fn custom_table_preserves_comments_and_optional_decoupling() {
         assert!(entry(&before).contains(prior));
         set(&mut session, "output:output", "warning");
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-        assert!(entry(&saved).contains("pcbcraft-project/81"));
+        assert!(entry(&saved).contains("pcbcraft-project/86"));
         assert!(crate::persistence::project_owns_comments(&saved[ENTRY_POINT]));
         assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
         session.execute(SET_PIN_CONFLICT, &json!({"reset":true,"expected_revision":session.revision()})).unwrap();
@@ -227,18 +227,13 @@ fn malformed_stored_tables_are_refused() {
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let text = entry(&saved);
     let line = "    \"output:output\": \"warning\"";
-    let format = "\"format\": \"pcbcraft-project/81\"";
+    let format = "\"format\": \"pcbcraft-project/86\"";
     let cases = [
         ("unknown cell", "non-canonical ERC pin-conflict cell `output:fuse`", text.replace(line, "    \"output:fuse\": \"warning\"")),
         ("non-canonical cell", "non-canonical ERC pin-conflict cell `output:input`", text.replace(line, "    \"output:input\": \"warning\"")),
         ("unknown severity", "unknown ERC conflict severity `fatal`", text.replace(line, "    \"output:output\": \"fatal\"")),
         ("default severity", "cell `output:output` repeats its default", text.replace(line, "    \"output:output\": \"error\"")),
         ("duplicate cell", "duplicate ERC pin-conflict cell `output:output`", text.replace(line, &format!("{line},\n{line}"))),
-        (
-            "out-of-order cells",
-            "cell `passive:input` is out of canonical table order",
-            text.replace(line, &format!("{line},\n    \"passive:input\": \"warning\"")),
-        ),
         ("empty table", "an empty ERC pin-conflict table must be omitted", text.replace(&format!("{line}\n"), "")),
         ("null table", "expected a map of ERC pin-conflict cells to severities", text.replace(&format!("{{\n{line}\n  }}"), "null")),
         ("older header", "erc_pin_conflicts requires", text.replace(format, "\"format\": \"pcbcraft-project/68\"")),
@@ -294,4 +289,30 @@ fn read_only_sessions_refuse_table_edits() {
     let refused = reader.execute(SET_PIN_CONFLICT, &json!({"cell":"output:output","severity":"ok","expected_revision":reader.revision()}));
     assert!(matches!(refused, Err(CommandError::OutOfScope { .. })), "{refused:?}");
     assert!(reader.project().unwrap().erc_pin_conflicts().is_default());
+}
+
+/// Reordered `erc_pin_conflicts` keys (for example, ASCII key order written by `serde_json::Value`)
+/// decode cleanly and re-encode in canonical table order, including through `start_from_template`.
+#[test]
+fn reordered_keys_and_templates_keep_table_in_canonical_order() {
+    let mut session = driven_net();
+    set(&mut session, "passive:input", "warning");
+    set(&mut session, "output:output", "ok");
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let canonical_block = "    \"passive:input\": \"warning\",\n    \"output:output\": \"ok\"";
+    let reordered_block = "    \"output:output\": \"ok\",\n    \"passive:input\": \"warning\"";
+    assert!(entry(&saved).contains(canonical_block));
+
+    let mut reordered = saved.clone();
+    reordered.insert(ENTRY_POINT.into(), entry(&saved).replace(canonical_block, reordered_block).into_bytes());
+    let reopened = decode_documents(&reordered).unwrap();
+    assert_eq!(reopened.erc_pin_conflicts(), session.project().unwrap().erc_pin_conflicts());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let template = session.snapshot().unwrap();
+    let copy = crate::persistence::start_from_template(&template, "From Template", &Default::default()).unwrap();
+    assert_ne!(copy.id(), template.id());
+    assert_eq!(copy.erc_pin_conflicts(), template.erc_pin_conflicts());
+    let copy_saved = encode_documents(copy).unwrap();
+    assert!(entry(&copy_saved).contains(canonical_block));
 }

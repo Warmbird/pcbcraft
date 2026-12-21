@@ -16,6 +16,7 @@ const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 /// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
 const OMITTED_WHEN_EMPTY: &[&str] = &[
     "zones",
+    "waivers",
     "arcs",
     "teardrops",
     "tracks",
@@ -31,6 +32,10 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
 ];
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
+/// The project's sparse ERC pin-conflict overrides, omitted while the table equals the defaults.
+const ERC_PIN_CONFLICTS: &str = "erc_pin_conflicts";
+/// Objects that the writer omits when empty and the reader refuses as `{}`.
+const OMITTED_EMPTY_OBJECTS: &[&str] = &[DECOUPLING, ERC_PIN_CONFLICTS];
 /// The decoupling ties in that record, one per capacitor.
 const TIES: &str = "ties";
 /// The replies of a review comment, which are read in the order they were written.
@@ -104,8 +109,8 @@ impl Merger {
     }
 
     /// Merge the value of `key` in the document at `path`. `None` omits the field: it is absent
-    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or a decoupling record that the merge
-    /// emptied.
+    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] or an object in
+    /// [`OMITTED_EMPTY_OBJECTS`] that the merge emptied.
     fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
         if let Some(value) = one_side(base, ours, theirs) {
             return value.cloned();
@@ -128,11 +133,11 @@ impl Merger {
                     Some((name.clone(), value))
                 });
                 let merged: Map<String, Value> = merged.collect();
-                (key != DECOUPLING || !merged.is_empty()).then_some(Value::Object(merged))
+                (!OMITTED_EMPTY_OBJECTS.contains(&key) || !merged.is_empty()).then_some(Value::Object(merged))
             }
-            // A copy that removed its last tie and default distance omits the record, which is the
-            // same as an empty one: the other copy's new ties still merge one by one.
-            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if key == DECOUPLING => {
+            // A copy that cleared an omitted-when-empty object omits the field, which is the same as
+            // an empty map: the other copy's disjoint entries still merge one by one.
+            (None, Some(Value::Object(_))) | (Some(Value::Object(_)), None) if OMITTED_EMPTY_OBJECTS.contains(&key) => {
                 let empty = Value::Object(Map::new());
                 self.fields(path, key, base, Some(ours.unwrap_or(&empty)), Some(theirs.unwrap_or(&empty)))
             }
