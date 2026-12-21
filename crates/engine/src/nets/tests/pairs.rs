@@ -758,89 +758,98 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
     }
 }
 
-/// The shared pair commands set, keep and clear a pair's inversion choice. Only a project with
-/// one is written as project/80, in both storage homes; clearing the last choice restores the
-/// earlier bytes, and readers refuse the choice in an earlier envelope, project/80 without one,
-/// an explicit null and an unknown value.
+/// The shared pair commands set, preserve, and reset a pair's polarity policy. Only a project
+/// with an explicit non-unspecified policy is written as project/86, in both storage homes;
+/// resetting to `unspecified` clears the stored field and restores the earlier bytes, and readers
+/// refuse `polarity_policy` in an earlier envelope, project/86 without one, an explicit null,
+/// explicit `"unspecified"`, or an unknown value.
 #[test]
-fn pair_inversion_selects_project_80_and_round_trips_in_both_storage_homes() {
+fn pair_polarity_policy_selects_project_86_and_round_trips_in_both_storage_homes() {
     for board in [false, true] {
         let (mut session, pair, _) = paired(board);
         let plain = encode_documents(session.snapshot().unwrap()).unwrap();
         let path = session.project().unwrap().instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
-        let edit = |inversion: Option<Value>| {
+        assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, None);
+        assert_eq!(session.project().unwrap().differential_pairs()[0].effective_polarity_policy(), PolarityPolicy::Unspecified);
+        let inspected_plain = session.project().unwrap().inspect_net_registry().unwrap();
+        assert!(inspected_plain["pairs"][0].get("polarity_policy").is_none());
+        assert_eq!(inspected_plain["pairs"][0]["effective_polarity_policy"], "unspecified");
+
+        let edit = |policy: Option<Value>| {
             let mut params = json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative});
-            if let Some(inversion) = inversion {
-                params["inversion"] = inversion;
+            if let Some(policy) = policy {
+                params["polarity_policy"] = policy;
             }
             params
         };
-        apply(&mut session, UPDATE_PAIR, edit(Some(json!("allowed"))));
-        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Allowed));
-        let allowed = encode_documents(session.snapshot().unwrap()).unwrap();
-        let entry: Value = serde_json::from_slice(&allowed[ENTRY_POINT]).unwrap();
+        apply(&mut session, UPDATE_PAIR, edit(Some(json!("required"))));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, Some(PolarityPolicy::Required));
+        let required_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+        let entry: Value = serde_json::from_slice(&required_docs[ENTRY_POINT]).unwrap();
         assert_eq!(entry["format"], crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
-        let mut stored: Value = serde_json::from_slice(&allowed[&path]).unwrap();
-        assert_eq!(stored_registry(&mut stored)["pairs"][0]["inversion"], "allowed");
+        let mut stored: Value = serde_json::from_slice(&required_docs[&path]).unwrap();
+        assert_eq!(stored_registry(&mut stored)["pairs"][0]["polarity_policy"], "required");
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
         }
         round_trip(&session);
-        assert_eq!(session.project().unwrap().inspect_net_registry().unwrap()["pairs"][0]["inversion"], "allowed");
+        let inspected_req = session.project().unwrap().inspect_net_registry().unwrap();
+        assert_eq!(inspected_req["pairs"][0]["polarity_policy"], "required");
+        assert_eq!(inspected_req["pairs"][0]["effective_polarity_policy"], "required");
 
-        // Omission keeps the choice; waived replaces it; null clears it and restores the old bytes.
+        // Omission keeps the policy; inversion_allowed replaces it; unspecified resets to absent and restores earlier bytes.
         apply(&mut session, UPDATE_PAIR, edit(None));
-        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), allowed);
-        apply(&mut session, UPDATE_PAIR, edit(Some(json!("waived"))));
-        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Waived));
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), required_docs);
+        apply(&mut session, UPDATE_PAIR, edit(Some(json!("inversion_allowed"))));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, Some(PolarityPolicy::InversionAllowed));
         round_trip(&session);
-        apply(&mut session, UPDATE_PAIR, edit(Some(Value::Null)));
-        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, None);
+        apply(&mut session, UPDATE_PAIR, edit(Some(json!("unspecified"))));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, None);
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), plain);
         apply(&mut session, "edit.undo", json!({}));
-        assert_eq!(session.project().unwrap().differential_pairs()[0].inversion, Some(PolarityInversion::Waived));
+        assert_eq!(session.project().unwrap().differential_pairs()[0].polarity_policy, Some(PolarityPolicy::InversionAllowed));
         let mut unknown = edit(Some(json!("sometimes")));
         unknown["expected_revision"] = json!(session.revision());
         let revision = session.revision();
         assert!(session.apply(UPDATE_PAIR, &unknown).is_err());
         assert_eq!(session.revision(), revision);
 
-        // An earlier envelope cannot hold the choice, and project/80 requires one.
-        let mut earlier: Value = serde_json::from_slice(&allowed[ENTRY_POINT]).unwrap();
+        // An earlier envelope cannot hold the policy, and project/86 requires one.
+        let mut earlier: Value = serde_json::from_slice(&required_docs[ENTRY_POINT]).unwrap();
         earlier["format"] = json!(crate::persistence::CURRENT_PROJECT_FORMAT);
-        let error = decode_documents(&replaced(&allowed, ENTRY_POINT, &earlier)).err().unwrap();
-        assert!(error.contains("requires pcbcraft-project/80"), "{error}");
+        let error = decode_documents(&replaced(&required_docs, ENTRY_POINT, &earlier)).err().unwrap();
+        assert!(error.contains("requires pcbcraft-project/86"), "{error}");
         let mut empty: Value = serde_json::from_slice(&plain[ENTRY_POINT]).unwrap();
         empty["format"] = json!(crate::persistence::PAIR_INVERSION_PROJECT_FORMAT);
         let error = decode_documents(&replaced(&plain, ENTRY_POINT, &empty)).err().unwrap();
         assert!(error.contains("that format requires one"), "{error}");
-        for invalid in [Value::Null, json!("sometimes")] {
-            let mut stored: Value = serde_json::from_slice(&allowed[&path]).unwrap();
-            stored_registry(&mut stored)["pairs"][0]["inversion"] = invalid;
-            assert!(decode_documents(&replaced(&allowed, &path, &stored)).is_err());
+        for invalid in [Value::Null, json!("unspecified"), json!("sometimes")] {
+            let mut stored: Value = serde_json::from_slice(&required_docs[&path]).unwrap();
+            stored_registry(&mut stored)["pairs"][0]["polarity_policy"] = invalid;
+            assert!(decode_documents(&replaced(&required_docs, &path, &stored)).is_err());
         }
     }
 }
 
-/// Project/80 only owns the `comments` folder when `comments` is `true`, so pair inversion without
-/// comments does not claim a user `comments` folder, while a project with both round-trips its
-/// review comments and downgrades cleanly to project/79 when the last inversion choice is cleared.
+/// Project/86 only owns the `comments` folder when `comments` is `true`, so pair polarity policy
+/// without comments does not claim a user `comments` folder, while a project with both round-trips
+/// its review comments and downgrades cleanly when the last explicit policy is reset.
 #[test]
-fn pair_inversion_and_review_comments_share_project_80_cleanly() {
+fn pair_polarity_policy_and_review_comments_share_project_86_cleanly() {
     use crate::persistence::{PAIR_INVERSION_PROJECT_FORMAT, project_owns_comments};
 
     let (mut session, pair, _) = paired(false);
-    let edit = |inversion: Value| json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative,"inversion":inversion});
+    let edit = |policy: Value| json!({"pair":pair.id,"name":"Signal","positive":pair.positive,"negative":pair.negative,"polarity_policy":policy});
 
-    // Pair inversion alone selects /80 without claiming the comments folder.
-    apply(&mut session, UPDATE_PAIR, edit(json!("allowed")));
-    let inversion_only = encode_documents(session.snapshot().unwrap()).unwrap();
-    let entry: Value = serde_json::from_slice(&inversion_only[ENTRY_POINT]).unwrap();
+    // Explicit polarity policy alone selects /86 without claiming the comments folder.
+    apply(&mut session, UPDATE_PAIR, edit(json!("inversion_allowed")));
+    let policy_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&policy_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], PAIR_INVERSION_PROJECT_FORMAT);
     assert!(entry.get("comments").is_none());
-    assert!(!project_owns_comments(&inversion_only[ENTRY_POINT]));
+    assert!(!project_owns_comments(&policy_only[ENTRY_POINT]));
 
-    // Adding a review comment sets `"comments": true` in /80 and preserves both on reopen.
+    // Adding a review comment sets `"comments": true` in /86 and preserves both on reopen.
     apply(&mut session, crate::review_comments::ADD, json!({"text":"Check pair polarity","author":"Ada","at":{"x_nm":0,"y_nm":0}}));
     let both = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
@@ -848,11 +857,11 @@ fn pair_inversion_and_review_comments_share_project_80_cleanly() {
     assert!(project_owns_comments(&both[ENTRY_POINT]));
     let reopened = decode_documents(&both).unwrap();
     assert_eq!(reopened.review_comments().len(), 1);
-    assert_eq!(reopened.differential_pairs()[0].inversion, Some(PolarityInversion::Allowed));
+    assert_eq!(reopened.differential_pairs()[0].polarity_policy, Some(PolarityPolicy::InversionAllowed));
     assert_eq!(encode_documents(reopened).unwrap(), both);
 
-    // Clearing the inversion choice drops back to /79 while still owning comments.
-    apply(&mut session, UPDATE_PAIR, edit(Value::Null));
+    // Resetting the polarity policy drops back to /79 while still owning comments.
+    apply(&mut session, UPDATE_PAIR, edit(json!("unspecified")));
     let comments_only = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&comments_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/79");

@@ -23,7 +23,7 @@ pub use pair_commands::{CREATE_PAIR, PairEditJob, PairEditSource, PreparedPairEd
 pub use pair_proposal::{MAX_SUFFIX_CHARS, PROPOSE_PAIRS, PairCandidate, PairProposal, PairProposalJob, PairSkipReason, SkippedPairNet};
 pub(crate) use pair_proposal::{suffix_schema as pair_suffix_schema, valid_suffix_text as valid_pair_suffix_text};
 pub(crate) use pairs::name_schema as pair_name_schema;
-pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState, PolarityInversion};
+pub use pairs::{MAX_PAIR_NAME_CHARS, MAX_PAIRS, Pair, PairState, PolarityPolicy};
 pub(crate) use pairs::{PairMemberResolver, PairMemberStatus};
 mod properties;
 mod reconcile;

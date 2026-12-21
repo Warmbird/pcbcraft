@@ -4242,15 +4242,15 @@ fn named_differential_pairs_create_and_remove_through_live_targets() {
     click_handle(&mut h, &format!("{scope}:negative"));
     let neg_handle = format!("{scope}:negative:{}", net_ids[1]);
     click_handle(&mut h, &neg_handle);
-    click_handle(&mut h, &format!("{scope}:inversion"));
-    click_handle(&mut h, &format!("{scope}:inversion:allowed"));
+    click_handle(&mut h, &format!("{scope}:polarity_policy"));
+    click_handle(&mut h, &format!("{scope}:polarity_policy:inversion_allowed"));
     click_handle(&mut h, "button:Save pair");
     wait_revision(&mut h, revision + 1);
 
     let pairs = h.state().session.project().unwrap().differential_pairs();
     assert_eq!(pairs.len(), 1);
     let pair_id = pairs[0].id;
-    assert_eq!(pairs[0].inversion, Some(pcbcraft_engine::nets::PolarityInversion::Allowed));
+    assert_eq!(pairs[0].polarity_policy, Some(pcbcraft_engine::nets::PolarityPolicy::InversionAllowed));
     assert_eq!(pairs[0].name, "USB data");
     assert_eq!((pairs[0].positive, pairs[0].negative), (net_ids[0], net_ids[1]));
 

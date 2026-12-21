@@ -354,13 +354,24 @@ struct TerminalFile {
     #[serde(default)]
     name: Option<String>,
     electrical_type: ElectricalType,
+    #[serde(default, deserialize_with = "authored_partner_terminal_id")]
+    partner_terminal_id: Option<String>,
     #[serde(default, deserialize_with = "authored_differential_polarity")]
-    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
+    role: Option<crate::schematic::DifferentialPolarity>,
     #[serde(default, deserialize_with = "alternate_list")]
     alternates: Option<Vec<crate::schematic::AlternatePinFunction>>,
 }
 
-/// Reject explicit null or invalid differential-polarity spellings on library terminals.
+/// Reject explicit null or empty `partner_terminal_id` values on library terminals.
+pub(crate) fn authored_partner_terminal_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let partner = String::deserialize(d)?;
+    if partner.trim().len() == 0 {
+        return Err(serde::de::Error::custom("partner_terminal_id cannot be empty"));
+    }
+    Ok(Some(partner))
+}
+
+/// Reject explicit null or invalid differential-role spellings on library terminals.
 pub(crate) fn authored_differential_polarity<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::schematic::DifferentialPolarity>, D::Error> {
@@ -538,9 +549,11 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         validate_swap_groups_json(swap_groups)?;
     }
     if format_version < 13
-        && value["terminals"].as_array().is_some_and(|terminals| terminals.iter().any(|pin| pin.get("differential_polarity").is_some()))
+        && value["terminals"]
+            .as_array()
+            .is_some_and(|terminals| terminals.iter().any(|pin| pin.get("partner_terminal_id").is_some() || pin.get("role").is_some()))
     {
-        return Err(format!("`differential_polarity` requires {SYMBOL_FORMAT_V13}."));
+        return Err(format!("`partner_terminal_id` and `role` require {SYMBOL_FORMAT_V13}."));
     }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == SWAP_GROUP_FORMAT_VERSION && file.swap_groups.is_empty() {
@@ -661,7 +674,8 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
                 offset: Point { x_nm, y_nm },
                 name: terminal.name.clone(),
                 electrical_type: terminal.electrical_type,
-                differential_polarity: terminal.differential_polarity,
+                partner_terminal_id: terminal.partner_terminal_id.clone(),
+                role: terminal.role,
                 alternates: terminal.alternates.clone().unwrap_or_default(),
             });
         }
@@ -691,6 +705,12 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         .collect::<Result<Vec<_>, _>>()?;
     if !file.swap_groups.is_empty() {
         file.swap_groups.validate(&pins, &units)?;
+    }
+    if !draft {
+        let issues = crate::schematic::diagnose_differential_terminals(&pins);
+        if let Some(first) = issues.first() {
+            return Err(first.message.clone());
+        }
     }
     Ok(SymbolDefinition {
         format_version,
@@ -874,7 +894,8 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
                 id: &pin.number,
                 name: pin.name.as_deref(),
                 electrical_type: pin.electrical_type,
-                differential_polarity: pin.differential_polarity,
+                partner_terminal_id: pin.partner_terminal_id.as_deref(),
+                role: pin.role,
                 alternates: &pin.alternates,
             })
             .collect(),
@@ -940,7 +961,9 @@ struct SavedTerminal<'a> {
     name: Option<&'a str>,
     electrical_type: ElectricalType,
     #[serde(skip_serializing_if = "Option::is_none")]
-    differential_polarity: Option<crate::schematic::DifferentialPolarity>,
+    partner_terminal_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<crate::schematic::DifferentialPolarity>,
     #[serde(skip_serializing_if = "<[crate::schematic::AlternatePinFunction]>::is_empty")]
     alternates: &'a [crate::schematic::AlternatePinFunction],
 }

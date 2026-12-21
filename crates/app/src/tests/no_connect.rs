@@ -1712,15 +1712,15 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
         "license": "MIT OR Apache-2.0",
     });
     let symbol = json!({
-        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V12,
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V13,
         "id": "usb-port",
         "revision": 1,
         "name": "USB Port",
         "reference_prefix": "U",
         "default_value": "USB",
         "terminals": [
-            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "differential_polarity": "positive"},
-            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "differential_polarity": "negative"}
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"}
         ],
         "units": [{
             "id": "main",
@@ -1791,9 +1791,8 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     open_erc(&mut h);
     let revision = h.state().session.revision();
     h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
-    h.get_by_label(
-        "Differential pair USB · Error · Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.",
-    );
+    h.get_by_label("Differential pair USB · Warning");
+    h.get_by_label("Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1 (policy unspecified).");
 
     let (shown, _) = h.state().session.erc_report().unwrap();
     let ctx = egui::Context::default();

@@ -3559,13 +3559,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "inversion": {
-            "enum": [
-              "allowed",
-              "waived",
-              null
-            ]
-          },
           "name": {
             "maxLength": 200,
             "minLength": 1,
@@ -3593,6 +3586,13 @@
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
+          },
+          "polarity_policy": {
+            "enum": [
+              "unspecified",
+              "required",
+              "inversion_allowed"
+            ]
           },
           "positive": {
             "format": "uuid",
@@ -4923,13 +4923,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "inversion": {
-            "enum": [
-              "allowed",
-              "waived",
-              null
-            ]
-          },
           "name": {
             "maxLength": 200,
             "minLength": 1,
@@ -4957,6 +4950,13 @@
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
+          },
+          "polarity_policy": {
+            "enum": [
+              "unspecified",
+              "required",
+              "inversion_allowed"
+            ]
           },
           "positive": {
             "format": "uuid",

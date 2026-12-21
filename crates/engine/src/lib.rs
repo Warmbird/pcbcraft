@@ -1226,11 +1226,7 @@ impl ParamKind {
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
-            Self::PairInversion => {
-                let mut values: Vec<Value> = nets::PolarityInversion::ALL.map(|value| json!(value.as_str())).into();
-                values.push(Value::Null);
-                json!({"enum":values})
-            }
+            Self::PairInversion => json!({"type":"string", "enum":nets::PolarityPolicy::ALL.map(nets::PolarityPolicy::as_str)}),
             Self::LabelShape => {
                 let mut shapes: Vec<Value> = hierarchy::Direction::ALL.map(|d| json!(d.as_str())).into();
                 shapes.push(Value::Null);
@@ -2392,7 +2388,7 @@ impl ParamKind {
             Self::SheetExtent if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Direction if serde_json::from_value::<hierarchy::Direction>(value.clone()).is_ok() => Ok(()),
             Self::LabelShape if value.is_null() || value.as_str().and_then(net_labels::parse_shape).is_some() => Ok(()),
-            Self::PairInversion if value.is_null() || value.as_str().and_then(nets::PolarityInversion::parse).is_some() => Ok(()),
+            Self::PairInversion if value.as_str().and_then(nets::PolarityPolicy::parse).is_some() => Ok(()),
             Self::Paper if value.as_str().and_then(sheets::page::Paper::parse).is_some() => Ok(()),
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
             Self::SheetTemplate if value.is_null() || serde_json::from_value::<sheets::template::TemplateRef>(value.clone()).is_ok() => Ok(()),
@@ -2545,7 +2541,7 @@ impl ParamKind {
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
             Self::LabelShape => Err("must be input, output, bidirectional, tri_state, passive or null"),
-            Self::PairInversion => Err("must be allowed, waived or null"),
+            Self::PairInversion => Err("must be unspecified, required or inversion_allowed"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
             Self::Orientation => Err("must be landscape or portrait"),
@@ -3026,10 +3022,10 @@ const PAIR_DRY_RUN: Param = Param {
     summary: "Validate and describe the change without publishing or adding an Undo step",
 };
 const PAIR_INVERSION: Param = Param {
-    name: "inversion",
+    name: "polarity_policy",
     kind: ParamKind::PairInversion,
     required: false,
-    summary: "Swapped members: allowed reports them as a note, waived also leaves the note out of ERC, null makes a swap an error; omitted keeps the current choice",
+    summary: "Polarity swap policy: unspecified (warning, default), required (error), or inversion_allowed (information); omitted defaults to unspecified on create and preserves the current policy on update",
 };
 const PAIR_REVIEWED: Param =
     Param { name: "reviewed", kind: ParamKind::Flag, required: false, summary: "Clear NeedsReview when both resulting member nets are active" };

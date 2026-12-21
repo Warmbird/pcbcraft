@@ -413,6 +413,8 @@ fn rule_label(rule: &str) -> &'static str {
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         "missing_positive_net" => "Missing positive net for differential pair",
         "missing_negative_net" => "Missing negative net for differential pair",
+        "polarity_swapped" => "Differential pair polarity swapped",
+        "wrong_physical_partner" => "Differential pair wrong physical partner",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -535,6 +537,24 @@ impl<'a> Rows<'a> {
                 issue: Some(finding.rule),
                 waiver: None,
             },
+            Finding::DifferentialPairPolarity(finding) => {
+                let severity = match finding.severity {
+                    "error" => "Error",
+                    "warning" => "Warning",
+                    "information" => "Information",
+                    other => other,
+                };
+                let label = format!("{} pin {}", finding.target.part_reference, finding.target.terminal);
+                Row {
+                    target: None,
+                    label,
+                    summary: format!("Differential pair {} · {severity}", finding.target.pair_name),
+                    detail: Some(finding.message.clone()),
+                    positions: finding.appearances.iter().map(Navigation::from).collect(),
+                    issue: Some(finding.rule),
+                    waiver: None,
+                }
+            }
         }
     }
 
@@ -612,6 +632,7 @@ impl<'a> Rows<'a> {
         }
         if let Some(pairs) = report.differential_pair() {
             rows.extend(pairs.findings.iter().map(|found| self.open(&found.key, None, &Finding::DifferentialPair(found.clone()))));
+            rows.extend(pairs.polarity_findings.iter().map(|found| self.open(&found.key, None, &Finding::DifferentialPairPolarity(found.clone()))));
         }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));

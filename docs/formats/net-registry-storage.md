@@ -65,14 +65,17 @@ relationship keeps its original pair and member UUIDs without following
 successors and transitions to `needs_review` with a review reason. Creating a
 pair or changing its endpoints requires active (live) member nets.
 
-An optional `inversion` member says how the
+An optional `polarity_policy` member says how the
 [electrical rules check](../automation/board-commands.md#electrical-rules-check) treats a
-member wired to a pin of the opposite explicit polarity: omitted, the swap is an error;
-`"allowed"` (for receivers that tolerate lane inversion) reports it as a note; `"waived"`
-also leaves that note out of the report. `null` and other values are refused. A project
-with any pair that has `inversion` is written as `pcbcraft-project/80`, so earlier
-readers report a newer file; that format requires such a pair, and its instance header
-is unchanged.
+member wired to a fixed-function terminal of the opposite explicit role: omitted (effective
+`"unspecified"`), the swap is a warning; `"required"` reports an error; `"inversion_allowed"`
+(for receivers that tolerate lane inversion) reports an informational finding. Known wrong
+fixed-function physical partner connections are independent errors under every policy.
+`null`, explicit `"unspecified"`, and unknown values are refused on disk. A project with any
+pair that sets `polarity_policy` is written as `pcbcraft-project/86`, so earlier readers
+report a newer file; that format requires such a pair, and its instance header is unchanged.
+Resetting a pair to `"unspecified"` via `nets.update_pair` clears the stored field and
+restores the earlier project envelope when no other pair sets an explicit policy.
 
 The current project and instance formats accept optional pairs. Historical
 project/45 and instances/8 require pairs. A present `pairs` array must be

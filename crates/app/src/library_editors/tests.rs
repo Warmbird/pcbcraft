@@ -1808,7 +1808,7 @@ fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
     let mut app = PcbApp::default();
     let id = app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     app.run_window_command(&Context::default(), "app.library_focus", &json!({"document":id})).unwrap();
-    let Primitive::Pin { number, at, differential_polarity, alternates, appearance, .. } =
+    let Primitive::Pin { number, at, partner_terminal_id, role, alternates, appearance, .. } =
         app.library_editors.documents[&id].session.snapshot().objects[&1].clone()
     else {
         panic!("pin 1 expected")
@@ -1818,7 +1818,7 @@ fn pin_tool_in_added_unit_takes_a_number_unused_by_every_unit() {
         number,
         name: Some("VCC".into()),
         electrical_type: ElectricalType::PowerIn,
-        differential_polarity,
+        partner_terminal_id, role,
         alternates,
         at,
         appearance,

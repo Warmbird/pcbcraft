@@ -246,11 +246,11 @@ impl Row {
         let label = if self.number.trim().is_empty() { "a new pin".to_owned() } else { format!("pin {}", self.number) };
         let length = |text: &str, what: &str| units::parse_length(text, Unit::Mm).map_err(|e| format!("{what} of {label}: {e}"));
         let at = Point { x_nm: length(&self.x, "X")?, y_nm: length(&self.y, "Y")? };
-        let (differential_polarity, alternates, previous) = match &self.original {
-            Some(Primitive::Pin { differential_polarity, alternates, appearance, .. }) => {
-                (*differential_polarity, alternates.clone(), appearance.clone())
+        let (partner_terminal_id, role, alternates, previous) = match &self.original {
+            Some(Primitive::Pin { partner_terminal_id, role, alternates, appearance, .. }) => {
+                (partner_terminal_id.clone(), *role, alternates.clone(), appearance.clone())
             }
-            _ => (None, Vec::new(), Some(PinAppearance::default())),
+            _ => (None, None, Vec::new(), Some(PinAppearance::default())),
         };
         let appearance = if self.length.trim().is_empty() && previous.is_none() {
             None
@@ -263,7 +263,8 @@ impl Row {
             number: number.into(),
             name: (!name.is_empty()).then(|| name.to_owned()),
             electrical_type: TYPES[self.electrical_type],
-            differential_polarity,
+            partner_terminal_id,
+            role,
             alternates,
             at,
             appearance,

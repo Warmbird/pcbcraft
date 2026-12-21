@@ -125,9 +125,9 @@ fn package_completion_matches_ranked_alternate_parts() {
 }
 
 /// Build a symbol-format-12 quad with optional explicit differential polarity on named terminals.
-fn quad_with_polarities(polarities: &[(&str, &str)]) -> Session {
+fn quad_with_polarities(polarities: &[(&str, &str, &str)]) -> Session {
     let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
-    symbol["format"] = json!(library::SYMBOL_FORMAT_V12);
+    symbol["format"] = json!(library::SYMBOL_FORMAT_V13);
     symbol["name"] = json!("Illustrative quad amplifier");
     symbol["default_value"] = json!("Quad amplifier");
     let template = symbol["units"][0].clone();
@@ -140,8 +140,9 @@ fn quad_with_polarities(polarities: &[(&str, &str)]) -> Session {
             let number = (5 + index * 2 + pin).to_string();
             unit["pins"][pin]["terminal"] = json!(number);
             let mut terminal = json!({"id":number,"name":name,"electrical_type":kind});
-            if let Some(&(_, polarity)) = polarities.iter().find(|&&(target, _)| target == number) {
-                terminal["differential_polarity"] = json!(polarity);
+            if let Some(&(_, partner, role)) = polarities.iter().find(|&&(target, _, _)| target == number) {
+                terminal["partner_terminal_id"] = json!(partner);
+                terminal["role"] = json!(role);
             }
             terminals.push(terminal);
         }
@@ -155,7 +156,19 @@ fn quad_with_polarities(polarities: &[(&str, &str)]) -> Session {
 /// Opposite or unmarked differential polarity blocks a transfer; matching polarities still merge.
 #[test]
 fn package_completion_matches_declared_differential_polarity() {
-    for polarities in [&[("5", "positive")][..], &[("5", "positive"), ("7", "negative"), ("9", "negative"), ("11", "negative")][..]] {
+    for polarities in [
+        &[("5", "6", "positive"), ("6", "5", "negative")][..],
+        &[
+            ("5", "6", "positive"),
+            ("6", "5", "negative"),
+            ("7", "8", "negative"),
+            ("8", "7", "positive"),
+            ("9", "10", "negative"),
+            ("10", "9", "positive"),
+            ("11", "12", "negative"),
+            ("12", "11", "positive"),
+        ][..],
+    ] {
         let mut session = quad_with_polarities(polarities);
         place_loose(&mut session, 1, None);
         let before = session.snapshot().unwrap();
@@ -172,14 +185,14 @@ fn package_completion_matches_declared_differential_polarity() {
     }
 
     let mut session = quad_with_polarities(&[
-        ("5", "positive"),
-        ("6", "negative"),
-        ("7", "positive"),
-        ("8", "negative"),
-        ("9", "negative"),
-        ("10", "positive"),
-        ("11", "negative"),
-        ("12", "positive"),
+        ("5", "6", "positive"),
+        ("6", "5", "negative"),
+        ("7", "8", "positive"),
+        ("8", "7", "negative"),
+        ("9", "10", "negative"),
+        ("10", "9", "positive"),
+        ("11", "12", "negative"),
+        ("12", "11", "positive"),
     ]);
     place_loose(&mut session, 1, None);
     let before = session.snapshot().unwrap();
@@ -197,11 +210,11 @@ fn package_completion_matches_declared_differential_polarity() {
     assert_eq!(after.components().count(), 1);
     let moved_pins = after.symbols()[1].unit_definition().pins();
     assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "7").unwrap().differential_polarity,
+        moved_pins.iter().find(|pin| pin.number == "7").unwrap().role,
         Some(crate::schematic::DifferentialPolarity::Positive)
     );
     assert_eq!(
-        moved_pins.iter().find(|pin| pin.number == "8").unwrap().differential_polarity,
+        moved_pins.iter().find(|pin| pin.number == "8").unwrap().role,
         Some(crate::schematic::DifferentialPolarity::Negative)
     );
 

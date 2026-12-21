@@ -176,6 +176,169 @@ impl DifferentialPolarity {
             Self::Negative => "negative",
         }
     }
+
+    /// Opposite role of a reciprocal fixed-function differential terminal pair.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Positive => Self::Negative,
+            Self::Negative => Self::Positive,
+        }
+    }
+}
+
+/// Specific validation problem on a symbol terminal's declared differential-pair metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DifferentialTerminalIssueKind {
+    SelfLink,
+    MissingTarget,
+    MissingPartner,
+    MissingRole,
+    OneSidedLink,
+    SameRole,
+    ConflictingAssignment,
+}
+
+/// One diagnostic on a symbol terminal's explicit differential-pair metadata.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct DifferentialTerminalIssue {
+    pub terminal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partner_terminal_id: Option<String>,
+    pub kind: DifferentialTerminalIssueKind,
+    pub message: String,
+}
+
+/// Diagnose every invalid or incomplete fixed-function differential-pair relationship across a
+/// symbol's logical terminals. Terminals with neither `partner_terminal_id` nor `role` are
+/// undeclared and produce no diagnostics.
+pub fn diagnose_differential_terminals(pins: &[PinDefinition]) -> Vec<DifferentialTerminalIssue> {
+    use std::collections::BTreeMap;
+    let by_id: BTreeMap<&str, &PinDefinition> = pins.iter().map(|pin| (pin.number.as_str(), pin)).collect();
+    let mut incoming: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for pin in pins {
+        if let Some(partner) = pin.partner_terminal_id.as_deref() {
+            incoming.entry(partner).or_default().push(pin.number.as_str());
+        }
+    }
+    let mut issues = Vec::new();
+    for pin in pins {
+        if pin.partner_terminal_id.is_none() && pin.role.is_none() {
+            continue;
+        }
+        let id = pin.number.as_str();
+        let Some(partner_id) = pin.partner_terminal_id.as_deref() else {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: None,
+                kind: DifferentialTerminalIssueKind::MissingPartner,
+                message: format!("Terminal {id} sets a differential role without a partner_terminal_id."),
+            });
+            continue;
+        };
+        if pin.role.is_none() {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: Some(partner_id.to_owned()),
+                kind: DifferentialTerminalIssueKind::MissingRole,
+                message: format!("Terminal {id} sets partner_terminal_id {partner_id} without a differential role."),
+            });
+        }
+        if partner_id == id {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: Some(partner_id.to_owned()),
+                kind: DifferentialTerminalIssueKind::SelfLink,
+                message: format!("Terminal {id} cannot reference itself as partner_terminal_id."),
+            });
+            continue;
+        }
+        let Some(partner) = by_id.get(partner_id).copied() else {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: Some(partner_id.to_owned()),
+                kind: DifferentialTerminalIssueKind::MissingTarget,
+                message: format!("Terminal {id} references missing partner_terminal_id {partner_id}."),
+            });
+            continue;
+        };
+        let target_claimants = incoming.get(partner_id).map_or(0, Vec::len);
+        let self_claimants = incoming.get(id).map_or(0, Vec::len);
+        if target_claimants > 1 || self_claimants > 1 {
+            issues.push(DifferentialTerminalIssue {
+                terminal: pin.number.clone(),
+                partner_terminal_id: Some(partner_id.to_owned()),
+                kind: DifferentialTerminalIssueKind::ConflictingAssignment,
+                message: format!("Terminal {id} has a conflicting differential partner assignment with {partner_id}."),
+            });
+            continue;
+        }
+        match partner.partner_terminal_id.as_deref() {
+            Some(back) if back == id => {
+                if let (Some(role), Some(partner_role)) = (pin.role, partner.role)
+                    && role == partner_role
+                {
+                    issues.push(DifferentialTerminalIssue {
+                        terminal: pin.number.clone(),
+                        partner_terminal_id: Some(partner_id.to_owned()),
+                        kind: DifferentialTerminalIssueKind::SameRole,
+                        message: format!(
+                            "Terminals {id} and {partner_id} declare the same differential role ({}).",
+                            role.as_str()
+                        ),
+                    });
+                }
+            }
+            Some(other) => {
+                issues.push(DifferentialTerminalIssue {
+                    terminal: pin.number.clone(),
+                    partner_terminal_id: Some(partner_id.to_owned()),
+                    kind: DifferentialTerminalIssueKind::ConflictingAssignment,
+                    message: format!("Terminal {id} names partner {partner_id}, which instead names {other}."),
+                });
+            }
+            None => {
+                issues.push(DifferentialTerminalIssue {
+                    terminal: pin.number.clone(),
+                    partner_terminal_id: Some(partner_id.to_owned()),
+                    kind: DifferentialTerminalIssueKind::OneSidedLink,
+                    message: format!("Terminal {id} names partner {partner_id}, which does not link back."),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// Return only the authoritative, valid, reciprocal, opposite-role fixed-function differential
+/// terminals of a symbol, keyed by terminal ID. Invalid or incomplete terminals are omitted so
+/// checks never guess pairings or infer wiring errors from broken metadata.
+pub fn valid_differential_terminals(pins: &[PinDefinition]) -> std::collections::BTreeMap<String, (usize, String, DifferentialPolarity)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let by_id: BTreeMap<&str, (usize, &PinDefinition)> = pins.iter().enumerate().map(|(idx, pin)| (pin.number.as_str(), (idx, pin))).collect();
+    let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
+    for pin in pins {
+        if let Some(partner) = pin.partner_terminal_id.as_deref() {
+            *incoming.entry(partner).or_default() += 1;
+        }
+    }
+    let bad: BTreeSet<&str> = incoming.iter().filter(|&(_, &count)| count > 1).map(|(&id, _)| id).collect();
+    let mut valid = BTreeMap::new();
+    for (idx, pin) in pins.iter().enumerate() {
+        let (Some(partner_id), Some(role)) = (pin.partner_terminal_id.as_deref(), pin.role) else {
+            continue;
+        };
+        if partner_id == pin.number || bad.contains(pin.number.as_str()) || bad.contains(partner_id) {
+            continue;
+        }
+        let Some(&(_, partner)) = by_id.get(partner_id) else {
+            continue;
+        };
+        if partner.partner_terminal_id.as_deref() == Some(pin.number.as_str()) && partner.role == Some(role.opposite()) {
+            valid.insert(pin.number.clone(), (idx, partner_id.to_owned(), role));
+        }
+    }
+    valid
 }
 
 /// One pin of a symbol: its number, geometry, primary function and declared alternatives.
@@ -186,8 +349,10 @@ pub struct PinDefinition {
     pub offset: Point,
     pub name: Option<String>,
     pub electrical_type: ElectricalType,
-    /// Explicit differential polarity for `pcbcraft-symbol/12` terminals; never inferred from names.
-    pub differential_polarity: Option<DifferentialPolarity>,
+    /// Explicit fixed-function differential partner terminal ID (`pcbcraft-symbol/13`); never inferred from names.
+    pub partner_terminal_id: Option<String>,
+    /// Explicit fixed-function differential role (`positive` or `negative`) for `pcbcraft-symbol/13` terminals; never inferred from names.
+    pub role: Option<DifferentialPolarity>,
     /// Declared alternatives, shared across every appearance of this terminal.
     pub alternates: Vec<AlternatePinFunction>,
     /// None preserves legacy definitions whose pin leads are separate drawing strokes.
@@ -717,8 +882,11 @@ impl SymbolPlacement {
                 if let Some(name) = name {
                     pin["name"] = json!(name);
                 }
-                if let Some(polarity) = definition.differential_polarity {
-                    pin["differential_polarity"] = json!(polarity.as_str());
+                if let Some(partner) = &definition.partner_terminal_id {
+                    pin["partner_terminal_id"] = json!(partner);
+                }
+                if let Some(role) = definition.role {
+                    pin["role"] = json!(role.as_str());
                 }
                 if !definition.alternates.is_empty() {
                     pin["alternates"] = json!(definition.alternates);

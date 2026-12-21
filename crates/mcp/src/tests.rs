@@ -689,15 +689,15 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
         "license": "MIT OR Apache-2.0",
     });
     let symbol = json!({
-        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V12,
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V13,
         "id": "usb-port",
         "revision": 1,
         "name": "USB Port",
         "reference_prefix": "U",
         "default_value": "USB",
         "terminals": [
-            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "differential_polarity": "positive"},
-            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "differential_polarity": "negative"}
+            {"id": "1", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"}
         ],
         "units": [{
             "id": "main",
@@ -775,7 +775,7 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     assert_eq!(dp_rule["total_findings"], 1);
     let finding = &dp_rule["result"]["differential_pair_check"]["polarity_findings"][0];
     assert_eq!(finding["rule"], "polarity_swapped");
-    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["severity"], "warning");
     assert_eq!(finding["target"]["pair_name"], "USB");
     assert_eq!(finding["target"]["net_name"], "USB_P");
     assert_eq!(finding["target"]["part_reference"], "U1");
@@ -783,17 +783,26 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     assert_eq!(finding["target"]["pin_name"], "D-");
     assert_eq!(crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::REPORT,"params":{},"inspect":false})).unwrap(), ran);
 
-    // The pair's inversion choice is set through the public pair command: allowed makes the
-    // same swap a note, and the rule then reports no error.
-    let update = json!({
+    // Polarity required promotes the swap to an error; inversion_allowed makes it information.
+    let update_req = json!({
         "pair": "00000000-0000-0000-0000-000000009100", "name": "USB", "positive": pos_id, "negative": neg_id,
-        "inversion": "allowed", "expected_revision": s.revision()
+        "polarity_policy": "required", "expected_revision": s.revision()
     });
-    crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update})).unwrap();
-    let noted = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
-    let noted = &noted["erc_report"]["rules"][5]["result"]["differential_pair_check"];
-    assert_eq!(noted["polarity_findings"][0]["severity"], "note");
-    assert_eq!((noted["total_findings"].clone(), noted["total_errors"].clone()), (json!(1), json!(0)));
+    crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update_req})).unwrap();
+    let req = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    let req = &req["erc_report"]["rules"][5]["result"]["differential_pair_check"];
+    assert_eq!(req["polarity_findings"][0]["severity"], "error");
+    assert_eq!((req["total_findings"].clone(), req["total_errors"].clone()), (json!(1), json!(1)));
+
+    let update_inv = json!({
+        "pair": "00000000-0000-0000-0000-000000009100", "name": "USB", "positive": pos_id, "negative": neg_id,
+        "polarity_policy": "inversion_allowed", "expected_revision": s.revision()
+    });
+    crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update_inv})).unwrap();
+    let info = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
+    let info = &info["erc_report"]["rules"][5]["result"]["differential_pair_check"];
+    assert_eq!(info["polarity_findings"][0]["severity"], "information");
+    assert_eq!((info["total_findings"].clone(), info["total_errors"].clone()), (json!(1), json!(0)));
 
     s.apply(
         net_labels::SET,

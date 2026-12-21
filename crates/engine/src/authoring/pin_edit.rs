@@ -22,8 +22,13 @@ pub enum PinChange {
 }
 
 /// Pin metadata shared by every appearance of one terminal number across units.
-type Shared =
-    (Option<String>, crate::schematic::ElectricalType, Option<crate::schematic::DifferentialPolarity>, Vec<crate::schematic::AlternatePinFunction>);
+type Shared = (
+    Option<String>,
+    crate::schematic::ElectricalType,
+    Option<String>,
+    Option<crate::schematic::DifferentialPolarity>,
+    Vec<crate::schematic::AlternatePinFunction>,
+);
 
 /// Apply pin-table changes to a candidate item, allocating inserted IDs from `cursor`.
 ///
@@ -119,12 +124,13 @@ pub(super) fn apply(item: &mut Item, changes: Vec<PinChange>, cursor: &mut u64) 
     }
     for objects in std::iter::once(&mut item.objects).chain(item.other_units.values_mut()) {
         for primitive in objects.values_mut() {
-            if let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } = primitive
-                && let Some((shared_name, shared_type, shared_polarity, shared_alternates)) = shared.get(number.as_str())
+            if let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, .. } = primitive
+                && let Some((shared_name, shared_type, shared_partner, shared_role, shared_alternates)) = shared.get(number.as_str())
             {
                 name.clone_from(shared_name);
                 *electrical_type = *shared_type;
-                *differential_polarity = *shared_polarity;
+                *partner_terminal_id = shared_partner.clone();
+                *role = *shared_role;
                 alternates.clone_from(shared_alternates);
             }
         }
@@ -151,8 +157,8 @@ fn unit_objects<'a>(item: &'a mut Item, unit: &str) -> Result<&'a mut BTreeMap<u
 /// The terminal number and the metadata that all of its unit appearances share.
 fn shared_metadata(primitive: &Primitive) -> Option<(String, Shared)> {
     match primitive {
-        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } => {
-            Some((number.clone(), (name.clone(), *electrical_type, *differential_polarity, alternates.clone())))
+        Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, .. } => {
+            Some((number.clone(), (name.clone(), *electrical_type, partner_terminal_id.clone(), *role, alternates.clone())))
         }
         _ => None,
     }

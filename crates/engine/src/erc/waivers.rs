@@ -88,6 +88,7 @@ pub enum Finding {
     PinConflict(super::pin_conflict::Finding),
     VoltageRating(super::voltage_rating::Finding),
     DifferentialPair(super::differential_pair::Finding),
+    DifferentialPairPolarity(super::differential_pair::PolarityFinding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

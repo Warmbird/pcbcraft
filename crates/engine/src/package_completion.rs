@@ -349,7 +349,8 @@ fn pin_map(symbol: &SymbolPlacement, slot: usize) -> Option<Vec<(Terminal, Termi
                 pin.offset == other.offset
                     && pin.name == other.name
                     && pin.electrical_type == other.electrical_type
-                    && pin.differential_polarity == other.differential_polarity
+                    && pin.partner_terminal_id.is_some() == other.partner_terminal_id.is_some()
+                    && pin.role == other.role
                     && pin.alternates == other.alternates
                     && pin.appearance == other.appearance
             };

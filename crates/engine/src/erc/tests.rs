@@ -995,7 +995,7 @@ fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
 }
 
 /// Build an in-memory native symbol library containing one USB part with pins 1 (`D+`) and 2 (`D-`),
-/// optionally carrying explicit `differential_polarity` terminal attributes.
+/// optionally carrying explicit `partner_terminal_id` and `role` terminal attributes.
 fn usb_library_documents(mark_polarity: bool) -> Documents {
     let manifest = json!({
         "format": "pcbcraft-library/1",
@@ -1006,11 +1006,13 @@ fn usb_library_documents(mark_polarity: bool) -> Documents {
     let mut d_plus = json!({"id": "1", "name": "D+", "electrical_type": "bidirectional"});
     let mut d_minus = json!({"id": "2", "name": "D-", "electrical_type": "bidirectional"});
     if mark_polarity {
-        d_plus["differential_polarity"] = json!("positive");
-        d_minus["differential_polarity"] = json!("negative");
+        d_plus["partner_terminal_id"] = json!("2");
+        d_plus["role"] = json!("positive");
+        d_minus["partner_terminal_id"] = json!("1");
+        d_minus["role"] = json!("negative");
     }
     let symbol = json!({
-        "format": if mark_polarity { library::SYMBOL_FORMAT_V12 } else { library::SYMBOL_FORMAT },
+        "format": if mark_polarity { library::SYMBOL_FORMAT_V13 } else { library::SYMBOL_FORMAT },
         "id": "usb-port",
         "revision": 1,
         "name": "USB Port",
@@ -1056,17 +1058,28 @@ fn place_usb_part(s: &mut Session, mark_polarity: bool, x_nm: i64, y_nm: i64) ->
 }
 
 /// Declare an explicit differential pair linking two named nets in the project's net registry.
-fn declare_pair(s: &mut Session, id: u128, name: &str, positive_name: &str, negative_name: &str) -> Pair {
+fn declare_pair_with_policy(
+    s: &mut Session,
+    id: u128,
+    name: &str,
+    positive_name: &str,
+    negative_name: &str,
+    polarity_policy: Option<crate::nets::PolarityPolicy>,
+) -> Pair {
     let project = s.project().unwrap();
     let positive = net_id_named(project, positive_name);
     let negative = net_id_named(project, negative_name);
-    let pair = Pair { id: Uuid::from_u128(id), positive, negative, name: name.into(), state: PairState::Active {}, inversion: None };
+    let pair = Pair { id: Uuid::from_u128(id), positive, negative, name: name.into(), state: PairState::Active {}, polarity_policy };
     let mut next = project.clone();
     let pairs = Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs);
     pairs.push(Arc::new(pair.clone()));
     pairs.sort_by_key(|item| item.id);
     s.change(next).unwrap();
     pair
+}
+
+fn declare_pair(s: &mut Session, id: u128, name: &str, positive_name: &str, negative_name: &str) -> Pair {
+    declare_pair_with_policy(s, id, name, positive_name, negative_name, None)
 }
 
 /// A local label contacts all stacked pins. One high-fanout member crosses the detail cap;
@@ -1080,11 +1093,19 @@ fn polarity_fanout_indexes_one_unit_once_and_yields_within_the_member() {
     let mut symbol: serde_json::Value = serde_json::from_str(file).unwrap();
     let mut terminals = Vec::new();
     let mut pins = Vec::new();
+    // Pair 1..=257 (negative) reciprocally with 501..=757 (positive) so all 257 negative pins are valid.
     for i in 0..library::MAX_TERMINALS {
         let id = (i + 1).to_string();
-        let polarity = if i <= MAX_FINDINGS { "negative" } else { "positive" };
-        terminals.push(json!({"id":id, "electrical_type":"bidirectional", "differential_polarity":polarity}));
-        pins.push(json!({"terminal":id, "at_nm":[-5_080_000, 1_270_000]}));
+        let mut t = json!({"id": id, "electrical_type": "bidirectional"});
+        if i <= MAX_FINDINGS {
+            t["partner_terminal_id"] = json!((i + 501).to_string());
+            t["role"] = json!("negative");
+        } else if (500..=500 + MAX_FINDINGS).contains(&i) {
+            t["partner_terminal_id"] = json!((i - 500 + 1).to_string());
+            t["role"] = json!("positive");
+        }
+        terminals.push(t);
+        pins.push(json!({"terminal": id, "at_nm": [-5_080_000, 1_270_000]}));
     }
     symbol["terminals"] = json!(terminals);
     symbol["units"][0]["pins"] = json!(pins);
@@ -1094,7 +1115,7 @@ fn polarity_fanout_indexes_one_unit_once_and_yields_within_the_member() {
     for (name, x_nm) in [("USB_P", at.x_nm), ("USB_N", 25_400_000)] {
         s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
     }
-    declare_pair(&mut s, 9104, "USB", "USB_P", "USB_N");
+    declare_pair_with_policy(&mut s, 9104, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
     let mut job = s.prepare_erc_job(&json!({})).unwrap();
     let mut previous = (0, 0, 0);
     while !job.step(1) {
@@ -1117,9 +1138,9 @@ fn polarity_fanout_indexes_one_unit_once_and_yields_within_the_member() {
     assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&sync).unwrap());
 }
 
-/// Done test: USB_P wired to a D- pin of a USB part reports one polarity-swapped error naming
-/// both the net and the pin/part; incremental CheckJob matches sync run byte-for-byte; swapping
-/// USB_P back to D+ clears the error.
+/// Done test under Polarity required: USB_P wired to a D- pin of a USB part reports one
+/// polarity-swapped error naming both the net and the pin/part; incremental CheckJob matches sync
+/// run byte-for-byte; swapping USB_P back to D+ clears the error.
 #[test]
 fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it() {
     let mut s = Session::default();
@@ -1133,7 +1154,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     s.apply(crate::net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()}))
         .unwrap();
     let pos_label = s.project().unwrap().net_labels()[0].object_id();
-    let pair = declare_pair(&mut s, 9100, "USB", "USB_P", "USB_N");
+    let pair = declare_pair_with_policy(&mut s, 9100, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
 
     let before = s.snapshot().unwrap();
     let bytes = encode_documents(before.clone()).unwrap();
@@ -1158,6 +1179,7 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(dp.revision, revision);
     assert_eq!(dp.total_pairs, 1);
     assert_eq!(dp.total_findings, 1);
+    assert_eq!(dp.total_errors, 1);
     assert!(!dp.truncated);
     assert!(dp.findings.is_empty());
     assert_eq!(dp.polarity_findings.len(), 1);
@@ -1195,11 +1217,10 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert!(dp_fixed.polarity_findings.is_empty());
 }
 
-/// Done test, inversion part: with inversion allowed on the pair, USB_P on the D- pin is one note
-/// naming the net and the pin, and not an error; a waived pair lists nothing and counts the
-/// waived swap; clearing the choice makes it an error again.
+/// All three polarity policies (`unspecified` -> warning, `required` -> error, `inversion_allowed`
+/// -> information) and independent individual ERC waivers via `schematic.waive_erc_finding`.
 #[test]
-fn pair_inversion_turns_the_polarity_error_into_a_note_that_can_be_waived() {
+fn polarity_policies_and_independent_erc_waivers() {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     let (_, d_minus) = place_usb_part(&mut s, true, 0, 0);
@@ -1211,47 +1232,183 @@ fn pair_inversion_turns_the_polarity_error_into_a_note_that_can_be_waived() {
     s.apply(crate::net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()}))
         .unwrap();
     let pair = declare_pair(&mut s, 9105, "USB", "USB_P", "USB_N");
-    let set_inversion = |s: &mut Session, inversion: Value| {
+    let part = s.project().unwrap().components().next().unwrap().id();
+    let key = format!("polarity_swapped/{}/positive/{part}/2", pair.id);
+
+    // 1. Default omitted policy (`unspecified`) emits a warning, not an error.
+    let report = run(s.project().unwrap(), s.revision());
+    let dp = report.differential_pair().unwrap();
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 0));
+    assert_eq!(dp.polarity_findings[0].severity, "warning");
+    assert_eq!(dp.polarity_findings[0].key, key);
+
+    let set_policy = |s: &mut Session, policy: &str| {
         let params = json!({
             "pair": pair.id, "name": "USB", "positive": pair.positive, "negative": pair.negative,
-            "inversion": inversion, "expected_revision": s.revision()
+            "polarity_policy": policy, "expected_revision": s.revision()
         });
         s.apply(crate::nets::UPDATE_PAIR, &params).unwrap();
     };
 
-    set_inversion(&mut s, json!("allowed"));
+    // 2. `required` emits an error.
+    set_policy(&mut s, "required");
+    let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 1));
+    assert_eq!(dp.polarity_findings[0].severity, "error");
+
+    // 3. `inversion_allowed` emits an informational finding, not an error and not a waiver.
+    set_policy(&mut s, "inversion_allowed");
     let ran = s.execute(RUN, &json!({})).unwrap();
     let (report, _) = s.erc_report().unwrap();
     let mut job = s.prepare_erc_job(&json!({})).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&*report).unwrap());
     let dp = report.differential_pair().unwrap();
-    assert_eq!((dp.total_findings, dp.total_errors, dp.waived_findings), (1, 0, 0));
-    assert_eq!(report.rules[5].rule, "differential_pair");
-    assert_eq!(report.rules[5].result.total_errors(), 0);
-    let part = s.project().unwrap().components().next().unwrap().id();
-    let finding = &dp.polarity_findings[0];
-    assert_eq!(finding.key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
-    assert_eq!(finding.severity, "note");
+    assert_eq!((dp.total_findings, dp.total_errors), (1, 0));
+    assert!(report.waived.is_empty());
+    assert_eq!(dp.polarity_findings[0].severity, "information");
     assert_eq!(
-        finding.message,
+        dp.polarity_findings[0].message,
         "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1. The pair allows inversion."
     );
-    assert_eq!(ran["erc_report"]["rules"][5]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "note");
+    assert_eq!(ran["erc_report"]["rules"][5]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
 
-    set_inversion(&mut s, json!("waived"));
-    let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
-    assert_eq!((dp.total_findings, dp.total_errors, dp.waived_findings), (0, 0, 1));
-    assert!(dp.polarity_findings.is_empty() && !dp.truncated);
+    // 4. Individual ERC waiver suppresses the finding independently of policy, and removing it restores it.
+    set_policy(&mut s, "required");
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Intentional lane swap on rev A","expected_revision":s.revision()})).unwrap();
+    let waived_report = run(s.project().unwrap(), s.revision());
+    assert_eq!(waived_report.differential_pair().unwrap().total_findings, 0);
+    assert_eq!(waived_report.waived.len(), 1);
+    assert!(matches!(&waived_report.waived[0].finding, waivers::Finding::DifferentialPairPolarity(f) if f.key == key));
 
-    set_inversion(&mut s, Value::Null);
-    let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
-    assert_eq!((dp.total_findings, dp.total_errors, dp.waived_findings), (1, 1, 0));
-    assert_eq!(dp.polarity_findings[0].severity, "error");
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), serde_json::to_vec(&waived_report).unwrap());
+
+    s.apply(waivers::REMOVE, &json!({"finding":{"key":key},"expected_revision":s.revision()})).unwrap();
+    let restored = run(s.project().unwrap(), s.revision());
+    assert_eq!(restored.differential_pair().unwrap().total_findings, 1);
+    assert_eq!(restored.differential_pair().unwrap().total_errors, 1);
+    assert!(restored.waived.is_empty());
+
+    // 5. Resetting to `unspecified` restores default warning behavior.
+    set_policy(&mut s, "unspecified");
+    let reset = run(s.project().unwrap(), s.revision());
+    assert_eq!(reset.differential_pair().unwrap().polarity_findings[0].severity, "warning");
+    assert_eq!(reset.differential_pair().unwrap().total_errors, 0);
 }
 
-/// Swapping both USB_P -> D- and USB_N -> D+ reports two errors in canonical polarity order;
-/// swapping both back clears every finding.
+/// A known wrong fixed-function physical partner is an independent error under all three policies;
+/// absent or invalid terminal metadata never produces guessed pairings or false errors; renamed or
+/// misleading display names never override explicit stable terminal IDs and roles.
+#[test]
+fn wrong_physical_partner_is_error_under_all_policies_and_ignores_invalid_metadata() {
+    let manifest = json!({
+        "format": "pcbcraft-library/1",
+        "id": "multi-diff",
+        "name": "Multi Diff",
+        "license": "MIT OR Apache-2.0",
+    });
+    // Pins 1<->2 valid pair (misleading display names D- / D+ to verify IDs+roles win over names),
+    // pins 3<->4 valid pair, pin 5 unmarked GPIO, pins 6->7 one-sided broken link,
+    // pins 8<->9 same-role broken link, pin 10 self-link.
+    let symbol = json!({
+        "format": library::SYMBOL_FORMAT_V13,
+        "id": "serdes",
+        "revision": 1,
+        "name": "SerDes",
+        "reference_prefix": "U",
+        "default_value": "SERDES",
+        "terminals": [
+            {"id": "1", "name": "D-", "electrical_type": "bidirectional", "partner_terminal_id": "2", "role": "positive"},
+            {"id": "2", "name": "D+", "electrical_type": "bidirectional", "partner_terminal_id": "1", "role": "negative"},
+            {"id": "3", "name": "LANE1_A", "electrical_type": "bidirectional", "partner_terminal_id": "4", "role": "positive"},
+            {"id": "4", "name": "LANE1_B", "electrical_type": "bidirectional", "partner_terminal_id": "3", "role": "negative"},
+            {"id": "5", "name": "GPIO", "electrical_type": "bidirectional"},
+            {"id": "6", "name": "ONE_SIDED", "electrical_type": "bidirectional", "partner_terminal_id": "7", "role": "positive"},
+            {"id": "7", "name": "TARGET", "electrical_type": "bidirectional"},
+            {"id": "8", "name": "SAME_A", "electrical_type": "bidirectional", "partner_terminal_id": "9", "role": "positive"},
+            {"id": "9", "name": "SAME_B", "electrical_type": "bidirectional", "partner_terminal_id": "8", "role": "positive"},
+            {"id": "10", "name": "SELF", "electrical_type": "bidirectional", "partner_terminal_id": "10", "role": "negative"}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -12_700_000], "max_nm": [2_540_000, 12_700_000]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-5_080_000, -10_160_000]},
+                {"terminal": "2", "at_nm": [-5_080_000, -7_620_000]},
+                {"terminal": "3", "at_nm": [-5_080_000, -5_080_000]},
+                {"terminal": "4", "at_nm": [-5_080_000, -2_540_000]},
+                {"terminal": "5", "at_nm": [-5_080_000, 0]},
+                {"terminal": "6", "at_nm": [-5_080_000, 2_540_000]},
+                {"terminal": "7", "at_nm": [-5_080_000, 5_080_000]},
+                {"terminal": "8", "at_nm": [-5_080_000, 7_620_000]},
+                {"terminal": "9", "at_nm": [-5_080_000, 10_160_000]},
+                {"terminal": "10", "at_nm": [-5_080_000, 12_700_000]}
+            ]
+        }]
+    });
+    let docs = Documents::from([("library.json".into(), manifest.to_string()), ("symbols/serdes.json".into(), symbol.to_string())]);
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "multi-diff", "documents": docs})).unwrap();
+    let definition = s.libraries().symbol("multi-diff", "serdes", 1).unwrap().clone();
+    // Verify diagnostics flag the broken links without blocking valid pairs.
+    let issues = crate::schematic::diagnose_differential_terminals(definition.pins());
+    assert!(issues.len() >= 3, "expected diagnostics for broken links: {issues:?}");
+    let digest = symbol_digest(&definition).unwrap();
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({
+            "library": "multi-diff", "definition": "serdes", "definition_revision": 1,
+            "definition_digest": digest, "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let pins = s.project().unwrap().symbols()[0].pins();
+
+    // 1. Wire LINK_P -> pin 1 (role positive, misleading name D-) and LINK_N -> pin 2 (role negative, misleading name D+):
+    // correct physical partner and correct explicit roles -> 0 findings!
+    s.apply(crate::net_labels::ADD, &json!({"name": "LINK_P", "style": "local", "x_nm": pins[0].x_nm, "y_nm": pins[0].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name": "LINK_N", "style": "local", "x_nm": pins[1].x_nm, "y_nm": pins[1].y_nm, "expected_revision": s.revision()})).unwrap();
+    let pos_label = s.project().unwrap().net_labels()[0].object_id();
+    let neg_label = s.project().unwrap().net_labels()[1].object_id();
+    let pair = declare_pair_with_policy(&mut s, 9120, "LINK", "LINK_P", "LINK_N", Some(crate::nets::PolarityPolicy::Required));
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+
+    // 2. Move LINK_N to pin 4 (role negative, partner 3): no polarity swap, but wrong physical partner!
+    // Must be an error under ALL three policies.
+    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[3].x_nm, "y_nm": pins[3].y_nm, "expected_revision": s.revision()})).unwrap();
+    for policy in ["unspecified", "required", "inversion_allowed"] {
+        s.apply(
+            crate::nets::UPDATE_PAIR,
+            &json!({"pair": pair.id, "name": "LINK", "positive": pair.positive, "negative": pair.negative, "polarity_policy": policy, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let dp = run(s.project().unwrap(), s.revision()).differential_pair().unwrap().clone();
+        assert_eq!(dp.total_findings, 2, "policy={policy}");
+        assert_eq!(dp.total_errors, 2, "policy={policy}");
+        assert!(dp.polarity_findings.iter().all(|f| f.rule == "wrong_physical_partner" && f.severity == "error"));
+        assert_eq!(dp.polarity_findings[0].target.expected_partner_terminal.as_deref(), Some("2"));
+        assert_eq!(dp.polarity_findings[0].target.actual_partner_terminal.as_deref(), Some("4"));
+        assert_eq!(dp.polarity_findings[1].target.expected_partner_terminal.as_deref(), Some("3"));
+        assert_eq!(dp.polarity_findings[1].target.actual_partner_terminal.as_deref(), Some("1"));
+    }
+
+    // 3. Move LINK_P to pin 6 (broken one-sided) and LINK_N to pin 10 (broken self-link) or pin 5 (absent metadata):
+    // checker must skip invalid/absent metadata and emit 0 findings under all policies.
+    s.apply(crate::net_labels::SET, &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[5].x_nm, "y_nm": pins[5].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[9].x_nm, "y_nm": pins[9].y_nm, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+
+    s.apply(crate::net_labels::SET, &json!({"id": pos_label, "name": "LINK_P", "style": "local", "x_nm": pins[7].x_nm, "y_nm": pins[7].y_nm, "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::net_labels::SET, &json!({"id": neg_label, "name": "LINK_N", "style": "local", "x_nm": pins[4].x_nm, "y_nm": pins[4].y_nm, "expected_revision": s.revision()})).unwrap();
+    assert_eq!(run(s.project().unwrap(), s.revision()).differential_pair().unwrap().total_findings, 0);
+}
+
+/// Swapping both USB_P -> D- and USB_N -> D+ reports two errors under Polarity required in
+/// canonical polarity order; swapping both back clears every finding.
 #[test]
 fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_restored() {
     let mut s = Session::default();
@@ -1269,12 +1426,13 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
     .unwrap();
     let pos_label = s.project().unwrap().net_labels()[0].object_id();
     let neg_label = s.project().unwrap().net_labels()[1].object_id();
-    let pair = declare_pair(&mut s, 9101, "USB", "USB_P", "USB_N");
+    let pair = declare_pair_with_policy(&mut s, 9101, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
 
     let part = s.project().unwrap().components().next().unwrap().id();
     let report = run(s.project().unwrap(), s.revision());
     let dp = report.differential_pair().unwrap();
     assert_eq!(dp.total_findings, 2);
+    assert_eq!(dp.total_errors, 2);
     assert_eq!(dp.polarity_findings.len(), 2);
     assert_eq!(dp.polarity_findings[0].key, format!("polarity_swapped/{}/positive/{part}/2", pair.id));
     assert_eq!(dp.polarity_findings[0].target.net_polarity, MemberPolarity::Positive);
@@ -1313,7 +1471,7 @@ fn swapping_both_usb_pair_members_reports_both_polarity_errors_and_clears_when_r
 /// net-name suffixes (`_P`/`_N`).
 #[test]
 fn pin_polarity_requires_explicit_attribute_and_explicit_pair_record() {
-    // 1. Pins named D+ / D- without explicit differential_polarity produce no polarity finding.
+    // 1. Pins named D+ / D- without explicit partner_terminal_id/role produce no polarity finding.
     let mut unmarked = Session::default();
     unmarked.apply("project.new", &json!({})).unwrap();
     let (d_plus, d_minus) = place_usb_part(&mut unmarked, false, 0, 0);
@@ -1329,7 +1487,7 @@ fn pin_polarity_requires_explicit_attribute_and_explicit_pair_record() {
             &json!({"name": "USB_N", "style": "local", "x_nm": d_plus.x_nm, "y_nm": d_plus.y_nm, "expected_revision": unmarked.revision()}),
         )
         .unwrap();
-    declare_pair(&mut unmarked, 9102, "USB", "USB_P", "USB_N");
+    declare_pair_with_policy(&mut unmarked, 9102, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
     let dp_unmarked = run(unmarked.project().unwrap(), unmarked.revision()).differential_pair().unwrap().clone();
     assert_eq!(dp_unmarked.total_findings, 0);
 
@@ -1348,8 +1506,8 @@ fn pin_polarity_requires_explicit_attribute_and_explicit_pair_record() {
     assert_eq!(dp_unpaired.total_findings, 0);
 }
 
-/// Explicit terminal `differential_polarity` round-trips through project save/reopen, schematic
-/// inspection, and symbol authoring export without altering unmarked symbols.
+/// Explicit terminal `partner_terminal_id` and `role` round-trip through project save/reopen,
+/// schematic inspection, and symbol authoring export without altering unmarked symbols.
 #[test]
 fn differential_polarity_round_trips_through_project_save_and_authoring() {
     let mut s = Session::default();
@@ -1357,54 +1515,60 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     place_usb_part(&mut s, true, 0, 0);
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let saved_symbol: Value = serde_json::from_slice(&docs["library/symbols/usb-parts/usb-port.r1.json"]).unwrap();
-    assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V12);
+    assert_eq!(saved_symbol["format"], library::SYMBOL_FORMAT_V13);
     let reopened = decode_documents(&docs).unwrap();
     let pins = reopened.symbols()[0].unit_definition().pins();
-    assert_eq!(pins[0].differential_polarity, Some(DifferentialPolarity::Positive));
-    assert_eq!(pins[1].differential_polarity, Some(DifferentialPolarity::Negative));
+    assert_eq!(pins[0].partner_terminal_id.as_deref(), Some("2"));
+    assert_eq!(pins[0].role, Some(DifferentialPolarity::Positive));
+    assert_eq!(pins[1].partner_terminal_id.as_deref(), Some("1"));
+    assert_eq!(pins[1].role, Some(DifferentialPolarity::Negative));
     let inspected = reopened.inspect_schematic();
-    assert_eq!(inspected["symbols"][0]["pins"][0]["differential_polarity"], "positive");
-    assert_eq!(inspected["symbols"][0]["pins"][1]["differential_polarity"], "negative");
+    assert_eq!(inspected["symbols"][0]["pins"][0]["partner_terminal_id"], "2");
+    assert_eq!(inspected["symbols"][0]["pins"][0]["role"], "positive");
+    assert_eq!(inspected["symbols"][0]["pins"][1]["partner_terminal_id"], "1");
+    assert_eq!(inspected["symbols"][0]["pins"][1]["role"], "negative");
 
     let item = authoring::Item::from_symbol(&reopened.components().next().unwrap().definition).unwrap();
     let encoded = item.encode().unwrap();
     let mut draft: Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(draft["format"], "pcbcraft-library-item/20");
+    assert_eq!(draft["format"], "pcbcraft-library-item/21");
     draft["format"] = json!("pcbcraft-library-item/8");
     let error = authoring::Item::decode(draft.to_string().as_bytes()).unwrap_err();
-    assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/20"), "{error}");
+    assert!(error.contains("requires pcbcraft-library-item/21"), "{error}");
     let decoded = authoring::Item::decode(&encoded).unwrap();
     let mut native = decoded.export_native().unwrap();
-    assert_eq!(native["format"], library::SYMBOL_FORMAT_V12);
+    assert_eq!(native["format"], library::SYMBOL_FORMAT_V13);
     let parsed = library::parse_symbol(&native.to_string()).unwrap();
-    assert_eq!(parsed.pins()[0].differential_polarity, Some(DifferentialPolarity::Positive));
-    assert_eq!(parsed.pins()[1].differential_polarity, Some(DifferentialPolarity::Negative));
+    assert_eq!(parsed.pins()[0].partner_terminal_id.as_deref(), Some("2"));
+    assert_eq!(parsed.pins()[0].role, Some(DifferentialPolarity::Positive));
+    assert_eq!(parsed.pins()[1].partner_terminal_id.as_deref(), Some("1"));
+    assert_eq!(parsed.pins()[1].role, Some(DifferentialPolarity::Negative));
 
     // The native schema permits omission, but not explicit null or an unknown enum value.
     for (invalid, expected) in [(Value::Null, "invalid type: null"), (json!("neutral"), "unknown variant `neutral`")] {
-        native["terminals"][0]["differential_polarity"] = invalid;
+        native["terminals"][0]["role"] = invalid;
         let error = library::parse_symbol(&native.to_string()).unwrap_err();
         assert!(error.contains(expected), "{error}");
     }
-    native["terminals"][0].as_object_mut().unwrap().remove("differential_polarity");
+    native["terminals"][0].as_object_mut().unwrap().remove("role");
+    native["terminals"][0].as_object_mut().unwrap().remove("partner_terminal_id");
     let unmarked = library::parse_symbol(&native.to_string()).unwrap();
-    assert_eq!(unmarked.pins()[0].differential_polarity, None);
+    assert_eq!(unmarked.pins()[0].role, None);
+    assert_eq!(unmarked.pins()[0].partner_terminal_id, None);
 }
 
-/// Polarity in a standalone source requires `pcbcraft-symbol/12` (versions 1-11 refuse it) even if
-/// its only appearance is in an inactive unit, retains version-8 500 mm reach, and unmarked
-/// editor exports retain their legacy formats without adding polarity fields.
+/// Terminal differential metadata requires `pcbcraft-symbol/13` (versions 1-12 refuse it),
+/// retains version-8 500 mm reach, and unmarked editor exports retain their legacy formats.
 #[test]
 fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_exports() {
     let docs = usb_library_documents(true);
     let mut source: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
-    for version in 1..=11 {
+    for version in 1..=12 {
         source["format"] = json!(format!("pcbcraft-symbol/{version}"));
         let error = library::parse_symbol(&source.to_string()).unwrap_err();
-        assert!(error.contains("`differential_polarity` requires pcbcraft-symbol/12"), "{error}");
+        assert!(error.contains("requires pcbcraft-symbol/13"), "{error}");
     }
-    source["format"] = json!(library::SYMBOL_FORMAT_V12);
-    source["terminals"][0].as_object_mut().unwrap().remove("differential_polarity");
+    source["format"] = json!(library::SYMBOL_FORMAT_V13);
     source["units"][0]["pins"].as_array_mut().unwrap().truncate(1);
     source["units"].as_array_mut().unwrap().push(json!({
         "id": "second", "drawing": [], "pins": [{"terminal": "2", "at_nm": [250_000_000, 2]}]
@@ -1416,11 +1580,12 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     s.execute(LOAD_LIBRARY_SOURCE, &json!({"source": "usb-parts", "documents": source_docs})).unwrap();
     let definition = s.libraries().symbol("usb-parts", "usb-port", 1).unwrap();
     let native = authoring::Item::edit_symbol(&definition).unwrap().export_native().unwrap();
-    assert_eq!(native["format"], library::SYMBOL_FORMAT_V12);
-    assert_eq!(native["terminals"][1]["differential_polarity"], "negative");
+    assert_eq!(native["format"], library::SYMBOL_FORMAT_V13);
+    assert_eq!(native["terminals"][1]["partner_terminal_id"], "1");
+    assert_eq!(native["terminals"][1]["role"], "negative");
     assert_eq!(native["units"][1]["pins"][0]["at_nm"], json!([250_000_000, 2]));
 
-    // Each older editor mode still emits its original format and no polarity member.
+    // Each older editor mode still emits its original format and no differential terminal fields.
     let docs = usb_library_documents(false);
     let mut unmarked: Value = serde_json::from_str(&docs["symbols/usb-port.json"]).unwrap();
     for (source_format, expected) in [
@@ -1458,7 +1623,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
     s.apply(crate::net_labels::ADD, &json!({"name": "USB_N", "style": "local", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": s.revision()}))
         .unwrap();
     let neg_label = s.project().unwrap().net_labels()[1].object_id();
-    let pair = declare_pair(&mut s, 9103, "USB", "USB_P", "USB_N");
+    let pair = declare_pair_with_policy(&mut s, 9103, "USB", "USB_P", "USB_N", Some(crate::nets::PolarityPolicy::Required));
     s.apply(crate::net_labels::DELETE, &json!({"id": neg_label, "expected_revision": s.revision()})).unwrap();
 
     // Keep a real mismatch in the first pair, then cross the detail cap with retired pairs
@@ -1481,7 +1646,7 @@ fn polarity_findings_share_max_findings_bound_and_deterministic_order() {
             negative,
             name: format!("PAIR_{index:03}"),
             state: PairState::Active {},
-            inversion: None,
+            polarity_policy: None,
         }));
     }
     records.sort_by_key(|record| record.id);

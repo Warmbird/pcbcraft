@@ -684,7 +684,13 @@ impl Project {
             .collect();
         let mut result = serde_json::json!({"scope":self.net_scope(),"records":self.net_registry.records,"nets":nets});
         if self.net_registry.has_pairs() {
-            result["pairs"] = serde_json::to_value(&self.net_registry.pairs).map_err(|error| error.to_string())?;
+            let mut pairs = Vec::with_capacity(self.net_registry.pairs.len());
+            for pair in self.net_registry.pairs.iter() {
+                let mut value = serde_json::to_value(pair).map_err(|error| error.to_string())?;
+                value["effective_polarity_policy"] = serde_json::json!(pair.effective_polarity_policy().as_str());
+                pairs.push(value);
+            }
+            result["pairs"] = serde_json::Value::Array(pairs);
         }
         Ok(result)
     }

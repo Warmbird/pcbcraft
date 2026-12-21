@@ -53,31 +53,42 @@ pub struct Pair {
     /// Omission means active; review context survives save/reopen without physical qualification.
     #[serde(default, skip_serializing_if = "PairState::is_active", deserialize_with = "stored_state")]
     pub state: PairState,
-    /// Whether the link tolerates swapped members. Omission means a swap is an error; `null`
-    /// is not valid on disk.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_inversion")]
-    pub inversion: Option<PolarityInversion>,
+    /// Optional polarity policy. Omission means `Unspecified` (warning); only `required` and
+    /// `inversion_allowed` are written on disk so legacy projects preserve existing bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_polarity_policy")]
+    pub polarity_policy: Option<PolarityPolicy>,
+}
+
+impl Pair {
+    /// Effective polarity policy when evaluating ERC or inspecting the pair.
+    pub fn effective_polarity_policy(&self) -> PolarityPolicy {
+        self.polarity_policy.unwrap_or(PolarityPolicy::Unspecified)
+    }
 }
 
 /// How the electrical rules check treats a member wired to a pin of the opposite polarity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PolarityInversion {
-    /// The receivers tolerate lane inversion, so a swap is reported as a note.
-    Allowed,
-    /// Inversion is allowed and its note was reviewed, so a swap is counted but not listed.
-    Waived,
+pub enum PolarityPolicy {
+    /// Default (including omitted legacy records): report a polarity swap as a warning.
+    #[default]
+    Unspecified,
+    /// Polarity must match: report a polarity swap as an error.
+    Required,
+    /// Receivers tolerate lane inversion: report a polarity swap as an informational finding.
+    InversionAllowed,
 }
 
-impl PolarityInversion {
-    /// Every value, in command and file order.
-    pub const ALL: [Self; 2] = [Self::Allowed, Self::Waived];
+impl PolarityPolicy {
+    /// Every value, in command and UI order.
+    pub const ALL: [Self; 3] = [Self::Unspecified, Self::Required, Self::InversionAllowed];
 
     /// The command and file token.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Allowed => "allowed",
-            Self::Waived => "waived",
+            Self::Unspecified => "unspecified",
+            Self::Required => "required",
+            Self::InversionAllowed => "inversion_allowed",
         }
     }
 
@@ -87,9 +98,12 @@ impl PolarityInversion {
     }
 }
 
-/// A present `inversion` member must name a value; omission is the only way to clear it.
-fn stored_inversion<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<PolarityInversion>, D::Error> {
-    PolarityInversion::deserialize(de).map(Some)
+/// A stored `polarity_policy` must be `required` or `inversion_allowed`; omit for `unspecified`.
+fn stored_polarity_policy<'de, D: de::Deserializer<'de>>(de: D) -> Result<Option<PolarityPolicy>, D::Error> {
+    match PolarityPolicy::deserialize(de)? {
+        PolarityPolicy::Unspecified => Err(de::Error::custom("omit polarity_policy instead of storing unspecified")),
+        policy => Ok(Some(policy)),
+    }
 }
 
 /// Native records and review states are keyed objects, never positional aliases.
@@ -221,7 +235,7 @@ impl Registry {
 
     /// Whether any pair records an inversion choice, which only the newest project envelope stores.
     pub(crate) fn has_pair_inversion(&self) -> bool {
-        self.pairs.iter().any(|pair| pair.inversion.is_some())
+        self.pairs.iter().any(|pair| pair.polarity_policy.is_some())
     }
 
     /// Validate relationships within this registry; ownership comes from its single instance home.

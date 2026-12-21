@@ -188,8 +188,9 @@ fn edit_pins_accepts_a_batch_larger_than_one_drawing_across_units() {
 /// Copy a pin with another differential-pair polarity, keeping its number and geometry.
 fn polarized(primitive: &Primitive, polarity: Option<crate::schematic::DifferentialPolarity>) -> Primitive {
     let mut primitive = primitive.clone();
-    if let Primitive::Pin { differential_polarity, .. } = &mut primitive {
-        *differential_polarity = polarity;
+    if let Primitive::Pin { partner_terminal_id, role, .. } = &mut primitive {
+        *partner_terminal_id = polarity.map(|_| "2".into());
+        *role = polarity;
     }
     primitive
 }
@@ -198,7 +199,7 @@ fn polarized(primitive: &Primitive, polarity: Option<crate::schematic::Different
 /// inactive and active units; replacing polarity on any unit propagates across units; conflicting
 /// polarity replacements on the same terminal are rejected.
 #[test]
-fn edit_pins_preserves_and_propagates_differential_polarity_across_units() {
+fn edit_pins_preserves_and_propagates_role_across_units() {
     use crate::schematic::DifferentialPolarity;
 
     let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), true).unwrap();
@@ -221,8 +222,8 @@ fn edit_pins_preserves_and_propagates_differential_polarity_across_units() {
 
     let item = session.snapshot();
     for objects in [&item.objects, &item.other_units[&unit_a], &item.other_units["unit-b"]] {
-        let Primitive::Pin { name, differential_polarity, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
-        assert_eq!((name.as_deref(), *differential_polarity), (Some("D+"), Some(DifferentialPolarity::Positive)));
+        let Primitive::Pin { name, role, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
+        assert_eq!((name.as_deref(), *role), (Some("D+"), Some(DifferentialPolarity::Positive)));
     }
 
     // Replacing polarity on an inactive unit propagates to the active unit and all other units.
@@ -241,8 +242,8 @@ fn edit_pins_preserves_and_propagates_differential_polarity_across_units() {
         .unwrap();
     let item = session.snapshot();
     for objects in [&item.objects, &item.other_units[&unit_a], &item.other_units["unit-b"]] {
-        let Primitive::Pin { differential_polarity, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
-        assert_eq!(*differential_polarity, Some(DifferentialPolarity::Negative));
+        let Primitive::Pin { role, .. } = &pins(objects)["1"].1 else { panic!("pin expected") };
+        assert_eq!(*role, Some(DifferentialPolarity::Negative));
     }
 
     // Conflicting polarity edits on two appearances of the same terminal in one batch are rejected.

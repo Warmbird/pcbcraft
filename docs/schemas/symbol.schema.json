@@ -38,6 +38,9 @@
     },
     {
       "$ref": "urn:pcbcraft:schema:symbol:12"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:13"
     }
   ]
 }

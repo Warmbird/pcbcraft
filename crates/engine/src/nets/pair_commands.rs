@@ -1,6 +1,6 @@
 //! Authored relationship edits leave net identity and connectivity untouched.
 
-use super::{MAX_PAIRS, MAX_REGISTRY_BYTES, Pair, PairState, PolarityInversion, RecordEncoding, Registry, pairs::PairValidation};
+use super::{MAX_PAIRS, MAX_REGISTRY_BYTES, Pair, PairState, PolarityPolicy, RecordEncoding, Registry, pairs::PairValidation};
 use crate::{
     CommandError, Project, Session,
     persistence::{PairDocumentBudget, PairDocumentProbe, document_row_framing_bytes},
@@ -160,17 +160,18 @@ fn pair_edit(project: &Project, command: &str, params: &Value) -> Result<(Edit, 
             }
             Some(pair) => pair.state.clone(),
         };
-        let inversion = match params.get("inversion") {
-            None => before.as_ref().and_then(|pair| pair.inversion),
-            Some(Value::Null) => None,
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .and_then(PolarityInversion::parse)
-                    .ok_or_else(|| CommandError::InvalidParams("Expected inversion to be allowed, waived or null.".into()))?,
-            ),
+        let polarity_policy = match params.get("polarity_policy") {
+            None => before.as_ref().and_then(|pair| pair.polarity_policy),
+            Some(value) => match value
+                .as_str()
+                .and_then(PolarityPolicy::parse)
+                .ok_or_else(|| CommandError::InvalidParams("Expected polarity_policy to be unspecified, required or inversion_allowed.".into()))?
+            {
+                PolarityPolicy::Unspecified => None,
+                policy => Some(policy),
+            },
         };
-        Some(Arc::new(Pair { id: pair_id, name: name.into(), positive, negative, state, inversion }))
+        Some(Arc::new(Pair { id: pair_id, name: name.into(), positive, negative, state, polarity_policy }))
     };
     let draft = (before != after).then(|| PairDraft {
         index: index.unwrap_or_else(|index| index),

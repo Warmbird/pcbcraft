@@ -145,8 +145,10 @@ pub enum Primitive {
         number: String,
         name: Option<String>,
         electrical_type: ElectricalType,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "library::authored_partner_terminal_id")]
+        partner_terminal_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "library::authored_differential_polarity")]
-        differential_polarity: Option<crate::schematic::DifferentialPolarity>,
+        role: Option<crate::schematic::DifferentialPolarity>,
         #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "library::authored_alternates")]
         alternates: Vec<crate::schematic::AlternatePinFunction>,
         at: Point,
@@ -247,11 +249,12 @@ impl Primitive {
                     height_max_nm: artwork.height_max_nm,
                 },
             },
-            Self::Pin { number, name, electrical_type, differential_polarity, alternates, at: p, appearance } => Self::Pin {
+            Self::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, at: p, appearance } => Self::Pin {
                 number: number.clone(),
                 name: name.clone(),
                 electrical_type: *electrical_type,
-                differential_polarity: *differential_polarity,
+                partner_terminal_id: partner_terminal_id.clone(),
+                role: *role,
                 alternates: alternates.clone(),
                 at: at(*p)?,
                 appearance: appearance.clone(),
@@ -726,7 +729,8 @@ impl Item {
                     number: "1".into(),
                     name: Some("IN".into()),
                     electrical_type: ElectricalType::Passive,
-                    differential_polarity: None,
+                    partner_terminal_id: None,
+                role: None,
                     alternates: Vec::new(),
                     at: point(-5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance::default()),
@@ -739,7 +743,8 @@ impl Item {
                     number: "2".into(),
                     name: Some("OUT".into()),
                     electrical_type: ElectricalType::Passive,
-                    differential_polarity: None,
+                    partner_terminal_id: None,
+                role: None,
                     alternates: Vec::new(),
                     at: point(5_080_000, 0),
                     appearance: Some(crate::schematic::PinAppearance { orientation: crate::schematic::PinOrientation::Left, ..Default::default() }),
@@ -863,7 +868,8 @@ impl Item {
                         number: pin.number.clone(),
                         name: pin.name.clone(),
                         electrical_type: pin.electrical_type,
-                        differential_polarity: pin.differential_polarity,
+                        partner_terminal_id: pin.partner_terminal_id.clone(),
+                    role: pin.role,
                         alternates: pin.alternates.clone(),
                         at: pin.offset,
                         appearance: pin.appearance.clone().or_else(|| fork.then(|| operations::legacy_pin(unit, pin, &mut consumed)).flatten()),
@@ -897,7 +903,7 @@ impl Item {
             library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
-            library::SYMBOL_FORMAT_V12 => item.format = DIFFERENTIAL_POLARITY_FORMAT.into(),
+            library::SYMBOL_FORMAT_V13 => item.format = DIFFERENTIAL_POLARITY_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
@@ -1095,7 +1101,7 @@ impl Item {
         self.objects
             .values()
             .chain(self.other_units.values().flat_map(BTreeMap::values))
-            .any(|p| matches!(p, Primitive::Pin { differential_polarity: Some(_), .. }))
+            .any(|p| matches!(p, Primitive::Pin { partner_terminal_id: Some(_), .. } | Primitive::Pin { role: Some(_), .. }))
     }
 
     /// The native symbol format a polarity draft writes once no pin declares a polarity: the
@@ -1128,16 +1134,19 @@ impl Item {
                 let mut drawing = Vec::new();
                 for object in objects.values() {
                     drawing.extend(match object {
-                        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, at: point, appearance } => {
-                            if differential_polarity.is_some() && self.format != DIFFERENTIAL_POLARITY_FORMAT {
-                                return Err(format!("Differential pin polarity requires {DIFFERENTIAL_POLARITY_FORMAT}."));
+                        Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, at: point, appearance } => {
+                            if (partner_terminal_id.is_some() || role.is_some()) && self.format != DIFFERENTIAL_POLARITY_FORMAT {
+                                return Err(format!("Differential terminal metadata requires {DIFFERENTIAL_POLARITY_FORMAT}."));
                             }
                             let mut terminal = json!({"id":number,"electrical_type":electrical_type});
                             if let Some(name) = name {
                                 terminal["name"] = json!(name);
                             }
-                            if let Some(polarity) = differential_polarity {
-                                terminal["differential_polarity"] = json!(polarity.as_str());
+                            if let Some(partner) = partner_terminal_id {
+                                terminal["partner_terminal_id"] = json!(partner);
+                            }
+                            if let Some(role) = role {
+                                terminal["role"] = json!(role.as_str());
                             }
                             if !alternates.is_empty() {
                                 terminal["alternates"] = json!(alternates);
@@ -1172,7 +1181,7 @@ impl Item {
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
             let has_polarity = self.has_differential_polarity();
             let format = match self.format.as_str() {
-                DIFFERENTIAL_POLARITY_FORMAT if has_polarity => library::SYMBOL_FORMAT_V12,
+                DIFFERENTIAL_POLARITY_FORMAT if has_polarity => library::SYMBOL_FORMAT_V13,
                 DIFFERENTIAL_POLARITY_FORMAT => self.polarity_free_symbol_format(),
                 SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
                 SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
@@ -1310,7 +1319,7 @@ impl Item {
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != DIFFERENTIAL_POLARITY_FORMAT && self.has_differential_polarity() {
-            return Err(format!("`differential_polarity` requires {DIFFERENTIAL_POLARITY_FORMAT}."));
+            return Err(format!("`partner_terminal_id` and `role` require {DIFFERENTIAL_POLARITY_FORMAT}."));
         }
         if let Some(origin) = &self.forked_footprint {
             if self.kind != Kind::Footprint {
@@ -2026,19 +2035,20 @@ impl Session {
                     .objects
                     .values()
                     .filter_map(|object| match object {
-                        Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } => {
-                            Some((number.clone(), (name.clone(), *electrical_type, *differential_polarity, alternates.clone())))
+                        Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, .. } => {
+                            Some((number.clone(), (name.clone(), *electrical_type, partner_terminal_id.clone(), *role, alternates.clone())))
                         }
                         _ => None,
                     })
                     .collect();
                 for object in next.other_units.values_mut().flat_map(|objects| objects.values_mut()) {
-                    if let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, .. } = object
-                        && let Some((shared_name, shared_type, shared_polarity, shared_alternates)) = metadata.get(number)
+                    if let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, .. } = object
+                        && let Some((shared_name, shared_type, shared_partner, shared_role, shared_alternates)) = metadata.get(number)
                     {
                         *name = shared_name.clone();
                         *electrical_type = *shared_type;
-                        *differential_polarity = *shared_polarity;
+                        *partner_terminal_id = shared_partner.clone();
+                        *role = *shared_role;
                         alternates.clone_from(shared_alternates);
                     }
                 }
@@ -2631,7 +2641,8 @@ mod tests {
                         number,
                         name,
                         electrical_type,
-                        differential_polarity: None,
+                        partner_terminal_id: None,
+                role: None,
                         alternates: Vec::new(),
                         at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
@@ -2644,7 +2655,7 @@ mod tests {
     }
     /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
     fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
-        let Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, appearance, .. } = s.snapshot().objects[&1].clone()
+        let Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, appearance, .. } = s.snapshot().objects[&1].clone()
         else {
             panic!("pin expected")
         };
@@ -2652,7 +2663,7 @@ mod tests {
             s.revision(),
             Action::Replace {
                 object: 1,
-                primitive: Primitive::Pin { number, name, electrical_type, differential_polarity, alternates, at, appearance },
+                primitive: Primitive::Pin { number, name, electrical_type, partner_terminal_id, role, alternates, at, appearance },
             },
         )
     }
@@ -2779,15 +2790,17 @@ mod tests {
         assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
 
         let mut pin = s.snapshot().objects[&1].clone();
-        if let Primitive::Pin { differential_polarity, .. } = &mut pin {
-            *differential_polarity = Some(DifferentialPolarity::Positive);
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin {
+            *partner_terminal_id = Some("2".into());
+            *role = Some(DifferentialPolarity::Positive);
         }
         s.execute(0, Action::Replace { object: 1, primitive: pin }).unwrap();
         assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);
         let exported = s.snapshot().export_native().unwrap();
-        assert_eq!(exported["format"], library::SYMBOL_FORMAT_V12);
-        assert_eq!(exported["terminals"][0]["differential_polarity"], "positive");
-        assert!(exported["terminals"][1].get("differential_polarity").is_none());
+        assert_eq!(exported["format"], library::SYMBOL_FORMAT_V13);
+        assert_eq!(exported["terminals"][0]["partner_terminal_id"], "2");
+        assert_eq!(exported["terminals"][0]["role"], "positive");
+        assert!(exported["terminals"][1].get("role").is_none());
 
         let encoded = s.snapshot().encode().unwrap();
         assert_eq!(Item::decode(&encoded).unwrap().format, DIFFERENTIAL_POLARITY_FORMAT);
@@ -2801,21 +2814,23 @@ mod tests {
             SOURCED_SYMBOL_FORMAT,
             SIMULATION_SYMBOL_FORMAT,
             SEMICONDUCTOR_SYMBOL_FORMAT,
+            SWAP_GROUP_FORMAT,
         ] {
             let mut downgraded: Value = serde_json::from_slice(&encoded).unwrap();
             downgraded["format"] = json!(older);
             let error = Item::decode(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err();
-            assert!(error.contains("`differential_polarity` requires pcbcraft-library-item/20"), "{older}: {error}");
+            assert!(error.contains("`partner_terminal_id` and `role` require pcbcraft-library-item/21"), "{older}: {error}");
         }
         let mut null_polarity: Value = serde_json::from_slice(&encoded).unwrap();
-        null_polarity["objects"]["1"]["differential_polarity"] = Value::Null;
+        null_polarity["objects"]["1"]["role"] = Value::Null;
         let error = Item::decode(&serde_json::to_vec(&null_polarity).unwrap()).unwrap_err();
         assert!(error.contains("invalid type: null"), "{error}");
 
-        // Clearing the only polarity keeps the draft format but writes the narrowest native format.
+        // Clearing the only metadata keeps the draft format but writes the narrowest native format.
         let mut cleared = s.snapshot().objects[&1].clone();
-        if let Primitive::Pin { differential_polarity, .. } = &mut cleared {
-            *differential_polarity = None;
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut cleared {
+            *partner_terminal_id = None;
+            *role = None;
         }
         s.execute(1, Action::Replace { object: 1, primitive: cleared }).unwrap();
         assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);

@@ -27,7 +27,7 @@ pub(super) struct Edit {
     selected: Option<Uuid>,
     positive: Option<Uuid>,
     negative: Option<Uuid>,
-    inversion: Option<nets::PolarityInversion>,
+    polarity_policy: nets::PolarityPolicy,
     name: String,
     search: String,
     error: Option<String>,
@@ -58,7 +58,7 @@ impl Edit {
             selected: None,
             positive: None,
             negative: None,
-            inversion: None,
+            polarity_policy: nets::PolarityPolicy::Unspecified,
             name: String::new(),
             search: String::new(),
             error: None,
@@ -144,11 +144,11 @@ impl Edit {
         let pair = self.current();
         let positive = pair.map(|pair| pair.positive);
         let negative = pair.map(|pair| pair.negative);
-        let inversion = pair.and_then(|pair| pair.inversion);
+        let polarity_policy = pair.map_or(nets::PolarityPolicy::Unspecified, nets::Pair::effective_polarity_policy);
         self.name = pair.map_or_else(String::new, |pair| pair.name.clone());
         self.positive = positive;
         self.negative = negative;
-        self.inversion = inversion;
+        self.polarity_policy = polarity_policy;
         self.error = None;
     }
 
@@ -160,12 +160,12 @@ impl Edit {
     /// Do not switch records over an unsaved draft; Cancel discards it explicitly.
     fn changed(&self) -> bool {
         self.current().map_or_else(
-            || !self.name.is_empty() || self.positive.is_some() || self.negative.is_some() || self.inversion.is_some(),
+            || !self.name.is_empty() || self.positive.is_some() || self.negative.is_some() || self.polarity_policy != nets::PolarityPolicy::Unspecified,
             |pair| {
                 self.name != pair.name
                     || self.positive != Some(pair.positive)
                     || self.negative != Some(pair.negative)
-                    || self.inversion != pair.inversion
+                    || self.polarity_policy != pair.effective_polarity_policy()
             },
         )
     }
@@ -180,10 +180,10 @@ impl Edit {
 }
 
 /// How a member wired to a pin of the opposite polarity is reported, with its automation key.
-const INVERSION_CHOICES: [(Option<nets::PolarityInversion>, &str, &str); 3] = [
-    (None, "error", "Swapped polarity is an error"),
-    (Some(nets::PolarityInversion::Allowed), "allowed", "Inversion allowed: a swap is a note"),
-    (Some(nets::PolarityInversion::Waived), "waived", "Inversion waived: a swap is not listed"),
+const POLARITY_POLICY_CHOICES: [(nets::PolarityPolicy, &str, &str); 3] = [
+    (nets::PolarityPolicy::Unspecified, "unspecified", "Unspecified (warning)"),
+    (nets::PolarityPolicy::Required, "required", "Polarity required (error)"),
+    (nets::PolarityPolicy::InversionAllowed, "inversion_allowed", "Inversion allowed (information)"),
 ];
 
 /// A chooser or table row label, `<name> · <uuid>`. The full stable UUID keeps records with
@@ -354,21 +354,26 @@ impl PcbApp {
                         let label = field.and_then(|id| index.as_ref()?.label(id)).unwrap_or("Choose net");
                         chooser(ui, title, &format!("{scope}:{key}"), label, rows, field);
                     }
-                    ui.label("Swapped polarity");
-                    let shown = INVERSION_CHOICES.iter().find(|(value, ..)| *value == edit.inversion).map_or("", |(.., label)| *label);
-                    let trigger = controls::Choice::from_id_salt("Swapped polarity")
+                    ui.label("Polarity policy");
+                    let shown = POLARITY_POLICY_CHOICES
+                        .iter()
+                        .find(|(value, ..)| *value == edit.polarity_policy)
+                        .map_or("", |(.., label)| *label);
+                    let trigger = controls::Choice::from_id_salt("Polarity policy")
                         .width(ui.available_width().min(500.))
                         .selected_text(shown)
                         .show_ui(ui, |ui| {
-                            for (value, key, label) in INVERSION_CHOICES {
-                                let option = ui.selectable_value(&mut edit.inversion, value, label);
-                                automation::publish(ui, &option, format!("{scope}:inversion:{key}"));
+                            for (value, key, label) in POLARITY_POLICY_CHOICES {
+                                let option = ui.selectable_value(&mut edit.polarity_policy, value, label);
+                                automation::publish(ui, &option, format!("{scope}:polarity_policy:{key}"));
                             }
                         })
                         .response
-                        .accessible_name("Swapped polarity")
-                        .on_hover_text("Allow inversion only for links whose receivers correct swapped polarity, such as USB 3.x or PCIe.");
-                    automation::publish(ui, &trigger, format!("{scope}:inversion"));
+                        .accessible_name("Polarity policy")
+                        .on_hover_text(
+                            "Unspecified warns on swapped polarity, Polarity required reports an error, and Inversion allowed reports information for links whose receivers tolerate inversion. Fixed-function wrong physical partner connections are always errors.",
+                        );
+                    automation::publish(ui, &trigger, format!("{scope}:polarity_policy"));
                     let discard_button = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard pair changes")).inner;
                     automation::publish(ui, &discard_button, format!("{scope}:discard"));
                     discard = discard_button.clicked();
@@ -451,7 +456,13 @@ impl PcbApp {
             params["name"] = json!(edit.name);
             params["positive"] = json!(edit.positive);
             params["negative"] = json!(edit.negative);
-            params["inversion"] = json!(edit.inversion.map(nets::PolarityInversion::as_str));
+            if let Some(pair) = edit.current() {
+                if edit.polarity_policy != pair.effective_polarity_policy() {
+                    params["polarity_policy"] = json!(edit.polarity_policy.as_str());
+                }
+            } else if edit.polarity_policy != nets::PolarityPolicy::Unspecified {
+                params["polarity_policy"] = json!(edit.polarity_policy.as_str());
+            }
             if reviewed {
                 params["reviewed"] = json!(true);
             }

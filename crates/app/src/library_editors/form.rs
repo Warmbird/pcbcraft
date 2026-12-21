@@ -85,7 +85,7 @@ impl Draft {
         let mut hidden = Vec::new();
         if self.value["type"] == "pin" {
             // Keep the typed polarity on Apply without exposing its storage string for editing.
-            hidden.extend(["alternates", "differential_polarity"]);
+            hidden.extend(["alternates", "partner_terminal_id", "role"]);
             if self.value.get("appearance").is_some() {
                 alternate_fields(ui, &mut self.value, scope);
             }
@@ -921,8 +921,9 @@ mod pin_form_tests {
     fn renaming_marked_pin_preserves_polarity_without_a_free_text_field() {
         let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
         let mut pin = session.snapshot().objects[&1].clone();
-        let Primitive::Pin { differential_polarity, .. } = &mut pin else { panic!("expected pin") };
-        *differential_polarity = Some(DifferentialPolarity::Positive);
+        let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin else { panic!("expected pin") };
+        *partner_terminal_id = Some("2".into());
+        *role = Some(DifferentialPolarity::Positive);
         session.execute(0, Action::Replace { object: 1, primitive: pin }).unwrap();
         let draft = Draft::new(&session.snapshot(), Some(1), session.revision());
         let mut h =
@@ -936,9 +937,10 @@ mod pin_form_tests {
         h.run();
         session.execute(h.state().revision, h.state().action().unwrap()).unwrap();
         let item = session.snapshot();
-        let Primitive::Pin { name, differential_polarity, .. } = &item.objects[&1] else { panic!("expected edited pin") };
+        let Primitive::Pin { name, partner_terminal_id, role, .. } = &item.objects[&1] else { panic!("expected edited pin") };
         assert_eq!(name.as_deref(), Some("D+"));
-        assert_eq!(*differential_polarity, Some(DifferentialPolarity::Positive));
+        assert_eq!(partner_terminal_id.as_deref(), Some("2"));
+        assert_eq!(*role, Some(DifferentialPolarity::Positive));
     }
 }
 

@@ -1661,7 +1661,8 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
             number,
             name: None,
             electrical_type: ElectricalType::Passive,
-            differential_polarity: None,
+            partner_terminal_id: None,
+                role: None,
             alternates: Vec::new(),
             at: end,
             appearance: Some(Default::default()),
@@ -2195,7 +2196,8 @@ mod tests {
             number: "1".into(),
             name: Some("IN".into()),
             electrical_type: ElectricalType::Passive,
-            differential_polarity: None,
+            partner_terminal_id: None,
+                role: None,
             alternates: Vec::new(),
             appearance: None,
         };
@@ -2411,8 +2413,8 @@ mod tests {
             .iter()
             .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
             .unwrap();
-        let Primitive::Pin { number, name, differential_polarity, alternates, at, appearance, .. } = primitive else { panic!("pin expected") };
-        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, differential_polarity, alternates, at, appearance };
+        let Primitive::Pin { number, name, partner_terminal_id, role, alternates, at, appearance, .. } = primitive else { panic!("pin expected") };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, partner_terminal_id, role, alternates, at, appearance };
         app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
         let revision = app.library_editors.documents[&id].session.revision();
         let mut h =
@@ -2446,11 +2448,11 @@ mod tests {
             .iter()
             .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
             .unwrap();
-        let Primitive::Pin { number, name, differential_polarity, alternates, appearance, .. } = primitive else { panic!("pin expected") };
+        let Primitive::Pin { number, name, partner_terminal_id, role, alternates, appearance, .. } = primitive else { panic!("pin expected") };
         let appearance =
             appearance.map(|a| pcbcraft_engine::schematic::PinAppearance { orientation: pcbcraft_engine::schematic::PinOrientation::Down, ..a });
         let at = Point { x_nm: 0, y_nm: -7_620_000 };
-        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, differential_polarity, alternates, at, appearance };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, partner_terminal_id, role, alternates, at, appearance };
         app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
         app.library_editors.documents.get_mut(&id).unwrap().camera.request_fit();
         let mut h =
@@ -2778,13 +2780,13 @@ mod tests {
         // Distinct 1.27 mm grid points within 12.7 mm of the center, skipping the row of the
         // two template pins; `k` restarts in each unit.
         let pin = |n: u32, k: u32| match template.clone() {
-            Primitive::Pin { electrical_type, differential_polarity, alternates, appearance, .. } => {
+            Primitive::Pin { electrical_type, partner_terminal_id, role, alternates, appearance, .. } => {
                 let row = i64::from(k / 21);
                 Primitive::Pin {
                     number: n.to_string(),
                     name: None,
                     electrical_type,
-                    differential_polarity,
+                    partner_terminal_id, role,
                     alternates,
                     at: Point { x_nm: (i64::from(k % 21) - 10) * 1_270_000, y_nm: (if row < 10 { row - 10 } else { row - 9 }) * 1_270_000 },
                     appearance,

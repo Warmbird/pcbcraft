@@ -34,6 +34,7 @@ FORMATS = {
     "pcbcraft-symbol/10": "urn:pcbcraft:schema:symbol:10",
     "pcbcraft-symbol/11": "urn:pcbcraft:schema:symbol:11",
     "pcbcraft-symbol/12": "urn:pcbcraft:schema:symbol:12",
+    "pcbcraft-symbol/13": "urn:pcbcraft:schema:symbol:13",
     "pcbcraft-symbol/3": "urn:pcbcraft:schema:symbol:3",
     "pcbcraft-footprint/1": "urn:pcbcraft:schema:footprint:1",
     "pcbcraft-footprint/4": "urn:pcbcraft:schema:footprint:4",
@@ -108,29 +109,36 @@ def validators():
 
 
 def check_symbol_polarity(checks):
-    """Check that the version-specific schemas and the dispatcher agree about polarity."""
-    terminal = {"id": "1", "electrical_type": "bidirectional"}
+    """Check that the version-specific schemas and the dispatcher agree about differential terminal metadata."""
+    t1 = {"id": "1", "electrical_type": "bidirectional"}
+    t2 = {"id": "2", "electrical_type": "bidirectional"}
     symbol = {
         "id": "polarity-check", "revision": 1, "name": "Polarity check",
-        "reference_prefix": "U", "default_value": "Pair", "terminals": [terminal],
-        "units": [{"id": "main", "drawing": [], "pins": [{"terminal": "1", "at_nm": [0, 0]}]}],
+        "reference_prefix": "U", "default_value": "Pair", "terminals": [t1, t2],
+        "units": [{"id": "main", "drawing": [], "pins": [{"terminal": "1", "at_nm": [0, 0]}, {"terminal": "2", "at_nm": [0, 1270000]}]}],
     }
     dispatcher = checks["urn:pcbcraft:schema:symbol"]
-    for revision in range(1, 13):
+    for revision in range(1, 14):
         tag = f"pcbcraft-symbol/{revision}"
         symbol["format"] = tag
         if revision == 3:
             symbol["category"] = {"definition": {"library": "demo", "id": "connector", "revision": 1}}
         else:
             symbol.pop("category", None)
+        if revision == 12:
+            symbol["swap_groups"] = {"pins": [["1", "2"]]}
+        else:
+            symbol.pop("swap_groups", None)
         for validator in (checks[FORMATS[tag]], dispatcher):
             validator.validate(symbol)
-            for polarity in ("positive", "negative", "neutral", None):
-                terminal["differential_polarity"] = polarity
-                expected = revision == 12 and polarity in ("positive", "negative")
+            for role in ("positive", "negative", "neutral", None):
+                t1["partner_terminal_id"] = "2"
+                t1["role"] = role
+                expected = revision == 13 and role in ("positive", "negative")
                 if validator.is_valid(symbol) != expected:
-                    raise ValueError(f"{validator.schema['$id']} disagrees on {tag} polarity {polarity!r}")
-            terminal.pop("differential_polarity")
+                    raise ValueError(f"{validator.schema['$id']} disagrees on {tag} role {role!r}")
+            t1.pop("partner_terminal_id", None)
+            t1.pop("role", None)
 
 
 def records(root):
