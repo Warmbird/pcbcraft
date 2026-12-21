@@ -424,11 +424,8 @@ fn backspace_in_a_focused_field_keeps_the_board_selection() {
     assert!(h.state().views.active.board.selection.contains(&id));
 }
 
-/// Selecting a named via type in Properties previews before/after endpoints and sizes through
-/// `pcb.apply_via_type` (`dry_run: true`) without mutating the board, supports Cancel, discards
-/// stale previews on a peer edit, and commits at the captured revision in one Undo step.
-#[test]
-fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
+/// A four-layer board with a named blind 1:2 type and one selected custom through via.
+fn selected_via_with_blind_type<'a>() -> (Harness<'a, PcbApp>, Vec<uuid::Uuid>, uuid::Uuid, uuid::Uuid) {
     let mut h = routable_four_layer();
     h.state_mut().preferences.units = Unit::Mm;
     let ids: Vec<uuid::Uuid> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
@@ -459,9 +456,18 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
         &json!({"at":{"x_nm":0,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev}),
     );
     let via_id = vias(&h)[0].id;
-    let before_docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([via_id]);
     h.run();
+    (h, ids, blind_id, via_id)
+}
+
+/// Selecting a named via type in Properties previews before/after endpoints and sizes through
+/// `pcb.apply_via_type` (`dry_run: true`) without mutating the board, supports Cancel, discards
+/// stale previews on a peer edit, and commits at the captured revision in one Undo step.
+#[test]
+fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
+    let (mut h, ids, blind_id, via_id) = selected_via_with_blind_type();
+    let before_docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
 
     let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
         let requests_before = h.state().views.active.board.tracks.copper_requests();
@@ -553,4 +559,63 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before_apply);
+}
+
+/// A loading via-type preview never outlives its worker job. A superseding copper edit that is
+/// refused or changes nothing, and an Escape that cancels the job, all leave the revision and
+/// selection alone, so neither of those can be relied on to clear "Preparing preview...".
+#[test]
+fn loading_via_type_preview_clears_when_its_job_is_superseded_or_canceled() {
+    let (mut h, _, _, via_id) = selected_via_with_blind_type();
+    let revision = h.state().session.revision();
+    let docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let start_loading = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().views.active.board.tracks.pause_publication(true);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
+        h.run();
+        h.get_by_label_contains("Blind 1:2").click();
+        h.run();
+        h.run();
+        let tracks = &h.state().views.active.board.tracks;
+        assert!(tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()));
+        assert!(tracks.via_type_preview_active());
+        assert!(h.query_by_label("Preparing preview...").is_some());
+    };
+    let assert_cleared = |h: &Harness<'_, PcbApp>, case: &str| {
+        let tracks = &h.state().views.active.board.tracks;
+        assert!(tracks.via_type_preview.is_none(), "{case}");
+        assert!(!tracks.via_type_preview_active(), "{case}");
+        assert_eq!(tracks.selected, std::collections::BTreeSet::from([via_id]), "{case}");
+        assert!(h.query_by_label("Preparing preview...").is_none(), "{case}");
+        assert_eq!(h.state().session.revision(), revision, "{case}");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs, "{case}");
+    };
+
+    // The drill is wider than the pad in the first edit; the second repeats the current sizes.
+    for (case, diameter_nm, drill_nm, refused) in [("refused edit", 300_000, 600_000, true), ("no-op edit", 600_000, 300_000, false)] {
+        start_loading(&mut h);
+        h.state_mut().message = None;
+        h.state_mut().views.active.board.tracks.pause_publication(false);
+        let source = h.state().views.active.input(&h.state().session).unwrap();
+        h.state_mut().prepare_canvas_copper(crate::board_drawing::Command::new(
+            source,
+            pcbcraft_engine::SET_VIA_SIZE,
+            json!({"vias":[via_id],"via_diameter_nm":diameter_nm,"via_drill_nm":drill_nm,"expected_revision":revision}),
+        ));
+        for _ in 0..8 {
+            h.run();
+            if !h.state().views.active.board.tracks.committing() {
+                break;
+            }
+        }
+        assert!(!h.state().views.active.board.tracks.committing(), "{case}");
+        assert_eq!(h.state().message.is_some(), refused, "{case}: {:?}", h.state().message);
+        assert_cleared(&h, case);
+    }
+
+    // Escape cancels the job directly, without going through a superseding edit.
+    start_loading(&mut h);
+    assert!(h.state_mut().views.active.board.tracks.escape());
+    h.run();
+    assert_cleared(&h, "escape");
 }
