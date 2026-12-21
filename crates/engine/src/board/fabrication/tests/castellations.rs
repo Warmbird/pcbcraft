@@ -378,7 +378,7 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     assert_eq!(memberships.get(&arm_track_id), Some(&r2_pad1_net), "detached arm track must get overlapping ordinary pad's net");
     assert_ne!(memberships.get(&arm_track_id), Some(&pad10_net), "detached arm track must not inherit drilled pad's net");
     let report = view(&s).check_design(Default::default());
-    assert!(!report.counts.contains_key(&Kind::ShortCircuit), "overlap on detached arm must not create a false short: {report:?}");
+    assert!(!report.counts.contains_key(&Kind::Short), "overlap on detached arm must not create a false short: {report:?}");
     check_in_steps(&s);
 
     // F2: Remove the probe track and move R2 away, then route from same-net R1 pad 1 onto the
