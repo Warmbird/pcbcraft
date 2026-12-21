@@ -258,6 +258,100 @@ fn directive_transfer_blocks_pair_member_as_reference_across_directives() {
     assert_eq!(s.project().unwrap().board.electrical_targets.len(), 2);
 }
 
+#[test]
+fn directive_transfer_blocks_conflicting_class_thermal_settings() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net_value = &request["directives"][0]["net"];
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"SolidOnly","rules":{},"thermal":{"connection":"solid"}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ThermalOnly","rules":{},"thermal":{"connection":"thermal"}}));
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalA","rules":{},"thermal":{"connection":"solid","thermal_gap_nm":300_000,"spoke_width_nm":250_000}}),
+    );
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalB","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":450_000,"spoke_width_nm":350_000}}),
+    );
+    edit(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"ThermalAgree","rules":{},"thermal":{"connection":"solid","thermal_gap_nm":300_000,"spoke_width_nm":250_000}}),
+    );
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let solid_only = class_id(&s, "SolidOnly");
+    let thermal_only = class_id(&s, "ThermalOnly");
+    let thermal_a = class_id(&s, "ThermalA");
+    let thermal_b = class_id(&s, "ThermalB");
+    let thermal_agree = class_id(&s, "ThermalAgree");
+
+    // Opposing connection only (solid vs thermal) with empty dimensional rules must block Apply.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":solid_only},
+            {"kind":"class","class":thermal_only}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains(&net.to_string()), "{conflicts}");
+    assert!(conflicts.contains("connection"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Opposing connection, thermal_gap_nm and spoke_width_nm surface every conflicting setting.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":thermal_a},
+            {"kind":"class","class":thermal_b}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains(&net.to_string()), "{conflicts}");
+    assert!(conflicts.contains("connection") && conflicts.contains("thermal_gap_nm") && conflicts.contains("spoke_width_nm"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+
+    // Agreeing thermal settings across two classes pass preview and apply both memberships.
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(81),"net":net_value,"entries":[
+            {"kind":"class","class":thermal_a},
+            {"kind":"class","class":thermal_agree}
+        ]}]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+    assert_eq!(assigned, BTreeSet::from([thermal_a, thermal_agree]));
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]

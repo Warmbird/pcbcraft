@@ -230,7 +230,20 @@ impl DirectiveReview {
         let mut classes: Vec<_> = bindings.iter().map(|b| b.class).collect();
         classes.dedup();
         match next.resolve_net_classes(&classes, next.board_target()) {
-            Ok(result) => self.conflicts.extend(result.conflicts.iter().map(|c| format!("{net}: {}", c.message))),
+            Ok(result) => {
+                for conflict in result.conflicts {
+                    let message = format!("{net}: {}", conflict.message);
+                    if !self.conflicts.contains(&message) {
+                        self.conflicts.push(message);
+                    }
+                }
+                for setting in result.thermal.conflicts {
+                    let message = format!("{net}: conflicting class thermal setting ({}).", setting.as_str());
+                    if !self.conflicts.contains(&message) {
+                        self.conflicts.push(message);
+                    }
+                }
+            }
             Err(error) => self.conflicts.push(error.to_string()),
         }
     }
