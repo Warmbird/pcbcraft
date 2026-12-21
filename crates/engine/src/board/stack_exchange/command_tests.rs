@@ -436,8 +436,7 @@ fn export_stackup_runs_on_teardrop_board_while_preview_stays_gated() {
 
     let xml = exported(&mut session);
     assert!(xml.contains("<IPC-2581"));
-    let preview_err = session
-        .execute(PREVIEW_STACKUP_IPC2581, &json!({"board": target.board, "xml": xml, "expected_revision": session.revision()}))
-        .unwrap_err();
+    let preview_err =
+        session.execute(PREVIEW_STACKUP_IPC2581, &json!({"board": target.board, "xml": xml, "expected_revision": session.revision()})).unwrap_err();
     assert_eq!(preview_err, CommandError::Unavailable(UNSUPPORTED.into()));
 }
