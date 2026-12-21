@@ -1222,14 +1222,16 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     let inspected = s.inspect();
     assert!(inspected["project"]["boards"][0].get("castellations").is_none(), "{inspected}");
     let saved_after_fp = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(!saved_after_fp["board.json"].contains("pcbcraft-board/101"), "{}", saved_after_fp["board.json"]);
-    assert!(!saved_after_fp["board.json"].contains("\"castellations\""), "{}", saved_after_fp["board.json"]);
+    let board_after_fp = std::str::from_utf8(&saved_after_fp["board.json"]).unwrap();
+    assert!(!board_after_fp.contains("pcbcraft-board/101"), "{board_after_fp}");
+    assert!(!board_after_fp.contains("\"castellations\""), "{board_after_fp}");
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 10);
     let outline_id = view(&s).authored_outline()[0].id;
     s.apply(crate::DELETE_DRAWING, &json!({"drawing":outline_id,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.castellations.is_empty());
     let saved_after_outline = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(!saved_after_outline["board.json"].contains("pcbcraft-board/101"), "{}", saved_after_outline["board.json"]);
-    assert!(!saved_after_outline["board.json"].contains("\"castellations\""), "{}", saved_after_outline["board.json"]);
+    let board_after_outline = std::str::from_utf8(&saved_after_outline["board.json"]).unwrap();
+    assert!(!board_after_outline.contains("pcbcraft-board/101"), "{board_after_outline}");
+    assert!(!board_after_outline.contains("\"castellations\""), "{board_after_outline}");
 }
