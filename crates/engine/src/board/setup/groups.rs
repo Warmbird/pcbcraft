@@ -170,7 +170,7 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
                 let listed: Vec<String> = affected.iter().take(5).map(Uuid::to_string).collect();
                 let more = if affected.len() > 5 { format!(", and {} more", affected.len() - 5) } else { String::new() };
                 return Err(crate::CommandError::InvalidParams(format!(
-                    "cannot remove a copper layer that placed via(s) start or end on ({}{more}); change or remove those vias first",
+                    "placed via(s) ({}{more}) would reference a copper layer that is not on the board; change or remove those vias first",
                     listed.join(", ")
                 )));
             }

@@ -758,7 +758,7 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
     let count_before = view(&s).vias().len();
     s.execute(PASTE, &json!({"text": clip_text, "x_nm": 2_000_000, "y_nm": 8_000_000, "rotation": 0, "expected_revision": s.revision()})).unwrap();
     assert_eq!(view(&s).vias().len(), count_before + 1);
-    let pasted_same = view(&s).vias().last().unwrap();
+    let pasted_same = view(&s).vias().iter().find(|v| v.at.y_nm == 8_000_000).unwrap();
     assert_eq!(pasted_same.via_type_id, Some(thru_id));
     assert_eq!((pasted_same.diameter_nm, pasted_same.drill_nm), (600_000, 300_000));
 

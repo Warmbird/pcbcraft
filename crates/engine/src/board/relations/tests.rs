@@ -583,7 +583,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/102"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/103"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2336,9 +2336,11 @@ fn a_eco_compat_exact_base_command_contracts() {
             // fabrication profile review/enforcement, and preview on placement; omission keeps a
             // custom through via.
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
+                let mut profile = board::drc::capability::profile_schema();
+                profile.as_object_mut().unwrap().remove("description");
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
                 assert_eq!(props.remove("via_type_id"), Some(crate::non_nil_uuid_schema()), "{name}");
-                assert_eq!(props.remove("profile"), Some(board::drc::capability::profile_schema()), "{name}");
+                assert_eq!(props.remove("profile"), Some(profile), "{name}");
                 assert_eq!(props.remove("enforce"), Some(json!({"type": "boolean"})), "{name}");
                 if name == crate::ADD_VIA {
                     assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
