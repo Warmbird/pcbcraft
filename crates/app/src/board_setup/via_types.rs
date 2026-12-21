@@ -81,10 +81,10 @@ impl Draft {
                         });
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Diameter (nm)");
-                        changed |= ui.add(egui::DragValue::new(&mut t.diameter_nm)).changed();
-                        ui.label("Drill (nm)");
-                        changed |= ui.add(egui::DragValue::new(&mut t.drill_nm)).changed();
+                        let diameter = ui.label("Diameter (nm)");
+                        changed |= ui.add(egui::DragValue::new(&mut t.diameter_nm)).labelled_by(diameter.id).changed();
+                        let drill = ui.label("Drill (nm)");
+                        changed |= ui.add(egui::DragValue::new(&mut t.drill_nm)).labelled_by(drill.id).changed();
                     });
                     changed |= form::text(ui, "Manufacturing requirements", &mut t.requirements).changed();
                     ui.separator();
