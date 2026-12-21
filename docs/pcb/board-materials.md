@@ -30,18 +30,33 @@ Changing copper count retains existing dimensions; newly added gaps remain unkno
 After applying the physical stack, open **Board setup → Via types**. Add, edit or
 remove definitions, then **Preview via types** and **Apply via types**. This is a
 separate undo step, using the saved stack rather than pending layer changes.
-Definitions do not resize or rebind placed vias. They do not enable blind routing
-or span-aware drill output. Remove or revise affected types before deleting an
-endpoint. A physical setup profile does not carry the board's via definitions.
+Definitions never resize or rebind placed vias silently. Removing a type referenced
+by placed vias is refused, naming the affected vias, unless `detach_in_use: true`
+(**Detach in-use placed vias on removal**) is explicitly requested; detaching clears
+`via_type_id` atomically in one undo step without changing placed geometry. Remove or
+revise affected types and placed vias before deleting a copper endpoint layer. A
+physical setup profile does not carry the board's via definitions.
 
 `pcb.set_via_types` takes `expected_revision` and the complete `via_types` array
-(`[]` clears it). Use `dry_run: true` to inspect `added`, `edited`, `removed` and
-`review` before repeating with the same revision and `dry_run: false`. Each
+(`[]` clears it). Use `dry_run: true` to inspect `added`, `edited`, `removed`,
+`affected_vias` (before/after geometry and detach status), and `review` before
+repeating with the same revision and `dry_run: false`. Each
 record has a unique `id` (UUID), `name`, `kind` (`through`, `blind` or `buried`),
 `start` and `end` copper UUIDs in physical order, `diameter_nm`, `drill_nm`
 (finished hole), and optional `requirements` text. The board stores these under
 `setup.stackup.via_types`; an empty list is omitted. Readers with the earlier
 closed stackup schema refuse the unknown field rather than dropping definitions.
+
+Placed vias reference a named definition through an optional `via_type_id` while
+always owning their explicit copper-layer `span` (omitted for through), `diameter_nm`,
+and `drill_nm`. Use `pcb.add_via` / `pcb.add_via_array` with `via_type_id` to place
+vias from a named type, or `pcb.apply_via_type` (with `dry_run: true` preview,
+`expected_revision`, and optional `profile` / `enforce`) to apply a type or explicitly
+detach (`via_type_id: null`) without changing geometry. Editing a via's span or size
+with `pcb.set_via_span` or `pcb.set_via_size` clears `via_type_id` whenever the
+resulting geometry no longer matches the referenced type, and never infers a type for
+a custom via. The Properties panel exposes the same **Via type** selector and detach
+action via `pcb.apply_via_type`.
 
 For reuse, copy the preview's `portable_via_types` array into `via_types` in a
 fabrication profile. This uses physical selectors instead of board layer UUIDs.

@@ -374,6 +374,7 @@ mod graph {
             stitch_group: None,
             protection: None,
             span: None,
+            via_type_id: None,
             at: Point { x_nm: at.0, y_nm: at.1 },
             diameter_nm: 500_000,
             drill_nm: 300_000,

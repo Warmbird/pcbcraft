@@ -43,6 +43,8 @@ pub const SET_TRACK_WIDTH: &str = "pcb.set_track_width";
 pub const SET_VIA_SIZE: &str = "pcb.set_via_size";
 /// Set the copper layers that addressed vias run between.
 pub const SET_VIA_SPAN: &str = "pcb.set_via_span";
+/// Apply a named via type to addressed vias, or detach their type reference without changing geometry.
+pub const APPLY_VIA_TYPE: &str = "pcb.apply_via_type";
 /// Remove addressed track segments and vias without changing footprints or other copper.
 pub const DELETE_TRACKS: &str = "pcb.delete_tracks";
 mod unroute;
@@ -269,12 +271,24 @@ pub struct Via {
     /// The copper layers a blind or buried via runs between; omission is a via through the whole board.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_span::stored")]
     pub span: Option<super::via_span::ViaSpan>,
+    /// Optional provenance reference to a named via type on the board stackup; omission is a custom via, not through.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "stored_via_type_id")]
+    pub via_type_id: Option<Uuid>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
     /// Authored face markings; the native board document owns their encoding.
     #[serde(skip)]
     pub test_points: super::test_points::Flags,
+}
+
+/// A present via type reference must be a non-nil UUID, not null. An absent field defaults to `None`.
+fn stored_via_type_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Uuid>, D::Error> {
+    let id = Uuid::deserialize(deserializer)?;
+    if id.is_nil() {
+        return Err(serde::de::Error::custom("a via needs a non-nil via_type_id when one is set"));
+    }
+    Ok(Some(id))
 }
 
 /// A present stitch group must be a non-nil UUID, not null. An absent field defaults to `None`.
@@ -297,18 +311,80 @@ impl Via {
         value
     }
 
-    /// Reject nil identities (including a nil net assignment or stitch group), out-of-range
+    /// Resolve this via's authoritative construction on `setup`'s current copper stackup.
+    /// Placed geometry (`span`, `diameter_nm`, `drill_nm`) is always authoritative; `matches_type`
+    /// reports whether the placed geometry still agrees with the referenced named type.
+    pub fn resolved_construction(
+        &self,
+        setup: &super::setup::BoardSetup,
+    ) -> Result<super::setup::via_types::ResolvedViaConstruction, String> {
+        let stack: Vec<Uuid> = setup.copper_stack().map(|copper| copper.layer).collect();
+        self.resolved_construction_on_stack(&stack, &setup.stackup().via_types)
+    }
+
+    pub(crate) fn resolved_construction_on_stack(
+        &self,
+        stack: &[Uuid],
+        via_types: &[super::setup::via_types::ViaType],
+    ) -> Result<super::setup::via_types::ResolvedViaConstruction, String> {
+        if stack.len() < 2 {
+            return Err("vias need at least two copper layers in the board setup".into());
+        }
+        let (start, end) = match &self.span {
+            None => (0, stack.len() - 1),
+            Some(span) => {
+                let s = stack
+                    .iter()
+                    .position(|&layer| layer == span.start())
+                    .ok_or_else(|| format!("via {} start layer {} is not on the board", self.id, span.start()))?;
+                let e = stack
+                    .iter()
+                    .position(|&layer| layer == span.end())
+                    .ok_or_else(|| format!("via {} end layer {} is not on the board", self.id, span.end()))?;
+                if s >= e {
+                    return Err(format!("via {} span endpoints are out of stack order", self.id));
+                }
+                (s, e)
+            }
+        };
+        let kind = super::setup::via_types::kind_for_indices(start, end, stack.len());
+        let (matches_type, requirements) = match self.via_type_id {
+            None => (false, String::new()),
+            Some(type_id) => {
+                let via_type = via_types
+                    .iter()
+                    .find(|t| t.id == type_id)
+                    .ok_or_else(|| format!("via {} references unknown via type {type_id}", self.id))?;
+                let matches = via_type.matches_geometry(self.span.as_ref(), self.diameter_nm, self.drill_nm, stack);
+                let req = if matches { via_type.requirements.clone() } else { String::new() };
+                (matches, req)
+            }
+        };
+        Ok(super::setup::via_types::ResolvedViaConstruction {
+            via_type_id: self.via_type_id,
+            kind,
+            span: self.span.clone(),
+            layers: stack[start..=end].to_vec(),
+            diameter_nm: self.diameter_nm,
+            drill_nm: self.drill_nm,
+            requirements,
+            matches_type,
+        })
+    }
+
+    /// Reject nil identities (including a nil net assignment, stitch group or via type), out-of-range
     /// positions, and drills that do not fit inside the pad.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.id.is_nil()
             || self.net_assignment.is_some_and(|a| a.project.is_nil() || a.scope.id.is_nil() || a.net.is_nil())
             || self.stitch_group.is_some_and(|group| group.is_nil())
+            || self.via_type_id.is_some_and(|type_id| type_id.is_nil())
             || !crate::wire::valid_point(&self.at)
             || !(MIN_VIA_DRILL_NM..self.diameter_nm).contains(&self.drill_nm)
             || self.diameter_nm > MAX_VIA_DIAMETER_NM
         {
             return Err(format!(
-                "a via needs a non-nil identity, a non-nil stitch group when one is set, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
+                "a via needs a non-nil identity, a non-nil stitch group and via_type_id when set, a bounded position, a diameter up to {MAX_VIA_DIAMETER_NM} nm and a drill from {MIN_VIA_DRILL_NM} nm up to but smaller than its diameter"
             ));
         }
         Ok(())
@@ -348,8 +424,15 @@ pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]
     }
     check_via_layers(!vias.is_empty(), &copper)?;
     super::via_span::resolve(&copper_stack(project), vias)?;
+    let via_type_ids: BTreeSet<Uuid> =
+        project.board.setup.iter().flat_map(|setup| setup.stackup().via_types.iter().map(|t| t.id)).collect();
     for via in vias.iter() {
         check_via(via, &mut ids)?;
+        if let Some(type_id) = via.via_type_id
+            && !via_type_ids.contains(&type_id)
+        {
+            return Err(format!("via {} references missing via type {type_id}", via.id));
+        }
     }
     tracks.sort_by_key(|track| track.id);
     vias.sort_by_key(|via| via.id);
@@ -521,6 +604,26 @@ impl<'a> BoardView<'a> {
     /// Authored vias in stable ID order.
     pub fn vias(self) -> &'a [Via] {
         &self.project().board.vias
+    }
+
+    /// Resolve a named via type on this board's copper stackup into its concrete construction.
+    /// Returns `None` when board setup is absent or no named type has `id`.
+    pub fn resolve_via_type(self, id: Uuid) -> Option<Result<super::setup::via_types::ResolvedViaConstruction, String>> {
+        let setup = self.setup()?;
+        let via_type = setup.stackup().via_types.iter().find(|t| t.id == id)?;
+        let stack: Vec<Uuid> = setup.copper_stack().map(|copper| copper.layer).collect();
+        Some(via_type.resolve(&stack))
+    }
+
+    /// Resolve a placed via's authoritative construction on this board's copper stackup.
+    /// Shared by placement, edits, routing, fan-out, DRC, and UI inspection.
+    pub fn resolved_via_construction(self, via: &Via) -> Result<super::setup::via_types::ResolvedViaConstruction, String> {
+        if let Some(setup) = self.setup() {
+            return via.resolved_construction(setup);
+        }
+        let stack: Vec<Uuid> =
+            self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        via.resolved_construction_on_stack(&stack, &[])
     }
 
     /// Group physical pads, tracks, vias and circular arcs into islands joined by overlapping
@@ -2148,6 +2251,35 @@ impl Session {
         }
         Ok(result)
     }
+
+    /// Preview or apply a named via type (or explicit `null` detach) to addressed vias through the
+    /// shared copper-preparation pipeline, in one undo step.
+    pub(crate) fn apply_via_type(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(APPLY_VIA_TYPE, params)?;
+        while !job.step(usize::MAX) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Via type application returned no result.".into()))?;
+        self.commit_copper_edit_with_report(prepared)?
+            .1
+            .ok_or_else(|| CommandError::Unavailable("Via type application returned no report.".into()))
+    }
+
+    /// Run `pcb.add_via` or `pcb.add_via_array` through the shared copper-preparation pipeline and
+    /// include its profile review or dry-run report alongside any created via ID and revision.
+    pub(crate) fn add_via_with_report(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(command, params)?;
+        while !job.step(usize::MAX) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Via placement returned no result.".into()))?;
+        let created = prepared.created_report();
+        let (revision, report) = self.commit_copper_edit_with_report(prepared)?;
+        let mut result = report.unwrap_or_else(|| json!({"revision": revision}));
+        if let Some(object) = result.as_object_mut() {
+            object.insert("revision".into(), json!(revision));
+            if let Some(fields) = created {
+                object.extend(fields);
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// Track and via identities created by `pcb.add_tracks` or `pcb.add_via`, in creation order.
@@ -2311,6 +2443,50 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
     Ok(RouteAddition { layer, points, changes, segment_widths_nm })
 }
 
+/// Look up a named via type on the board stackup and resolve it on the current copper stack.
+fn resolve_named_via_type<'a>(
+    project: &'a Project,
+    type_id: Uuid,
+) -> Result<(&'a super::setup::via_types::ViaType, super::setup::via_types::ResolvedViaConstruction), CommandError> {
+    let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
+    let via_type = setup
+        .stackup()
+        .via_types
+        .iter()
+        .find(|t| t.id == type_id)
+        .ok_or_else(|| CommandError::InvalidParams(format!("unknown via type {type_id}")))?;
+    let resolved = via_type.resolve(&copper_stack(project)).map_err(CommandError::InvalidParams)?;
+    Ok((via_type, resolved))
+}
+
+/// Keep `via.via_type_id` only when the via's resulting `(span, diameter_nm, drill_nm)` still
+/// matches that named type on the board stackup. Never infer a type for a custom via (`None`).
+fn reconcile_via_type_after_manual_edit(project: &Project, via: &mut Via) {
+    let Some(type_id) = via.via_type_id else {
+        return;
+    };
+    let stack = copper_stack(project);
+    let matches = project
+        .board_setup()
+        .and_then(|setup| setup.stackup().via_types.iter().find(|t| t.id == type_id))
+        .is_some_and(|t| t.matches_geometry(via.span.as_ref(), via.diameter_nm, via.drill_nm, &stack));
+    if !matches {
+        via.via_type_id = None;
+    }
+}
+
+/// Parse optional `profile` and `enforce` parameters for via placement or type application.
+fn parse_via_profile_options(
+    params: &Value,
+) -> Result<(Option<super::fabrication_profile::FabricationProfile>, bool), CommandError> {
+    let enforce = params["enforce"] == true;
+    let active = params.get("profile").map(super::drc::capability::profile).transpose().map_err(CommandError::InvalidParams)?;
+    if enforce && active.is_none() {
+        return Err(CommandError::InvalidParams("Enforcement requires a profile".into()));
+    }
+    Ok((active, enforce))
+}
+
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
 /// bends leaves the original segment in place until `changes` supplies its replacement path.
 /// Mark replacement legs and moved vias as both `added` for validation and `displaced` so
@@ -2338,13 +2514,20 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let original = project;
     let project = promoted.as_ref().map_or(project, |(p, _)| p);
     let effective = project.board.rules.as_ref().map_or_else(super::rules::Values::default, |rules| rules.values);
+    let add_via_type: Option<(&super::setup::via_types::ViaType, super::setup::via_types::ResolvedViaConstruction)> =
+        if matches!(command, ADD_VIA | ADD_VIA_ARRAY) && params.get("via_type_id").is_some() {
+            let type_id: Uuid = param(params, "via_type_id")?;
+            Some(resolve_named_via_type(project, type_id)?)
+        } else {
+            None
+        };
     let needs_defaults = match command {
         ADD_TRACKS => {
             (params.get("width_nm").is_none() && params.get("segment_widths_nm").is_none())
                 || (params.get("layer_changes").and_then(Value::as_array).is_some_and(|changes| !changes.is_empty())
                     && (params.get("via_diameter_nm").is_none() || params.get("via_drill_nm").is_none()))
         }
-        ADD_VIA => params.get("via_diameter_nm").is_none() || params.get("via_drill_nm").is_none(),
+        ADD_VIA => add_via_type.is_none() && (params.get("via_diameter_nm").is_none() || params.get("via_drill_nm").is_none()),
         _ => false,
     };
     // Explicit GUI/pointer dimensions need no source-geometry lookup. The completed candidate
@@ -2434,6 +2617,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                     stitch_group: None,
                     protection: None,
                     span: None,
+                    via_type_id: None,
                     at: pair[0],
                     diameter_nm,
                     drill_nm,
@@ -2459,6 +2643,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 stitch_group: None,
                 protection: None,
                 span: None,
+                via_type_id: None,
                 at: points[change.at],
                 diameter_nm,
                 drill_nm,
@@ -2466,29 +2651,157 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             });
         }
     } else if let Some(at) = via_at {
-        let id = crate::fresh_id()?;
-        added.insert(id);
-        created.iter_mut().for_each(|c| c.vias.push(id));
+        let (active_profile, enforce) = parse_via_profile_options(params)?;
+        let dry = params["dry_run"] == true;
         let explicit_diameter = params.get("via_diameter_nm").map(|_| param(params, "via_diameter_nm")).transpose()?;
         let explicit_drill = params.get("via_drill_nm").map(|_| param(params, "via_drill_nm")).transpose()?;
-        let (diameter_nm, drill_nm) = match &policy {
-            Some(policy) => policy.via_sizes(explicit_diameter, explicit_drill)?,
-            None => (explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm), explicit_drill.unwrap_or(effective.preferred_via_drill_nm)),
+        let (span, via_type_id, diameter_nm, drill_nm, subject) = if let Some((via_type, resolved)) = &add_via_type {
+            if params.get("span").is_some() {
+                let explicit_span = super::via_span::param(project, params)?;
+                if explicit_span != resolved.span {
+                    return Err(CommandError::InvalidParams(format!(
+                        "explicit span does not match via type {} ({})",
+                        via_type.name, via_type.id
+                    )));
+                }
+            }
+            if let Some(d) = explicit_diameter
+                && d != resolved.diameter_nm
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "explicit via_diameter_nm does not match via type {} ({})",
+                    via_type.name, via_type.id
+                )));
+            }
+            if let Some(h) = explicit_drill
+                && h != resolved.drill_nm
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "explicit via_drill_nm does not match via type {} ({})",
+                    via_type.name, via_type.id
+                )));
+            }
+            (resolved.span.clone(), Some(via_type.id), resolved.diameter_nm, resolved.drill_nm, via_type.name.clone())
+        } else {
+            let (diameter_nm, drill_nm) = match &policy {
+                Some(policy) => policy.via_sizes(explicit_diameter, explicit_drill)?,
+                None => (
+                    explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm),
+                    explicit_drill.unwrap_or(effective.preferred_via_drill_nm),
+                ),
+            };
+            (super::via_span::param(project, params)?, None, diameter_nm, drill_nm, "custom via".to_owned())
         };
-        vias.push(Via {
+        let id = crate::fresh_id()?;
+        let planned_via = Via {
             id,
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
             stitch_group: None,
             protection: None,
-            span: super::via_span::param(project, params)?,
+            span,
+            via_type_id,
             at,
             diameter_nm,
             drill_nm,
             test_points: Default::default(),
-        });
+        };
+        let review = if let Some(p) = &active_profile {
+            let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
+            let resolved = planned_via.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
+            super::setup::via_types::review_construction(&subject, &resolved, setup, p).map_err(CommandError::InvalidParams)?
+        } else {
+            super::setup::via_types::Review::default()
+        };
+        let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
+        if !allowed && !dry {
+            let mut reasons = review.errors;
+            reasons.extend(review.conflicts);
+            return Err(CommandError::InvalidParams(reasons.join("; ")));
+        }
+        if dry {
+            report = Some(json!({
+                "dry_run": true,
+                "allowed": allowed,
+                "via": super::setup::via_types::via_geometry_json(&planned_via),
+                "review": review,
+            }));
+            if !allowed {
+                return Ok(CandidateEdit {
+                    candidate: None,
+                    added,
+                    displaced: BTreeSet::new(),
+                    route: route_index,
+                    replacements: None,
+                    report,
+                    first_segment_width_nm,
+                    contact_check: None,
+                    created: None,
+                });
+            }
+        } else if active_profile.is_some() {
+            report = Some(json!({"review": review}));
+        }
+        added.insert(id);
+        created.iter_mut().for_each(|c| c.vias.push(id));
+        vias.push(planned_via);
     } else if command == ADD_VIA_ARRAY {
-        arrays::add(params, super::via_span::param(project, params)?, &mut vias, &mut added)?;
+        let (active_profile, enforce) = parse_via_profile_options(params)?;
+        let explicit_diameter: i64 = param(params, "via_diameter_nm")?;
+        let explicit_drill: i64 = param(params, "via_drill_nm")?;
+        let (span, via_type_id, diameter_nm, drill_nm, subject) = if let Some((via_type, resolved)) = &add_via_type {
+            if params.get("span").is_some() {
+                let explicit_span = super::via_span::param(project, params)?;
+                if explicit_span != resolved.span {
+                    return Err(CommandError::InvalidParams(format!(
+                        "explicit span does not match via type {} ({})",
+                        via_type.name, via_type.id
+                    )));
+                }
+            }
+            if explicit_diameter != resolved.diameter_nm {
+                return Err(CommandError::InvalidParams(format!(
+                    "explicit via_diameter_nm does not match via type {} ({})",
+                    via_type.name, via_type.id
+                )));
+            }
+            if explicit_drill != resolved.drill_nm {
+                return Err(CommandError::InvalidParams(format!(
+                    "explicit via_drill_nm does not match via type {} ({})",
+                    via_type.name, via_type.id
+                )));
+            }
+            (resolved.span.clone(), Some(via_type.id), resolved.diameter_nm, resolved.drill_nm, via_type.name.clone())
+        } else {
+            (super::via_span::param(project, params)?, None, explicit_diameter, explicit_drill, "custom via".to_owned())
+        };
+        if let Some(p) = &active_profile {
+            let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
+            let probe = Via {
+                id: Uuid::from_u128(1),
+                net_assignment: None,
+                locked: false,
+                stitch_group: None,
+                protection: None,
+                span: span.clone(),
+                via_type_id,
+                at: Point { x_nm: 0, y_nm: 0 },
+                diameter_nm,
+                drill_nm,
+                test_points: Default::default(),
+            };
+            let resolved = probe.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
+            let review = super::setup::via_types::review_construction(&subject, &resolved, setup, p).map_err(CommandError::InvalidParams)?;
+            if !review.errors.is_empty() || (enforce && !review.conflicts.is_empty()) {
+                let mut reasons = review.errors;
+                if enforce {
+                    reasons.extend(review.conflicts);
+                }
+                return Err(CommandError::InvalidParams(reasons.join("; ")));
+            }
+            report = Some(json!({"review": review}));
+        }
+        arrays::add(params, span, via_type_id, diameter_nm, drill_nm, &mut vias, &mut added)?;
     } else if command == super::via_nets::SET_VIA_NET {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |v| v.id).is_ok())?;
         if changed.is_empty()
@@ -2594,6 +2907,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let (diameter_nm, drill_nm): (i64, i64) = (param(params, "via_diameter_nm")?, param(params, "via_drill_nm")?);
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             (via.diameter_nm, via.drill_nm) = (diameter_nm, drill_nm);
+            reconcile_via_type_after_manual_edit(project, via);
         }
         added.extend(changed);
     } else if command == SET_VIA_SPAN {
@@ -2604,8 +2918,106 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let span = super::via_span::param(project, params)?;
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             via.span = span.clone();
+            reconcile_via_type_after_manual_edit(project, via);
         }
         added.extend(changed);
+    } else if command == APPLY_VIA_TYPE {
+        let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
+        if changed.is_empty() {
+            return Err(CommandError::InvalidParams("name at least one via".into()));
+        }
+        let dry = params["dry_run"] == true;
+        let (active_profile, enforce) = parse_via_profile_options(params)?;
+        let target_type: Option<Uuid> = match params.get("via_type_id") {
+            Some(Value::Null) => None,
+            Some(_) => {
+                let id: Uuid = param(params, "via_type_id")?;
+                if id.is_nil() {
+                    return Err(CommandError::InvalidParams("via_type_id must be a non-nil UUID or null".into()));
+                }
+                Some(id)
+            }
+            None => return Err(CommandError::InvalidParams("missing required parameter `via_type_id`".into())),
+        };
+        let resolved_target = target_type.map(|id| resolve_named_via_type(project, id)).transpose()?;
+        let mut review = super::setup::via_types::Review::default();
+        if let Some(p) = &active_profile {
+            let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
+            if let Some((via_type, resolved)) = &resolved_target {
+                review = super::setup::via_types::review_construction(&via_type.name, resolved, setup, p).map_err(CommandError::InvalidParams)?;
+            } else {
+                for via in vias.iter().filter(|via| changed.contains(&via.id)) {
+                    let mut detached = via.clone();
+                    detached.via_type_id = None;
+                    let resolved = detached.resolved_construction(setup).map_err(CommandError::InvalidParams)?;
+                    let single =
+                        super::setup::via_types::review_construction(&format!("via {}", via.id), &resolved, setup, p).map_err(CommandError::InvalidParams)?;
+                    review.errors.extend(single.errors);
+                    review.conflicts.extend(single.conflicts);
+                    review.unverified.extend(single.unverified);
+                }
+            }
+        }
+        let mut affected_vias = Vec::new();
+        let mut any_changed = false;
+        let mut mutated_ids = BTreeSet::new();
+        for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
+            let before_json = super::setup::via_types::via_geometry_json(via);
+            match &resolved_target {
+                Some((via_type, resolved)) => {
+                    via.via_type_id = Some(via_type.id);
+                    via.span = resolved.span.clone();
+                    via.diameter_nm = resolved.diameter_nm;
+                    via.drill_nm = resolved.drill_nm;
+                }
+                None => {
+                    via.via_type_id = None;
+                }
+            }
+            let after_json = super::setup::via_types::via_geometry_json(via);
+            let via_changed = before_json != after_json;
+            if via_changed {
+                any_changed = true;
+                mutated_ids.insert(via.id);
+            }
+            affected_vias.push(json!({
+                "via_id": via.id,
+                "changed": via_changed,
+                "before": before_json,
+                "after": after_json,
+            }));
+        }
+        let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
+        let report_val = json!({
+            "dry_run": dry,
+            "allowed": allowed,
+            "changed": any_changed,
+            "via_type_id": target_type,
+            "review": review,
+            "affected_vias": affected_vias,
+        });
+        if !allowed && !dry {
+            let mut reasons = review.errors;
+            if enforce {
+                reasons.extend(review.conflicts);
+            }
+            return Err(CommandError::InvalidParams(reasons.join("; ")));
+        }
+        report = Some(report_val);
+        if !allowed && dry {
+            return Ok(CandidateEdit {
+                candidate: None,
+                added,
+                displaced: BTreeSet::new(),
+                route: route_index,
+                replacements: None,
+                report,
+                first_segment_width_nm,
+                contact_check: None,
+                created: None,
+            });
+        }
+        added.extend(mutated_ids);
     } else {
         let gone_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let gone_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;

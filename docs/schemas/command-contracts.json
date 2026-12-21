@@ -9595,9 +9595,28 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "enforce": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
           },
           "span": {
             "additionalProperties": false,
@@ -9746,6 +9765,13 @@
             "maximum": 9999999,
             "minimum": 50000,
             "type": "integer"
+          },
+          "via_type_id": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
           }
         },
         "required": [
@@ -9768,6 +9794,9 @@
             "minimum": 2,
             "type": "integer"
           },
+          "enforce": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -9789,6 +9818,19 @@
             "required": [
               "x_nm",
               "y_nm"
+            ],
+            "type": "object"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
             ],
             "type": "object"
           },
@@ -9844,6 +9886,13 @@
             "maximum": 9999999,
             "minimum": 50000,
             "type": "integer"
+          },
+          "via_type_id": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
           }
         },
         "required": [
@@ -11019,6 +11068,70 @@
         "required": [
           "expected_revision",
           "plan_token"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.apply_via_type": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "enforce": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          },
+          "via_type_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "vias",
+          "via_type_id"
         ],
         "type": "object"
       }
@@ -31403,6 +31516,9 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "detach_in_use": {
+            "type": "boolean"
           },
           "dry_run": {
             "type": "boolean"

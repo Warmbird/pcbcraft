@@ -853,11 +853,26 @@ making the last hatched zone solid returns the board to the format its other rec
 ### Named via constructions
 
 Boards with named via constructions use `pcbcraft-board/101`. This header requires a nonempty
-`setup.stackup.via_types` list and takes precedence over the other board headers. Earlier formats
+`setup.stackup.via_types` list and takes precedence over earlier board headers. Earlier formats
 omit the field. Clearing the last definition restores the header selected by the remaining records.
 Each row stores a stable `id`, `name`, `kind` (`through`, `blind` or `buried`), ordered copper layer
 UUIDs `start` and `end`, `diameter_nm`, `drill_nm` (finished hole) and optional `requirements` text.
-These definitions do not change placed via geometry. Earlier readers report a newer board format.
+Editing or removing a definition never mutates placed via geometry silently. Earlier readers report
+a newer board format.
+
+When any placed via carries an optional `via_type_id` provenance reference to one of those
+definitions, the board uses `pcbcraft-board/102`. Placed vias always store their own explicit
+`diameter_nm`, `drill_nm`, and optional copper-layer `span` (`null`/omitted for through vias);
+omitting `via_type_id` marks a custom or imported via rather than a through via. Boards with only
+through vias (`pcbcraft-board/59`), custom blind/buried spans (`pcbcraft-board/99`), or stackup
+definitions with no referencing vias (`pcbcraft-board/101`) preserve their existing headers and
+bytes. Detaching the last `via_type_id` restores the header required by the remaining records.
+Earlier readers (including `pcbcraft-board/101`) refuse `via_type_id` rather than dropping it.
+
+Clipboard copies of through vias that carry a `via_type_id` use `pcbcraft-clipboard/18` to preserve
+the optional type reference alongside explicit geometry; pasting onto a board whose stackup defines
+the same `id` keeps `via_type_id`, while pasting onto a board without that type detaches to custom
+geometry (`via_type_id` omitted). Copies with no `via_type_id` keep the earlier clipboard header.
 
 ### Waivers
 

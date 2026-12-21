@@ -40,6 +40,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | SET_VIA_SPAN
+            | APPLY_VIA_TYPE
             | DELETE_TRACKS
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
@@ -652,7 +653,9 @@ impl CopperEditJob {
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
             self.command,
-            ESCAPE_PADS
+            ADD_VIA
+                | APPLY_VIA_TYPE
+                | ESCAPE_PADS
                 | REPLACE_TRACK_PATH
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
@@ -1382,6 +1385,7 @@ impl CopperEditJob {
                 | SET_TRACK_WIDTH
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
+                | APPLY_VIA_TYPE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::straighten::STRAIGHTEN_TRACKS
@@ -1760,7 +1764,7 @@ impl CopperEditJob {
                 self.candidate = candidate.map(Arc::new);
                 if matches!(
                     self.command,
-                    ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | super::bundle_route::ROUTE_BUNDLE
+                    ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | APPLY_VIA_TYPE | REPLACE_TRACK_PATH | super::pair_route::ROUTE_PAIR | super::bundle_route::ROUTE_BUNDLE
                 ) && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -3026,6 +3030,7 @@ mod tests {
                 drill_nm: 300_000,
                 protection: None,
                 span: None,
+                via_type_id: None,
                 test_points: Default::default(),
                 stitch_group: None,
             }];

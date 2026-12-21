@@ -25,6 +25,7 @@ fn via(id: u128, at: Point, net_assignment: Option<NetAddress>) -> Via {
         stitch_group: None,
         protection: None,
         span: None,
+        via_type_id: None,
         at,
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,

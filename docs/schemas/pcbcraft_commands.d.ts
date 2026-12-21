@@ -1827,7 +1827,19 @@ export interface CommandSignatures {
       "y_nm": number;
     };
     "board"?: string;
+    "dry_run"?: boolean;
+    "enforce"?: boolean;
     "expected_revision": number;
+    "profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
     "span"?: {
       "end": string;
       "start": string;
@@ -1860,15 +1872,27 @@ export interface CommandSignatures {
     });
     "via_diameter_nm"?: number;
     "via_drill_nm"?: number;
+    "via_type_id"?: string;
   }): unknown;
   "pcb.add_via_array"(options: {
     "board"?: string;
     "count": number;
+    "enforce"?: boolean;
     "expected_revision": number;
     "origin": {
       "x_nm": number;
       "y_nm": number;
     };
+    "profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
     "radius_nm"?: number;
     "span"?: {
       "end": string;
@@ -1880,6 +1904,7 @@ export interface CommandSignatures {
     };
     "via_diameter_nm": number;
     "via_drill_nm": number;
+    "via_type_id"?: string;
   }): unknown;
   "pcb.add_zone"(options: ({
     "board"?: string;
@@ -2097,6 +2122,24 @@ export interface CommandSignatures {
     "exclude_changes"?: Array<number>;
     "expected_revision": number;
     "plan_token": string;
+  }): unknown;
+  "pcb.apply_via_type"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "enforce"?: boolean;
+    "expected_revision": number;
+    "profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
+    "via_type_id": (null | string);
+    "vias": Array<string>;
   }): unknown;
   "pcb.arrange_on_circle"(options: {
     "board"?: string;
@@ -5248,6 +5291,7 @@ export interface CommandSignatures {
   }))): unknown;
   "pcb.set_via_types"(options: {
     "board"?: string;
+    "detach_in_use"?: boolean;
     "dry_run"?: boolean;
     "enforce"?: boolean;
     "expected_revision": number;

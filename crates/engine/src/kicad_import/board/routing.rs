@@ -121,6 +121,7 @@ pub(super) fn import<'a>(
                         net_assignment: None,
                         protection: None,
                         span: None,
+                        via_type_id: None,
                         test_points: Default::default(),
                         stitch_group: None,
                     };

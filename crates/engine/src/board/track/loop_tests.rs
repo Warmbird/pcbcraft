@@ -2027,6 +2027,7 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
             test_points: crate::board::test_points::Flags::default(),
             protection: None,
             span: None,
+            via_type_id: None,
         });
         locked_via_ids.push(vid);
     }
@@ -2378,6 +2379,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
                     test_points: crate::board::test_points::Flags::default(),
                     protection: None,
                     span: None,
+                    via_type_id: None,
                 });
             }
         }
@@ -3895,6 +3897,7 @@ fn shadowed_via_local_net_does_not_count_as_surviving_assignment() {
             stitch_group: None,
             protection: None,
             span: None,
+            via_type_id: None,
             at: a,
             diameter_nm: DEFAULT_VIA_DIAMETER_NM,
             drill_nm: DEFAULT_VIA_DRILL_NM,

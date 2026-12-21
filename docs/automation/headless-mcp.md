@@ -442,7 +442,7 @@ nothing changes. The reply is the same with
 track edits.
 
 `pcb.add_via` places one standalone via from `at`, with optional `via_diameter_nm`,
-`via_drill_nm` and [`span`](#blind-and-buried-vias), in one undo step, refusing a second via at the same position, a pad
+`via_drill_nm`, [`span`](#blind-and-buried-vias), `via_type_id`, `profile`, `enforce`, and `dry_run`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. It moves only the addressed copper, so a track ending on a moved
 via is left behind; use `pcb.move_items` with `preserve_contacts: true` to keep it attached, as the
@@ -452,8 +452,13 @@ copper worker; a `pcb.move_items` with footprints, graphics, zones or arcs, or w
 `preserve_contacts`, runs directly. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
-`pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
-`pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
+`pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`,
+`pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias), and
+`pcb.apply_via_type` applies a named via type from Board Setup (or detaches with
+`"via_type_id": null` without changing geometry), with `dry_run` preview and optional
+`profile` / `enforce` process review. Manual size or span edits clear `via_type_id`
+whenever the resulting geometry no longer matches the referenced type and never infer a
+type for a custom via. Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,

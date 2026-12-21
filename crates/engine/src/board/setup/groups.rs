@@ -157,6 +157,24 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
             .collect();
         let removed: BTreeSet<_> =
             before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect();
+        if !removed.is_empty() && !project.board.vias.is_empty() {
+            let mut affected: Vec<Uuid> = project
+                .board
+                .vias
+                .iter()
+                .filter(|via| via.span.as_ref().is_some_and(|span| removed.contains(&span.start()) || removed.contains(&span.end())))
+                .map(|via| via.id)
+                .collect();
+            if !affected.is_empty() {
+                affected.sort_unstable();
+                let listed: Vec<String> = affected.iter().take(5).map(Uuid::to_string).collect();
+                let more = if affected.len() > 5 { format!(", and {} more", affected.len() - 5) } else { String::new() };
+                return Err(crate::CommandError::InvalidParams(format!(
+                    "cannot remove a copper layer that placed via(s) start or end on ({}{more}); change or remove those vias first",
+                    listed.join(", ")
+                )));
+            }
+        }
         if let Some(stackup) = value.get_mut("stackup").and_then(Value::as_object_mut) {
             if let Some(types) = stackup.get("via_types") {
                 if types != &json!(before.stackup.via_types) {

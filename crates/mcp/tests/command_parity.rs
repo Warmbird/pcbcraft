@@ -919,6 +919,20 @@ fn board_cases(coverage: &mut Coverage) {
     let placed = seed(&mut multilayer, "pcb.add_via", json!({"at":{"x_nm":5_000_000,"y_nm":5_000_000}}));
     let via = &placed["project"]["boards"][0]["vias"][0]["id"];
     coverage.run(&multilayer, &[("pcb.set_via_span", Edit, json!({"vias":[via],"span":{"start":stack[0],"end":stack[1]},"expected_revision":null}))]);
+    let blind_type = "00000000-0000-0000-0000-000000000015";
+    seed(
+        &mut multilayer,
+        "pcb.set_via_types",
+        json!({"via_types":[{"id":blind_type,"name":"Blind 1:2","kind":"blind","start":stack[0],"end":stack[1],"diameter_nm":500000,"drill_nm":200000}]}),
+    );
+    coverage.run(
+        &multilayer,
+        &[(
+            "pcb.apply_via_type",
+            Payload("affected_vias"),
+            json!({"vias":[via],"via_type_id":blind_type,"dry_run":true,"expected_revision":null}),
+        )],
+    );
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(
         &s,

@@ -2332,9 +2332,17 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
-            // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
+            // Optional copper layers of a blind or buried via (#254), named via type reference,
+            // fabrication profile review/enforcement, and preview on placement; omission keeps a
+            // custom through via.
             crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
                 assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
+                assert_eq!(props.remove("via_type_id"), Some(crate::non_nil_uuid_schema()), "{name}");
+                assert_eq!(props.remove("profile"), Some(board::drc::capability::profile_schema()), "{name}");
+                assert_eq!(props.remove("enforce"), Some(json!({"type": "boolean"})), "{name}");
+                if name == crate::ADD_VIA {
+                    assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                }
             }
             // Optional recorded pointer samples for trace-mode routing; shares the `previous`
             // path schema, and omission keeps ordinary walkaround/shove planning.

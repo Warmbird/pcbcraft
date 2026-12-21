@@ -92,9 +92,9 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
-    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
-    UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, APPLY_VIA_TYPE, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH,
+    RESHAPE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
+    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -639,6 +639,10 @@ enum ParamKind {
     ViaSpan,
     /// The same, or null for a via through the whole board.
     ViaSpanOrThrough,
+    /// A named via type UUID on the board stackup.
+    ViaTypeId,
+    /// A named via type UUID on the board stackup, or null to detach without changing geometry.
+    ViaTypeIdOrDetach,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -1134,6 +1138,8 @@ impl ParamKind {
             Self::ViaProtection => board::via_protection::schema(),
             Self::ViaSpan => board::via_span::schema(false),
             Self::ViaSpanOrThrough => board::via_span::schema(true),
+            Self::ViaTypeId => non_nil_uuid_schema(),
+            Self::ViaTypeIdOrDetach => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::VariantId => non_nil_uuid_schema(),
@@ -2124,6 +2130,10 @@ impl ParamKind {
             Self::ViaSpan => Err("must be an object with the start and end copper layer UUIDs"),
             Self::ViaSpanOrThrough if value.is_null() || board::via_span::parse_ends(value).is_some() => Ok(()),
             Self::ViaSpanOrThrough => Err("must be an object with the start and end copper layer UUIDs, or null"),
+            Self::ViaTypeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::ViaTypeId => Err("must identify a via type by non-nil UUID"),
+            Self::ViaTypeIdOrDetach if value.is_null() || serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::ViaTypeIdOrDetach => Err("must identify a via type by non-nil UUID, or null to detach"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::VariantId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -4938,6 +4948,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::FabricationProfile,
             },
             Param { required: false, name: "enforce", summary: "Block explicit process conflicts instead of comparing", kind: ParamKind::Flag },
+            Param {
+                required: false,
+                name: "detach_in_use",
+                summary: "Detach placed vias referencing removed types without changing their geometry",
+                kind: ParamKind::Flag,
+            },
             MATCHING_GROUP_DRY_RUN,
             EXPECTED_REVISION,
         ],
@@ -5844,6 +5860,30 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Copper layers a blind or buried via runs between, by layer UUID; omit for a via through the whole board",
                 kind: ParamKind::ViaSpan,
             },
+            Param {
+                name: "via_type_id",
+                required: false,
+                summary: "Named via type UUID from Board Setup; resolves its explicit span, pad and drill",
+                kind: ParamKind::ViaTypeId,
+            },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Fabrication profile to compare or enforce against this via construction",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param {
+                name: "enforce",
+                required: false,
+                summary: "Block explicit fabrication profile conflicts instead of comparing",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Validate and preview the via placement without changing revision or history",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -5884,6 +5924,24 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Copper layers a blind or buried via runs between, by layer UUID; omit for a via through the whole board",
                 kind: ParamKind::ViaSpan,
+            },
+            Param {
+                name: "via_type_id",
+                required: false,
+                summary: "Named via type UUID from Board Setup; explicit span, diameter and drill must match",
+                kind: ParamKind::ViaTypeId,
+            },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Fabrication profile to compare or enforce against this via construction",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param {
+                name: "enforce",
+                required: false,
+                summary: "Block explicit fabrication profile conflicts instead of comparing",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -6437,6 +6495,40 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "The first and last copper layer by UUID, in either order, or null for a via through the whole board",
                 kind: ParamKind::ViaSpanOrThrough,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_VIA_TYPE,
+        title: "Apply Via Type",
+        summary: "Apply or detach a named via type on addressed vias. Preview before and after geometry with dry_run; explicit null detaches without changing geometry. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "vias", required: true, summary: "Unique via UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param {
+                name: "via_type_id",
+                required: true,
+                summary: "Named via type UUID from Board Setup, or null to detach without changing geometry",
+                kind: ParamKind::ViaTypeIdOrDetach,
+            },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Fabrication profile to compare or enforce against the resolved construction",
+                kind: ParamKind::FabricationProfile,
+            },
+            Param {
+                name: "enforce",
+                required: false,
+                summary: "Block explicit fabrication profile conflicts instead of comparing",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Preview before and after geometry without changing revision or history",
+                kind: ParamKind::Flag,
             },
         ],
     },
@@ -9904,6 +9996,7 @@ impl Session {
             | SET_VIA_NET
             | SET_VIA_SIZE
             | SET_VIA_SPAN
+            | APPLY_VIA_TYPE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
             | ESCAPE_PADS
@@ -10189,6 +10282,14 @@ impl Session {
         self.refuse_stale(id, params)?;
         if id == SET_VIA_TYPES {
             return self.set_via_types(params);
+        }
+        if id == APPLY_VIA_TYPE {
+            return self.apply_via_type(params);
+        }
+        if (id == ADD_VIA && (params.get("dry_run").and_then(Value::as_bool) == Some(true) || params.get("profile").is_some()))
+            || (id == ADD_VIA_ARRAY && params.get("profile").is_some())
+        {
+            return self.add_via_with_report(id, params);
         }
         if matches!(id, board::arc::SET_ARCS | board::arc::TRANSFORM_ARCS | board::round_corners::ROUND_CORNERS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
@@ -10872,8 +10973,13 @@ impl Session {
 
     /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
     fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        if id == SET_VIA_TYPES {
+        if matches!(id, SET_VIA_TYPES | APPLY_VIA_TYPE) {
             return self.execute(id, params);
+        }
+        if (id == ADD_VIA && (params.get("dry_run").and_then(Value::as_bool) == Some(true) || params.get("profile").is_some()))
+            || (id == ADD_VIA_ARRAY && params.get("profile").is_some())
+        {
+            return self.add_via_with_report(id, params);
         }
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             return self.execute(id, params);
@@ -11062,7 +11168,7 @@ impl Session {
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         self.net_names_lost.clear();
-        if id == SET_VIA_TYPES {
+        if matches!(id, SET_VIA_TYPES | APPLY_VIA_TYPE) {
             self.execute(id, params)?;
             return Ok(self.revision);
         }
@@ -11522,6 +11628,7 @@ impl Session {
                 | SET_VIA_NET
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
+                | APPLY_VIA_TYPE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
                 | ESCAPE_PADS

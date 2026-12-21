@@ -6,7 +6,8 @@ use crate::{
         drc::capability::profile,
         fabrication_profile::FabricationProfile,
         padstack::CopperSelector,
-        track::{MAX_VIA_DIAMETER_NM, MIN_VIA_DRILL_NM},
+        track::{MAX_VIA_DIAMETER_NM, MIN_VIA_DRILL_NM, Via},
+        via_span::ViaSpan,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ use uuid::Uuid;
 mod process;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod integration_tests;
 
 pub(crate) const MAX_TYPES: usize = 64;
 
@@ -78,6 +81,43 @@ pub struct Construction<L> {
 }
 pub type ViaType = Construction<Uuid>;
 pub type PortableViaType = Construction<Selector>;
+
+/// Authoritative resolved construction for a placed via or named via type on the current board stack.
+/// Shared by placement (`pcb.add_via` / `pcb.add_via_array`), explicit type application
+/// (`pcb.apply_via_type`), routing, fan-out, DRC, and inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedViaConstruction {
+    pub via_type_id: Option<Uuid>,
+    pub kind: Kind,
+    /// Explicit partial span, or `None` when the construction spans every copper layer (through).
+    pub span: Option<ViaSpan>,
+    /// Inclusive copper layer IDs in top-to-bottom stack order spanned by this construction.
+    pub layers: Vec<Uuid>,
+    pub diameter_nm: i64,
+    pub drill_nm: i64,
+    /// Manufacturing requirement note from the matching named type, or empty for custom/modified vias.
+    pub requirements: String,
+    /// `true` when `via_type_id` is `Some(_)` and the placed geometry matches that named type on the board stack.
+    pub matches_type: bool,
+}
+
+pub(crate) fn kind_for_indices(start: usize, end: usize, copper_count: usize) -> Kind {
+    match (start == 0, end + 1 == copper_count) {
+        (true, true) => Kind::Through,
+        (false, false) => Kind::Buried,
+        _ => Kind::Blind,
+    }
+}
+
+/// JSON snapshot of one placed via's construction fields for preview and apply reports.
+pub(crate) fn via_geometry_json(via: &Via) -> Value {
+    json!({
+        "via_type_id": via.via_type_id,
+        "span": via.span.as_ref().map(|span| json!({"start": span.start(), "end": span.end()})),
+        "diameter_nm": via.diameter_nm,
+        "drill_nm": via.drill_nm,
+    })
+}
 
 pub(super) fn stored<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ViaType>, D::Error> {
     let types: Vec<ViaType> = crate::board::fabrication_profile::keyed_list(deserializer)?;
@@ -181,22 +221,51 @@ impl ViaType {
             requirements: String::new(),
         })
     }
-    fn endpoints(&self, layers: &[Uuid]) -> Result<(usize, usize), String> {
+    pub(crate) fn endpoints(&self, layers: &[Uuid]) -> Result<(usize, usize), String> {
         let index =
             |id| layers.iter().position(|&layer| layer == id).ok_or_else(|| format!("{}: {id} is not a copper layer of this board", self.name));
         let (start, end) = (index(self.start)?, index(self.end)?);
         if start >= end {
             return Err(format!("{}: start and end must be distinct and ordered top to bottom", self.name));
         }
-        let kind = match (start == 0, end + 1 == layers.len()) {
-            (true, true) => Kind::Through,
-            (false, false) => Kind::Buried,
-            _ => Kind::Blind,
-        };
+        let kind = kind_for_indices(start, end, layers.len());
         if kind != self.kind {
             return Err(format!("{}: incompatible {:?} construction; destination span is {kind:?}", self.name, self.kind));
         }
         Ok((start, end))
+    }
+
+    /// Resolve this named via type to the explicit `Option<ViaSpan>` stored on placed vias (`None` for through).
+    pub fn resolve_span(&self, layers: &[Uuid]) -> Result<Option<ViaSpan>, String> {
+        let _ = self.endpoints(layers)?;
+        if self.kind == Kind::Through {
+            Ok(None)
+        } else {
+            ViaSpan::between(self.start, self.end, layers)
+        }
+    }
+
+    /// Resolve this named via type to a concrete construction on `layers`.
+    pub fn resolve(&self, layers: &[Uuid]) -> Result<ResolvedViaConstruction, String> {
+        let (start, end) = self.endpoints(layers)?;
+        let span = if self.kind == Kind::Through { None } else { ViaSpan::between(self.start, self.end, layers)? };
+        Ok(ResolvedViaConstruction {
+            via_type_id: Some(self.id),
+            kind: self.kind,
+            span,
+            layers: layers[start..=end].to_vec(),
+            diameter_nm: self.diameter_nm,
+            drill_nm: self.drill_nm,
+            requirements: self.requirements.clone(),
+            matches_type: true,
+        })
+    }
+
+    /// Whether explicit placed geometry `(span, diameter_nm, drill_nm)` matches this named type on `layers`.
+    pub fn matches_geometry(&self, span: Option<&ViaSpan>, diameter_nm: i64, drill_nm: i64, layers: &[Uuid]) -> bool {
+        self.diameter_nm == diameter_nm
+            && self.drill_nm == drill_nm
+            && self.resolve_span(layers).ok().is_some_and(|expected| expected.as_ref() == span)
     }
 }
 
@@ -228,12 +297,33 @@ impl Selector {
     }
 }
 
-#[derive(Default, Serialize)]
-struct Review {
-    mappings: Vec<Value>,
-    errors: Vec<String>,
-    conflicts: Vec<String>,
-    unverified: Vec<String>,
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct Review {
+    pub(crate) mappings: Vec<Value>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) conflicts: Vec<String>,
+    pub(crate) unverified: Vec<String>,
+}
+
+/// Evaluate a resolved via construction against an optional fabrication profile.
+pub(crate) fn review_construction(
+    subject: &str,
+    resolved: &ResolvedViaConstruction,
+    setup: &BoardSetup,
+    p: &FabricationProfile,
+) -> Result<Review, String> {
+    let layers = order(setup.stackup());
+    let (start, end) = match &resolved.span {
+        None => (0, layers.len().checked_sub(1).ok_or_else(|| "board setup needs at least two copper layers".to_owned())?),
+        Some(span) => {
+            let s = layers.iter().position(|&id| id == span.start()).ok_or_else(|| "via start layer is not in the board stackup".to_owned())?;
+            let e = layers.iter().position(|&id| id == span.end()).ok_or_else(|| "via end layer is not in the board stackup".to_owned())?;
+            (s, e)
+        }
+    };
+    let mut review = Review::default();
+    review.check_construction(subject, resolved.kind, start, end, resolved.diameter_nm, resolved.drill_nm, &resolved.requirements, p, setup);
+    Ok(review)
 }
 impl Review {
     fn resolve(&mut self, setup: &BoardSetup, source: &FabricationProfile, layers: &[Uuid]) -> Vec<ViaType> {
@@ -269,6 +359,7 @@ impl Session {
         let layers = order(&setup.stackup);
         let dry = params["dry_run"] == true;
         let enforce = params["enforce"] == true;
+        let detach_in_use = params["detach_in_use"] == true;
         let invalid = CommandError::InvalidParams;
         let source = params.get("import_profile").map(profile).transpose().map_err(invalid)?;
         let active = params.get("profile").map(profile).transpose().map_err(invalid)?;
@@ -309,6 +400,78 @@ impl Session {
                 Err(reason) => return Err(invalid(reason)),
             }
         }
+        let mut added = Vec::new();
+        let mut edited = Vec::new();
+        let mut edited_by_id = std::collections::BTreeMap::new();
+        for t in &types {
+            match before.iter().find(|old| old.id == t.id) {
+                Some(old) if old != t => {
+                    edited.push(json!({"before":old,"after":t}));
+                    edited_by_id.insert(t.id, t);
+                }
+                None => added.push(t),
+                _ => {}
+            }
+        }
+        let removed: Vec<_> = before.iter().filter(|old| !requested.contains(&old.id)).collect();
+        let removed_by_id: std::collections::BTreeMap<Uuid, &ViaType> = removed.iter().map(|t| (t.id, *t)).collect();
+        let mut affected_vias = Vec::new();
+        let mut detached_vias = BTreeSet::new();
+        let mut blocked_by_type: std::collections::BTreeMap<Uuid, Vec<Uuid>> = std::collections::BTreeMap::new();
+        for via in &project.board.vias {
+            let Some(type_id) = via.via_type_id else {
+                continue;
+            };
+            if removed_by_id.contains_key(&type_id) {
+                let before_geom = via_geometry_json(via);
+                let mut after_via = via.clone();
+                if detach_in_use {
+                    after_via.via_type_id = None;
+                    detached_vias.insert(via.id);
+                } else {
+                    blocked_by_type.entry(type_id).or_default().push(via.id);
+                }
+                affected_vias.push(json!({
+                    "via_id": via.id,
+                    "via_type_id": type_id,
+                    "change": "type_removed",
+                    "detached": detach_in_use,
+                    "before": before_geom,
+                    "after": via_geometry_json(&after_via),
+                }));
+            } else if let Some(updated_type) = edited_by_id.get(&type_id) {
+                let via_geom = via_geometry_json(via);
+                let type_span = updated_type
+                    .resolve_span(&layers)
+                    .ok()
+                    .flatten()
+                    .map(|span| json!({"start": span.start(), "end": span.end()}));
+                affected_vias.push(json!({
+                    "via_id": via.id,
+                    "via_type_id": type_id,
+                    "change": "type_edited",
+                    "detached": false,
+                    "before": via_geom,
+                    "after": via_geom,
+                    "type_after": {
+                        "via_type_id": updated_type.id,
+                        "span": type_span,
+                        "diameter_nm": updated_type.diameter_nm,
+                        "drill_nm": updated_type.drill_nm,
+                    },
+                }));
+            }
+        }
+        for (type_id, via_ids) in &blocked_by_type {
+            let name = removed_by_id.get(type_id).map_or("unknown", |t| t.name.as_str());
+            let sample: Vec<String> = via_ids.iter().take(5).map(Uuid::to_string).collect();
+            let suffix = if via_ids.len() > 5 { format!(", and {} more", via_ids.len() - 5) } else { String::new() };
+            review.errors.push(format!(
+                "Via type {name} ({type_id}) is referenced by {} placed via(s) ({}{suffix}); pass detach_in_use: true to detach them without changing their geometry, or detach or reassign them first",
+                via_ids.len(),
+                sample.join(", ")
+            ));
+        }
         let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
         if !allowed && !dry {
             if enforce {
@@ -316,25 +479,32 @@ impl Session {
             }
             return Err(invalid(review.errors.join("; ")));
         }
-        let mut added = Vec::new();
-        let mut edited = Vec::new();
-        for t in &types {
-            match before.iter().find(|old| old.id == t.id) {
-                Some(old) if old != t => edited.push(json!({"before":old,"after":t})),
-                None => added.push(t),
-                _ => {}
-            }
-        }
-        let removed: Vec<_> = before.iter().filter(|old| !requested.contains(&old.id)).collect();
-        let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types":types});
+        let mut result = json!({
+            "dry_run": dry,
+            "allowed": allowed,
+            "review": review,
+            "added": added,
+            "edited": edited,
+            "removed": removed,
+            "affected_vias": affected_vias,
+            "via_types": types,
+        });
         if review.errors.is_empty() {
             result["portable_via_types"] = json!(portable);
         }
-        if allowed && before != &types {
+        if allowed && (before != &types || !detached_vias.is_empty()) {
             let mut next = project.clone();
             let mut updated = setup.clone();
             updated.stackup.via_types = types;
-            Arc::make_mut(&mut next.board).setup = Some(updated);
+            let board = Arc::make_mut(&mut next.board);
+            board.setup = Some(updated);
+            if !detached_vias.is_empty() {
+                for via in &mut board.vias {
+                    if detached_vias.contains(&via.id) {
+                        via.via_type_id = None;
+                    }
+                }
+            }
             let prepared = self.prepare_change(next)?;
             if !dry {
                 self.publish(prepared);

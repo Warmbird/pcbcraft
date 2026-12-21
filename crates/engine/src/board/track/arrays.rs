@@ -45,14 +45,20 @@ fn circular_point(origin: Point, radius: i64, index: usize, count: usize) -> Poi
 
 /// Add vias between the layers of `span` at each position. Validate all placements before allocating IDs. The caller owns the private candidate;
 /// its shared copper validation checks setup, contacts and class limits before adoption.
-pub(super) fn add(params: &Value, span: Option<ViaSpan>, vias: &mut Vec<Via>, added: &mut BTreeSet<Uuid>) -> Result<(), CommandError> {
+pub(super) fn add(
+    params: &Value,
+    span: Option<ViaSpan>,
+    via_type_id: Option<Uuid>,
+    diameter_nm: i64,
+    drill_nm: i64,
+    vias: &mut Vec<Via>,
+    added: &mut BTreeSet<Uuid>,
+) -> Result<(), CommandError> {
     let count: usize = param(params, "count")?;
     if count > MAX_VIAS.saturating_sub(vias.len()) {
         return Err(CommandError::InvalidParams(format!("a board can hold at most {MAX_VIAS} vias")));
     }
     let origin: Point = param(params, "origin")?;
-    let diameter_nm: i64 = param(params, "via_diameter_nm")?;
-    let drill_nm: i64 = param(params, "via_drill_nm")?;
     if drill_nm >= diameter_nm {
         return Err(CommandError::InvalidParams("the via drill must be smaller than the pad diameter".into()));
     }
@@ -94,6 +100,7 @@ pub(super) fn add(params: &Value, span: Option<ViaSpan>, vias: &mut Vec<Via>, ad
             locked: false,
             protection: None,
             span: span.clone(),
+            via_type_id,
             stitch_group: None,
             at,
             diameter_nm,

@@ -35,6 +35,8 @@ const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 /// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
 const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
 const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
+/// Carries placed via references to named via types; older releases refuse the number.
+const VIA_TYPE_FORMAT: &str = "pcbcraft-clipboard/18";
 
 /// Select the board format for ratings and hole definitions when no copied symbol has swap groups.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -580,11 +582,16 @@ impl BoardFragment {
         let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
         let code_format = envelope.format == CODE_DRAWING_FORMAT;
         let grouped_format = envelope.format == SWAP_GROUP_FORMAT;
-        // All three carry arcs, text and fills without requiring them.
-        let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format;
+        let has_via_type = envelope.vias.iter().any(|via| via.via_type_id.is_some());
+        let via_type_format = envelope.format == VIA_TYPE_FORMAT;
+        if via_type_format != has_via_type {
+            return Err(invalid("board clipboard via-type format must match its copied vias"));
+        }
+        // All four carry arcs, text and fills without requiring them.
+        let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format || via_type_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (!grouped_format && code != code_format)
+        if (!via_type_format && !grouped_format && code != code_format)
             || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
             || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
@@ -599,6 +606,7 @@ impl BoardFragment {
                     | RATED_CIRCUIT_FORMAT
                     | RATED_SLOT_FORMAT
                     | SWAP_GROUP_FORMAT
+                    | VIA_TYPE_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -645,7 +653,7 @@ impl BoardFragment {
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
         let has_swap = circuits.iter().any(|circuit| circuit.fragment.has_swap_groups());
-        if grouped_format != has_swap {
+        if !via_type_format && grouped_format != has_swap {
             return Err(invalid("board clipboard swap-group format must match its copied circuits"));
         }
         let pinned_format = circuit_format(&circuits);
@@ -653,7 +661,7 @@ impl BoardFragment {
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if !grouped_format && !code_format && arc_format != curved {
+        if !via_type_format && !grouped_format && !code_format && arc_format != curved {
             return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
@@ -786,7 +794,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
+            format: if self.vias.iter().any(|via| via.via_type_id.is_some()) {
+                VIA_TYPE_FORMAT
+            } else if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
                 SWAP_GROUP_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
                 CODE_DRAWING_FORMAT
@@ -1065,6 +1075,20 @@ impl BoardFragment {
             copy.test_points = Default::default();
             copy.stitch_group = None;
             copy.at = crate::clipboard::transformed(source.at, self.anchor, at, options.items.quarter_turns)?;
+            if let Some(type_id) = copy.via_type_id {
+                let stack = super::track::copper_stack(&next);
+                let kept = next.board_setup().is_some_and(|setup| {
+                    setup
+                        .stackup()
+                        .via_types
+                        .iter()
+                        .find(|t| t.id == type_id)
+                        .is_some_and(|t| t.matches_geometry(copy.span.as_ref(), copy.diameter_nm, copy.drill_nm, &stack))
+                });
+                if !kept {
+                    copy.via_type_id = None;
+                }
+            }
             selected.vias.insert(copy.id);
             Arc::make_mut(&mut next.board).vias.push(copy);
         }

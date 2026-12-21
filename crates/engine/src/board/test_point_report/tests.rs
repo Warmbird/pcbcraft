@@ -1593,6 +1593,7 @@ fn via_only_board(positions: impl IntoIterator<Item = Point>) -> (Session, Uuid)
             stitch_group: None,
             protection: None,
             span: None,
+            via_type_id: None,
             at,
             diameter_nm: 500_000,
             drill_nm: 250_000,

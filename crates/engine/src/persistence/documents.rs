@@ -401,6 +401,8 @@ pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/97";
 /// Named via constructions require this header; earlier optional records may coexist.
 pub(crate) const VIA_TYPE_BOARD_FORMAT: &str = "pcbcraft-board/101";
+/// Placed via references to named via types require this header; earlier optional records may coexist.
+pub(crate) const VIA_TYPE_REF_BOARD_FORMAT: &str = "pcbcraft-board/102";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -2277,20 +2279,28 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
     let has_hole_limits = board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits());
     let has_hole_waiver = board.waivers.as_deref().is_some_and(has_hole_limit_waiver);
+    let type_ref_format = board.format == VIA_TYPE_REF_BOARD_FORMAT;
     let type_format = board.format == VIA_TYPE_BOARD_FORMAT;
+    let supports_via_types = type_format || type_ref_format;
+    let has_type_refs = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.via_type_id.is_some()));
+    if type_ref_format != has_type_refs {
+        return Err(format!(
+            "board.json: via type references require {VIA_TYPE_REF_BOARD_FORMAT}, and that format requires at least one via referencing a named via type."
+        ));
+    }
     let jumper_format = board.format == JUMPER_WAIVER_BOARD_FORMAT;
-    if !type_format && jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
+    if !supports_via_types && jumper_format != board.waivers.as_deref().is_some_and(has_jumper_waiver) {
         return Err(format!("board.json: jumper waivers require board format {JUMPER_WAIVER_BOARD_FORMAT}, and that format requires one."));
     }
     let span_format = board.format == VIA_SPAN_BOARD_FORMAT;
     let uses_hole_limits = has_hole_limits || has_hole_waiver;
-    if !type_format && !jumper_format && !span_format && hole_limit_format != uses_hole_limits {
+    if !supports_via_types && !jumper_format && !span_format && hole_limit_format != uses_hole_limits {
         return Err(format!(
             "board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT} or {JUMPER_WAIVER_BOARD_FORMAT}, and {HOLE_LIMIT_BOARD_FORMAT} requires a limit or its waiver."
         ));
     }
     let has_spans = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.span.is_some()));
-    if !type_format && !jumper_format && span_format != has_spans {
+    if !supports_via_types && !jumper_format && span_format != has_spans {
         return Err(format!(
             "board.json: blind and buried vias require board format {VIA_SPAN_BOARD_FORMAT} or {JUMPER_WAIVER_BOARD_FORMAT}, and {VIA_SPAN_BOARD_FORMAT} requires one."
         ));
@@ -2298,7 +2308,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
     let waiver_format = board.format == WAIVER_BOARD_FORMAT;
-    let allows_waivers = waiver_format || hole_limit_format || span_format || jumper_format || type_format;
+    let allows_waivers = waiver_format || hole_limit_format || span_format || jumper_format || supports_via_types;
     if board.waivers.as_ref().map_or(waiver_format, |waivers| !allows_waivers || waivers.is_empty()) {
         return Err(format!(
             "board.json: waivers require board format {WAIVER_BOARD_FORMAT}, {HOLE_LIMIT_BOARD_FORMAT}, {VIA_SPAN_BOARD_FORMAT} or {JUMPER_WAIVER_BOARD_FORMAT}, and {WAIVER_BOARD_FORMAT} requires one."
@@ -2852,7 +2862,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_TYPE_BOARD_FORMAT
+            VIA_TYPE_REF_BOARD_FORMAT
+            | VIA_TYPE_BOARD_FORMAT
             | JUMPER_WAIVER_BOARD_FORMAT
             | VIA_SPAN_BOARD_FORMAT
             | HOLE_LIMIT_BOARD_FORMAT
@@ -2999,8 +3010,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
-    if type_format != setup.as_ref().is_some_and(|s| !s.stackup().via_types.is_empty()) {
-        return Err(format!("board.json: via_types require {VIA_TYPE_BOARD_FORMAT}, and that format requires at least one via type."));
+    let has_via_types = setup.as_ref().is_some_and(|s| !s.stackup().via_types.is_empty());
+    if (type_format && !has_via_types) || (has_via_types && !supports_via_types) {
+        return Err(format!(
+            "board.json: via_types require {VIA_TYPE_BOARD_FORMAT} or {VIA_TYPE_REF_BOARD_FORMAT}, and {VIA_TYPE_BOARD_FORMAT} requires at least one via type."
+        ));
     }
     // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
     // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
@@ -3777,7 +3791,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = VIA_TYPE_BOARD_FORMAT;
+    const NEWEST: &'static str = VIA_TYPE_REF_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -6073,7 +6087,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.zones.iter().any(|zone| zone.options.hatch.is_some())
             || !board.waivers.is_empty()
             || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
-            || board.vias.iter().any(|via| via.span.is_some())
+            || board.vias.iter().any(|via| via.span.is_some() || via.via_type_id.is_some())
             || board.setup.as_ref().is_some_and(|setup| !setup.stackup().via_types.is_empty()))
         && !checks.placement_format.has_pad_overrides
     {
@@ -6297,7 +6311,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if board.setup.as_ref().is_some_and(|setup| !setup.stackup().via_types.is_empty()) {
+    if board.vias.iter().any(|via| via.via_type_id.is_some()) {
+        VIA_TYPE_REF_BOARD_FORMAT
+    } else if board.setup.as_ref().is_some_and(|setup| !setup.stackup().via_types.is_empty()) {
         VIA_TYPE_BOARD_FORMAT
     } else if has_jumper_waiver(&board.waivers) {
         JUMPER_WAIVER_BOARD_FORMAT

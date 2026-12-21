@@ -16,6 +16,7 @@ pub(super) struct Draft {
     import: String,
     process: String,
     enforce: bool,
+    detach_in_use: bool,
     preview: Option<Value>,
     message: String,
     pub(super) dirty: bool,
@@ -27,6 +28,7 @@ impl Draft {
             import: String::new(),
             process: String::new(),
             enforce: false,
+            detach_in_use: false,
             preview: None,
             message: String::new(),
             dirty: false,
@@ -42,6 +44,9 @@ impl Draft {
     }
     fn request(&self, board: BoardTarget, revision: u64) -> Result<Value, String> {
         let mut params = json!({"board":board.board,"expected_revision":revision,"dry_run":true,"enforce":self.enforce});
+        if self.detach_in_use {
+            params["detach_in_use"] = json!(true);
+        }
         if self.import.trim().is_empty() {
             params["via_types"] = json!(self.types)
         } else {
@@ -108,6 +113,7 @@ impl Draft {
         changed |= properties::named_text_area(ui, "Import JSON", &mut self.import, "board_setup:via_types:import", 2, 1_048_576).changed();
         changed |= properties::named_text_area(ui, "Process JSON", &mut self.process, "board_setup:via_types:process", 2, 1_048_576).changed();
         changed |= ui.checkbox(&mut self.enforce, "Enforce supplied processes for this edit").changed();
+        changed |= ui.checkbox(&mut self.detach_in_use, "Detach in-use placed vias on removal (keep geometry)").changed();
         if changed || self.preview.is_some() && !self.ready(revision) {
             self.dirty = true;
             self.preview = None;
