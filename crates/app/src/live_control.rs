@@ -2171,9 +2171,9 @@ impl PcbApp {
         let Some(pending) = &self.remote_plugin_run.pending else { return };
         let valid = !pending.request.expired()
             && (!pending.chat || self.assistant.turn_open())
-            && self.plugin_control(pending.chat).is_some_and(|live| {
-                Arc::ptr_eq(&live.plugin_cancel, &pending.slot) && live.current() == pending.request.generation()
-            });
+            && self
+                .plugin_control(pending.chat)
+                .is_some_and(|live| Arc::ptr_eq(&live.plugin_cancel, &pending.slot) && live.current() == pending.request.generation());
         let outcome = if valid {
             match pending.result.try_recv() {
                 Ok(outcome) => Ok(outcome),
