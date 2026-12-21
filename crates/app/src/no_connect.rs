@@ -771,11 +771,7 @@ impl<'a> Rows<'a> {
         Row {
             key: format!("marker:{}/{}", target.part, target.terminal),
             section: Section::Markers,
-            subject: Subject {
-                component: Some(self.reference(&target.part).to_owned()),
-                pin: Some(target.terminal.clone()),
-                ..Default::default()
-            },
+            subject: Subject { component: Some(self.reference(&target.part).to_owned()), pin: Some(target.terminal.clone()), ..Default::default() },
             target: Some(Attachment::Pin(target.clone())),
             summary: format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label)),
             label,
@@ -1000,10 +996,8 @@ fn summary_lines(ran: &erc::Report) -> Vec<String> {
     let rated = ran.rules.iter().filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none());
     let rule_titles = rated.map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
     let total_markers = no_connect.map_or(0, |report| report.total_markers);
-    let mut lines = vec![
-        format!("Revision {} · {rule_titles}", ran.revision),
-        format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings),
-    ];
+    let mut lines =
+        vec![format!("Revision {} · {rule_titles}", ran.revision), format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings)];
     if let Some(conflicts) = conflicts {
         lines.push(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
         if conflicts.findings.len() < conflicts.total_findings {
@@ -1372,15 +1366,7 @@ impl PcbApp {
 
 /// A row's buttons. Without a current report they stay in place, disabled and unpublished, so
 /// nothing can act on an outdated target. `source` is the sheet input they act for.
-fn row_actions(
-    ui: &mut Ui,
-    report: &Arc<erc::Report>,
-    row: &Row,
-    index: usize,
-    current: bool,
-    source: Option<ViewInput>,
-    request: &mut Request,
-) {
+fn row_actions(ui: &mut Ui, report: &Arc<erc::Report>, row: &Row, index: usize, current: bool, source: Option<ViewInput>, request: &mut Request) {
     let Row { target, label, summary, positions, issue, waiver, .. } = row;
     let mut button = |name: &'static str, enabled: bool, handle: String| {
         if current { controls::named_button(ui, enabled, name, handle) } else { controls::enabled_button(ui, false, name) }

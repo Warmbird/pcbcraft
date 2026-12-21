@@ -163,8 +163,9 @@ fn erc_report_stays_open_while_findings_on_two_sheets_are_inspected() {
     assert_ne!(places[0], places[1], "one conflict on each sheet");
     reach(&mut h, "Show pin conflict 1");
     let wrapped = h.output().shapes.iter().any(|shape| {
-        matches!(&shape.shape, egui::Shape::Text(text)
-            if text.galley.job.text.contains(&conflicts[0].net) && text.galley.job.text.starts_with("error") && !text.galley.elided && text.galley.rows.len() > 1)
+        let egui::Shape::Text(text) = &shape.shape else { return false };
+        let row = text.galley.job.text.starts_with("error") && text.galley.job.text.contains(&conflicts[0].net);
+        row && !text.galley.elided && text.galley.rows.len() > 1
     });
     assert!(wrapped, "the whole conflict row is painted over several lines");
 
