@@ -1044,7 +1044,7 @@ fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
 #[test]
 fn jumper_waiver_and_imported_artwork_work_together() {
     use crate::board::drc::waivers;
-    use crate::library::footprint::USER_ARTWORK_FORMAT;
+    use crate::board::definition::USER_ARTWORK_FORMAT;
 
     let manifest = json!({
         "format": crate::library::LIBRARY_FORMAT,
@@ -1087,7 +1087,7 @@ fn jumper_waiver_and_imported_artwork_work_together() {
     )
     .unwrap();
     run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({ "component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000 })).unwrap();
-    run(&mut s, crate::INITIALIZE_BASELINE, json!({})).unwrap();
+    run(&mut s, crate::board::update::INITIALIZE_BASELINE, json!({})).unwrap();
 
     let board = view(&s).target.board;
     let report = s.check_design(&json!({})).unwrap();

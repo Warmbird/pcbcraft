@@ -1152,8 +1152,8 @@ mod tests {
     /// falling back to an unnamed UUID label.
     #[test]
     fn zone_browser_displays_floating_artwork_pour_as_unassigned() {
-        let mut app = App::default();
-        app.session.apply("project.new", &json!({"create_board": true})).unwrap();
+        let mut app = PcbApp::default();
+        app.start_new_project_in(crate::Workspace::Board);
         let rev = app.session.revision();
         app.session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
         let target = app.session.project().unwrap().board_target().unwrap();
@@ -1198,7 +1198,6 @@ mod tests {
                 &json!({"format": "dxf", "layer": top, "text": dxf, "units": "mm", "expected_revision": rev}),
             )
             .unwrap();
-        app.set_workspace(crate::Workspace::Board);
         let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         click(&mut harness, "Expand Zones");
