@@ -1032,6 +1032,7 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                         value: h.value,
                         pins: Vec::new(),
                         units: Vec::new(),
+                        swap_groups: Default::default(),
                     },
                 ));
             }
@@ -1197,6 +1198,9 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         sheet_index: 0,
         components: Arc::new(components),
         pin_functions: Arc::default(),
+        decoupling: Arc::default(),
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
         page_references: Arc::default(),
@@ -1223,6 +1227,8 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
+        review_comments: Arc::default(),
+        owns_comments: false,
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
