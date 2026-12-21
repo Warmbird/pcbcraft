@@ -652,7 +652,7 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Definition, String> {
     let mut draft: Draft = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     draft.scope.normalize();
     draft.validate_fields()?;
-    Ok(Definition::Rule(draft))
+    Ok(Definition::Rule(Box::new(draft)))
 }
 
 mod layers;

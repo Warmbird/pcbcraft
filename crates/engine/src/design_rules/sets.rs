@@ -30,7 +30,7 @@ impl<'de> Deserialize<'de> for RuleSet {
 }
 
 pub(crate) enum Definition {
-    Rule(Draft),
+    Rule(Box<Draft>),
     Set { name: String, values: Rules },
 }
 
@@ -116,7 +116,7 @@ impl Catalog {
 
     pub(super) fn insert(&mut self, id: Uuid, revision: u32, draft: Definition) {
         match draft {
-            Definition::Rule(draft) => self.rules.push(Arc::new(Rule::from_draft(id, revision, draft))),
+            Definition::Rule(draft) => self.rules.push(Arc::new(Rule::from_draft(id, revision, *draft))),
             Definition::Set { name, values } => self.sets.push(Arc::new(RuleSet { id, revision, name, values })),
         }
     }
@@ -127,10 +127,10 @@ impl Catalog {
         match draft {
             Definition::Rule(draft) => {
                 let rule = self.rules.iter_mut().find(|rule| rule.id == id).ok_or_else(missing)?;
-                if rule.draft() == draft {
+                if rule.draft() == *draft {
                     return Ok(false);
                 }
-                *rule = Arc::new(Rule::from_draft(id, next(rule.revision)?, draft));
+                *rule = Arc::new(Rule::from_draft(id, next(rule.revision)?, *draft));
             }
             Definition::Set { name, values } => {
                 let set = self.sets.iter_mut().find(|set| set.id == id).ok_or_else(missing)?;
