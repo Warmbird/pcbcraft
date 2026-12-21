@@ -3273,10 +3273,7 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
     definition.format = UNCONNECTED_INNER_FOOTPRINT_FORMAT.into();
 
     let inherited_process = Process { clearance_nm: Some(250_000), ..Process::default() };
-    let inherited_hole = FinishedHole {
-        tolerance: Some(Tolerance { plus_nm: 50_000, minus_nm: 50_000 }),
-        press_fit: false,
-    };
+    let inherited_hole = FinishedHole { tolerance: Some(Tolerance { plus_nm: 50_000, minus_nm: 50_000 }), press_fit: false };
     let in1_pad1 = LandGeometry { width_nm: 1_400_000, height_nm: 1_400_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
     let in1_pad2 = LandGeometry { width_nm: 1_300_000, height_nm: 1_300_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
 
@@ -3338,11 +3335,8 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
         }),
     )
     .unwrap();
-    s.apply(
-        PLACE_ASSIGNED_FOOTPRINT,
-        &json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": 10_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}))
+        .unwrap();
     outline(&mut s);
 
     let [_, in1, in2, _] = four_copper(&s);
@@ -3402,10 +3396,7 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
     assert_eq!(preview_a_keep["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 1}, {"layer": in2, "removed": 0, "restored": 1}]));
 
     let apply_a_keep = s
-        .execute(
-            SET_VIA_PAD_STACK,
-            &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
-        )
+        .execute(SET_VIA_PAD_STACK, &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}))
         .unwrap();
     assert_eq!(apply_a_keep["land_changes"], preview_a_keep["land_changes"]);
     assert!(!view(&s).pad_properties(&fp, "1").unwrap().overridden, "returning to normalized pinned default must drop redundant override");
@@ -3429,11 +3420,8 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
         .unwrap();
     assert_eq!(preview_b_keep["land_changes"], json!([{"layer": in1, "removed": 0, "restored": 1}, {"layer": in2, "removed": 0, "restored": 1}]));
 
-    s.execute(
-        SET_VIA_PAD_STACK,
-        &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.execute(SET_VIA_PAD_STACK, &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "keep", "expected_revision": s.revision()}))
+        .unwrap();
     assert_eq!(pad_in1_diam(&s, "2"), Some(1_300_000), "restoring pinned-remove pad to keep must preserve authored In1 geometry");
     assert!(view(&s).pad_properties(&fp, "2").unwrap().overridden);
     assert_reopen_matches(&s);
@@ -3446,11 +3434,8 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
         .unwrap();
     assert_eq!(preview_b_rm["land_changes"], json!([{"layer": in1, "removed": 1, "restored": 0}, {"layer": in2, "removed": 1, "restored": 0}]));
 
-    s.execute(
-        SET_VIA_PAD_STACK,
-        &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.execute(SET_VIA_PAD_STACK, &json!({"pads": [{"footprint": fp, "pad": "2"}], "unconnected_lands": "remove", "expected_revision": s.revision()}))
+        .unwrap();
     assert!(!view(&s).pad_properties(&fp, "2").unwrap().overridden, "returning pinned-remove pad to remove must drop redundant override");
     assert_eq!(pad_in1_diam(&s, "2"), None);
     assert_reopen_matches(&s);
@@ -3527,16 +3512,10 @@ fn pinned_format_27_pad_round_trip_keep_remove_and_mixed_selection() {
         },
     });
     s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp, "pad": "1", "properties": custom_pad, "expected_revision": s.revision()})).unwrap();
-    s.execute(
-        SET_VIA_PAD_STACK,
-        &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "expected_revision": s.revision()}),
-    )
-    .unwrap();
-    s.execute(
-        SET_VIA_PAD_STACK,
-        &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.execute(SET_VIA_PAD_STACK, &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "remove", "expected_revision": s.revision()}))
+        .unwrap();
+    s.execute(SET_VIA_PAD_STACK, &json!({"pads": [{"footprint": fp, "pad": "1"}], "unconnected_lands": "keep", "expected_revision": s.revision()}))
+        .unwrap();
     assert!(view(&s).pad_properties(&fp, "1").unwrap().overridden, "real board-local layer override must not be dropped");
     let pad1_after = view(&s).footprints().find(|f| f.id == fp).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap();
     assert_eq!(pad1_after.copper_land_on(in1).unwrap().size_nm.0, 1_400_000);

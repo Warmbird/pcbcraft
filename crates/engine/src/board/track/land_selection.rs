@@ -41,8 +41,7 @@ fn resolve_pour(
                 (None, None, None)
             } else {
                 let before_fill = compute_cancellable(before, None, &mut |_| {}).map_err(pour_error)?;
-                let after_fill =
-                    if same_board { before_fill.clone() } else { compute_cancellable(after, None, &mut |_| {}).map_err(pour_error)? };
+                let after_fill = if same_board { before_fill.clone() } else { compute_cancellable(after, None, &mut |_| {}).map_err(pour_error)? };
                 (Some(before_fill), Some(after_fill), None)
             }
         }
@@ -59,12 +58,7 @@ fn resolve_pour(
     Ok((before_fill, after_fill))
 }
 
-pub(super) fn edit(
-    project: &Project,
-    params: &Value,
-    selected: &BTreeSet<Uuid>,
-    fill_authority: &Arc<()>,
-) -> Result<(Project, Value), CommandError> {
+pub(super) fn edit(project: &Project, params: &Value, selected: &BTreeSet<Uuid>, fill_authority: &Arc<()>) -> Result<(Project, Value), CommandError> {
     let invalid = |message: &str| CommandError::InvalidParams(message.into());
     let target = project.board_target().ok_or_else(|| invalid("Open a board first"))?;
     let before = project.board_view(target).ok_or_else(|| invalid("Board unavailable"))?;
