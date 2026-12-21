@@ -355,7 +355,7 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
     );
     // Initialize board setup and move bottom-b to the back side first without declaring finished thickness:
     // bottom-side world pose must report `missing` rather than fabricating t = 0.
-    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
     let fps: Vec<String> = session.project().unwrap().board.footprints().iter().map(|f| format!("footprint-{}", f.id)).collect();
     // Place bottom-b directly underneath top-a at (0, 0) on the back side:
     // top-a spans X=[0..1mm], Y=[-1..0mm], Z=[0..1mm];
