@@ -1322,7 +1322,7 @@ fn step_bounding_box(bytes: &[u8]) -> Result<([i64; 3], [i64; 3]), CommandError>
 }
 
 fn step_bounding_box_in_frame(bytes: &[u8], frame: &Transform) -> Result<([i64; 3], [i64; 3]), CommandError> {
-    let read = pcbcraft_geometry::read_step(bytes).map_err(|e| CommandError::Unavailable(e.to_string()))?;
+    let read = pcbcraft_geometry::read_step_preview(bytes).map_err(|e| CommandError::Unavailable(e.to_string()))?;
     if !read.refused.is_empty() {
         return Err(CommandError::Unavailable(format!("STEP reader refused {} solid item(s): {}", read.refused.len(), read.refused[0].message)));
     }
