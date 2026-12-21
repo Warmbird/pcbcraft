@@ -286,6 +286,7 @@ pub(super) async fn prepare(
             at,
             diameter_nm,
             drill_nm,
+            span: None,
             test_points: Default::default(),
         });
     }

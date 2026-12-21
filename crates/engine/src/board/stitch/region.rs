@@ -313,6 +313,7 @@ pub(super) async fn prepare(
             at,
             diameter_nm,
             drill_nm,
+            span: None,
             test_points: Default::default(),
         });
     }
@@ -325,7 +326,8 @@ pub(super) async fn prepare(
     next.board_fill = project.board_fill.clone();
     // Report in scan order, independent of the random IDs or the DRC pass that found each site.
     let skipped: Vec<_> = skipped.into_iter().map(|(at, rule)| json!({"at": at, "rule": rule})).collect();
-    let vias: Vec<_> = placed.iter().map(|via| json!({"id": via.id, "at": via.at})).collect();
+    // Trial IDs identify vias during DRC, but only committed vias have public IDs.
+    let vias: Vec<_> = placed.iter().map(|via| if dry_run { json!({"at": via.at}) } else { json!({"id": via.id, "at": via.at}) }).collect();
     let report = json!({
         "board": target.board,
         "dry_run": dry_run,

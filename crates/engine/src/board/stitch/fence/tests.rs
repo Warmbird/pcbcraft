@@ -492,8 +492,7 @@ fn obstacles_skipped_zones_stay_consistent_and_browser_worker_matches_native() {
         if let Some(done) = planner.step(64) {
             break done.unwrap();
         }
-        if let Some(req) = planner.browser_fill_request() {
-            let payload = req.unwrap();
+        if let Some(payload) = planner.next_browser_fill_request() {
             let resp = worker::execute(&payload);
             planner.accept_browser_fill(&resp).unwrap();
             worker_calls += 1;

@@ -48,18 +48,21 @@ pub(super) fn optional(params: &Value, name: &str) -> Result<Option<i64>, Comman
 
 /// Findings that mean design checking could not verify the whole board.
 pub(super) fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
-    for (kind, reason) in [
-        (Kind::ZoneFillUnavailable, "zone fill is unavailable"),
-        (Kind::NoOutline, "the board has no closed outline"),
-        (Kind::UnsupportedGeometry, "the board has unsupported geometry"),
-        (Kind::NetClassConflict, "the board has conflicting net-class rules"),
-        (Kind::UnsupportedNetClasses, "the board has unsupported net-class rules"),
-    ] {
-        if report.counts.get(&kind).copied().unwrap_or(0) > 0 {
-            return Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")));
-        }
-    }
-    None
+    let kind = report.counts.iter().find_map(|(&kind, &count)| (count > 0 && kind.is_incomplete()).then_some(kind))?;
+    let reason = match kind {
+        Kind::ZoneFillUnavailable => "zone fill is unavailable",
+        Kind::NetClassConflict => "the board has conflicting net-class rules",
+        Kind::UnsupportedNetClasses => "the board has unsupported net-class rules",
+        Kind::UnsupportedGeometry => "the board has unsupported geometry",
+        Kind::UnconnectedUnavailable => "unrouted connections could not be checked",
+        Kind::NoOutline => "the board has no closed outline",
+        Kind::SilkscreenUnavailable => "silkscreen clearance could not be checked",
+        Kind::MaskSliverUnavailable => "solder mask slivers could not be checked",
+        Kind::ParallelRunUnavailable => "parallel run limits could not be checked",
+        Kind::DecouplingUnavailable => "decoupling ties could not be checked",
+        _ => "design checking was incomplete",
+    };
+    Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")))
 }
 
 /// Baseline DRC summary used to detect any new board-level finding introduced by placed vias,
@@ -116,13 +119,15 @@ impl BaselineSummary {
     }
 }
 
+type BrowserFillResult = Result<(Option<Arc<Fill>>, Vec<Problem>), String>;
+
 /// One pending fill+diagnostics exchange for an isolated browser worker.
 pub(super) struct PendingBrowserFill {
     snapshot: Arc<Project>,
     target: BoardTarget,
     rules: Rules,
     source: Option<String>,
-    response: Option<(Option<Arc<Fill>>, Vec<Problem>)>,
+    response: Option<BrowserFillResult>,
 }
 
 pub(super) type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
@@ -153,7 +158,7 @@ pub(super) async fn compute_fill_and_diagnostics(
                 if slot.as_ref().is_some_and(|pending| pending.response.is_some()) { slot.take().and_then(|pending| pending.response) } else { None }
             };
             if let Some(result) = ready {
-                return Ok(result);
+                return result.map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")));
             }
             yield_unit().await;
         }
@@ -247,15 +252,9 @@ pub(super) async fn verify_vias(
     canceled: &AtomicBool,
     browser: Option<&BrowserChannel>,
 ) -> Result<(Project, Vec<Via>, Vec<(Point, Kind)>), CommandError> {
-    if candidates.is_empty() {
-        return Ok(((**baseline).clone(), Vec::new(), Vec::new()));
-    }
-    let order: BTreeMap<Uuid, usize> = candidates.iter().enumerate().map(|(index, via)| (via.id, index)).collect();
-    let mut placed: BTreeMap<Uuid, Via> = candidates.into_iter().map(|via| (via.id, via)).collect();
-    let mut skipped: Vec<(usize, Point, Kind)> = Vec::new();
-
-    // Verify the baseline board first so incomplete/truncated boards fail closed before
-    // any trial fill, and capture baseline findings to guard against non-via regressions.
+    // Verify the baseline board first so incomplete/truncated boards fail closed even when no
+    // free candidate sites exist, and capture baseline findings to guard against non-via
+    // regressions.
     let baseline_report = run_check_incremental(baseline.clone(), target, effective.clone(), baseline_fill, baseline_problems, canceled).await?;
     if let Some(error) = incomplete_verification_error(&baseline_report) {
         return Err(error);
@@ -263,6 +262,12 @@ pub(super) async fn verify_vias(
     if baseline_report.violations.len() < baseline_report.total {
         return Err(CommandError::Unavailable("the board has too many design findings to verify stitching vias".into()));
     }
+    if candidates.is_empty() {
+        return Ok(((**baseline).clone(), Vec::new(), Vec::new()));
+    }
+    let order: BTreeMap<Uuid, usize> = candidates.iter().enumerate().map(|(index, via)| (via.id, index)).collect();
+    let mut placed: BTreeMap<Uuid, Via> = candidates.into_iter().map(|via| (via.id, via)).collect();
+    let mut skipped: Vec<(usize, Point, Kind)> = Vec::new();
     let baseline_summary = BaselineSummary::from_report(&baseline_report);
 
     let mut filter_passes = 0usize;
@@ -452,7 +457,7 @@ impl Planner {
     }
 
     /// Encode the currently parked fill+diagnostics request for an isolated browser worker.
-    pub(crate) fn browser_fill_request(&mut self) -> Option<Result<String, String>> {
+    pub(crate) fn next_browser_fill_request(&mut self) -> Option<String> {
         let channel = self.browser.as_ref()?;
         let mut slot = channel.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = slot.as_mut()?;
@@ -462,11 +467,11 @@ impl Planner {
         match worker::encode_snapshot_request(&pending.snapshot, pending.target, Some(pending.rules)) {
             Ok((source, payload)) => {
                 pending.source = Some(source);
-                Some(Ok(payload))
+                Some(payload)
             }
             Err(error) => {
-                *slot = None;
-                Some(Err(error))
+                pending.response = Some(Err(error));
+                None
             }
         }
     }
@@ -478,7 +483,7 @@ impl Planner {
         let pending = slot.as_mut().ok_or("No isolated stitch fill work was requested.")?;
         let expected = pending.source.as_deref().ok_or("Stitch fill request was not issued.")?;
         let decoded = worker::decode_snapshot_response(&pending.snapshot, pending.target, expected, response, Some(&self.canceled))?;
-        pending.response = Some(decoded);
+        pending.response = Some(Ok(decoded));
         Ok(())
     }
 }
