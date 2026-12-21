@@ -21,6 +21,7 @@ const ORDERS: &[(&str, &str)] = &[
     ("up_then_across", "Up, then across"),
     ("down_then_across", "Down, then across"),
 ];
+const SOURCES: &[(&str, &str)] = &[("schematic", "Schematic position"), ("board", "Board position")];
 const ORIGINS: &[(&str, &str)] = &[("part_center", "Part center"), ("designator", "Designator anchor")];
 const SIDES: &[(&str, &str)] = &[("top_then_bottom", "Top, then bottom"), ("top", "Top only"), ("bottom", "Bottom only")];
 
@@ -205,6 +206,7 @@ pub(super) struct Edit {
     side: usize,
     prefix_starts: String,
     renumber: bool,
+    initial_renumber: bool,
     reset_duplicates: bool,
     sheets: Vec<SheetOptions>,
     ranges: Vec<RangeDraft>,
@@ -238,7 +240,7 @@ impl Edit {
             && (self.order != 0
                 || self.side != 0
                 || !self.prefix_starts.is_empty()
-                || !self.renumber
+                || self.renumber != self.initial_renumber
                 || self.sheets.iter().any(|sheet| !sheet.start.is_empty() || !sheet.suffix.is_empty()))
     }
 
@@ -421,6 +423,7 @@ impl PcbApp {
             side: 0,
             prefix_starts: String::new(),
             renumber: board,
+            initial_renumber: board,
             reset_duplicates,
             sheets: Vec::new(),
             ranges: Vec::new(),
@@ -588,6 +591,8 @@ impl PcbApp {
             // An edit made outside the dialog changes the status; show it before the next click.
             self.repaint_editors(ctx);
         }
+        let has_board = context && self.session.project().is_some_and(|project| project.board_target().is_some());
+        let mut board = edit.board;
         let mut scope = edit.scope;
         let mut order = edit.order;
         let mut origin = edit.origin;
@@ -622,7 +627,7 @@ impl PcbApp {
                 });
                 ui.add_space(space);
             }
-            if !edit.board {
+            if !edit.board || edit.sheet.is_some() || !edit.selected.is_empty() {
                 ui.strong("Scope");
                 let sheet_label = edit.sheet.as_ref().map(|(_, name)| format!("Current sheet: {name}"));
                 let count = edit.selected.len();
@@ -637,6 +642,12 @@ impl PcbApp {
                 }
                 properties::named_tabs(ui, &mut scope, &options, "annotation_review:scope");
                 ui.add_space(space);
+            }
+            if has_board || edit.board {
+                let mut source = usize::from(board);
+                if choose(ui, "Order source", &mut source, SOURCES) {
+                    board = source == 1;
+                }
             }
             choose(ui, "Order", &mut order, ORDERS);
             if edit.board {
@@ -723,7 +734,7 @@ impl PcbApp {
             });
             ui.add_space(space);
             if let Some(review) = &edit.review {
-                if review.fix_ranges_in_schematic {
+                if edit.sheet.is_none() && review.fix_ranges_in_schematic {
                     ui.label("Edit the listed sheets’ saved ranges in Schematic → Analyze → Annotate.");
                 }
                 let messages: Vec<_> = review.report.iter().collect();
@@ -806,13 +817,15 @@ impl PcbApp {
             self.dialog = Dialog::Annotate(edit);
             return;
         }
-        let changed = scope != edit.scope
+        let changed = board != edit.board
+            || scope != edit.scope
             || order != edit.order
             || origin != edit.origin
             || side != edit.side
             || renumber != edit.renumber
             || reset_duplicates != edit.reset_duplicates;
         if changed {
+            edit.board = board;
             edit.scope = scope;
             edit.order = order;
             edit.origin = origin;
@@ -820,11 +833,12 @@ impl PcbApp {
             edit.renumber = renumber;
             edit.reset_duplicates = reset_duplicates;
             edit.confirm_discard = false;
+            edit.pending = None;
+            edit.review = None;
+            edit.applied = None;
+            edit.error = None;
             if edit.ranges_saved() {
                 again = true;
-            } else {
-                edit.review = None;
-                edit.applied = None;
             }
         }
         if text_changed || ranges_changed {
@@ -838,7 +852,7 @@ impl PcbApp {
         if context && again && edit.ranges_saved() {
             self.preview_annotation(&mut edit);
             self.repaint_editors(ctx);
-        } else if response.primary && can_apply && !text_changed && !ranges_changed {
+        } else if response.primary && can_apply && !changed && !text_changed && !ranges_changed {
             self.apply_annotation(&mut edit);
             self.views.sync(&self.session);
             self.repaint_editors(ctx);

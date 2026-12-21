@@ -929,3 +929,108 @@ fn board_annotation_review_shows_bounded_overlaps_and_where_to_fix_them() {
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// Schematic Analyze → Annotate offers Board position when a board exists (and hides it without
+/// one), keeps sheet and selection scope controls, invalidates the old schematic preview on source
+/// switch, and applies sheet-scoped board order in one undo step without touching outside sheets.
+#[test]
+fn schematic_analyze_board_source_previews_and_applies_sheet_scope() {
+    let (mut without_board, _) = fixture();
+    open(&mut without_board);
+    assert!(without_board.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Order source").is_none());
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().start_new_project_in(Workspace::Board);
+    {
+        let app = h.state_mut();
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        let revision = app.session.revision();
+        app.session.apply(CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    }
+    h.run();
+    let Some(crate::editor_view::DocumentTarget::Sheet(shown)) = h.state().views.active.target() else { panic!("the view shows no sheet") };
+    let (shown_name, other) = {
+        let project = h.state().session.project().unwrap();
+        let shown_name = project.sheets().find(|sheet| sheet.target == shown).unwrap().name.to_owned();
+        let other = project.sheets().map(|sheet| sheet.target).find(|target| *target != shown).unwrap();
+        (shown_name, other)
+    };
+    part(&mut h, shown.id(), "resistor", 0, "R10");
+    part(&mut h, shown.id(), "resistor", 20, "R20");
+    part(&mut h, other.id(), "resistor", 0, "R30");
+
+    let (r10_id, r20_id, r30_id, r20_symbol) = {
+        let app = h.state_mut();
+        let project = app.session.project().unwrap();
+        let package = project.footprint_catalog().into_iter().find(|package| package.id == "resistor-0603").unwrap();
+        let component_by_ref = |reference: &str| project.components().find(|component| component.reference() == reference).unwrap().id();
+        let r10 = component_by_ref("R10");
+        let r20 = component_by_ref("R20");
+        let r30 = component_by_ref("R30");
+        let r20_symbol = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "R20").unwrap().id();
+        // Reverse X order on the board relative to schematic, and put outside sheet R30 leftmost.
+        for (component, x_nm) in [(r30.clone(), -10_000_000_i64), (r20.clone(), 0), (r10.clone(), 10_000_000)] {
+            for (command, mut params) in [
+                (
+                    ASSIGN_FOOTPRINT,
+                    json!({"component":component,"library":package.library,"definition":package.id,
+                    "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+                ),
+                (PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":x_nm,"y_nm":0})),
+            ] {
+                params["expected_revision"] = json!(app.session.revision());
+                app.session.apply(command, &params).unwrap();
+            }
+        }
+        (r10, r20, r30, r20_symbol)
+    };
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(r20_symbol);
+    h.run();
+
+    let revision = h.state().session.revision();
+    open(&mut h);
+    let sheet_tab = format!("Current sheet: {shown_name}");
+    click(&mut h, &sheet_tab);
+    click(&mut h, "Renumber all unlocked part instances");
+    h.get_by_label(&format!("R10 → R1 · {shown_name}"));
+    h.get_by_label(&format!("R20 → R2 · {shown_name}"));
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+
+    // Switching Order source to Board position must invalidate the schematic preview immediately
+    // while keeping both the Current sheet and Selection scope controls available.
+    let Dialog::Annotate(edit) = &mut h.state_mut().dialog else { panic!("expected annotation dialog") };
+    edit.hold_completion = true;
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Order source").click();
+    h.run();
+    click(&mut h, "Board position");
+    h.get_by_label("Preparing board annotation…");
+    assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+    h.get_by_label(&sheet_tab);
+    h.get_by_label("Selection: 1 part");
+
+    let Dialog::Annotate(edit) = &mut h.state_mut().dialog else { panic!("expected annotation dialog") };
+    edit.hold_completion = false;
+    wait_for_board_preview(&mut h);
+    h.get_by_label(&format!("Top · R20 → R1 · {shown_name}"));
+    h.get_by_label(&format!("Top · R10 → R2 · {shown_name}"));
+    assert!(h.query_by_label_contains("R30").is_none());
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, "Annotate");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let ref_of = |h: &Harness<'_, PcbApp>, id: &str| {
+        h.state().session.project().unwrap().components().find(|component| component.id() == id).unwrap().reference().to_owned()
+    };
+    assert_eq!(ref_of(&h, &r20_id), "R1");
+    assert_eq!(ref_of(&h, &r10_id), "R2");
+    assert_eq!(ref_of(&h, &r30_id), "R30");
+
+    click(&mut h, "Close");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(ref_of(&h, &r20_id), "R20");
+    assert_eq!(ref_of(&h, &r10_id), "R10");
+    assert_eq!(ref_of(&h, &r30_id), "R30");
+}
