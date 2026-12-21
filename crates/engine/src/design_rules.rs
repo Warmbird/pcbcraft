@@ -739,15 +739,8 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let resolution = project.resolve_design_rule_for(
-                query.board,
-                query.net,
-                query.layer,
-                query.object_kind,
-                query.at,
-                query.kind,
-                query.mode,
-            )?;
+            let resolution =
+                project.resolve_design_rule_for(query.board, query.net, query.layer, query.object_kind, query.at, query.kind, query.mode)?;
             let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
             if let Some(set) = resolution.rule_set {

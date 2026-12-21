@@ -1,5 +1,8 @@
 use super::*;
-use crate::{INITIALIZE_BOARD_SETUP, schematic::{MAX_CENTER_NM, Point}};
+use crate::{
+    INITIALIZE_BOARD_SETUP,
+    schematic::{MAX_CENTER_NM, Point},
+};
 
 fn pt(x_nm: i64, y_nm: i64) -> Value {
     json!({"x_nm":x_nm,"y_nm":y_nm})
@@ -157,12 +160,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
     };
 
     // Full combined match: inside first rect, on corner, on edge, and on degenerate point rect.
-    for (kind, point) in [
-        ("track", pt(500_000, 500_000)),
-        ("pad", pt(0, 0)),
-        ("track", pt(1_000_000, 500_000)),
-        ("pad", pt(5_000_000, 5_000_000)),
-    ] {
+    for (kind, point) in [("track", pt(500_000, 500_000)), ("pad", pt(0, 0)), ("track", pt(1_000_000, 500_000)), ("pad", pt(5_000_000, 5_000_000))] {
         let res = resolve(&mut s, Some(layers[0]), Some(kind), Some(point));
         assert_eq!(res["level"], json!("board"));
         assert_eq!(res["winner"]["id"], json!(combined));
@@ -184,7 +182,8 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
 
     // Precedence is unchanged: a higher-level kind-scoped rule is skipped when object_kind is omitted,
     // and at the same level/layer_rank/priority, minimum bounds tighten instead of letting UUID pick a looser value.
-    let tighter = create(&mut s, definition("Same-rank tighter kind rule", "clearance_nm", json!({"boards":[board],"object_kinds":["via"]}), 500_000));
+    let tighter =
+        create(&mut s, definition("Same-rank tighter kind rule", "clearance_nm", json!({"boards":[board],"object_kinds":["via"]}), 500_000));
     let looser = create(&mut s, definition("Same-rank looser kind rule", "clearance_nm", json!({"boards":[board],"object_kinds":["via"]}), 120_000));
     let tied_via = resolve(&mut s, None, Some("via"), None);
     assert_eq!(tied_via["winner"]["id"], json!(tighter));
@@ -203,10 +202,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
     create(&mut s, definition("Pref A", "preferred_track_width_nm", json!({"boards":[board],"object_kinds":["track"]}), 200_000));
     create(&mut s, definition("Pref B", "preferred_track_width_nm", json!({"boards":[board],"regions":[rect(0, 0, 1_000_000, 1_000_000)]}), 300_000));
     let conflict = s
-        .execute(
-            INSPECT,
-            &json!({"resolve":{"board":board,"object_kind":"track","at":pt(100, 100),"kind":"preferred_track_width_nm","mode":"full"}}),
-        )
+        .execute(INSPECT, &json!({"resolve":{"board":board,"object_kind":"track","at":pt(100, 100),"kind":"preferred_track_width_nm","mode":"full"}}))
         .unwrap();
     assert_eq!(conflict["level"], json!("board"));
     assert!(conflict["winner"].is_null());
