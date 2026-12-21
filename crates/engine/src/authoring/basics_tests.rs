@@ -770,10 +770,7 @@ fn unconnected_inner_pad_format_21_round_trip_and_downgrade_refusal() {
             _ => None,
         })
         .expect("header has a plated pad");
-    pad.pad_stack = Some(Box::new(PadStack {
-        unconnected_inner: Some(UnconnectedInner::None),
-        ..PadStack::default()
-    }));
+    pad.pad_stack = Some(Box::new(PadStack { unconnected_inner: Some(UnconnectedInner::None), ..PadStack::default() }));
     let revision = editor.revision();
     assert_eq!(editor.execute(revision, Action::Replace { object, primitive: Primitive::Pad { pad } }).unwrap(), revision + 1);
     let updated = editor.snapshot();

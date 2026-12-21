@@ -387,8 +387,7 @@ impl Cache {
         self.entries
             .iter()
             .find(|(entry, _)| {
-                entry.same_inputs(base_key)
-                    && entry.fill.as_ref().and_then(Weak::upgrade).is_some_and(|arc| std::ptr::eq(arc.as_ref(), fill))
+                entry.same_inputs(base_key) && entry.fill.as_ref().and_then(Weak::upgrade).is_some_and(|arc| std::ptr::eq(arc.as_ref(), fill))
             })
             .and_then(|(_, resolution)| resolution.upgrade())
     }

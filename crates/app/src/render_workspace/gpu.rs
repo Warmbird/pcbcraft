@@ -365,17 +365,7 @@ fn zone_connected_inner_lands_update_in_explicit_fill_scene_and_preview_cache() 
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": true})).unwrap();
     session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
-    let outline_layer = session
-        .project()
-        .unwrap()
-        .boards()
-        .next()
-        .unwrap()
-        .layers()
-        .iter()
-        .find(|l| l.purpose == LayerPurpose::Outline)
-        .unwrap()
-        .id;
+    let outline_layer = session.project().unwrap().boards().next().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     session
         .apply(
             ADD_DRAWING,
@@ -495,12 +485,7 @@ fn zone_connected_inner_lands_update_in_explicit_fill_scene_and_preview_cache() 
             thickness.nm(),
             super::copper::RASTER_OFFSET_MM,
             scene::Detail::STANDARD,
-            Selection {
-                layers: u128::MAX,
-                visibility: Visibility { pours: false, ..Visibility::ALL },
-                fill: explicit_fill,
-                artwork_only: false,
-            },
+            Selection { layers: u128::MAX, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: explicit_fill, artwork_only: false },
             |material, layer, _, _, tag| {
                 if material != Material::Copper {
                     return;
@@ -556,16 +541,9 @@ fn zone_connected_inner_lands_update_in_explicit_fill_scene_and_preview_cache() 
     );
     request.visibility.pours = true;
     let (_, scene_with_pours) = cache.scene(board, request, Some(&computed_fill), &colors).unwrap();
-    assert!(
-        scene_with_pours.tris.len() > scene_filled.tris.len(),
-        "enabling visibility.pours must still emit pour triangles"
-    );
+    assert!(scene_with_pours.tris.len() > scene_filled.tris.len(), "enabling visibility.pours must still emit pour triangles");
     request.visibility.pours = false;
     request.fill_generation = None;
     let (_, scene_cleared) = cache.scene(board, request, None, &colors).unwrap();
-    assert_eq!(
-        scene_cleared.tris.len(),
-        scene_unfilled.tris.len(),
-        "PreviewCache::base must drop zone-connected inner rings when fill is cleared"
-    );
+    assert_eq!(scene_cleared.tris.len(), scene_unfilled.tris.len(), "PreviewCache::base must drop zone-connected inner rings when fill is cleared");
 }

@@ -3726,9 +3726,9 @@ fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
 /// pad has a distinct inner-layer override connected only by that fill.
 #[test]
 fn copper_presentation_with_fill_pins_explicit_fill_for_dynamic_pad_override() {
-    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
     use crate::board::definition::PadShape;
     use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, UnconnectedInner};
+    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
 
     let mut s = super::tests::route_edit_fixture();
     outline(&mut s);
@@ -3783,13 +3783,7 @@ fn copper_presentation_with_fill_pins_explicit_fill_for_dynamic_pad_override() {
             layer: CopperSelector::Inner { index: 1 },
             feature: LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry {
-                        width_nm: 2_200_000,
-                        height_nm: 2_200_000,
-                        rotation: 0,
-                        shape: PadShape::Circle,
-                        corner_radius_nm: 0,
-                    },
+                    geometry: LandGeometry { width_nm: 2_200_000, height_nm: 2_200_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
                     offset: pt(0, 0),
                 },
             },
@@ -3801,16 +3795,9 @@ fn copper_presentation_with_fill_pins_explicit_fill_for_dynamic_pad_override() {
 
     // Add a track and via on pad 2's net (nodes AFTER pad 1 in the node index table).
     let track_end = pt(pad2_center.x_nm + 4_000_000, pad2_center.y_nm);
-    s.apply(
-        ADD_TRACKS,
-        &json!({"layer": front, "width_nm": 250_000, "points": [pad2_center, track_end], "expected_revision": s.revision()}),
-    )
-    .unwrap();
-    s.apply(
-        ADD_VIA,
-        &json!({"at": track_end, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_TRACKS, &json!({"layer": front, "width_nm": 250_000, "points": [pad2_center, track_end], "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(ADD_VIA, &json!({"at": track_end, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()})).unwrap();
 
     // Add a same-net zone on In1 covering pad 1, but do NOT refill the live board_fill slot yet.
     s.apply(
