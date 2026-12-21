@@ -36,6 +36,8 @@ fn fixture(extra_lands: i32) -> (PcbApp, u64, Documents, PinMapEdit) {
                         alternates: Vec::new(),
                         at: Point { x_nm: -5_080_000, y_nm: i64::from(n - 2) * 1_270_000 },
                         appearance: None,
+                        partner_terminal_id: None,
+                        role: None,
                     },
                 },
             )
