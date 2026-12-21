@@ -401,10 +401,10 @@ mod tests {
             (s, json!({"from": {"symbol": left_uuid, "terminal": from_term}, "to": {"symbol": right_uuid, "terminal": to_term}}))
         };
 
-        let cases: Vec<(&str, Box<dyn Fn() -> (Session, Value)>)> = vec![
-            (crate::schematic::place_fields::PLACE_FIELDS, Box::new(setup_place_fields)),
-            (crate::schematic::label_pins::LABEL_PINS, Box::new(setup_label_pins)),
-            (crate::wire::route::ROUTE_WIRE, Box::new(setup_route_wire)),
+        let cases: [(&str, fn() -> (Session, Value)); 3] = [
+            (crate::schematic::place_fields::PLACE_FIELDS, setup_place_fields),
+            (crate::schematic::label_pins::LABEL_PINS, setup_label_pins),
+            (crate::wire::route::ROUTE_WIRE, setup_route_wire),
         ];
 
         for (command, build) in cases {
