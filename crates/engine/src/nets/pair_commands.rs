@@ -417,7 +417,7 @@ impl Session {
             .project()
             .and_then(|project| project.differential_pairs().iter().find(|pair| pair.id == pair_id))
             .ok_or_else(|| CommandError::NotFound("The created differential pair is missing.".into()))?;
-        serde_json::to_value(pair).map_err(|error| CommandError::InvalidParams(error.to_string()))
+        pair.inspect_json().map_err(CommandError::InvalidParams)
     }
 
     /// Validate command admission and retain only a shared snapshot and a small request.
