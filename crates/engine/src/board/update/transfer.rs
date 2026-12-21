@@ -142,10 +142,8 @@ impl DirectiveReview {
                         members.contains(&target.net) && members.contains(net)
                     })
                 {
-                    self.conflicts.push(format!(
-                        "Directive {}: net {} cannot use pair {} member {net} as its reference.",
-                        target.id, target.net, pair.id
-                    ));
+                    self.conflicts
+                        .push(format!("Directive {}: net {} cannot use pair {} member {net} as its reference.", target.id, target.net, pair.id));
                 }
             }
         }
