@@ -1011,7 +1011,7 @@ fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() 
     ];
     s.apply(crate::board::zones::ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"expected_revision":s.revision()})).unwrap();
     let before_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
-    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(1 * MM, 45 * MM), at(1 * MM, 51 * MM), at(19 * MM, 51 * MM), at(19 * MM, 45 * MM)]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(MM, 45 * MM), at(MM, 51 * MM), at(19 * MM, 51 * MM), at(19 * MM, 45 * MM)]);
     let detour: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_tracks.contains(id)).collect();
     assert_eq!(detour.len(), 3);
     let joined = |s: &Session| {
@@ -1075,7 +1075,7 @@ fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() 
     assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
     assert!(tests::view(&s).tracks().iter().any(|t| {
         let ends = [t.start, t.end];
-        ends == [at(1 * MM, 45 * MM), at(19 * MM, 45 * MM)] || ends == [at(19 * MM, 45 * MM), at(1 * MM, 45 * MM)]
+        ends == [at(MM, 45 * MM), at(19 * MM, 45 * MM)] || ends == [at(19 * MM, 45 * MM), at(MM, 45 * MM)]
     }));
     assert!(joined(&s));
 
