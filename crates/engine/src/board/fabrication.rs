@@ -56,6 +56,7 @@ pub(crate) fn utc_now() -> Option<String> {
     run::format_utc(web_time::SystemTime::now())
 }
 
+use super::track::Via;
 use super::{
     arc::{ArcTrack, Direction},
     definition::{GraphicPurpose, PadShape},
@@ -63,7 +64,7 @@ use super::{
     fill::CapturedZoneFill,
     finished_hole::{FinishedHole, Tolerance, exact_mm},
     geometry::ArcEdge,
-    origin::{Frame, Resolved, Source as OriginSource},
+    origin::{Frame, OriginRecord, Resolved, Source as OriginSource},
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
     view::{BoardView, PadLand},
@@ -171,6 +172,12 @@ pub struct Manifest {
     /// Named build selected for this export. Base retains the legacy manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Uuid>,
+    /// Canonical coordinate origin for the package except the optional test netlist.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
+    pub origin_record: Option<OriginRecord>,
+    /// IPC-D-356A uses the same physical datum but counts in ten-thousandths of an inch.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::origin::read_record")]
+    pub test_netlist_origin: Option<OriginRecord>,
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -179,6 +186,22 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Manifest {
+    /// Record the package's shared metric coordinate origin, and when the package includes an
+    /// IPC-D-356A test netlist record its separate ten-thousandth-inch count scale.
+    fn set_fabrication_origin(&mut self, origin: OriginRecord) {
+        self.origin_record = Some(origin);
+        if self.files.iter().any(|file| file.name.ends_with(test_netlist::SUFFIX)) {
+            self.test_netlist_origin = Some(OriginRecord { units: Some(super::origin::Units::TenThousandthInch), ..origin });
+        }
+    }
+
+    /// Return the origin recorded for one manifest member: the separate test-netlist record for
+    /// IPC-D-356A outputs (without falling back to the canonical metric record if absent), or the
+    /// canonical record for every other member.
+    pub(super) fn member_origin(&self, name: &str) -> Option<OriginRecord> {
+        if name.ends_with(test_netlist::SUFFIX) { self.test_netlist_origin } else { self.origin_record }
+    }
+
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
     pub(super) fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
@@ -186,6 +209,8 @@ impl Manifest {
             handoff: None,
             selected_outputs,
             variant: None,
+            origin_record: None,
+            test_netlist_origin: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -201,6 +226,11 @@ impl Archive {
     /// Pack the captured outputs and their manifest without editing the project or writing files.
     pub fn new(outputs: &[Output]) -> Result<Self, String> {
         Ok(Self { bytes: zip(outputs)? })
+    }
+
+    /// Pack the captured outputs with an explicit manifest without editing the project or writing files.
+    pub fn with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Self, String> {
+        Ok(Self { bytes: zip_with_manifest(outputs, manifest)? })
     }
 
     /// Keep exactly these archive bytes once the Manufacturing reader, `Package::read`, accepts
@@ -1161,6 +1191,10 @@ impl BoardView<'_> {
         if options.drill_maps && (!selection.drill() || !(-100_000_000..=100_000_000).contains(&options.drill_chart_offset_nm)) {
             return Err("Drill maps require drill output and a chart offset between -100 and 100 mm.".into());
         }
+        if options.drill_maps {
+            // The Gerber drill files, the map and its legend describe holes through the whole board.
+            self.require_through_vias("Drill-map export")?;
+        }
         self.plotted_fabrication(selection, options, None)
     }
 
@@ -1168,6 +1202,19 @@ impl BoardView<'_> {
     pub(super) fn assembly_origin(self, content: Option<&Content>) -> Result<Resolved, String> {
         let Some(content) = content else { return self.placement_origin() };
         let selection = Selection::output_setup(Some(content));
+        let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
+    /// Resolve the coordinate frame a saved output recipe uses without generating its files.
+    pub(super) fn recipe_origin(self, recipe: &Recipe) -> Result<Resolved, String> {
+        let selection = Selection(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header: "",
+            zone_fill: None,
+        }));
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         self.selected_profile(selection, &layers).map(|(origin, _)| origin)
@@ -1243,7 +1290,9 @@ impl BoardView<'_> {
     }
 
     /// Write the chosen fabrication files, recording the plots when `plots` is given. Refuses a board
-    /// with blind or buried vias, or with machining the files cannot describe, before writing any.
+    /// with machining the files cannot describe before writing any. Blind and buried vias get a
+    /// plated drill file for each pair of copper layers they run between, and copper only on the
+    /// layers they reach.
     fn plotted_fabrication_with_drill_hook(
         self,
         selection: Selection<'_>,
@@ -1265,8 +1314,6 @@ impl BoardView<'_> {
             }
         }
         self.require_post_machining_support()?;
-        // One plated drill file cannot say how deep a hole goes.
-        self.require_through_vias("Fabrication export")?;
         let layers = self.layers();
         Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
@@ -1277,13 +1324,7 @@ impl BoardView<'_> {
         let board = &self.project().board;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
-        // Copper layers in physical stack order, top first.
-        let order: Vec<uuid::Uuid> = setup
-            .stackup()
-            .strata
-            .iter()
-            .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
-            .collect();
+        let order = copper_order(setup);
         // Copper export visits only the setup's copper layers. Edits and open keep arcs on them;
         // should a snapshot still hold an arc elsewhere, refuse rather than silently drop it.
         if has_copper {
@@ -1308,11 +1349,11 @@ impl BoardView<'_> {
         }
         let frame = origin.frame();
         let outline_view = closed_outline.as_deref().map(|profile| OutlineView::new(frame, profile).ok_or(OUTLINE_REQUIRED)).transpose()?;
-        let (via_holes, pad_holes, non_plated) = if selection.drill() {
-            let (vias, pads) = self.plated_drill_groups()?;
-            (vias, pads, self.non_plated_drill_hits()?)
+        let (via_holes, pad_holes, spans, non_plated) = if selection.drill() {
+            let (vias, pads) = self.plated_drill_groups(|via| via.span.is_none())?;
+            (vias, pads, self.span_drill_hits(&order)?, self.non_plated_drill_hits()?)
         } else {
-            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
         };
         let plated = combine_drill_hits(&via_holes, &pad_holes);
         let frame_id = same_coordinates_id(origin);
@@ -1422,7 +1463,7 @@ impl BoardView<'_> {
                 ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
                 gerber.object(routed_nets.object(arc.id), |gerber| gerber.arc(arc))?;
             }
-            for via in self.vias() {
+            for via in self.vias().iter().filter(|via| via.reaches(layer.id)) {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
             }
             pours.write(&mut gerber, layer.id, nets);
@@ -1454,7 +1495,8 @@ impl BoardView<'_> {
                 }
             }
             for via in self.vias() {
-                if self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == Side::Back)) {
+                let bottom = surface == Side::Back;
+                if self.via_on_face(via, bottom) && self.via_protection(via).is_some_and(|protection| protection.opens_mask(bottom)) {
                     gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::Material));
                 }
             }
@@ -1561,7 +1603,8 @@ impl BoardView<'_> {
                 .push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id, snapshot_header) });
         }
         let span = order.len();
-        let drill_chart = DrillChart::new(&plated, &non_plated);
+        let all = [1, span];
+        let drill_chart = DrillChart::new(&plated, &spans, &non_plated);
         let mut drill_map_chart = None;
         let mut optional_drill_files = Vec::new();
         if options.drill_maps {
@@ -1599,11 +1642,18 @@ impl BoardView<'_> {
             drill_map_chart = Some(chart);
         }
         let drill_census = if selection.drill() {
-            let mut pth = drill_file(frame, &frame_id, DrillPlating::Plated, span, plated);
-            let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated));
+            let mut pth = drill_file(frame, &frame_id, DrillPlating::Plated, all, all[1], plated);
+            let mut npth = (!non_plated.is_empty()).then(|| drill_file(frame, &frame_id, DrillPlating::NonPlated, all, all[1], non_plated));
             drill_hook(&mut pth, &mut npth);
-            let census = DrillCensus::verify(&drill_chart, &pth, npth.as_deref());
+            let spans: Vec<([usize; 2], String)> = spans
+                .into_iter()
+                .map(|(layers, holes)| (layers, drill_file(frame, &frame_id, DrillPlating::Plated, layers, all[1], holes)))
+                .collect();
+            let census = DrillCensus::verify(&drill_chart, &pth, &spans, npth.as_deref());
             files.push(Output { name: format!("{base}-PTH.drl"), contents: pth });
+            for ([first, last], contents) in spans {
+                files.push(Output { name: format!("{base}-PTH-L{first}-L{last}.drl"), contents });
+            }
             if let Some(contents) = npth {
                 files.push(Output { name: format!("{base}-NPTH.drl"), contents });
             }
@@ -1645,19 +1695,47 @@ impl BoardView<'_> {
 
     /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
-        let (vias, pads) = self.plated_drill_groups()?;
+        let (vias, pads) = self.plated_drill_groups(|_| true)?;
         Ok(combine_drill_hits(&vias, &pads))
     }
 
-    /// Group via hits separately from plated pad drills and plated slots so Gerber drill files
-    /// tag `ViaDrill` and `ComponentDrill` accurately while Excellon merges them by diameter.
-    fn plated_drill_groups(self) -> Result<(DrillHits, DrillHits), String> {
-        let mut vias = DrillHits::new();
+    /// The plated holes by drill file: through vias, pad drills and plated slots for the board-wide
+    /// file, and the blind and buried vias of [`Self::span_drill_hits`].
+    ///
+    /// # Errors
+    /// Refuses a drill or slot the files cannot write, and a via whose end layer is not in `order`.
+    fn plated_drill_files(self, order: &[Uuid]) -> Result<(DrillHits, BTreeMap<[usize; 2], DrillHits>), String> {
+        let (vias, pads) = self.plated_drill_groups(|via| via.span.is_none())?;
+        Ok((combine_drill_hits(&vias, &pads), self.span_drill_hits(order)?))
+    }
+
+    /// Each blind or buried via under the 1-based positions in `order` (the copper layers from the
+    /// top) of the first and last layer its hole joins.
+    ///
+    /// # Errors
+    /// Refuses a drill that rounds to zero, and a via whose end layer is not in `order`.
+    fn span_drill_hits(self, order: &[Uuid]) -> Result<BTreeMap<[usize; 2], DrillHits>, String> {
+        let mut spans = BTreeMap::<[usize; 2], DrillHits>::new();
         for via in self.vias() {
-            if via.drill_nm < DRILL_UNIT_NM / 2 {
-                return Err(format!("Plated drill diameter {} nm rounds to zero at the 0.001 mm output resolution.", via.drill_nm));
-            }
-            vias.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), castellated: false, finished: None }).or_default().push([via.at; 2]);
+            let Some(span) = &via.span else { continue };
+            let position = |layer: Uuid| {
+                order.iter().position(|other| *other == layer).map(|index| index + 1).ok_or_else(|| {
+                    format!("Via {} ends on a layer that is not copper of the board stackup; open Board Setup and choose its layers again.", via.id)
+                })
+            };
+            let (a, b) = (position(span.start())?, position(span.end())?);
+            spans.entry([a.min(b), a.max(b)]).or_default().entry(via_drill_tool(via)?).or_default().push([via.at; 2]);
+        }
+        Ok(spans)
+    }
+
+    /// Group the via hits `include` accepts separately from plated pad drills and plated slots, so
+    /// Gerber drill files tag `ViaDrill` and `ComponentDrill` accurately while Excellon merges them
+    /// by diameter.
+    fn plated_drill_groups(self, include: impl Fn(&Via) -> bool) -> Result<(DrillHits, DrillHits), String> {
+        let mut vias = DrillHits::new();
+        for via in self.vias().iter().filter(|via| include(via)) {
+            vias.entry(via_drill_tool(via)?).or_default().push([via.at; 2]);
         }
         let mut pads = DrillHits::new();
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
@@ -1715,6 +1793,14 @@ pub(super) struct DrillTool {
 
 /// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
 pub(super) type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
+
+/// The tool that drills a via, refusing a diameter lost at the output resolution.
+fn via_drill_tool(via: &Via) -> Result<DrillTool, String> {
+    if via.drill_nm < DRILL_UNIT_NM / 2 {
+        return Err(format!("Plated drill diameter {} nm rounds to zero at the 0.001 mm output resolution.", via.drill_nm));
+    }
+    Ok(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), castellated: false, finished: None })
+}
 
 /// Merge two drill-hit maps by tool diameter without discarding duplicate coordinates.
 fn combine_drill_hits(first: &DrillHits, second: &DrillHits) -> DrillHits {
@@ -1866,13 +1952,23 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// coordinates independent of the output origin. CastellatedDrill tools carry a plating note.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
-/// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
+/// §5.6.5) and the file function spanning the 1-based copper `layers`, first and last (§5.6.3).
+/// A plated file that does not run from the first to the last copper layer of the board is
+/// `Blind` when it starts or ends on an outer layer and `Buried` otherwise, out of `copper`
+/// copper layers in all.
 /// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
 /// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
+fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [first, last]: [usize; 2], copper: usize, mut holes: DrillHits) -> String {
+    let depth = match (first == 1, last == copper) {
+        (true, true) => "PTH",
+        (false, false) => "Buried",
+        _ => "Blind",
+    };
     let (description, kind, function) = match plating {
-        DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
-        DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
+        DrillPlating::Plated if depth == "Blind" => ("plated blind via", "PLATED", format!("Plated,{first},{last},Blind")),
+        DrillPlating::Plated if depth == "Buried" => ("plated buried via", "PLATED", format!("Plated,{first},{last},Buried")),
+        DrillPlating::Plated => ("plated", "PLATED", format!("Plated,{first},{last},PTH")),
+        DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,{first},{last},NPTH")),
     };
     let mut text = format!("M48\n; PCBcraft {description} drill file\n; TYPE={kind}\n");
     let _ = writeln!(text, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{}", env!("CARGO_PKG_VERSION"));
@@ -1915,6 +2011,11 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     }
     text.push_str("M30\n");
     text
+}
+
+/// The copper layers of `setup` in physical stack order, top first.
+fn copper_order(setup: &super::setup::BoardSetup) -> Vec<Uuid> {
+    setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None }).collect()
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
@@ -1963,6 +2064,29 @@ fn zip_with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>,
     writer.start_file(MANIFEST_NAME, options).map_err(|e| e.to_string())?;
     writeln!(writer, "{manifest}").map_err(|e| e.to_string())?;
     writer.finish().map(|cursor| cursor.into_inner()).map_err(|e| e.to_string())
+}
+
+/// Read and parse `manifest.json` from a manufacturing ZIP (fabrication or assembly).
+pub(crate) fn read_manifest_from_zip(bytes: &[u8]) -> Result<Manifest, String> {
+    use std::io::{Cursor, Read as _};
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+    if bytes.len() > review::MAX_ZIP_BYTES {
+        return Err("Manufacturing ZIP exceeds 64 MiB.".into());
+    }
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("Invalid manufacturing ZIP: {error}"))?;
+    if archive.has_duplicate_names() {
+        return Err("Manufacturing ZIP contains duplicate member names.".into());
+    }
+    let mut entry = archive.by_name("manifest.json").map_err(|_| "This ZIP has no PCBcraft manifest.json.".to_owned())?;
+    if entry.size() > MAX_MANIFEST_BYTES {
+        return Err("manifest.json exceeds the maximum supported size.".into());
+    }
+    let mut content = Vec::new();
+    (&mut entry).take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut content).map_err(|error| format!("manifest.json: {error}"))?;
+    if content.len() as u64 > MAX_MANIFEST_BYTES || content.len() as u64 != entry.size() {
+        return Err("manifest.json: incorrect expanded size.".into());
+    }
+    serde_json::from_slice(&content).map_err(|error| format!("Invalid manufacturing manifest: {error}"))
 }
 
 /// Pack and verify a package that includes assembly layers through Manufacturing's reader,
@@ -2017,6 +2141,7 @@ impl Project {
         } else {
             let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
             manifest.variant = options.variant;
+            manifest.set_fabrication_origin(fabrication.origin.record().map_err(CommandError::Unavailable)?);
             let archive = match content.as_ref().filter(|content| content.assembly_layers) {
                 Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
                 None => None,

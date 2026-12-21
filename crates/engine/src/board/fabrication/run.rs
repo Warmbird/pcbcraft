@@ -274,7 +274,12 @@ impl CapturedRun {
         self.generate_with_options(FabricationOptions::default())
     }
 
-    /// Generate files and provenance from this capture with explicit optional-output flags.
+    /// Generate files, origin metadata and provenance from this capture with explicit variant and
+    /// optional-output flags. Uses only the captured project, recipe, board and zone fill, records
+    /// the validated fabrication origin (and separate test-netlist origin when present) in the
+    /// manifest, and reviews the assembled ZIP when assembly layers or drill maps are enabled.
+    /// Refuses missing captured recipe or board state, non-millimeter units, assembly profile
+    /// selections, invalid origin coordinates, or any fabrication/review failure.
     pub(super) fn generate_with_options(&self, options: FabricationOptions) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
@@ -294,6 +299,7 @@ impl CapturedRun {
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = options.variant;
+        manifest.set_fabrication_origin(fabrication.origin.record()?);
         let mut record = RunRecord {
             target: self.target,
             snapshot_id: self.snapshot_id.clone(),
