@@ -10,9 +10,11 @@ use crate::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         clipboard::{COPY, PASTE},
         definition::basic_components,
+        drawing::ADD_DRAWING,
         drc::capability::CHECK_CAPABILITY,
         fabrication::{EXPORT_FABRICATION, ipc2581::EXPORT_IPC2581},
         fill,
+        setup::LayerPurpose,
         update::INITIALIZE_BASELINE,
         view::BoardView,
         zones::ADD_ZONE,
@@ -126,6 +128,32 @@ fn four_layer_two_net_board() -> Session {
     )
     .unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": s.revision()})).unwrap();
+    let outline_layer = s
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|l| l.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": -2_000_000, "y_nm": 0},
+                {"x_nm": 22_000_000, "y_nm": 0},
+                {"x_nm": 22_000_000, "y_nm": 20_000_000},
+                {"x_nm": -2_000_000, "y_nm": 20_000_000}
+            ],
+            "closed": true,
+            "stroke_nm": 150_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
     s.apply(INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
     s
 }
@@ -361,7 +389,8 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via_id).unwrap().via_type_id.unwrap().to_string(), blind_id);
 
     // Lock the via: changing geometry via apply_via_type is refused, but explicit detach succeeds without changing geometry!
-    s.apply(SET_COPPER_LOCKED, &json!({"vias": [via_id], "locked": true, "expected_revision": s.revision()})).unwrap();
+    let board_id = s.project().unwrap().board_target().unwrap().board;
+    s.apply(SET_COPPER_LOCKED, &json!({"board": board_id, "vias": [via_id], "locked": true, "expected_revision": s.revision()})).unwrap();
     assert!(s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": thru_id, "expected_revision": s.revision()})).is_err());
     s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": null, "expected_revision": s.revision()})).unwrap();
     let detached_locked = view(&s).vias().iter().find(|v| v.id == via_id).unwrap();
