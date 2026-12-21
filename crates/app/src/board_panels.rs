@@ -321,6 +321,9 @@ impl PcbApp {
             None
         };
         let revision = self.session.revision();
+        if state.tracks.via_type_preview.as_ref().is_some_and(|p| !p.matches(target.target.board, revision, &state.tracks.selected)) {
+            state.tracks.via_type_preview = None;
+        }
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
         }
@@ -333,6 +336,9 @@ impl PcbApp {
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
+        let mut via_type_preview_pick = None;
+        let mut via_type_apply = None;
+        let mut via_type_cancel = false;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
         let (properties, collapse, close) = if !state.properties_panel_hidden {
@@ -526,6 +532,9 @@ impl PcbApp {
                             match action {
                                 Some(properties::CopperAction::Command(command, params)) => copper_edit = Some((command, params)),
                                 Some(properties::CopperAction::ChooseViaNet(ids)) => via_net_pick = Some((ids, state.tracks.selected.clone())),
+                                Some(properties::CopperAction::PreviewViaType { vias, via_type_id, target_label }) => {
+                                    via_type_preview_pick = Some((vias, via_type_id, target_label));
+                                }
                                 None => {}
                             }
                         }
@@ -572,6 +581,25 @@ impl PcbApp {
                             mark_property_edit(ui);
                         }
                         decoupling_edit = outcome.edit;
+                    }
+                    if selected.is_empty()
+                        && !state.tracks.selected.is_empty()
+                        && let Some(preview) = state.tracks.via_type_preview.as_ref()
+                    {
+                        let enabled = settings_enabled && !state.tracks.committing();
+                        match ui
+                            .add_enabled_ui(enabled, |ui| {
+                                properties::via_type_preview_panel(ui, target, preview, unit, view_id, &state.tracks.selected)
+                            })
+                            .inner
+                        {
+                            Some(properties::ViaTypePreviewAction::Apply { board, revision: captured_rev, vias, via_type_id }) => {
+                                via_type_apply = Some((board, captured_rev, vias, via_type_id));
+                                via_type_cancel = true;
+                            }
+                            Some(properties::ViaTypePreviewAction::Cancel) => via_type_cancel = true,
+                            None => {}
+                        }
                     }
                     if selected.is_empty()
                         && let Some(via) = properties::sole_via(target, &state.tracks.selected)
@@ -692,6 +720,45 @@ impl PcbApp {
             && let Some(source) = input
         {
             self.begin_via_net_choice(source, crate::board_net_choice::Destination::Vias { ids, selection });
+        }
+        if via_type_cancel {
+            self.views.active.board.tracks.via_type_preview = None;
+            self.repaint_editors(ui.ctx());
+        }
+        if let Some((vias, via_type_id, target_label)) = via_type_preview_pick {
+            let board = target.target.board;
+            let selection = self.views.active.board.tracks.selected.clone();
+            let params = serde_json::json!({
+                "board": board,
+                "vias": vias,
+                "via_type_id": via_type_id,
+                "dry_run": true,
+                "expected_revision": revision,
+            });
+            let report = self.session.execute(pcbcraft_engine::APPLY_VIA_TYPE, &params).map_err(|e| e.to_string());
+            self.views.active.board.tracks.via_type_preview = Some(properties::ViaTypePreview {
+                board,
+                revision,
+                selection,
+                vias,
+                via_type_id,
+                target_label,
+                report,
+            });
+            self.repaint_editors(ui.ctx());
+        }
+        if let Some((board, captured_rev, vias, via_type_id)) = via_type_apply {
+            let params = serde_json::json!({
+                "board": board,
+                "vias": vias,
+                "via_type_id": via_type_id,
+                "dry_run": false,
+                "expected_revision": captured_rev,
+            });
+            if let Some(input) = input {
+                self.prepare_canvas_copper(crate::board_drawing::Command::new(input, pcbcraft_engine::APPLY_VIA_TYPE, params));
+            }
+            self.repaint_editors(ui.ctx());
         }
         if let Some((command, mut params)) = copper_edit
             && (command != pcbcraft_engine::board::zones::SET_ZONE

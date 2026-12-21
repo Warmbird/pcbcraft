@@ -1059,12 +1059,10 @@ impl BoardFragment {
             selected.tracks.insert(copy.id);
             Arc::make_mut(&mut next.board).tracks.push(copy);
         }
+        let same_board = self.source_project == next.id && self.source_board == target.board;
         for source in &self.vias {
             if let Some(address) = source.net_assignment
-                && (self.source_project != next.id
-                    || self.source_board != target.board
-                    || address.project != next.id
-                    || address.scope != next.net_scope())
+                && (!same_board || address.project != next.id || address.scope != next.net_scope())
             {
                 return Err(invalid(
                     "Explicit via assignments require a resolved same-board destination; clear or remap the assignment before copying across projects.",
@@ -1078,12 +1076,9 @@ impl BoardFragment {
             if let Some(type_id) = copy.via_type_id {
                 let stack = super::track::copper_stack(&next);
                 let kept = next.board_setup().is_some_and(|setup| {
-                    setup
-                        .stackup()
-                        .via_types
-                        .iter()
-                        .find(|t| t.id == type_id)
-                        .is_some_and(|t| t.matches_geometry(copy.span.as_ref(), copy.diameter_nm, copy.drill_nm, &stack))
+                    setup.stackup().via_types.iter().find(|t| t.id == type_id).is_some_and(|t| {
+                        same_board || t.matches_geometry(copy.span.as_ref(), copy.diameter_nm, copy.drill_nm, &stack)
+                    })
                 });
                 if !kept {
                     copy.via_type_id = None;

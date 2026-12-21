@@ -837,6 +837,116 @@ fn a_zone_net_via_takes_the_class_default_size() {
     assert_eq!(size(inherited), size(explicit));
 }
 
+/// Fabrication-profile review and `dry_run` preview on `pcb.add_via` evaluate the final
+/// zone-net-inherited dimensions, not the pre-inheritance board default.
+#[test]
+fn zone_net_via_profile_review_and_preview_use_inherited_class_size() {
+    let mut s = routed_fixture();
+    if s.project().unwrap().board_setup().is_none() {
+        run(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true})).unwrap();
+    }
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    run(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Power via","rules":{"min_via_diameter_nm":800_000,"preferred_via_diameter_nm":1_000_000,"preferred_via_drill_nm":400_000}}),
+    )
+    .unwrap();
+    let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+
+    let profile = |min_land: i64, min_hole: i64| {
+        json!({
+            "format": "pcbcraft-fabrication-profile/1",
+            "id": Uuid::from_u128(0xB901),
+            "revision": 1,
+            "name": "Zone sizing test process",
+            "version_date": "2026-12-21",
+            "provenance": {"document": "Original zone sizing fixture"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {
+                "via_capabilities": {
+                    "through": {"supported": true, "min_finished_hole_nm": min_hole, "min_land_diameter_nm": min_land}
+                }
+            }
+        })
+    };
+
+    // Profile minimum (800k / 350k) sits between board default (600k / 300k) and zone-net class (1000k / 400k).
+    let mid_profile = profile(800_000, 350_000);
+    let rev0 = s.revision();
+    let count0 = view(&s).vias().len();
+
+    // Outside the zone, board default (600k / 300k) fails enforced profile without mutation.
+    let outside_preview = s
+        .execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":10_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"dry_run":true,"expected_revision":rev0}),
+        )
+        .unwrap();
+    assert_eq!(outside_preview["allowed"], json!(false));
+    assert_eq!(outside_preview["via"]["diameter_nm"], json!(600_000));
+    assert_eq!(outside_preview["via"]["drill_nm"], json!(300_000));
+    assert!(!outside_preview["review"]["conflicts"].as_array().unwrap().is_empty());
+    assert!(
+        s.execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":10_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"expected_revision":rev0}),
+        )
+        .is_err()
+    );
+    assert_eq!((s.revision(), view(&s).vias().len()), (rev0, count0));
+
+    // Inside the zone, inherited class size (1000k / 400k) passes preview and enforced commit.
+    let inside_preview = s
+        .execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"dry_run":true,"expected_revision":rev0}),
+        )
+        .unwrap();
+    assert_eq!(inside_preview["allowed"], json!(true), "{inside_preview}");
+    assert_eq!(inside_preview["via"]["diameter_nm"], json!(1_000_000));
+    assert_eq!(inside_preview["via"]["drill_nm"], json!(400_000));
+    assert!(inside_preview["review"]["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!((s.revision(), view(&s).vias().len()), (rev0, count0));
+
+    let placed = s
+        .execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"profile":mid_profile,"enforce":true,"expected_revision":rev0}),
+        )
+        .unwrap();
+    let placed_id: Uuid = serde_json::from_value(placed["via_id"].clone()).unwrap();
+    let placed_via = view(&s).vias().iter().find(|v| v.id == placed_id).unwrap();
+    assert_eq!((placed_via.diameter_nm, placed_via.drill_nm, placed_via.net_assignment.map(|a| a.net)), (1_000_000, 400_000, Some(net)));
+
+    // Profile minimum above class size (1200k / 500k) previews the inherited class size as disallowed
+    // and rejects enforced placement without mutating board or revision.
+    let strict_profile = profile(1_200_000, 500_000);
+    let rev1 = s.revision();
+    let count1 = view(&s).vias().len();
+    let strict_preview = s
+        .execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":-28_000_000,"y_nm":-30_000_000},"profile":strict_profile,"enforce":true,"dry_run":true,"expected_revision":rev1}),
+        )
+        .unwrap();
+    assert_eq!(strict_preview["allowed"], json!(false));
+    assert_eq!(strict_preview["via"]["diameter_nm"], json!(1_000_000));
+    assert_eq!(strict_preview["via"]["drill_nm"], json!(400_000));
+    assert!(!strict_preview["review"]["conflicts"].as_array().unwrap().is_empty());
+    assert!(
+        s.execute(
+            crate::ADD_VIA,
+            &json!({"at":{"x_nm":-28_000_000,"y_nm":-30_000_000},"profile":strict_profile,"enforce":true,"expected_revision":rev1}),
+        )
+        .is_err()
+    );
+    assert_eq!((s.revision(), view(&s).vias().len()), (rev1, count1));
+}
+
 /// Taking a zone net in empty copper adds no whole-board work to placement: no island pass and
 /// no extra footprint projection. The via is checked against the copper it could touch.
 #[test]
