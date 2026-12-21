@@ -8,7 +8,7 @@ use crate::board::identity::{Ownership, Registration};
 use crate::board::impedance::{Layer as ProfileLayer, Target as ProfileTarget};
 use crate::board::local_nets::{LocalNets, Row as LocalNetRow};
 use crate::board::padstack::{CopperOverride, OffsetLand, PadStack};
-use crate::board::setup::BoardSetup;
+use crate::board::setup::{BoardSetup, Layer as SetupLayer, Stackup, Stratum};
 use crate::board::track::{Track, Via};
 use crate::board::update::{Baseline, NetOrigin, NetState, PartInstanceState, SourceCapture, TerminalKey};
 use crate::board::{Board, Footprint};
@@ -428,34 +428,94 @@ impl Upload {
 
     fn encode_one(&mut self, budget: usize) -> Result<(usize, usize), String> {
         match self.phase {
-            // Phase 0: project/board metadata and independently bounded board setup.
-            0 => {
-                let ownership = match &self.project.board.ownership {
-                    Ownership::Legacy => None,
-                    Ownership::Explicit(registration) => Some(registration.clone()),
-                };
-                let baseline_meta = self.project.board.baseline.as_ref().map(|baseline| BaselineMeta {
-                    format: baseline.format.clone(),
-                    project: baseline.project,
-                    board: baseline.board,
-                    source: baseline.source.clone(),
-                });
-                let record = WireRecord::Header(Box::new(WireHeader {
-                    project_id: self.project.id,
-                    root_sheet_id: self.project.sheets.first().map_or_else(Uuid::nil, |sheet| sheet.sheet_id),
-                    ownership,
-                    setup: self.project.board.setup.clone(),
-                    circuit_use: self.project.circuit_use,
-                    baseline_meta,
-                }));
-                self.push_record(&record)?;
-                self.needs_intent = !self.project.board.local_nets.is_empty();
-                self.phase = 1;
-                self.index = 0;
-                self.subphase = 0;
-                self.sub_index = 0;
-                Ok((1, 0))
-            }
+            // Phase 0: project/board metadata and board setup layers/strata streamed within budget.
+            0 => match self.subphase {
+                0 => {
+                    let ownership = match &self.project.board.ownership {
+                        Ownership::Legacy => None,
+                        Ownership::Explicit(registration) => Some(registration.clone()),
+                    };
+                    let baseline_meta = self.project.board.baseline.as_ref().map(|baseline| BaselineMeta {
+                        format: baseline.format.clone(),
+                        project: baseline.project,
+                        board: baseline.board,
+                        source: baseline.source.clone(),
+                    });
+                    let setup_stackup_id = self.project.board.setup.as_ref().map(|setup| setup.stackup().id);
+                    let record = WireRecord::Header(Box::new(WireHeader {
+                        project_id: self.project.id,
+                        root_sheet_id: self.project.sheets.first().map_or_else(Uuid::nil, |sheet| sheet.sheet_id),
+                        ownership,
+                        setup_stackup_id,
+                        circuit_use: self.project.circuit_use,
+                        baseline_meta,
+                    }));
+                    self.push_record(&record)?;
+                    self.needs_intent = !self.project.board.local_nets.is_empty();
+                    if setup_stackup_id.is_some() {
+                        self.subphase = 1;
+                        self.sub_index = 0;
+                    } else {
+                        self.phase = 1;
+                        self.index = 0;
+                        self.subphase = 0;
+                        self.sub_index = 0;
+                    }
+                    Ok((1, 0))
+                }
+                1 => {
+                    let layers = self.project.board.setup.as_ref().map_or(&[][..], BoardSetup::layers);
+                    let total = layers.len();
+                    if self.sub_index < total {
+                        let end = (self.sub_index + budget).min(total);
+                        let chunk = layers[self.sub_index..end].to_vec();
+                        let cost = chunk.len().max(1);
+                        self.push_record(&WireRecord::SetupLayers(chunk))?;
+                        if end >= total {
+                            self.subphase = 2;
+                            self.sub_index = 0;
+                        } else {
+                            self.sub_index = end;
+                        }
+                        Ok((cost, 0))
+                    } else {
+                        self.subphase = 2;
+                        self.sub_index = 0;
+                        Ok((1, 0))
+                    }
+                }
+                _ => {
+                    let strata = self.project.board.setup.as_ref().map_or(&[][..], |setup| setup.stackup().strata.as_slice());
+                    let total = strata.len();
+                    if self.sub_index < total {
+                        let end = (self.sub_index + budget).min(total);
+                        let chunk: Vec<WireStratum> = strata[self.sub_index..end]
+                            .iter()
+                            .map(|stratum| match stratum {
+                                Stratum::Copper { layer, .. } => WireStratum::Copper(*layer),
+                                Stratum::Dielectric { id, .. } => WireStratum::Dielectric(*id),
+                            })
+                            .collect();
+                        let cost = chunk.len().max(1);
+                        self.push_record(&WireRecord::SetupStrata(chunk))?;
+                        if end >= total {
+                            self.phase = 1;
+                            self.index = 0;
+                            self.subphase = 0;
+                            self.sub_index = 0;
+                        } else {
+                            self.sub_index = end;
+                        }
+                        Ok((cost, 0))
+                    } else {
+                        self.phase = 1;
+                        self.index = 0;
+                        self.subphase = 0;
+                        self.sub_index = 0;
+                        Ok((1, 0))
+                    }
+                }
+            },
             // Phase 1: saved impedance profiles, with layer rows streamed within the remaining budget.
             1 => {
                 if let Some(profile) = self.project.board.impedance_profiles.get(self.index) {
@@ -543,7 +603,6 @@ impl Upload {
                             id: footprint.id,
                             component: footprint.component,
                             board_reference: footprint.board_reference.clone(),
-                            resolved_reference: footprint.reference_on(&self.project).map(str::to_owned),
                             definition: footprint.definition.clone(),
                             definition_revision: footprint.definition_revision,
                             library: footprint.library.clone(),
@@ -646,9 +705,11 @@ impl Upload {
                 self.index = 0;
                 self.subphase = 0;
                 self.sub_index = 0;
+                self.id_cursor = None;
                 Ok((1, 0))
             }
-            // Phase 6: accepted baseline nets streamed name-chunk-by-chunk and terminal-by-terminal.
+            // Phase 6: accepted baseline component references, then baseline nets streamed
+            // name-chunk-by-chunk and terminal-by-terminal.
             6 => {
                 let Some(baseline) = &self.project.board.baseline else {
                     self.phase = 7;
@@ -657,22 +718,35 @@ impl Upload {
                     self.sub_index = 0;
                     return Ok((1, 0));
                 };
+                if self.subphase == 0 {
+                    if let Some((&component, part)) = next_u64_entry(&baseline.components, self.id_cursor) {
+                        let record = WireRecord::BaselineComponent { component, reference: part.reference.clone() };
+                        self.push_record(&record)?;
+                        self.id_cursor = Some(component);
+                    } else {
+                        self.id_cursor = None;
+                        self.subphase = 1;
+                        self.index = 0;
+                        self.sub_index = 0;
+                    }
+                    return Ok((1, 0));
+                }
                 if let Some(net) = baseline.nets.get(self.index) {
-                    if self.subphase == 0 {
+                    if self.subphase == 1 {
                         let empty = net.names.is_empty();
                         let record = WireRecord::BaselineNetHeader { display_name: net.display_name.clone(), origin: net.origin };
                         self.push_record(&record)?;
-                        self.subphase = if empty { 2 } else { 1 };
+                        self.subphase = if empty { 3 } else { 2 };
                         self.sub_index = 0;
                         Ok((1, 0))
-                    } else if self.subphase == 1 {
+                    } else if self.subphase == 2 {
                         let total = net.names.len();
                         let end = (self.sub_index + budget).min(total);
                         let chunk = net.names[self.sub_index..end].to_vec();
                         let cost = chunk.len().max(1);
                         self.push_record(&WireRecord::BaselineNetNames(chunk))?;
                         if end >= total {
-                            self.subphase = 2;
+                            self.subphase = 3;
                             self.sub_index = 0;
                         } else {
                             self.sub_index = end;
@@ -685,7 +759,7 @@ impl Upload {
                         Ok((1, 0))
                     } else {
                         self.index += 1;
-                        self.subphase = 0;
+                        self.subphase = 1;
                         self.sub_index = 0;
                         Ok((1, 0))
                     }
@@ -924,7 +998,16 @@ impl Upload {
                     }
                     4 => {
                         if let Some(label) = sheet.labels.get(self.sub_index) {
-                            let record = WireRecord::SheetLabel(Box::new(label.clone()));
+                            let record = WireRecord::SheetLabel(Box::new(crate::hierarchy::Label {
+                                id: label.id,
+                                name: label.name.clone(),
+                                direction: label.direction,
+                                at: label.at,
+                                orientation: label.orientation,
+                                imported_aliases: Vec::new(),
+                                slot: label.slot,
+                                parent_pin: label.parent_pin,
+                            }));
                             self.push_record(&record)?;
                             self.sub_index += 1;
                         } else {
@@ -1051,9 +1134,15 @@ struct WireHeader {
     project_id: Uuid,
     root_sheet_id: Uuid,
     ownership: Option<Option<Registration>>,
-    setup: Option<BoardSetup>,
+    setup_stackup_id: Option<Uuid>,
     circuit_use: Option<Uuid>,
     baseline_meta: Option<BaselineMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireStratum {
+    Copper(Uuid),
+    Dielectric(Uuid),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1061,7 +1150,6 @@ struct WireFootprintHeader {
     id: u64,
     component: u64,
     board_reference: Option<String>,
-    resolved_reference: Option<String>,
     definition: String,
     definition_revision: u32,
     library: Option<String>,
@@ -1221,6 +1309,8 @@ struct WireSheetWireHeader {
 #[derive(Serialize, Deserialize)]
 enum WireRecord {
     Header(Box<WireHeader>),
+    SetupLayers(Vec<SetupLayer>),
+    SetupStrata(Vec<WireStratum>),
     ProfileHeader { id: Uuid, name: String, target: ProfileTarget },
     ProfileLayers(Vec<ProfileLayer>),
     Track(Box<Track>),
@@ -1245,6 +1335,7 @@ enum WireRecord {
     FootprintDefOutlineSegmentPoints(Vec<Point>),
     FootprintDefPad(Box<RectPad>),
     FootprintDefPadStack(WirePadStackChunk),
+    BaselineComponent { component: u64, reference: String },
     BaselineNetHeader { display_name: Option<String>, origin: Option<NetOrigin> },
     BaselineNetNames(Vec<String>),
     BaselineNetTerminal { component: u64, terminal: String },
@@ -1279,6 +1370,8 @@ struct PendingSheet {
 
 fn decode_stream(stream: &str) -> Result<Project, String> {
     let mut header: Option<WireHeader> = None;
+    let mut setup_layers: Vec<SetupLayer> = Vec::new();
+    let mut setup_strata: Vec<Stratum> = Vec::new();
     let mut baseline: Option<Baseline> = None;
     let mut profiles = Vec::new();
     let mut tracks = Vec::new();
@@ -1286,7 +1379,6 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
     let mut local_rows: Vec<LocalNetRow> = Vec::new();
     let mut footprints: Vec<Footprint> = Vec::new();
     let mut by_component = BTreeMap::new();
-    let mut resolved_refs: Vec<(u64, String)> = Vec::new();
     let mut fp_defs: Vec<(definition::Key, FootprintDefinition)> = Vec::new();
     let mut net_records = Vec::new();
     let mut raw_components: Vec<WireComponent> = Vec::new();
@@ -1315,6 +1407,22 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 }
                 header = Some(*h);
             }
+            WireRecord::SetupLayers(layers) => setup_layers.extend(layers),
+            WireRecord::SetupStrata(strata) => {
+                setup_strata.extend(strata.into_iter().map(|stratum| match stratum {
+                    WireStratum::Copper(layer) => Stratum::Copper {
+                        layer,
+                        thickness_nm: None,
+                        role: None,
+                        base_copper: None,
+                        thickness_tolerance_nm: None,
+                        thickness_basis: None,
+                    },
+                    WireStratum::Dielectric(id) => {
+                        Stratum::Dielectric { id, material: None, construction: None, thickness_tolerance_nm: None, thickness_nm: None }
+                    }
+                }));
+            }
             WireRecord::ProfileHeader { id, name, target } => profiles.push(Profile { id, name, target, layers: Vec::new() }),
             WireRecord::ProfileLayers(layers) => {
                 let profile = profiles.last_mut().ok_or("profile layers without profile header")?;
@@ -1328,9 +1436,6 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 let index = footprints.len();
                 if h.component != 0 {
                     by_component.insert(h.component, index);
-                    if let Some(reference) = h.resolved_reference {
-                        resolved_refs.push((h.component, reference));
-                    }
                 }
                 footprints.push(Footprint {
                     id: h.id,
@@ -1477,6 +1582,22 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
                 let pad = def.pads.last_mut().ok_or("footprint pad stack without pad")?;
                 apply_pad_stack_chunk(pad, chunk)?;
             }
+            WireRecord::BaselineComponent { component, reference } => {
+                let base = baseline.as_mut().ok_or("baseline component without baseline header")?;
+                base.components.insert(
+                    component,
+                    PartInstanceState {
+                        library: String::new(),
+                        definition: String::new(),
+                        revision: 0,
+                        reference,
+                        value: String::new(),
+                        primary_quantity: None,
+                        terminals: Vec::new(),
+                        package: None,
+                    },
+                );
+            }
             WireRecord::BaselineNetHeader { display_name, origin } => {
                 let base = baseline.as_mut().ok_or("baseline net without baseline header")?;
                 base.nets.push(NetState { display_name, terminals: Vec::new(), names: Vec::new(), origin });
@@ -1614,20 +1735,6 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         None => Ownership::Legacy,
         Some(reg) => Ownership::Explicit(reg),
     };
-    if let Some(base) = baseline.as_mut() {
-        for (component, reference) in resolved_refs {
-            base.components.entry(component).or_insert_with(|| PartInstanceState {
-                library: String::new(),
-                definition: String::new(),
-                revision: 0,
-                reference,
-                value: String::new(),
-                primary_quantity: None,
-                terminals: Vec::new(),
-                package: None,
-            });
-        }
-    }
     let definitions: BTreeMap<_, _> = fp_defs.into_iter().map(|(key, def)| (key, Arc::new(def))).collect();
     let sym_defs: BTreeMap<_, _> = raw_sym_defs.into_iter().map(|(key, def)| (key, Arc::new(def))).collect();
     let mut components = BTreeMap::new();
@@ -1687,10 +1794,11 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
         out
     };
 
+    let setup = header.setup_stackup_id.map(|id| BoardSetup::from_parts(Vec::new(), setup_layers, Stackup::new(id, setup_strata))).transpose()?;
     let mut board = Board {
         ownership,
         baseline: baseline.map(Arc::new),
-        setup: header.setup,
+        setup,
         impedance_profiles: profiles,
         tracks,
         vias,

@@ -804,7 +804,16 @@ fn wire_record_actual_members(record: &Value) -> usize {
         return 1;
     };
     match tag.as_str() {
-        "ProfileLayers"
+        "Header" => {
+            let setup = payload.get("setup");
+            let materials = setup.and_then(|s| s["materials"].as_array()).map_or(0, Vec::len);
+            let layers = setup.and_then(|s| s["layers"].as_array()).map_or(0, Vec::len);
+            let strata = setup.and_then(|s| s["stackup"]["strata"].as_array()).map_or(0, Vec::len);
+            1 + materials + layers + strata
+        }
+        "SetupLayers"
+        | "SetupStrata"
+        | "ProfileLayers"
         | "FootprintDefNonPlatedHoles"
         | "FootprintDefMechanicalSlots"
         | "FootprintDefUserLayers"
@@ -816,6 +825,7 @@ fn wire_record_actual_members(record: &Value) -> usize {
         | "BaselineNetNames"
         | "NetRecordHistory"
         | "SheetWireBends" => payload.as_array().map_or(1, Vec::len),
+        "SheetLabel" => 1 + payload["imported_aliases"].as_array().map_or(0, Vec::len),
         "FootprintMappingChunk" => payload["pads"].as_array().map_or(1, Vec::len),
         "FootprintDefPadStack" => payload.as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
         "FootprintPadOverrideStack" => payload["chunk"].as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
@@ -978,4 +988,256 @@ fn worker_upload_streams_large_net_registry_histories_within_step_budget() {
     let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
     let actual = job.worker_response(&raw).unwrap().unwrap();
     assert_eq!(actual, expected);
+}
+
+/// Large board setups (> 32 layers and strata) stream in budgeted slices, and hierarchical labels
+/// with many `imported_aliases` do not inflate step cost or embed aliases on the wire.
+#[test]
+fn worker_upload_streams_setup_and_strips_sheet_label_imported_aliases() {
+    let mut s = routed_fixture();
+    let old_front = copper_layers(&s)[0];
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (from, to) = (line.from.position, line.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    route(&mut s, old_front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+
+    let mut setup = crate::board::setup::BoardSetup::new_board_draft(20).unwrap();
+    let mut extra = 0usize;
+    while setup.layers().len() < 40 {
+        extra += 1;
+        setup = setup.with_added_technical_layer(format!("User {extra}"), LayerPurpose::User, None).unwrap();
+    }
+    let new_front = setup
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    assert!(setup.layers().len() >= 40);
+    assert!(setup.stackup().strata.len() >= 39);
+
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(old_front, Some(300_000))])]));
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        board.setup = Some(setup);
+        for track in &mut board.tracks {
+            if track.layer == old_front {
+                track.layer = new_front;
+            }
+        }
+        for prof in &mut board.impedance_profiles {
+            for row in &mut prof.layers {
+                if row.signal == old_front {
+                    row.signal = new_front;
+                }
+            }
+        }
+        board.baseline = None;
+    }
+    project.named_graph = Arc::default();
+    {
+        let sheet = &mut Arc::make_mut(&mut project.sheets)[0];
+        sheet.connectivity = Arc::default();
+        let labels = Arc::make_mut(&mut sheet.labels);
+        for i in 0..40u64 {
+            let aliases: Vec<u64> = (1..=64u64).map(|k| 10_000 + i * 100 + k).collect();
+            labels.push(crate::hierarchy::Label {
+                id: 500 + i,
+                name: format!("PORT_{i}"),
+                direction: crate::hierarchy::Direction::Input,
+                at: Point { x_nm: 50_000_000 + (i as i64) * 1_270_000, y_nm: 50_000_000 },
+                orientation: None,
+                imported_aliases: aliases,
+                slot: i as u8,
+                parent_pin: None,
+            });
+        }
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params).unwrap();
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (header, mut upload) = job.worker_upload();
+    let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut steps = 0usize;
+    let mut max_units = 0usize;
+    let mut max_actual_members = 0usize;
+    let mut max_bytes = 0usize;
+    let mut setup_layer_chunks = 0usize;
+    let mut setup_strata_chunks = 0usize;
+    let mut sheet_label_count = 0usize;
+    let mut carry = String::new();
+    loop {
+        steps += 1;
+        let mut step_bytes = Vec::new();
+        let done = upload
+            .step(|path, bytes| {
+                max_bytes = max_bytes.max(bytes.len());
+                step_bytes.extend_from_slice(bytes);
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert!(upload.last_step_units() > 0 || !step_bytes.is_empty() || done);
+        max_units = max_units.max(upload.last_step_units());
+        carry.push_str(std::str::from_utf8(&step_bytes).unwrap());
+        let mut step_actual = 0usize;
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].to_owned();
+            carry.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let record: Value = serde_json::from_str(&line).unwrap();
+            if let Some(hdr) = record.get("Header") {
+                assert!(hdr.get("setup").is_none(), "Header must not embed whole BoardSetup");
+            }
+            if let Some(layers) = record.get("SetupLayers").and_then(Value::as_array) {
+                setup_layer_chunks += 1;
+                assert!(!layers.is_empty() && layers.len() <= 32);
+            }
+            if let Some(strata) = record.get("SetupStrata").and_then(Value::as_array) {
+                setup_strata_chunks += 1;
+                assert!(!strata.is_empty() && strata.len() <= 32);
+            }
+            if let Some(label) = record.get("SheetLabel") {
+                sheet_label_count += 1;
+                assert!(
+                    label.get("imported_aliases").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+                    "SheetLabel on the wire must not carry imported_aliases"
+                );
+            }
+            step_actual += wire_record_actual_members(&record);
+        }
+        assert!(step_actual <= 32, "step {steps} emitted {step_actual} actual members, exceeding 32");
+        max_actual_members = max_actual_members.max(step_actual);
+        if done {
+            break;
+        }
+    }
+    assert!(carry.is_empty());
+    assert!(max_units <= 32);
+    assert!(max_actual_members <= 32);
+    assert!(max_bytes <= 64 * 1024);
+    assert!(setup_layer_chunks >= 2, "40 setup layers must stream across >= 2 chunks, got {setup_layer_chunks}");
+    assert!(setup_strata_chunks >= 2, "39 stackup strata must stream across >= 2 chunks, got {setup_strata_chunks}");
+    assert_eq!(sheet_label_count, 40);
+
+    let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+    let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+    let actual = job.worker_response(&raw).unwrap().unwrap();
+    assert_eq!(actual, expected);
+}
+
+/// Format-1 baseline unnamed net parity when a part is renamed after baseline acceptance:
+/// both headless and browser worker report the accepted baseline reference, not the live rename.
+#[test]
+fn worker_matches_headless_on_format_1_baseline_after_component_rename() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let accepted_baseline = s.project().unwrap().board.baseline.clone().unwrap();
+    let unnamed = view(&s)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
+        .unwrap();
+    let (from, to) = (unnamed.from.position, unnamed.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    route(&mut s, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
+    let pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number.as_str());
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let (lowest_component, expected_net) = {
+        let board = Arc::make_mut(&mut project.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.format = crate::board::update::FORMAT.into();
+        let net = &mut baseline.nets[unnamed.net];
+        net.display_name = None;
+        net.names.clear();
+        let lowest = net.terminals.iter().min_by_key(|k| (k.component, k.terminal.len(), &k.terminal)).unwrap().clone();
+        let accepted_ref = baseline.components[&lowest.component].reference.clone();
+        let expected_net = format!("{accepted_ref}.{}", lowest.terminal);
+        for fp in &mut board.footprints {
+            if fp.component == lowest.component {
+                fp.board_reference = Some("R99".into());
+            }
+        }
+        (lowest.component, expected_net)
+    };
+    if let Some(part) = Arc::make_mut(&mut project.components).get_mut(&lowest_component) {
+        part.reference = "R99".into();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":pad,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params).unwrap();
+    assert_eq!(expected["impedance_width_check"]["bindings"][0]["net"], expected_net);
+    assert!(!expected_net.starts_with("R99."));
+
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, _, _, _, actual) = run_worker_upload(&job);
+    assert_eq!(actual.unwrap(), expected);
+}
+
+/// Format-1 baseline unnamed net parity when the net's lowest-ID component is not placed:
+/// both headless and browser worker report the accepted baseline reference instead of
+/// falling back to `Unresolved net`.
+#[test]
+fn worker_matches_headless_on_format_1_baseline_with_unplaced_lowest_id_component() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let accepted_baseline = s.project().unwrap().board.baseline.clone().unwrap();
+    let unnamed = view(&s)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
+        .unwrap();
+    let (lowest_comp, expected_net, other_pad_pos, other_pad_addr) = {
+        let net = &accepted_baseline.nets[unnamed.net];
+        let lowest = net.terminals.iter().min_by_key(|k| (k.component, k.terminal.len(), &k.terminal)).unwrap();
+        let accepted_ref = accepted_baseline.components[&lowest.component].reference.clone();
+        let expected_net = format!("{accepted_ref}.{}", lowest.terminal);
+        let board_fps = s.project().unwrap().board.footprints();
+        let from_comp = board_fps.iter().find(|fp| fp.id == unnamed.from.footprint).unwrap().component;
+        let other = if from_comp == lowest.component { &unnamed.to } else { &unnamed.from };
+        (lowest.component, expected_net, other.position, format!("{}:{}", other.footprint, other.pad.number.as_str()))
+    };
+    let stub_end = Point { x_nm: other_pad_pos.x_nm, y_nm: other_pad_pos.y_nm + 2_000_000 };
+    route(&mut s, front, &[other_pad_pos, stub_end]).unwrap();
+    set_profiles(&mut s, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.format = crate::board::update::FORMAT.into();
+        let net = &mut baseline.nets[unnamed.net];
+        net.display_name = None;
+        net.names.clear();
+        board.footprints.retain(|fp| fp.component != lowest_comp);
+        board.by_component.clear();
+        for (idx, fp) in board.footprints.iter().enumerate() {
+            if fp.component != 0 {
+                board.by_component.insert(fp.component, idx);
+            }
+        }
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let params = json!({"bindings":[{"copper":other_pad_addr,"profile":PROFILE}]});
+    let expected = s.execute(CHECK_WIDTHS, &params).unwrap();
+    assert_eq!(expected["impedance_width_check"]["bindings"][0]["net"], expected_net);
+    assert_ne!(expected_net, "Unresolved net");
+
+    let job = s.prepare_impedance_width_check(&params).unwrap();
+    let (_, _, _, _, _, actual) = run_worker_upload(&job);
+    assert_eq!(actual.unwrap(), expected);
 }

@@ -436,6 +436,11 @@ impl TryFrom<SetupRecords> for BoardSetup {
 }
 
 impl BoardSetup {
+    /// Build a validated setup from already-assembled parts.
+    pub(crate) fn from_parts(materials: Vec<Material>, layers: Vec<Layer>, stackup: Stackup) -> Result<Self, String> {
+        Self::try_from(SetupRecords { materials, layers, stackup })
+    }
+
     /// Build a disposable setup for a board that does not exist yet. This allocates layer and
     /// stackup identities only; adoption through `pcb.create_board` is explicit and atomic.
     pub fn new_board_draft(copper_layers: u64) -> Result<Self, CommandError> {
