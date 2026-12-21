@@ -239,14 +239,9 @@ impl CheckState {
     }
 }
 
-/// Check every declared differential pair in canonical pair-ID order for missing members.
+/// Check every declared differential pair in canonical pair-ID order for missing members,
+/// leaving out the findings `screen` covers.
 /// Read-only: never mutates the project, promotes nets, or infers pairs from net-name suffixes.
-#[cfg(test)]
-pub(super) fn check(project: &Project, revision: u64) -> Report {
-    screen(project, revision, &mut Screen::default())
-}
-
-/// The same check, leaving out the findings `screen` covers.
 pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let mut state = CheckState::new(project, revision);
     if state.report.total_pairs > 0 {
