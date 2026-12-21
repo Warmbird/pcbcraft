@@ -3399,7 +3399,7 @@ fn group_bus_and_nested_vector_group_bus_block_capture_and_place() {
         let child_locals: BTreeSet<&str> = copied_child_view.net_labels().iter().map(|l| l.name.as_str()).collect();
         assert_eq!(child_locals, BTreeSet::from(["SCK", "MOSI"]));
 
-        assert_spi_connectivity(&project, root, child, copied_root, copied_child);
+        assert_spi_connectivity(project, root, child, copied_root, copied_child);
 
         let docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
         let reopened = crate::persistence::decode_documents(&docs).unwrap();
