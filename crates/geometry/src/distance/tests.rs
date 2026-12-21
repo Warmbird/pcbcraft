@@ -106,3 +106,59 @@ fn step_reference_checks_board_and_occurrences_without_certifying_a_mesh() {
     assert_eq!(minimum(Placed(&board), Missing).unwrap(), Distance::Missing);
     assert_eq!(minimum(Placed(&board), Unsupported).unwrap(), Distance::Unsupported);
 }
+
+#[test]
+fn horizontal_minimum_ignores_vertical_separation_for_analytic_and_step_bodies() {
+    let lower = Body::cuboid("lower", [0, 0, 0], [MM, MM, MM]).unwrap();
+    let stacked = Body::cuboid("stacked", [0, 0, 3 * MM], [MM, MM, MM]).unwrap();
+    let offset = Body::cuboid("offset", [1_500_000, 0, 3 * MM], [MM, MM, MM]).unwrap();
+    let touching_xy = Body::cuboid("touching", [MM, 0, 3 * MM], [MM, MM, MM]).unwrap();
+
+    assert_eq!(vertical_gap_nm(&lower.bounding_box().unwrap(), &stacked.bounding_box().unwrap()), 2 * MM);
+    assert_eq!(vertical_gap_nm(&lower.bounding_box().unwrap(), &lower.bounding_box().unwrap()), 0);
+
+    assert!(matches!(
+        minimum(Placed(&lower), Placed(&stacked)).unwrap(),
+        Distance::Analytic(Measurement { distance_nm: 2_000_000, .. }, Relation::Separated)
+    ));
+    assert_eq!(
+        horizontal_minimum(Placed(&lower), Placed(&stacked)).unwrap(),
+        Distance::Analytic(Measurement { distance_nm: 0, on_subject_nm: [0, 0, MM], on_reference_nm: [0, 0, 3 * MM] }, Relation::Penetrating)
+    );
+    assert_eq!(
+        horizontal_minimum(Placed(&lower), Placed(&touching_xy)).unwrap(),
+        Distance::Analytic(Measurement { distance_nm: 0, on_subject_nm: [MM, 0, MM], on_reference_nm: [MM, 0, 3 * MM] }, Relation::Touching)
+    );
+    assert_eq!(
+        horizontal_minimum(Placed(&lower), Placed(&offset)).unwrap(),
+        Distance::Analytic(
+            Measurement { distance_nm: 500_000, on_subject_nm: [MM, 0, MM], on_reference_nm: [1_500_000, 0, 3 * MM] },
+            Relation::Separated
+        )
+    );
+    assert_eq!(horizontal_minimum(Placed(&lower), Missing).unwrap(), Distance::Missing);
+    assert_eq!(horizontal_minimum(Unsupported, Missing).unwrap(), Distance::Missing);
+    assert_eq!(horizontal_minimum(Placed(&lower), Unsupported).unwrap(), Distance::Unsupported);
+
+    // Round-trip through STEP to exercise mesh::estimate_horizontal without certifying Analytic.
+    let step = write_step("cube", &[Body::cuboid("cube", [0; 3], [MM; 3]).unwrap()]).unwrap();
+    let read = read_step(&step).unwrap();
+    let mesh_lower = read.bodies[0].transformed(&Transform::IDENTITY).unwrap();
+    let mesh_stacked = read.bodies[0].transformed(&Transform::translation([0, 0, 3 * MM])).unwrap();
+    let mesh_offset = read.bodies[0].transformed(&Transform::translation([1_500_000, 0, 3 * MM])).unwrap();
+    assert!(matches!(
+        horizontal_minimum(Placed(&mesh_lower), Placed(&mesh_stacked)).unwrap(),
+        Distance::Approximate(Measurement { distance_nm: 0, .. })
+    ));
+    assert!(matches!(
+        horizontal_minimum(Placed(&mesh_lower), Placed(&mesh_offset)).unwrap(),
+        Distance::Approximate(Measurement { distance_nm: 500_000, .. })
+    ));
+
+    // Horizontal mesh budget matches 3D mesh budget.
+    let mesh = |count| substrate::BoardMesh { positions_nm: vec![[0; 3], [MM, 0, 0], [0, MM, 0]], triangles: vec![[0, 1, 2]; count] };
+    let over = mesh::estimate_horizontal(&mesh(1500), &mesh(1500)).unwrap_err();
+    assert_eq!(over.code(), ErrorCode::OperationFailed);
+    assert!(over.is_size_limit());
+    assert!(!mesh::estimate_horizontal(&mesh(1), &mesh(0)).unwrap_err().is_size_limit());
+}

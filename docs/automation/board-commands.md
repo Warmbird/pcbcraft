@@ -128,6 +128,38 @@ order. Each row reports board, footprint, origin, side and `outcome`:
 height. Only known rows include `height_nm`. The query saves no rule or heights,
 does not derive dimensions from artwork and does not verify solid clearance.
 
+## Component clearance check
+
+Run `pcb.check_component_clearance` through `execute`, including in a read-only
+session (live desktop sessions run it on the deferred check worker so STEP I/O
+never blocks the editor frame):
+
+```json
+{"command":"pcb.check_component_clearance","params":{"min_clearance_nm":500000,"vertical_mode":"finite","vertical_gap_nm":1000000,"max_height_nm":3000000,"first":{"side":"front"},"second":{"side":"front"}}}
+```
+
+Supply `board` by UUID or omit it for the single board. `min_clearance_nm` is
+required (whole nonnegative nanometers). `vertical_mode` selects `finite`
+(default; components clear vertically when their Z separation is at least
+`vertical_gap_nm`, which defaults to `min_clearance_nm`) or `infinite` (ignores
+vertical Z separation completely and checks horizontal XY clearance only;
+`vertical_gap_nm` is rejected in `infinite` mode). Optional `first` and `second`
+scopes filter placements by `{group, area, side}` using the same inclusive
+footprint-origin rectangle and part-group semantics as `pcb.check_heights`;
+omitting `second` checks pairs within `first`. Optional `max_height_nm` also
+reports each matched component's body height above its mounting face (`z = 0`
+on `front`, `z = -finished_thickness_nm` on `back`).
+
+`component_clearance` returns the board target, rule settings, `checked_pairs`,
+`skipped_no_body_components`, `counts`, deterministic `findings` (each carrying
+both component identities, measured distances and board-frame witness points)
+and optional `height_checks`. Only construction-proven analytic geometry yields
+`verified_clear`; tessellated STEP models yield `approximate_clear` or
+`approximate_violation`, and missing or unsupported geometry (including
+unbound placements, missing records/bytes, hash mismatches, refused solids or
+undeclared board thickness on bottom placements) is reported explicitly as
+`missing` or `unsupported` rather than skipped or promoted to a pass.
+
 ## Assembly orientation check
 
 `pcb.check_assembly` checks the addressed board, or the only board when `board` is

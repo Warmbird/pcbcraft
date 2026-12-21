@@ -30,6 +30,67 @@ uses the pinned package's [alignment and mounting side](../design/3d-model-recor
 Linked files come from installed libraries. Embedded models travel with the
 project and work offline. The renderer never opens the source locator.
 
+### World-pose inspection and alignment helpers
+
+Selecting a placed footprint shows its 3D model binding, provenance, binding
+alignment, `source_frame`, and composed world pose read-only in **Properties**
+and in MCP footprint inspection (`model` field), covering native package
+bindings, catalog-resolved linked footprint defaults, and visible imported STEP
+bodies (`bodies`, with per-body pose and scale). Properties shows the composed
+origin and axes in the current display unit. MCP footprint inspection carries
+the exact pose in `model.world_pose`: `translation_nm`, `axes` and `matrix_mm`.
+Both use the same shared pose composition as the 3D view without reading STEP
+geometry bytes during ordinary inspection.
+
+Because inspection does not read the model, `model.binding` (the **Model
+binding** row in Properties) is not the verified [model state](../design/3d-model-records.md#model-states).
+For package bindings and linked footprint defaults, it is `no_body`, `unbound`,
+`record_missing`, `geometry_unavailable` or `hash_mismatch` when metadata alone
+already decides that state, with the same meaning and reason as
+`pcb.inspect_model_states`. An embedded package model the project does not
+carry, carries with the wrong size, or rejected on open is reported that way.
+Otherwise it is `resolved`: the binding and record resolve, but the bytes were
+not read. Run `pcb.inspect_model_states` for the verified state, including
+`bound`.
+
+Visible imported (KiCad) STEP bodies are reported as `imported`, which is not a
+model state. Inspection lists each body whose bytes the project carries and
+leaves out a body whose bytes it does not carry (`unbound` when none remain).
+`pcb.inspect_model_states` checks only package bindings and linked footprint
+defaults, so it lists such a footprint as `unbound`.
+
+Authoring sessions also expose three commands that calculate an alignment
+and, unless `dry_run: true`, apply it to a **returned editor draft**:
+
+- `model.align_face`: seats a chosen model face (`model_min_z`, `model_max_z`,
+  `{pick: [nx, ny, nz]}`, or explicit `point_nm` and `normal`) onto the board
+  plane or target point. `in_plane_rotation_mdeg` spins about the axis opposite
+  the outward `target_normal` (positive Z for the default downward normal),
+  preserving the chosen face direction. For oblique `{pick: [nx, ny, nz]}` without `point_nm`,
+  the supporting plane is derived from bound STEP geometry; when only
+  axis-aligned `model_bounds` are supplied, provide `point_nm`.
+- `model.align_two_points`: registers two model points onto two target points
+  or footprint pads, refusing span mismatches beyond `tolerance_nm`.
+- `model.align_auto`: centres and seats a model on its footprint bounds,
+  choosing the quarter turn that best matches the footprint aspect ratio.
+  Pin 1 breaks ties between equally good orientations.
+
+Use `dry_run: true` to preview a different `source_frame` or, for automatic
+alignment, a different `model`. Applying an alignment changes neither field,
+so supplied values must match the footprint’s bound model record.
+For a draft, supply `footprint` and `expected_revision`. `applied: true`
+means the returned `draft` contains the edit, not that the board changed.
+For `kind: part`, `draft.record` is a part authoring record with the named
+`draft.package` updated. For `kind: footprint`, `draft.item` is a Footprint
+Editor item with its default STEP alignment updated. Review and publish the
+draft as a new library revision, then adopt it explicitly. Neither operation
+is automatic: the project revision, undo history and pinned definitions are
+unchanged. A dry run returns only the preview, without a draft.
+All three commands are refused in read-only sessions (`OutOfScope`). In live
+desktop sessions, `model.align_face` and `model.align_auto` run on the
+background worker so reading, verifying and parsing STEP geometry never blocks
+the editor frame.
+
 While STEP models load, you can orbit the board and inspect components as they
 appear. The desktop viewer stores triangles and colors in `step-meshes` under
 PCBcraft’s per-user cache directory. On Linux this defaults to

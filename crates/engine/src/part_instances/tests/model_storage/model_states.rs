@@ -323,3 +323,139 @@ fn a_record_used_both_ways_is_checked_once() {
     assert!(job.step());
     assert_eq!(job.take_report().unwrap().counts, BTreeMap::from([(crate::board::model_states::State::Bound, 2)]));
 }
+
+/// End-to-end `pcb.check_component_clearance` over library-bound STEP models:
+/// verifies top-vs-bottom finite vertical gap vs infinite vertical check, scoped body heights,
+/// `no_body` skipping, `unbound` (`missing`), refused solid (`unsupported`), deterministic output,
+/// and that tessellated STEP models never report `verified_clear`.
+#[test]
+fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_states() {
+    use crate::board::component_clearance::CHECK_COMPONENT_CLEARANCE;
+    if !pcbcraft_geometry::HAS_STEP_KERNEL {
+        return;
+    }
+    let cube_step =
+        pcbcraft_geometry::write_step("cube", &[pcbcraft_geometry::Body::cuboid("cube", [0, 0, 0], [1_000_000, 1_000_000, 1_000_000]).unwrap()])
+            .unwrap();
+    let refused = refused_solid();
+    let parts = [
+        Part { id: "top-a", model: bound("cube") },
+        Part { id: "bottom-b", model: bound("cube") },
+        Part { id: "fiducial", model: json!({"kind":"no_body"}) },
+        Part { id: "unbound-c", model: Json::Null },
+        Part { id: "bad-d", model: bound("bad") },
+    ];
+    let mut session = board(
+        &parts,
+        &[("cube", &cube_step, "allowed"), ("bad", &refused, "allowed")],
+        library(&[cube_step.as_slice(), refused.as_slice()]),
+        Arc::default(),
+    );
+    // Initialize board setup and move bottom-b to the back side first without declaring finished thickness:
+    // bottom-side world pose must report `missing` rather than fabricating t = 0.
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let fps: Vec<String> = session.project().unwrap().board.footprints().iter().map(|f| format!("footprint-{}", f.id)).collect();
+    // Place bottom-b directly underneath top-a at (0, 0) on the back side:
+    // top-a spans X=[0..1mm], Y=[-1..0mm], Z=[0..1mm];
+    // bottom-b (rotated 180 deg about Y at Z=-1.6mm) spans X=[-1..0mm], Y=[-1..0mm], Z=[-2.6..-1.6mm].
+    // Shift bottom-b to X=+1mm so it overlaps top-a's XY footprint completely ([0..1mm] x [-1..0mm])
+    // with a 1.6 mm vertical Z gap across the board thickness.
+    apply(&mut session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fps[1],"x_nm":1_000_000,"y_nm":0,"rotation":0,"side":"back"}));
+
+    let no_thickness = session
+        .execute(
+            CHECK_COMPONENT_CLEARANCE,
+            &json!({
+                "min_clearance_nm": 500_000,
+                "first": {"side": "front", "area": {"min": {"x_nm": -1_000_000, "y_nm": -1_000_000}, "max": {"x_nm": 2_000_000, "y_nm": 1_000_000}}},
+                "second": {"side": "back"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(no_thickness["component_clearance"]["findings"][0]["outcome"], "missing", "{no_thickness}");
+
+    // Now declare a 1.6 mm finished board thickness so bottom-side world poses are defined.
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+
+    // Scoped to the two bound STEP components via first={side:front}, second={side:back}.
+    let finite_params = json!({
+        "min_clearance_nm": 500_000,
+        "vertical_mode": "finite",
+        "vertical_gap_nm": 1_500_000,
+        "max_height_nm": 1_000_000,
+        "first": {"side": "front", "area": {"min": {"x_nm": -1_000_000, "y_nm": -1_000_000}, "max": {"x_nm": 2_000_000, "y_nm": 1_000_000}}},
+        "second": {"side": "back"}
+    });
+    let finite = session.execute(CHECK_COMPONENT_CLEARANCE, &finite_params).unwrap();
+    let finite_again = session.execute(CHECK_COMPONENT_CLEARANCE, &finite_params).unwrap();
+    assert_eq!(finite, finite_again, "component clearance must repeat deterministically");
+    let cc = &finite["component_clearance"];
+    assert_eq!(cc["checked_pairs"], 1, "{cc}");
+    assert!(cc["counts"].get("verified_clear").is_none(), "STEP meshes must never certify verified_clear: {cc}");
+    assert_eq!(cc["counts"]["approximate_clear"], 1, "{cc}");
+    let finding = &cc["findings"][0];
+    assert_eq!(finding["first"]["footprint"], fps[0]);
+    assert_eq!(finding["second"]["footprint"], fps[1]);
+    assert_eq!(finding["outcome"], "approximate_clear");
+    assert_eq!(finding["vertical_gap_nm"], 1_600_000);
+    assert_eq!(finding["horizontal_distance_nm"], 0);
+    let heights = cc["height_checks"].as_array().unwrap();
+    assert_eq!(heights.len(), 2);
+    assert_eq!(heights[0]["outcome"], "within_limit");
+    assert_eq!(heights[0]["height_nm"], 1_000_000);
+    assert_eq!(heights[1]["outcome"], "within_limit");
+    assert_eq!(heights[1]["height_nm"], 1_000_000);
+
+    // Tighter finite vertical gap (2.0 mm > 1.6 mm) flags approximate_violation.
+    let tight_finite = session
+        .execute(
+            CHECK_COMPONENT_CLEARANCE,
+            &json!({
+                "min_clearance_nm": 500_000,
+                "vertical_mode": "finite",
+                "vertical_gap_nm": 2_000_000,
+                "first": {"side": "front", "area": {"min": {"x_nm": -1_000_000, "y_nm": -1_000_000}, "max": {"x_nm": 2_000_000, "y_nm": 1_000_000}}},
+                "second": {"side": "back"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(tight_finite["component_clearance"]["findings"][0]["outcome"], "approximate_violation");
+    assert_eq!(tight_finite["component_clearance"]["findings"][0]["required_nm"], 2_000_000);
+
+    // Same stacked pair under infinite vertical mode ignores the 1.6 mm vertical gap and violates.
+    let infinite = session
+        .execute(
+            CHECK_COMPONENT_CLEARANCE,
+            &json!({
+                "min_clearance_nm": 500_000,
+                "vertical_mode": "infinite",
+                "first": {"side": "front", "area": {"min": {"x_nm": -1_000_000, "y_nm": -1_000_000}, "max": {"x_nm": 2_000_000, "y_nm": 1_000_000}}},
+                "second": {"side": "back"}
+            }),
+        )
+        .unwrap();
+    assert_eq!(infinite["component_clearance"]["findings"][0]["outcome"], "approximate_violation");
+    assert_eq!(infinite["component_clearance"]["findings"][0]["horizontal_distance_nm"], 0);
+    assert_eq!(infinite["component_clearance"]["findings"][0]["vertical_gap_nm"], 1_600_000);
+
+    // Full-board check skips `no_body` (fiducial), reports `missing` for unbound-c and `unsupported` for bad-d.
+    let full = session.execute(CHECK_COMPONENT_CLEARANCE, &json!({"min_clearance_nm":500_000,"max_height_nm":500_000})).unwrap();
+    let full_cc = &full["component_clearance"];
+    assert_eq!(full_cc["skipped_no_body_components"], 1);
+    // 4 non-no_body components -> 6 pairs:
+    // (top-a, bottom-b) = approximate_clear
+    // (top-a, unbound-c), (bottom-b, unbound-c), (unbound-c, bad-d) = missing (3; missing beats unsupported)
+    // (top-a, bad-d), (bottom-b, bad-d) = unsupported (2)
+    assert_eq!(full_cc["checked_pairs"], 6, "{full_cc}");
+    assert_eq!(full_cc["counts"]["approximate_clear"], 1, "{full_cc}");
+    assert_eq!(full_cc["counts"]["missing"], 3, "{full_cc}");
+    assert_eq!(full_cc["counts"]["unsupported"], 2, "{full_cc}");
+    assert!(full_cc["counts"].get("verified_clear").is_none());
+    let full_heights = full_cc["height_checks"].as_array().unwrap();
+    assert_eq!(full_heights[0]["outcome"], "exceeds_limit");
+    assert_eq!(full_heights[2]["outcome"], "no_body");
+    assert_eq!(full_heights[3]["outcome"], "missing");
+    assert_eq!(full_heights[4]["outcome"], "unsupported");
+}

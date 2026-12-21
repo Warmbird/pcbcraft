@@ -15,14 +15,17 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     APPLY_FOOTPRINT_REVISION, CommandError, Session,
     board::{
-        drc,
+        component_clearance, drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
         model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
     error_codes::ErrorCode,
-    library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
+    library::{
+        model_align,
+        sources::{FootprintRevisionJob, PreparedFootprintRevision},
+    },
     nets,
     package_completion::{PackageCompletionJob, PreparedPackageCompletion, ProjectEditSource},
     part_groups::{self, GroupRebindJob, PreparedGroupRebind},
@@ -449,6 +452,7 @@ enum CheckKind {
     Design,
     Reference,
     Models,
+    ComponentClearance,
 }
 
 impl CheckKind {
@@ -461,6 +465,7 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            component_clearance::CHECK_COMPONENT_CLEARANCE => Some(Self::ComponentClearance),
             _ => None,
         }
     }
@@ -471,6 +476,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::ComponentClearance => component_clearance::CHECK_COMPONENT_CLEARANCE,
         }
     }
 
@@ -480,6 +486,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::ComponentClearance => "Component clearance check",
         }
     }
 
@@ -492,6 +499,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::ComponentClearance => session.component_clearance_job(params).map(|job| RemoteCheckJob::ComponentClearance(Box::new(job))),
         }
     }
 }
@@ -518,6 +526,13 @@ fn is_pair_job(body: &Value) -> bool {
         && body["params"]["command"].as_str().is_some_and(|command| nets::is_pair_edit(command) || command == nets::PROPOSE_PAIRS)
 }
 
+/// 3D model face and auto alignment can read, hash and parse STEP geometry, so live desktop
+/// sessions always run them on a background worker rather than blocking the editor frame.
+fn is_model_align_job(body: &Value) -> bool {
+    body["method"] == "engine.execute"
+        && body["params"]["command"].as_str().is_some_and(|command| matches!(command, model_align::ALIGN_FACE | model_align::ALIGN_AUTO))
+}
+
 /// Refuse a pair edit's complete reply, the project inspection unless `inspect` is false, when it
 /// exceeds the live reply limit. The engine runs this check before publication, so a refusal
 /// leaves no edit, no Undo step and no observer notification.
@@ -538,7 +553,12 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_netlist_comparison(body)
+        || is_model_align_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -718,12 +738,14 @@ enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    ComponentClearance(Box<component_clearance::Job>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    ComponentClearance(component_clearance::Report),
 }
 
 impl RemoteCheckReport {
@@ -733,6 +755,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
+            Self::ComponentClearance(report) => report.reply(source),
         }
     }
 }
@@ -747,6 +770,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::ComponentClearance(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -756,6 +780,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::ComponentClearance(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -765,6 +790,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::ComponentClearance(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -774,6 +800,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::ComponentClearance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::ComponentClearance)),
         }
     }
 
@@ -783,6 +810,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::ComponentClearance(job) => Work::cancellation(job.as_ref()),
         }
     }
 }
@@ -817,6 +845,13 @@ pub(super) struct RemoteCopper {
 #[derive(Debug, Default)]
 pub(super) struct RemotePair {
     queue: jobs::Queue<RemotePairJob>,
+    request: Option<(Request, Owner)>,
+}
+
+/// One deferred 3D model alignment job retains its endpoint identity and request lease until done.
+#[derive(Debug, Default)]
+pub(super) struct RemoteModelAlign {
+    queue: jobs::Queue<model_align::Job>,
     request: Option<(Request, Owner)>,
 }
 
@@ -1686,6 +1721,107 @@ impl PcbApp {
         }
     }
 
+    /// Defer `model.align_face` and `model.align_auto` so STEP reading, hashing and parsing
+    /// never block the editor frame.
+    pub(super) fn defer_model_align(&self, body: &Value) -> bool {
+        is_model_align_job(body)
+    }
+
+    /// Validate policy, version, scope and admission on the editor thread without reading STEP
+    /// bytes, then queue the alignment calculation on the background worker.
+    pub(super) fn start_remote_model_align(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let timed = request.timing.is_some();
+        let dispatch_start = timed.then(Instant::now);
+        let Some(owner) = self.pair_owner(chat, request.generation()).filter(|owner| self.pair_lease_current(&request, owner)) else {
+            if let Some(started) = dispatch_start {
+                request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+            }
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Model alignment request expired or lost its endpoint")));
+            return;
+        };
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+        let precheck = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            Err(failure)
+        } else if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
+            Err(failure)
+        } else if self.remote_model_align.queue.busy() {
+            Err(Failure::new(ErrorCode::Busy, "A 3D model alignment is already running; retry after it completes"))
+        } else {
+            Ok(())
+        };
+        if let Some(started) = dispatch_start {
+            request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
+        }
+        let result = precheck.and_then(|()| {
+            let exec_start = timed.then(Instant::now);
+            let prepared = self.session.prepare_model_align(command, &request.body()["params"]["params"]).map_err(Failure::from);
+            if let Some(started) = exec_start {
+                request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+            }
+            prepared
+        });
+        match result {
+            Ok(job) => {
+                self.remote_model_align.queue.submit(jobs::Request { id: 0, job });
+                self.remote_model_align.request = Some((request, owner));
+                ctx.request_repaint();
+            }
+            Err(failure) => request.answer(Err(failure)),
+        }
+    }
+
+    /// Answer a finished deferred 3D model alignment or cancel it when the request expires or the
+    /// project or library catalog changes underneath it.
+    pub(super) fn poll_remote_model_align(&mut self, ctx: &egui::Context) {
+        const OBSOLETE: &str = "Model alignment canceled, disconnected or its source changed";
+        if let Some((request, owner)) = self.remote_model_align.request.as_ref() {
+            let valid = self.pair_lease_current(request, owner);
+            if !valid || !self.remote_model_align.queue.source().is_some_and(|source| source.is_current(&self.session)) {
+                self.remote_model_align.queue.cancel();
+                if let Some((request, _)) = self.remote_model_align.request.take() {
+                    request.answer(Err(obsolete(valid, OBSOLETE, self.session.revision())));
+                }
+            }
+        }
+        if let Some(completion) = self.remote_model_align.queue.poll()
+            && let Some((request, owner)) = self.remote_model_align.request.take()
+        {
+            request.with_timing(|t| {
+                t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
+                t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
+            });
+            let valid = self.pair_lease_current(&request, &owner);
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+            let result = if !valid || !completion.source.is_current(&self.session) {
+                Err(obsolete(valid, OBSOLETE, self.session.revision()))
+            } else if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+                Err(failure)
+            } else {
+                completion
+                    .report
+                    .map_err(|message| snapshot_worker_failure(completion.schedule_failure, message))
+                    .and_then(|outcome| outcome.ok_or_else(|| Failure::new(ErrorCode::Cancelled, OBSOLETE))?.map_err(Failure::from))
+                    .and_then(|reply| {
+                        let size_start = request.timing.is_some().then(Instant::now);
+                        let checked = pcbcraft_mcp::live::check_reply_size(&reply).map_err(|_| {
+                            Failure::new(
+                                ErrorCode::CapExceeded,
+                                "The 3D model alignment draft exceeds the 16 MiB live reply limit; run with `dry_run: true` or in a headless session.",
+                            )
+                        });
+                        if let Some(started) = size_start {
+                            request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(elapsed_ns(started)));
+                        }
+                        checked.map(|()| reply)
+                    })
+            };
+            request.answer(result);
+        }
+        if self.remote_model_align.queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
     /// Project-wide mutation jobs share one worker slot, independent of board availability.
     pub(super) fn defer_package_completion(&self, body: &Value) -> bool {
         is_package_completion(body)
@@ -2092,6 +2228,10 @@ impl PcbApp {
         }
         if self.defer_pair(request.body()) {
             self.start_remote_pair(ctx, request, true);
+            return;
+        }
+        if self.defer_model_align(request.body()) {
+            self.start_remote_model_align(ctx, request, true);
             return;
         }
         if self.defer_package_completion(request.body()) {
@@ -5444,6 +5584,7 @@ pub(crate) mod timing_tests {
             app.poll_remote_check(ctx);
             app.poll_remote_copper(ctx);
             app.poll_remote_pair(ctx);
+            app.poll_remote_model_align(ctx);
             app.poll_remote_package_completion(ctx);
             app.poll_remote_screenshots(ctx);
             app.poll_live_control(ctx);

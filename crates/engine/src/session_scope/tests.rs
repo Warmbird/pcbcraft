@@ -163,6 +163,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
+            board::component_clearance::CHECK_COMPONENT_CLEARANCE => json!({"board":board,"min_clearance_nm":500_000}),
             board::height::CHECK_HEIGHTS => json!({"board":board,"max_nm":2_000_000,"heights":{}}),
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY

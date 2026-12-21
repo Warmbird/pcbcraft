@@ -79,6 +79,7 @@ pub use board::assembly::variants::{
     CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, SET_VARIANT_SUBSTITUTION,
 };
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
+pub use board::component_clearance::CHECK_COMPONENT_CLEARANCE;
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION, SET_OUTLINE_FROM_DRAWINGS};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
@@ -581,6 +582,8 @@ enum ParamKind {
     /// Schematic snap spacing for arranging symbols, within the editor's grid range.
     SchematicGrid,
     BoardSide,
+    ComponentClearanceScope,
+    ComponentClearanceVerticalMode,
     HeightArea,
     InstalledHeights,
     RuleLength,
@@ -674,6 +677,34 @@ enum ParamKind {
     ModelStorageMode,
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
+    /// Face selector for `model.align_face`: `model_min_z`, `model_max_z`, or `{pick: [nx, ny, nz]}`.
+    ModelAlignFace,
+    /// Two distinct pad numbers for `model.align_two_points`.
+    ModelPadPair,
+    /// Non-negative span mismatch tolerance in nanometres for `model.align_two_points`.
+    ModelToleranceNm,
+    /// 3D point `{x_nm, y_nm, z_nm}` within ±100 mm for 3D model alignment helpers.
+    ModelPoint3d,
+    /// 2D point `{x_nm, y_nm}` within ±100 mm for 3D model alignment helpers.
+    ModelPoint2d,
+    /// Non-zero 3D vector `[nx, ny, nz]` for 3D model alignment helpers.
+    ModelVector3,
+    /// Two 3D points `[p0, p1]` for `model.align_two_points`.
+    ModelPoint3dPair,
+    /// One bounded nanometre coordinate within ±100 mm for 3D model alignment helpers.
+    ModelOffsetAxisNm,
+    /// Whole-millidegree angle `0..359999` for 3D model alignment helpers.
+    ModelAngleMdeg,
+    /// Canonical `SourceFrame` (`up_axis` and/or `origin_offset`).
+    ModelSourceFrame,
+    /// 3D bounding box `{min_nm, max_nm}` in nanometres.
+    ModelBounds3d,
+    /// 2D footprint bounds `{min_x_nm, max_x_nm, min_y_nm, max_y_nm}` in nanometres.
+    ModelFootprintBounds,
+    /// Exact model record reference `{library, id, revision}`.
+    ModelReference,
+    /// Residual anchor mode for `model.align_two_points`: `midpoint` or `first`.
+    ModelAlignAnchor,
     ClassRules,
     /// Sparse class-to-class minimum clearances keyed by another class UUID.
     ClassClearances,
@@ -1083,6 +1114,16 @@ impl ParamKind {
             Self::SymbolSpan => json!({"type":"integer","minimum":0,"maximum":2 * MAX_CENTER_NM}),
             Self::SchematicGrid => json!({"type":"integer","minimum":schematic::align::MIN_GRID_NM,"maximum":schematic::align::MAX_GRID_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
+            Self::ComponentClearanceScope => json!({
+                "type":"object",
+                "properties":{
+                    "group":Self::ClassId.schema(),
+                    "area":Self::HeightArea.schema(),
+                    "side":Self::BoardSide.schema()
+                },
+                "additionalProperties":false
+            }),
+            Self::ComponentClearanceVerticalMode => json!({"type":"string","enum":["finite","infinite"]}),
             Self::BoardRules => board::rules::schema(),
             Self::ImpedanceTopology => json!({"type":"string","enum":board::impedance::Topology::ALL}),
             Self::ImpedanceMode => json!({"type":"string","enum":board::impedance::CalculationMode::ALL}),
@@ -1148,6 +1189,20 @@ impl ParamKind {
                     "model":{"type":"object","additionalProperties":false,"required":["library","id","revision"],
                         "properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
                     "mode":{"enum":["link","embed",null]}}}}),
+            Self::ModelAlignFace => library::model_align::face_schema(),
+            Self::ModelPadPair => library::model_align::pad_pair_schema(),
+            Self::ModelToleranceNm => library::model_align::tolerance_nm_schema(),
+            Self::ModelPoint3d => library::model_align::point3d_schema(),
+            Self::ModelPoint2d => library::model_align::point2d_schema(),
+            Self::ModelVector3 => library::model_align::vector3_schema(),
+            Self::ModelPoint3dPair => library::model_align::point3d_pair_schema(),
+            Self::ModelOffsetAxisNm => library::model_align::axis_nm_schema(),
+            Self::ModelAngleMdeg => json!({"type":"integer","minimum":0,"maximum":library::parts::FULL_TURN_MDEG - 1}),
+            Self::ModelSourceFrame => library::model_align::source_frame_schema(),
+            Self::ModelBounds3d => library::model_align::bounds3d_schema(),
+            Self::ModelFootprintBounds => library::model_align::footprint_bounds_schema(),
+            Self::ModelReference => library::model_align::model_reference_schema(),
+            Self::ModelAlignAnchor => json!({"type":"string","enum":["midpoint","first"]}),
             Self::VariantPopulation => json!({"type":"object","minProperties":1,
                 "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::VariantOverrides => json!({"type":"object","minProperties":1,"maxProperties":MAX_SYMBOLS,
@@ -2195,6 +2250,42 @@ impl ParamKind {
             Self::ModelStorageMode => Err("must be link or embed"),
             Self::ModelStorageChoices if valid_model_choices(value) => Ok(()),
             Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
+            Self::ModelAlignFace if library::model_align::valid_face(value) => Ok(()),
+            Self::ModelAlignFace => Err("must be model_min_z, model_max_z, or {pick: [nx, ny, nz]}"),
+            Self::ModelPadPair if library::model_align::valid_pad_pair(value) => Ok(()),
+            Self::ModelPadPair => Err("must be an array of two pad number strings"),
+            Self::ModelToleranceNm
+                if value.as_i64().is_some_and(|v| (0..=library::parts::MAX_ORIGIN_OFFSET_NM).contains(&v)) =>
+            {
+                Ok(())
+            }
+            Self::ModelToleranceNm => Err("must be a whole number of nanometres from 0 through 100000000"),
+            Self::ModelPoint3d if library::model_align::valid_point3d(value) => Ok(()),
+            Self::ModelPoint3d => Err("must be {x_nm, y_nm, z_nm} within ±100 mm"),
+            Self::ModelPoint2d if library::model_align::valid_point2d(value) => Ok(()),
+            Self::ModelPoint2d => Err("must be {x_nm, y_nm} within ±100 mm"),
+            Self::ModelVector3 if library::model_align::valid_vector3(value) => Ok(()),
+            Self::ModelVector3 => Err("must be a 3-element array of finite numbers"),
+            Self::ModelPoint3dPair if library::model_align::valid_point3d_pair(value) => Ok(()),
+            Self::ModelPoint3dPair => Err("must be an array of two {x_nm, y_nm, z_nm} points within ±100 mm"),
+            Self::ModelOffsetAxisNm
+                if value.as_i64().is_some_and(|v| (-library::parts::MAX_ORIGIN_OFFSET_NM..=library::parts::MAX_ORIGIN_OFFSET_NM).contains(&v)) =>
+            {
+                Ok(())
+            }
+            Self::ModelOffsetAxisNm => Err("must be a whole number of nanometres within ±100 mm"),
+            Self::ModelAngleMdeg if value.as_u64().is_some_and(|v| v < u64::from(library::parts::FULL_TURN_MDEG)) => Ok(()),
+            Self::ModelAngleMdeg => Err("must be a whole number of millidegrees from 0 through 359999"),
+            Self::ModelSourceFrame if library::model_align::valid_source_frame(value) => Ok(()),
+            Self::ModelSourceFrame => Err("must be a canonical source_frame with up_axis and/or non-zero origin_offset"),
+            Self::ModelBounds3d if library::model_align::valid_bounds3d(value) => Ok(()),
+            Self::ModelBounds3d => Err("must be {min_nm, max_nm} with min <= max within ±100 mm"),
+            Self::ModelFootprintBounds if library::model_align::valid_footprint_bounds(value) => Ok(()),
+            Self::ModelFootprintBounds => Err("must be {min_x_nm, max_x_nm, min_y_nm, max_y_nm} with min <= max within ±100 mm"),
+            Self::ModelReference if library::model_align::valid_model_reference(value) => Ok(()),
+            Self::ModelReference => Err("must be {library, id, revision} naming a valid model record"),
+            Self::ModelAlignAnchor if matches!(value.as_str(), Some("midpoint" | "first")) => Ok(()),
+            Self::ModelAlignAnchor => Err("must be midpoint or first"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::PlacementColumns if board::assembly::valid_placement_columns(value) => Ok(()),
@@ -2218,6 +2309,8 @@ impl ParamKind {
             Self::HoleDrillMax if value.as_i64().is_some_and(|n| (1..=board::rules::MAX_HOLE_DRILL_NM).contains(&n)) => Ok(()),
             Self::HoleDrillMax => Err("must be a hole drill maximum from 1 to 100000000 nanometers"),
             Self::HeightArea => board::height::validate_area(value),
+            Self::ComponentClearanceScope => board::component_clearance::validate_scope(value),
+            Self::ComponentClearanceVerticalMode => board::component_clearance::validate_vertical_mode(value),
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
@@ -5116,6 +5209,10 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
     board::model_states::COMMAND,
+    board::component_clearance::COMMAND,
+    library::model_align::COMMANDS[0],
+    library::model_align::COMMANDS[1],
+    library::model_align::COMMANDS[2],
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -9621,6 +9718,9 @@ impl Session {
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
+            | library::model_align::ALIGN_FACE
+            | library::model_align::ALIGN_TWO_POINTS
+            | library::model_align::ALIGN_AUTO
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
             | library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
@@ -9816,6 +9916,7 @@ impl Session {
             | COPY_BLOCK_LAYOUT
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | CHECK_COMPONENT_CLEARANCE
             | CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
@@ -10021,7 +10122,7 @@ impl Session {
                     let groups = board.inspect_matching_groups();
                     if !groups.is_empty() { value["matching_groups"] = json!(groups); }
                     if board.keeps_layout() { value["dimension_follow"] = json!(board::relations::Follow::KeepLayout); }
-                    if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                    if projection.in_boards() { value["footprints"] = json!(crate::board::projection::placed_footprints(p, &self.libraries)); }
                     value
                 }).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
@@ -10066,7 +10167,7 @@ impl Session {
             }
             if p.board.baseline.is_some() || !p.board.assignments.is_empty() || p.board.setup.is_some() || p.board.silkscreen.is_some() || p.board.outline.is_some() || p.board.drawings.is_some() || !p.board.footprints().is_empty() {
                 inspected["board"] = json!({"id":p.board_target().map(|target|target.board)});
-                if projection.in_compatibility() { inspected["board"]["footprints"] = json!(crate::board::projection::placed_footprints(p)); }
+                if projection.in_compatibility() { inspected["board"]["footprints"] = json!(crate::board::projection::placed_footprints(p, &self.libraries)); }
                 inspected["board"]["assignments"] = json!(p.footprint_assignments());
                 if let Some(board) = p.board_target().and_then(|target|p.board_view(target)) {
                     inspected["board"]["netlist"] = board.inspect_netlist();
@@ -10500,6 +10601,13 @@ impl Session {
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
             return self.inspect_model_states(params);
+        }
+        if id == CHECK_COMPONENT_CLEARANCE {
+            return self.component_clearance_check(params);
+        }
+        if matches!(id, library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO) {
+            self.validate_project_command(id, params)?;
+            return library::model_align::execute(self, id, params);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
@@ -11308,6 +11416,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | CHECK_COMPONENT_CLEARANCE
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
@@ -11423,6 +11532,7 @@ impl Session {
                 | COPY_BLOCK_LAYOUT
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | CHECK_COMPONENT_CLEARANCE
                 | CHECK_HEIGHTS
                 | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
@@ -12148,6 +12258,12 @@ impl Session {
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;
+            }
+            CHECK_COMPONENT_CLEARANCE => {
+                self.component_clearance_check(params)?;
+            }
+            library::model_align::ALIGN_FACE | library::model_align::ALIGN_TWO_POINTS | library::model_align::ALIGN_AUTO => {
+                library::model_align::execute(self, id, params)?;
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
