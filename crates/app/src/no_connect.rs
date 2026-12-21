@@ -784,7 +784,10 @@ fn show_waived_row(ui: &mut Ui, project: Option<&Project>, waived: &Waived, acti
             ("pin conflict".into(), summary, position)
         }
         Finding::VoltageRating(finding) => (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from)),
-        Finding::CapacitorPolarity(finding) => (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from)),
+        Finding::CapacitorPolarity(finding) => {
+            let at = finding.appearances.first().map(Navigation::from);
+            (finding.reference.clone(), finding.message.clone(), at)
+        }
         Finding::ReferenceDesignators(finding) => {
             let reference = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
             let name = match finding.parts.as_slice() {
