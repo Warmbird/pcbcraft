@@ -24,8 +24,8 @@ impl Sweep {
         !self.keep.contains(&id) && self.allowed.as_ref().is_none_or(|allowed| allowed.contains(&id))
     }
 
-    async fn bind(&self, report: &mut LoopRemovalReport) -> Result<BTreeSet<Uuid>, CommandError> {
-        propagate_shared_exclusions_async(report).await;
+    async fn bind(&self, report: &mut LoopRemovalReport, base_tracks: usize) -> Result<BTreeSet<Uuid>, CommandError> {
+        apply_review_exclusions_async(report, base_tracks).await;
         let encode_error = |e: serde_json::Error| CommandError::Unavailable(e.to_string());
         let scope = serde_json::to_vec(&(self.board, self.revision, &self.nets, &self.keep)).map_err(encode_error)?;
         let base = Sha256::new_with_prefix(scope);
@@ -64,10 +64,11 @@ pub(super) async fn plan(
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let apply = !sweep.selected.is_empty();
     let replay = apply.then(|| members.clone());
+    let base_tracks = candidate.board.tracks.len();
     let (project, mut report) =
         remove_redundant_loops_async(source.clone(), candidate.clone(), lands.clone(), members, BTreeSet::new(), None, true, Some(sweep.clone()))
             .await?;
-    let eligible = sweep.bind(&mut report).await?;
+    let eligible = sweep.bind(&mut report, base_tracks).await?;
     let Some(members) = replay else {
         return Ok((project, report));
     };
@@ -92,7 +93,7 @@ pub(super) async fn plan(
     sweep.allowed = Some(allowed);
     let (project, mut checked) =
         remove_redundant_loops_async(source, candidate, lands, members, BTreeSet::new(), None, true, Some(sweep.clone())).await?;
-    if sweep.bind(&mut checked).await? != sweep.selected || checked.loops.as_ref().map_or(0, Vec::len) != sweep.selected.len() {
+    if sweep.bind(&mut checked, base_tracks).await? != sweep.selected || checked.loops.as_ref().map_or(0, Vec::len) != sweep.selected.len() {
         return Err(invalid());
     }
     Ok((project, checked))
@@ -102,12 +103,17 @@ pub(super) async fn plan(
 /// if any row in a shared-original component is excluded, no subset containing
 /// any other row in that component can pass apply-time validation, so exclude
 /// the entire component before minting selection IDs.
-async fn propagate_shared_exclusions_async(report: &mut LoopRemovalReport) {
+///
+/// Likewise, evaluate straight-track capacity using only eligible components
+/// (never crediting deletions from excluded rows). Net-freeing components run
+/// first; any positive-delta component that cannot fit within `MAX_TRACKS` is
+/// excluded with `"split would exceed track capacity"` and receives no ID.
+async fn apply_review_exclusions_async(report: &mut LoopRemovalReport, base_tracks: usize) {
     let Some(rows) = report.loops.as_deref_mut() else {
         return;
     };
     let n = rows.len();
-    if n <= 1 {
+    if n == 0 {
         return;
     }
     let mut uf = UnionFind::new_async(n).await;
@@ -136,16 +142,76 @@ async fn propagate_shared_exclusions_async(report: &mut LoopRemovalReport) {
             blocked_roots.insert(uf.find(idx));
         }
     }
-    if blocked_roots.is_empty() {
-        return;
-    }
+    let mut eligible_groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (idx, row) in rows.iter_mut().enumerate() {
         steps = steps.saturating_add(1);
         if steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if row.exclusion.is_none() && blocked_roots.contains(&uf.find(idx)) {
-            row.exclusion = Some("shares original copper with an excluded loop");
+        let root = uf.find(idx);
+        if blocked_roots.contains(&root) {
+            if row.exclusion.is_none() {
+                row.exclusion = Some("shares original copper with an excluded loop");
+            }
+        } else {
+            eligible_groups.entry(root).or_default().push(idx);
+        }
+    }
+    if eligible_groups.is_empty() {
+        return;
+    }
+
+    // Account for actual straight-track slots using only eligible components,
+    // without double-counting original tracks shared within a component.
+    let mut projected = base_tracks;
+    let mut growing: Vec<(Vec<usize>, usize, usize)> = Vec::new();
+    for members in eligible_groups.into_values() {
+        let mut seen_tracks = BTreeSet::new();
+        let mut freed = 0usize;
+        let mut added_tails = 0usize;
+        for &idx in &members {
+            let Some(row) = rows.get(idx) else { continue };
+            for &id in &row.tracks {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if !seen_tracks.insert(id) {
+                    continue;
+                }
+                if let Ok(si) = report.split_tracks.binary_search_by_key(&id, |split| split.original) {
+                    let tails = report.split_tracks.get(si).map_or(0, |split| split.kept_tracks.len());
+                    added_tails = added_tails.saturating_add(tails.saturating_sub(1));
+                } else if report.removed_tracks.binary_search(&id).is_ok() {
+                    freed = freed.saturating_add(1);
+                }
+            }
+        }
+        if added_tails <= freed {
+            projected = projected.saturating_sub(freed).saturating_add(added_tails);
+        } else {
+            growing.push((members, freed, added_tails));
+        }
+    }
+
+    for (members, freed, added_tails) in growing {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let next = projected.saturating_sub(freed).saturating_add(added_tails);
+        if next <= MAX_TRACKS {
+            projected = next;
+        } else {
+            for idx in members {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if let Some(row) = rows.get_mut(idx) {
+                    row.exclusion = Some("split would exceed track capacity");
+                }
+            }
         }
     }
 }

@@ -977,6 +977,82 @@ fn capacity_increasing_island_reuses_slots_freed_by_later_island() {
     assert_eq!(s.revision(), revision + 1);
 }
 
+/// At `MAX_TRACKS`, resolving only the capacity-increasing split island while leaving the
+/// freeing island ambiguous must not credit excluded deletions: preview emits no selection ID
+/// and explains the capacity exclusion without mutating bytes, revision or history. Resolving
+/// both islands yields two valid selection IDs, rejects the unfunded single-split subset,
+/// succeeds atomically when both are applied together, finds nothing on repeat, and restores
+/// exact bytes on Undo and Redo.
+#[test]
+fn excluded_freeing_island_does_not_fund_split_selection_and_joint_apply_succeeds() {
+    let (mut s, through_id, long_upper) = full_board(true);
+    let revision = s.revision();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let history = s.inspect();
+
+    let island1_keep = [Uuid::from_u128(2), Uuid::from_u128(3), Uuid::from_u128(4)];
+    let preview = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": island1_keep})).unwrap();
+    let rows = loops(&preview["loop_removal"]);
+    assert_eq!(rows.len(), 2, "{preview}");
+    let split_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&through_id)).expect("split row");
+    let free_row = rows.iter().find(|r| ids(&r["tracks"]) == long_upper).expect("freeing row");
+    assert!(split_row["selection"].is_null(), "unfunded split must not get a selection ID: {preview}");
+    assert_eq!(split_row["exclusion"], "split would exceed track capacity", "{preview}");
+    assert!(free_row["selection"].is_null(), "{preview}");
+    assert_eq!(free_row["exclusion"], "ambiguous: identify the complete retained path with keep_tracks", "{preview}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect()["can_undo"], history["can_undo"]);
+    assert_eq!(s.inspect()["can_redo"], history["can_redo"]);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Resolve both islands' retained paths.
+    let island2_base: u128 = 0x0000_0000_0000_4000_8000_ffff_0000_0000;
+    let both_keep = [
+        Uuid::from_u128(2),
+        Uuid::from_u128(3),
+        Uuid::from_u128(4),
+        Uuid::from_u128(island2_base + 3),
+        Uuid::from_u128(island2_base + 4),
+        Uuid::from_u128(island2_base + 5),
+    ];
+    let both_preview = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep})).unwrap();
+    let both_rows = loops(&both_preview["loop_removal"]);
+    assert_eq!(both_rows.len(), 2, "{both_preview}");
+    let split_id = both_rows.iter().find(|r| ids(&r["tracks"]).contains(&through_id)).unwrap()["selection"].clone();
+    let free_id = both_rows.iter().find(|r| ids(&r["tracks"]) == long_upper).unwrap()["selection"].clone();
+    assert!(split_id.is_string() && free_id.is_string(), "{both_preview}");
+    assert!(both_rows.iter().all(|r| r["exclusion"].is_null()), "{both_preview}");
+
+    // Selecting only the split without the freeing island is rejected atomically by replay.
+    let one_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep, "selected": [split_id]});
+    let err = s.execute(REMOVE_LOOPS, &one_params).unwrap_err();
+    assert!(err.to_string().contains("stale, conflicting or unsafe"), "{err}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.inspect()["can_undo"], history["can_undo"]);
+    assert_eq!(s.inspect()["can_redo"], history["can_redo"]);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Applying both eligible selections together succeeds in one Undo step.
+    let all_params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": both_keep, "selected": [split_id, free_id]});
+    let applied = s.execute(REMOVE_LOOPS, &all_params).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(loops(&applied["loop_removal"]).len(), 2, "{applied}");
+    assert_eq!(all_tracks(&s).len(), MAX_TRACKS - 2);
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    // Repeat preview finds no more eligible removals.
+    let rerun = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": both_keep})).unwrap();
+    assert!(loops(&rerun["loop_removal"]).is_empty(), "{rerun}");
+
+    // Exact Undo and Redo restore exact bytes.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(all_tracks(&s).len(), MAX_TRACKS);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    assert_eq!(all_tracks(&s).len(), MAX_TRACKS - 2);
+}
+
 /// Peeling one side of a nested loop can drop an unpinned degree-3 junction holding a protected
 /// via to degree 2 during Pass 1 contraction. Even when the opposite unlocked side is peeled in
 /// the same pass, the absorbed protected via stays reported in `kept_locked`, and a second run
