@@ -113,6 +113,34 @@ fn dragging_reference_and_value_preserves_the_symbol_and_undoes_once() {
     }
 }
 
+#[test]
+fn only_the_dragged_field_has_a_preview_frame() {
+    let mut h = fixture();
+    let hatched = |h: &Harness<'_, PcbApp>, text| {
+        let bounds = field_ink(h, text).visual_bounding_rect().expand(5.);
+        h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 && bounds.contains(points[0].lerp(points[1], 0.5))
+            }
+            _ => false,
+        })
+    };
+    let start = text_center(&h, "R1");
+    let end = start + egui::vec2(101.6, 50.8);
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(!hatched(&h, "R1"));
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run_steps(3);
+    assert!(hatched(&h, "R1"));
+    assert!(!hatched(&h, "R"));
+    h.drop_at(end);
+    h.run_steps(3);
+    assert!(!hatched(&h, "R1"));
+}
+
 /// Cancel, outside release, focus loss and a concurrent revision must discard previews.
 #[test]
 fn field_drag_cancellation_never_mutates_the_document() {
@@ -184,6 +212,52 @@ fn component_fields_and_attributes_edit_through_the_expanded_form() {
     click(&mut h, "OK");
     assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Cancel");
+}
+
+/// The field-name rule must be painted inside the scrolled form body, above the fixed footer.
+fn assert_refusal_shown(h: &Harness<'_, PcbApp>, context: &str) {
+    let refusal = h.query_by_label_contains("field names must be unique").unwrap_or_else(|| panic!("{context}: no refusal in the form"));
+    let footer = h.get_by_label("OK").rect();
+    assert!(refusal.rect().min.y >= 0. && refusal.rect().max.y <= footer.min.y, "{context}: refusal at {:?} is scrolled out of view", refusal.rect());
+}
+
+/// A refused field name keeps the draft open and says why, both for a reserved name and for a
+/// custom field that later collides with a standard field filled in the same form.
+#[test]
+fn refused_field_names_explain_the_refusal_in_the_form() {
+    let mut h = fixture();
+    h.state_mut().select(Selection::one_symbol("symbol-2".into()));
+    let before = h.state().session.snapshot().unwrap();
+    for name in ["Value", "value", "Reference", "Footprint"] {
+        h.key_press(Key::E);
+        h.run();
+        click(&mut h, "Add field");
+        type_field(&mut h, "Field name", name);
+        click(&mut h, "OK");
+        assert!(matches!(h.state().dialog, Dialog::EditFields(_)), "{name}");
+        assert_refusal_shown(&h, name);
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+        click(&mut h, "Cancel");
+    }
+    h.key_press(Key::E);
+    h.run();
+    click(&mut h, "Add field");
+    type_field(&mut h, "Field name", "Manufacturer");
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let accepted = h.state().session.snapshot().unwrap();
+    h.key_press(Key::E);
+    h.run();
+    // The standard row comes before the custom row of the same name.
+    h.get_all_by_label("Manufacturer").next().unwrap().click();
+    h.run();
+    h.get_all_by_label("Manufacturer").next().unwrap().type_text("Example");
+    h.run();
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    assert_refusal_shown(&h, "standard Manufacturer beside a custom Manufacturer");
+    assert!(Arc::ptr_eq(&accepted, &h.state().session.snapshot().unwrap()));
     click(&mut h, "Cancel");
 }
 
@@ -337,31 +411,31 @@ fn overlapping_field_drags_belong_to_the_focused_split_pane() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// Default and explicitly positioned labels keep a fixed physical ratio to the symbol at zoom.
+/// Keep R1's layout proportional to the grid and check the painted glyphs across raster sizes.
 #[test]
 fn symbol_text_scales_with_the_canvas_instead_of_staying_at_screen_size() {
     let mut h = fixture();
-    let mut sizes = Vec::new();
-    for zoom in [0.75, 1., 4.] {
+    let half_pixel = 0.5 / h.ctx.pixels_per_point();
+    let mut measure = |zoom| {
         h.state_mut().views.active.camera.set_zoom(zoom);
         h.run();
         let step = h.state().views.active.camera.unit_step();
-        let size = h
-            .output()
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == "R1" => Some(text.visual_bounding_rect().height()),
-                _ => None,
-            })
-            .unwrap();
-        sizes.push((size, step));
+        let field = field_ink(&h, "R1");
+        (step, field.galley.size().y, field.visual_bounding_rect().height())
+    };
+    // Use the largest sample as the reference so rounding at overview size isn't magnified.
+    let (step, layout, ink) = measure(4.);
+    assert!(layout > 0. && ink > 0.);
+    for zoom in [0.5, 0.75, 1., 2., 3.] {
+        let (grid, height, painted) = measure(zoom);
+        let ratio = zoom / 4.;
+        assert!((grid - step * ratio).abs() < 0.001, "grid step {grid} at zoom {zoom}");
+        assert!((height / (layout * ratio) - 1.).abs() < 0.03, "layout height {height}, grid step {grid}");
+        // Near-size rasters round glyph edges. Allow a half-pixel floor on the 3% ink tolerance.
+        let expected = ink * ratio;
+        let tolerance = (expected * 0.03).max(half_pixel);
+        assert!((painted - expected).abs() <= tolerance, "ink height {painted}, expected {expected} at zoom {zoom}");
     }
-    let physical_ratio = sizes[0].0 / sizes[0].1;
-    for (height, step) in &sizes {
-        assert!((height / step / physical_ratio - 1.).abs() < 0.03, "ink height {height}, grid step {step}");
-    }
-    assert!((sizes[2].0 / sizes[1].0 - 4.).abs() < 0.1);
 }
 
 /// Send two complete primary clicks within the platform double-click interval.
