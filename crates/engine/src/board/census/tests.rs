@@ -534,7 +534,19 @@ fn census_zone_digest_detects_hatch_changes() {
 fn census_via_digest_detects_via_type_id_attach_and_detach() {
     let mut fixture = census_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
-    let via = fixture.session.project().unwrap().board.vias.iter().find(|v| !v.locked).unwrap().clone();
+    let via = fixture.session.project().unwrap().board.vias[0].clone();
+    fixture
+        .session
+        .apply(
+            SET_COPPER_LOCKED,
+            &json!({
+                "board": fixture.board,
+                "vias": [via.id],
+                "locked": false,
+                "expected_revision": fixture.session.revision(),
+            }),
+        )
+        .unwrap();
     let type_id = Uuid::from_u128(0xC001);
     fixture
         .session
