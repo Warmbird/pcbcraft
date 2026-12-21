@@ -578,3 +578,38 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert_eq!(reduced.findings.len(), MAX_FINDINGS - 1);
     assert_eq!(reduced.warning_count, count);
 }
+
+/// An unspecified-pin warning can be waived and becomes stale if its net changes.
+#[test]
+fn unspecified_pin_warning_can_be_waived_until_its_net_changes() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target();
+    let digest = load_typed_symbol(&mut session, "waive-uns", &[("1", "unspecified")]);
+    let sym = place_typed_symbol(&mut session, sheet, "waive-uns", &digest, 0, 0);
+    let pin = pin_of(&session, sheet, sym, "1");
+    let at = pin_pos(&session, sheet, sym, "1");
+    apply(
+        &mut session,
+        DRAW_WIRE,
+        json!({"sheet": sheet.id(), "from": pin.inspect(), "to": {"x_nm": at.x_nm + 5_080_000, "y_nm": at.y_nm}, "bends": []}),
+    );
+
+    let before = erc::run(session.project().unwrap(), session.revision());
+    let key = before.unspecified_pin().unwrap().findings[0].key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding": {"key": key}, "reason": "Legacy library part"}));
+
+    let waived = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(waived.unspecified_pin().unwrap().total_findings, 0);
+    assert_eq!(waived.waived.len(), 1);
+    assert!(matches!(&waived.waived[0].finding, erc::waivers::Finding::UnspecifiedPin(f) if f.key == key));
+    assert_eq!(session.project().unwrap().check_unspecified_pins(session.revision()).total_findings, 1, "focused check ignores waivers");
+
+    // Naming the net changes the circuit fingerprint, so the waiver becomes stale and the warning returns.
+    apply(&mut session, ADD_NET_LABEL, json!({"sheet": sheet.id(), "name": "SIG_A", "style": "local", "x_nm": at.x_nm + 5_080_000, "y_nm": at.y_nm}));
+    let changed = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(changed.unspecified_pin().unwrap().total_findings, 1);
+    assert!(changed.waived.is_empty());
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
+}
