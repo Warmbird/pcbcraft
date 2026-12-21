@@ -1,0 +1,1076 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pcbcraft.dev/schemas/component-clearance-report-v1.schema.json",
+  "title": "pcb.check_component_clearance result v1",
+  "type": "object",
+  "properties": {
+    "revision": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "component_clearance": {
+      "$ref": "#/$defs/report"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "revision",
+    "component_clearance"
+  ],
+  "$defs": {
+    "point": {
+      "type": "object",
+      "properties": {
+        "x_nm": {
+          "type": "integer"
+        },
+        "y_nm": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x_nm",
+        "y_nm"
+      ]
+    },
+    "length": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "integer"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "limit"
+      ],
+      "title": "Compared value and limit in nm; minimum except max_height_nm"
+    },
+    "board_point_3d": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "title": "X, Y and Z in nm in the board/1 frame, Y up"
+    },
+    "board_target": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "board": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "project",
+        "board"
+      ]
+    },
+    "component": {
+      "type": "object",
+      "properties": {
+        "board": {
+          "$ref": "#/$defs/board_target"
+        },
+        "footprint": {
+          "type": "string"
+        },
+        "component": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/point"
+        },
+        "side": {
+          "enum": [
+            "front",
+            "back"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "footprint",
+        "reference",
+        "origin",
+        "side"
+      ]
+    },
+    "subject": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "board"
+            },
+            "board": {
+              "$ref": "#/$defs/board_target"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "board"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "component"
+            },
+            "board": {
+              "$ref": "#/$defs/board_target"
+            },
+            "footprint": {
+              "type": "string"
+            },
+            "component": {
+              "type": "string"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "origin": {
+              "$ref": "#/$defs/point"
+            },
+            "side": {
+              "enum": [
+                "front",
+                "back"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "board",
+            "footprint",
+            "reference",
+            "origin",
+            "side"
+          ]
+        }
+      ]
+    },
+    "reference": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    },
+    "vertical": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "finite"
+            },
+            "vertical_gap_nm": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "vertical_gap_nm"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "infinite"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "request"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "sources": {
+      "type": "object",
+      "properties": {
+        "min_clearance_nm": {
+          "$ref": "#/$defs/source"
+        },
+        "vertical_gap_nm": {
+          "$ref": "#/$defs/source"
+        },
+        "max_height_nm": {
+          "$ref": "#/$defs/source"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "min_clearance_nm"
+      ]
+    },
+    "outcome": {
+      "enum": [
+        "verified_clear",
+        "violation",
+        "approximate_clear",
+        "approximate_violation",
+        "missing",
+        "unsupported"
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "verified_clear": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "violation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "approximate_clear": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "approximate_violation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unsupported": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": []
+    },
+    "kind": {
+      "enum": [
+        "component_clearance",
+        "component_clearance_unavailable",
+        "reference_clearance",
+        "reference_clearance_unavailable",
+        "component_height",
+        "component_height_unavailable"
+      ]
+    },
+    "clearance_result": {
+      "type": "object",
+      "properties": {
+        "first": {
+          "$ref": "#/$defs/component"
+        },
+        "second": {
+          "$ref": "#/$defs/component"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        },
+        "relation": {
+          "enum": [
+            "separated",
+            "touching",
+            "penetrating"
+          ]
+        },
+        "distance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "horizontal_distance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vertical_gap_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "on_first_nm": {
+          "$ref": "#/$defs/board_point_3d"
+        },
+        "on_second_nm": {
+          "$ref": "#/$defs/board_point_3d"
+        },
+        "required_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/point"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "rule_source": {
+          "type": "string"
+        },
+        "measure": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "first",
+        "second",
+        "outcome"
+      ],
+      "oneOf": [
+        {
+          "title": "Clear: no finding",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "verified_clear",
+                "approximate_clear"
+              ]
+            },
+            "relation": false,
+            "required_nm": false,
+            "reason": false,
+            "kind": false,
+            "message": false,
+            "at": false,
+            "items": false,
+            "rule_id": false,
+            "rule_source": false,
+            "measure": false
+          },
+          "required": [
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm"
+          ]
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "violation"
+            },
+            "reason": false,
+            "kind": {
+              "const": "component_clearance"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "enum": [
+                "min_clearance_nm",
+                "vertical_gap_nm"
+              ]
+            },
+            "rule_source": {
+              "const": "sources"
+            },
+            "measure": {
+              "$ref": "#/$defs/length"
+            }
+          },
+          "required": [
+            "relation",
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm",
+            "required_nm",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source",
+            "measure"
+          ]
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "approximate_violation"
+            },
+            "reason": false,
+            "kind": {
+              "const": "component_clearance"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "enum": [
+                "min_clearance_nm",
+                "vertical_gap_nm"
+              ]
+            },
+            "rule_source": {
+              "const": "sources"
+            },
+            "measure": {
+              "$ref": "#/$defs/length"
+            },
+            "relation": false
+          },
+          "required": [
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm",
+            "required_nm",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source",
+            "measure"
+          ]
+        },
+        {
+          "title": "Not checked",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "missing",
+                "unsupported"
+              ]
+            },
+            "relation": false,
+            "required_nm": false,
+            "distance_nm": false,
+            "horizontal_distance_nm": false,
+            "vertical_gap_nm": false,
+            "on_first_nm": false,
+            "on_second_nm": false,
+            "kind": {
+              "const": "component_clearance_unavailable"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "const": "geometry_availability"
+            },
+            "rule_source": {
+              "const": "implicit"
+            },
+            "measure": false
+          },
+          "required": [
+            "reason",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source"
+          ]
+        }
+      ]
+    },
+    "reference_result": {
+      "type": "object",
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/subject"
+        },
+        "reference": {
+          "$ref": "#/$defs/reference"
+        },
+        "outcome": {
+          "$ref": "#/$defs/outcome"
+        },
+        "relation": {
+          "enum": [
+            "separated",
+            "touching",
+            "penetrating"
+          ]
+        },
+        "distance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "horizontal_distance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vertical_gap_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "on_first_nm": {
+          "$ref": "#/$defs/board_point_3d"
+        },
+        "on_second_nm": {
+          "$ref": "#/$defs/board_point_3d"
+        },
+        "required_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/point"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "rule_source": {
+          "type": "string"
+        },
+        "measure": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "reference",
+        "outcome"
+      ],
+      "oneOf": [
+        {
+          "title": "Clear: no finding",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "verified_clear",
+                "approximate_clear"
+              ]
+            },
+            "relation": false,
+            "required_nm": false,
+            "reason": false,
+            "kind": false,
+            "message": false,
+            "at": false,
+            "items": false,
+            "rule_id": false,
+            "rule_source": false,
+            "measure": false
+          },
+          "required": [
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm"
+          ]
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "violation"
+            },
+            "reason": false,
+            "kind": {
+              "const": "reference_clearance"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "enum": [
+                "min_clearance_nm",
+                "vertical_gap_nm"
+              ]
+            },
+            "rule_source": {
+              "const": "sources"
+            },
+            "measure": {
+              "$ref": "#/$defs/length"
+            }
+          },
+          "required": [
+            "relation",
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm",
+            "required_nm",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source",
+            "measure"
+          ]
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "approximate_violation"
+            },
+            "reason": false,
+            "kind": {
+              "const": "reference_clearance"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "enum": [
+                "min_clearance_nm",
+                "vertical_gap_nm"
+              ]
+            },
+            "rule_source": {
+              "const": "sources"
+            },
+            "measure": {
+              "$ref": "#/$defs/length"
+            },
+            "relation": false
+          },
+          "required": [
+            "distance_nm",
+            "horizontal_distance_nm",
+            "vertical_gap_nm",
+            "on_first_nm",
+            "on_second_nm",
+            "required_nm",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source",
+            "measure"
+          ]
+        },
+        {
+          "title": "Not checked",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "missing",
+                "unsupported"
+              ]
+            },
+            "relation": false,
+            "required_nm": false,
+            "distance_nm": false,
+            "horizontal_distance_nm": false,
+            "vertical_gap_nm": false,
+            "on_first_nm": false,
+            "on_second_nm": false,
+            "kind": {
+              "const": "reference_clearance_unavailable"
+            },
+            "items": {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "rule_id": {
+              "const": "geometry_availability"
+            },
+            "rule_source": {
+              "const": "implicit"
+            },
+            "measure": false
+          },
+          "required": [
+            "reason",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source"
+          ]
+        }
+      ]
+    },
+    "height_result": {
+      "type": "object",
+      "properties": {
+        "board": {
+          "$ref": "#/$defs/board_target"
+        },
+        "footprint": {
+          "type": "string"
+        },
+        "component": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/point"
+        },
+        "side": {
+          "enum": [
+            "front",
+            "back"
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "within_limit",
+            "exceeds_limit",
+            "no_body",
+            "missing",
+            "unsupported"
+          ]
+        },
+        "height_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_height_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reason": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/kind"
+        },
+        "message": {
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/point"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "rule_source": {
+          "type": "string"
+        },
+        "measure": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "footprint",
+        "reference",
+        "origin",
+        "side",
+        "outcome"
+      ],
+      "oneOf": [
+        {
+          "title": "Within the limit: no finding",
+          "properties": {
+            "outcome": {
+              "const": "within_limit"
+            },
+            "max_height_nm": false,
+            "reason": false,
+            "kind": false,
+            "message": false,
+            "at": false,
+            "items": false,
+            "rule_id": false,
+            "rule_source": false,
+            "measure": false
+          },
+          "required": [
+            "height_nm"
+          ]
+        },
+        {
+          "title": "No body: no finding",
+          "properties": {
+            "outcome": {
+              "const": "no_body"
+            },
+            "height_nm": false,
+            "max_height_nm": false,
+            "reason": false,
+            "kind": false,
+            "message": false,
+            "at": false,
+            "items": false,
+            "rule_id": false,
+            "rule_source": false,
+            "measure": false
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "exceeds_limit"
+            },
+            "reason": false,
+            "kind": {
+              "const": "component_height"
+            },
+            "items": {
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "rule_id": {
+              "const": "max_height_nm"
+            },
+            "rule_source": {
+              "const": "sources"
+            },
+            "measure": {
+              "$ref": "#/$defs/length"
+            }
+          },
+          "required": [
+            "height_nm",
+            "max_height_nm",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source",
+            "measure"
+          ]
+        },
+        {
+          "title": "Not checked",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "missing",
+                "unsupported"
+              ]
+            },
+            "height_nm": false,
+            "max_height_nm": false,
+            "kind": {
+              "const": "component_height_unavailable"
+            },
+            "items": {
+              "minItems": 1,
+              "maxItems": 1
+            },
+            "rule_id": {
+              "const": "geometry_availability"
+            },
+            "rule_source": {
+              "const": "implicit"
+            },
+            "measure": false
+          },
+          "required": [
+            "reason",
+            "kind",
+            "message",
+            "at",
+            "items",
+            "rule_id",
+            "rule_source"
+          ]
+        }
+      ]
+    },
+    "report": {
+      "type": "object",
+      "properties": {
+        "board": {
+          "$ref": "#/$defs/board_target"
+        },
+        "min_clearance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vertical": {
+          "$ref": "#/$defs/vertical"
+        },
+        "max_height_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sources": {
+          "$ref": "#/$defs/sources"
+        },
+        "checked_pairs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_no_body_components": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/counts"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/clearance_result"
+          }
+        },
+        "height_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/height_result"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "min_clearance_nm",
+        "vertical",
+        "sources",
+        "checked_pairs",
+        "skipped_no_body_components",
+        "counts",
+        "findings"
+      ]
+    },
+    "reference_report": {
+      "type": "object",
+      "properties": {
+        "board": {
+          "$ref": "#/$defs/board_target"
+        },
+        "min_clearance_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vertical": {
+          "$ref": "#/$defs/vertical"
+        },
+        "max_height_nm": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sources": {
+          "$ref": "#/$defs/sources"
+        },
+        "checked_pairs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_no_body_components": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/counts"
+        },
+        "reference": {
+          "$ref": "#/$defs/reference"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference_result"
+          }
+        },
+        "height_checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/height_result"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "board",
+        "min_clearance_nm",
+        "vertical",
+        "sources",
+        "checked_pairs",
+        "skipped_no_body_components",
+        "counts",
+        "findings",
+        "reference"
+      ]
+    }
+  }
+}

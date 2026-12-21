@@ -227,7 +227,7 @@ pub use super::relations::advisory::RelationAdvisory;
 mod reporting;
 pub(crate) use reporting::Origin;
 #[cfg(test)]
-mod finding_tests;
+pub(super) mod finding_tests;
 pub mod waivers;
 pub use waivers::Measure;
 
@@ -763,7 +763,7 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
 }
 
 /// Format a length for messages in millimeters, independent of the viewer's display units.
-fn mm(nm: f64) -> String {
+pub(super) fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
 }
 

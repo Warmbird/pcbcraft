@@ -10,6 +10,9 @@
 //! Tessellated STEP bodies produce [`PairOutcome::ApproximateClear`] or
 //! [`PairOutcome::ApproximateViolation`], and missing or unsupported geometry is reported
 //! explicitly rather than skipped or promoted to a verified pass.
+//!
+//! Rows that fail or could not be checked also carry the finding fields of `pcb.check_design`;
+//! see [`Finding`].
 
 use super::{
     model_pose::{
@@ -42,6 +45,10 @@ use std::{
     },
 };
 use uuid::Uuid;
+
+pub(crate) mod findings;
+use findings::Party;
+pub use findings::{ClearanceLimit, Finding, FindingKind};
 
 /// Read-only command checking 3D clearance between scoped placed components.
 pub const CHECK_COMPONENT_CLEARANCE: &str = "pcb.check_component_clearance";
@@ -214,6 +221,9 @@ pub enum PairOutcome {
         distance_nm: i64,
         horizontal_distance_nm: i64,
         vertical_gap_nm: i64,
+        /// Which limit `required_nm` is; reported as the finding's `rule_id`.
+        #[serde(skip)]
+        limit: ClearanceLimit,
         required_nm: i64,
         on_first_nm: [i64; 3],
         on_second_nm: [i64; 3],
@@ -225,6 +235,9 @@ pub enum PairOutcome {
         distance_nm: i64,
         horizontal_distance_nm: i64,
         vertical_gap_nm: i64,
+        /// Which limit `required_nm` is; reported as the finding's `rule_id`.
+        #[serde(skip)]
+        limit: ClearanceLimit,
         required_nm: i64,
         on_first_nm: [i64; 3],
         on_second_nm: [i64; 3],
@@ -255,6 +268,9 @@ pub struct ComponentClearanceFinding {
     pub second: ComponentIdentity,
     #[serde(flatten)]
     pub outcome: PairOutcome,
+    /// The shared finding fields; `None` when the pair is clear.
+    #[serde(flatten)]
+    pub finding: Option<Finding>,
 }
 
 /// Scoped body-height outcome measured above each component's mounting face.
@@ -275,6 +291,9 @@ pub struct ComponentHeightFinding {
     pub component: ComponentIdentity,
     #[serde(flatten)]
     pub outcome: HeightOutcome,
+    /// The shared finding fields; `None` within the limit and for a component without a body.
+    #[serde(flatten)]
+    pub finding: Option<Finding>,
 }
 
 /// Complete, deterministic component clearance report for one board and rule.
@@ -285,6 +304,8 @@ pub struct Report {
     pub vertical: VerticalMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_height_nm: Option<u64>,
+    /// Where each limit came from, keyed by the `rule_id` of the findings that use it.
+    pub sources: BTreeMap<&'static str, super::rules::Source>,
     pub checked_pairs: usize,
     pub skipped_no_body_components: usize,
     pub counts: BTreeMap<PairOutcomeKind, usize>,
@@ -323,6 +344,9 @@ pub struct ReferenceClearanceFinding {
     pub reference: ReferenceIdentity,
     #[serde(flatten)]
     pub outcome: PairOutcome,
+    /// The shared finding fields; `None` when the subject is clear of the reference.
+    #[serde(flatten)]
+    pub finding: Option<Finding>,
 }
 
 /// Complete, deterministic clearance report comparing the board solid and scoped components
@@ -335,6 +359,8 @@ pub struct ReferenceReport {
     pub vertical: VerticalMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_height_nm: Option<u64>,
+    /// Where each limit came from, keyed by the `rule_id` of the findings that use it.
+    pub sources: BTreeMap<&'static str, super::rules::Source>,
     pub checked_pairs: usize,
     pub skipped_no_body_components: usize,
     pub counts: BTreeMap<PairOutcomeKind, usize>,
@@ -588,6 +614,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         distance_nm: m.distance_nm,
                         horizontal_distance_nm: m.distance_nm,
                         vertical_gap_nm: v_gap,
+                        limit: ClearanceLimit::Horizontal,
                         required_nm: rule.min_clearance_nm,
                         on_first_nm: m.on_subject_nm,
                         on_second_nm: m.on_reference_nm,
@@ -608,6 +635,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         distance_nm: m.distance_nm,
                         horizontal_distance_nm: m.distance_nm,
                         vertical_gap_nm: v_gap,
+                        limit: ClearanceLimit::Horizontal,
                         required_nm: rule.min_clearance_nm,
                         on_first_nm: m.on_subject_nm,
                         on_second_nm: m.on_reference_nm,
@@ -636,16 +664,17 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         }
                     } else {
                         let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
-                        let required_nm = if mh.distance_nm == 0 && relh == Relation::Penetrating && z_disjoint_or_touching {
-                            vertical_gap_nm
+                        let (limit, required_nm) = if mh.distance_nm == 0 && relh == Relation::Penetrating && z_disjoint_or_touching {
+                            (ClearanceLimit::Vertical, vertical_gap_nm)
                         } else {
-                            rule.min_clearance_nm
+                            (ClearanceLimit::Horizontal, rule.min_clearance_nm)
                         };
                         PairOutcome::Violation {
                             relation: rel3d.into(),
                             distance_nm: m3d.distance_nm,
                             horizontal_distance_nm: mh.distance_nm,
                             vertical_gap_nm: v_gap,
+                            limit,
                             required_nm,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
@@ -660,6 +689,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                             distance_nm: 0,
                             horizontal_distance_nm: mh.distance_nm,
                             vertical_gap_nm: v_gap,
+                            limit: ClearanceLimit::Horizontal,
                             required_nm: rule.min_clearance_nm,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
@@ -707,15 +737,16 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                                 let local_v_gap = mhb.on_subject_nm[2].abs_diff(mhb.on_reference_nm[2]).min(i64::MAX as u64) as i64;
                                 let local_3d = euclidean_distance_nm(mhb.on_subject_nm, mhb.on_reference_nm);
                                 let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
-                                let required_nm = if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
-                                    vertical_gap_nm
+                                let (limit, required_nm) = if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
+                                    (ClearanceLimit::Vertical, vertical_gap_nm)
                                 } else {
-                                    rule.min_clearance_nm
+                                    (ClearanceLimit::Horizontal, rule.min_clearance_nm)
                                 };
                                 PairOutcome::ApproximateViolation {
                                     distance_nm: local_3d,
                                     horizontal_distance_nm: mhb.distance_nm,
                                     vertical_gap_nm: local_v_gap,
+                                    limit,
                                     required_nm,
                                     on_first_nm: mhb.on_subject_nm,
                                     on_second_nm: mhb.on_reference_nm,
@@ -806,6 +837,18 @@ fn evaluate_component_height(
     }
 }
 
+/// Measure one component's height and report it, with its finding when it fails or is unchecked.
+fn height_row(
+    identity: &ComponentIdentity,
+    geom: ComponentGeometry<'_>,
+    max_height_nm: u64,
+    declared_thickness_nm: Option<i64>,
+) -> ComponentHeightFinding {
+    let outcome = evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm);
+    let finding = findings::height_finding(identity, &outcome);
+    ComponentHeightFinding { component: identity.clone(), outcome, finding }
+}
+
 fn build_report<'a>(
     board: BoardView<'_>,
     rule: ComponentClearanceRule,
@@ -828,7 +871,14 @@ fn build_report<'a>(
             continue;
         };
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ComponentClearanceFinding { first: first.clone(), second: second.clone(), outcome });
+        let finding = findings::pair_finding(
+            (FindingKind::ComponentClearance, FindingKind::ComponentClearanceUnavailable),
+            &Party::component(first, geometries[i]),
+            &Party::component(second, geometries[j]),
+            rule.vertical,
+            &outcome,
+        );
+        findings.push(ComponentClearanceFinding { first: first.clone(), second: second.clone(), outcome, finding });
     }
 
     let height_checks = rule.max_height_nm.map(|max_height_nm| {
@@ -836,10 +886,7 @@ fn build_report<'a>(
             .components
             .iter()
             .zip(geometries.iter())
-            .map(|(identity, &geom)| ComponentHeightFinding {
-                component: identity.clone(),
-                outcome: evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm),
-            })
+            .map(|(identity, &geom)| height_row(identity, geom, max_height_nm, declared_thickness_nm))
             .collect()
     });
 
@@ -852,6 +899,7 @@ fn build_report<'a>(
         min_clearance_nm: rule.min_clearance_nm,
         vertical: rule.vertical,
         max_height_nm: rule.max_height_nm,
+        sources: findings::sources(rule),
         checked_pairs: findings.len(),
         skipped_no_body_components,
         counts,
@@ -967,9 +1015,19 @@ fn build_reference_report<'a>(
     let mut counts = BTreeMap::new();
     let skipped_no_body_components = geometries.iter().filter(|g| matches!(g, ComponentGeometry::NoBody)).count();
 
+    let row = |subject: ReferenceSubjectIdentity, geometry: ComponentGeometry<'a>, outcome: PairOutcome| {
+        let finding = findings::pair_finding(
+            (FindingKind::ReferenceClearance, FindingKind::ReferenceClearanceUnavailable),
+            &Party::subject(&subject, geometry),
+            &Party::reference(&reference, reference_geometry),
+            rule.vertical,
+            &outcome,
+        );
+        ReferenceClearanceFinding { subject, reference: reference.clone(), outcome, finding }
+    };
     if let Some(outcome) = evaluate_labeled_pair("board", board_geometry, &reference.id, reference_geometry, rule, false, false) {
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ReferenceClearanceFinding { subject: ReferenceSubjectIdentity::Board { board }, reference: reference.clone(), outcome });
+        findings.push(row(ReferenceSubjectIdentity::Board { board }, board_geometry, outcome));
     }
 
     for (identity, &geom) in components.iter().zip(geometries.iter()) {
@@ -977,22 +1035,11 @@ fn build_reference_report<'a>(
             continue;
         };
         *counts.entry(outcome.kind()).or_default() += 1;
-        findings.push(ReferenceClearanceFinding {
-            subject: ReferenceSubjectIdentity::Component(identity.clone()),
-            reference: reference.clone(),
-            outcome,
-        });
+        findings.push(row(ReferenceSubjectIdentity::Component(identity.clone()), geom, outcome));
     }
 
     let height_checks = rule.max_height_nm.map(|max_height_nm| {
-        components
-            .iter()
-            .zip(geometries.iter())
-            .map(|(identity, &geom)| ComponentHeightFinding {
-                component: identity.clone(),
-                outcome: evaluate_component_height(identity, geom, max_height_nm, declared_thickness_nm),
-            })
-            .collect()
+        components.iter().zip(geometries.iter()).map(|(identity, &geom)| height_row(identity, geom, max_height_nm, declared_thickness_nm)).collect()
     });
 
     ReferenceReport {
@@ -1001,6 +1048,7 @@ fn build_reference_report<'a>(
         min_clearance_nm: rule.min_clearance_nm,
         vertical: rule.vertical,
         max_height_nm: rule.max_height_nm,
+        sources: findings::sources(rule),
         checked_pairs: findings.len(),
         skipped_no_body_components,
         counts,

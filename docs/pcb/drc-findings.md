@@ -77,6 +77,52 @@ Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,
 and the rule metadata is neither part of `measure` nor stored in a waiver.
 
+## 3D clearance and height findings
+
+`pcb.check_component_clearance` reports problems with the same `kind`, `message`,
+`at`, `items`, `rule_id`, `rule_source` and `measure` fields. They sit on the rows
+of `findings` and `height_checks`, beside the 3D identities and outcome. A row
+without `kind` found no problem: the pair is clear, or the component is within
+the height limit or has no body. The [version 1 3D output schema](../schemas/component-clearance-report-v1.schema.json)
+describes the whole result.
+
+For example, this pair needs another 0.1 mm of horizontal clearance (identities
+and closest points omitted):
+
+```json
+{"outcome":"violation","kind":"component_clearance","message":"U1 and C2 are 0.500 mm apart horizontally, below the 0.600 mm minimum","at":{"x_nm":3250000,"y_nm":-3000000},"items":["footprint-1","footprint-2"],"rule_id":"min_clearance_nm","rule_source":"sources","measure":{"value":500000,"limit":600000}}
+```
+
+| Kind | Rule ID | Requirement |
+| --- | --- | --- |
+| `component_clearance`, `reference_clearance` | `min_clearance_nm` | Minimum horizontal gap. |
+| `component_clearance`, `reference_clearance` | `vertical_gap_nm` | Minimum vertical gap, for bodies that overlap in plan view in `finite` mode. |
+| `component_height` | `max_height_nm` | Maximum height above the mounting face. |
+| `component_clearance_unavailable`, `reference_clearance_unavailable`, `component_height_unavailable` | `geometry_availability` | Missing or unsupported geometry; nothing was measured. |
+
+- **Items:** a component pair lists both footprint IDs in the order of `first` and
+  `second`. A height finding lists one.
+- **Mechanical reference:** the engine's check against a placed reference, such as
+  an enclosure, lists the board UUID or a footprint ID, then the reference ID. No
+  command or window runs that check yet.
+- **Location:** `at` is midway between the two closest points of a measured pair,
+  in ordinary board coordinates with Y down. `on_first_nm` and `on_second_nm` keep
+  the 3D points in the model frame, with Y up. Without a measurement, `at` is the
+  origin of the component that lacks geometry, or of the first component listed
+  when the reference lacks it or the comparison itself failed. A board comparison
+  without a measurement uses 0, 0.
+- **Measured or estimated:** read `outcome`. `violation` was measured exactly.
+  `approximate_violation` is a mesh estimate, and its message starts with
+  "Mesh estimate". Neither `approximate_clear` nor an unavailable kind is a
+  verified pass.
+- **Contact:** touching and overlapping bodies both measure 0, so a limit of 0 can
+  show as equality. `relation` tells them apart in an exact measurement.
+- **Sources:** every limit comes from the request, so `sources[rule_id]` is
+  `{"kind":"request"}`.
+
+Findings follow board order, and the same project and request give the same result.
+`pcb.check_design` does not run these checks, and these findings cannot be waived.
+
 ## Paging through a report
 
 `total` and `counts` exclude waived findings. Each page lists up to 1,000

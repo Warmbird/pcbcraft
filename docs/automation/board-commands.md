@@ -150,8 +150,8 @@ omitting `second` checks pairs within `first`. Optional `max_height_nm` also
 reports each matched component's body height above its mounting face (`z = 0`
 on `front`, `z = -finished_thickness_nm` on `back`).
 
-`component_clearance` returns the board target, rule settings, `checked_pairs`,
-`skipped_no_body_components`, `counts`, deterministic `findings` (each carrying
+`component_clearance` returns the board target, rule settings and their
+`sources`, `checked_pairs`, `skipped_no_body_components`, `counts`, deterministic `findings` (each carrying
 both component identities, measured distances and board-frame witness points)
 and optional `height_checks`. Only construction-proven analytic geometry yields
 `verified_clear`; tessellated STEP models yield `approximate_clear` or
@@ -159,6 +159,11 @@ and optional `height_checks`. Only construction-proven analytic geometry yields
 unbound placements, missing records/bytes, hash mismatches, refused solids or
 undeclared board thickness on bottom placements) is reported explicitly as
 `missing` or `unsupported` rather than skipped or promoted to a pass.
+
+A `findings` or `height_checks` row that fails or could not be checked also has
+`kind`, `message`, `at`, `items`, `rule_id`, `rule_source` and, when something
+was measured, `measure`, in the same form as a `pcb.check_design` finding. A row
+without `kind` found no problem. See [3D clearance and height findings](../pcb/drc-findings.md#3d-clearance-and-height-findings).
 
 ## Assembly orientation check
 

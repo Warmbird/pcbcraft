@@ -356,11 +356,11 @@ fn finding_class_limits_do_not_report_the_weaker_baseline_as_required() {
     }
 }
 
-fn schema() -> &'static Value {
+pub(in crate::board) fn schema() -> &'static Value {
     static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     SCHEMA.get_or_init(|| {
         let schema = serde_json::from_str(include_str!("../../../../../docs/schemas/drc-report-v1.schema.json")).unwrap();
-        draft2020_12::check_schema(&schema);
+        draft2020_12::check_schema(&schema, "https://pcbcraft.dev/schemas/drc-report-v1.schema.json");
         schema
     })
 }
@@ -562,17 +562,17 @@ fn pages_preserve_totals_and_fingerprint_with_rule_metadata() {
     }
 }
 
-/// Fail-closed Draft 2020-12 subset evaluator for the checked-in `drc-report-v1.schema.json`.
+/// Fail-closed Draft 2020-12 subset evaluator for the checked-in report schemas.
 /// Any unrecognized keyword panics rather than silently passing.
-mod draft2020_12 {
+pub(in crate::board) mod draft2020_12 {
     use serde_json::Value;
     use uuid::Uuid;
 
     /// Verify schema meta-headers, keyword names, and `$ref` targets before validating instances.
-    pub fn check_schema(root: &Value) {
+    pub fn check_schema(root: &Value, id: &str) {
         let obj = root.as_object().expect("schema root must be an object");
         assert_eq!(obj.get("$schema").and_then(Value::as_str), Some("https://json-schema.org/draft/2020-12/schema"));
-        assert_eq!(obj.get("$id").and_then(Value::as_str), Some("https://pcbcraft.dev/schemas/drc-report-v1.schema.json"));
+        assert_eq!(obj.get("$id").and_then(Value::as_str), Some(id));
         check_node(root, root);
     }
 

@@ -330,7 +330,7 @@ fn a_record_used_both_ways_is_checked_once() {
 /// and that tessellated STEP models never report `verified_clear`.
 #[test]
 fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_states() {
-    use crate::board::component_clearance::CHECK_COMPONENT_CLEARANCE;
+    use crate::board::component_clearance::{CHECK_COMPONENT_CLEARANCE, findings::tests::validate_reply};
     if !pcbcraft_geometry::HAS_STEP_KERNEL {
         return;
     }
@@ -423,6 +423,11 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
         .unwrap();
     assert_eq!(tight_finite["component_clearance"]["findings"][0]["outcome"], "approximate_violation");
     assert_eq!(tight_finite["component_clearance"]["findings"][0]["required_nm"], 2_000_000);
+    validate_reply(&tight_finite);
+    let row = &tight_finite["component_clearance"]["findings"][0];
+    assert_eq!((&row["kind"], &row["rule_id"]), (&json!("component_clearance"), &json!("vertical_gap_nm")), "{row}");
+    assert_eq!(row["measure"], json!({"value":row["vertical_gap_nm"],"limit":2_000_000}), "{row}");
+    assert!(row["message"].as_str().unwrap().starts_with("Mesh estimate: "), "{row}");
 
     // Same stacked pair under infinite vertical mode ignores the 1.6 mm vertical gap and violates.
     let infinite = session
@@ -439,9 +444,11 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
     assert_eq!(infinite["component_clearance"]["findings"][0]["outcome"], "approximate_violation");
     assert_eq!(infinite["component_clearance"]["findings"][0]["horizontal_distance_nm"], 0);
     assert_eq!(infinite["component_clearance"]["findings"][0]["vertical_gap_nm"], 1_600_000);
+    validate_reply(&infinite);
 
     // Full-board check skips `no_body` (fiducial), reports `missing` for unbound-c and `unsupported` for bad-d.
     let full = session.execute(CHECK_COMPONENT_CLEARANCE, &json!({"min_clearance_nm":500_000,"max_height_nm":500_000})).unwrap();
+    validate_reply(&full);
     let full_cc = &full["component_clearance"];
     assert_eq!(full_cc["skipped_no_body_components"], 1);
     // 4 non-no_body components -> 6 pairs:
@@ -625,6 +632,10 @@ fn single_bound_step_placement_colliding_with_enclosure_reports_reference_violat
         )
         .unwrap();
     assert_eq!(report, repeat, "reference clearance report must repeat deterministically");
+    crate::board::component_clearance::findings::tests::validate_reference_report(&report);
+    let finding = report.findings[1].finding.as_ref().unwrap();
+    assert_eq!(finding.items, [fp_id.clone(), "enclosure-step-1".to_owned()]);
+    assert!(finding.message.starts_with("Mesh estimate: ") && finding.message.contains("Enclosure Lid"), "{}", finding.message);
     assert_eq!(report.checked_pairs, 2);
     assert_eq!(report.counts.get(&PairOutcomeKind::VerifiedClear), None);
     assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateClear), Some(&1));
