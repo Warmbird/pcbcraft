@@ -32705,7 +32705,8 @@
                   "mask_sliver",
                   "parallel_run",
                   "decoupling_distance",
-                  "rule_area"
+                  "rule_area",
+                  "jumper_nets"
                 ]
               },
               "measure": {
