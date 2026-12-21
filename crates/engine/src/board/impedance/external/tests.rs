@@ -529,11 +529,11 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
 /// Native format 97 opt-in persistence, round-trip of current and stale records, header gates,
 /// coexistence with format 88 solder mask rules, and Undo/Redo symmetry.
 #[test]
-fn persists_under_board_format_97_with_undo_redo_and_strict_header_gates() {
+fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {
     let mut s = fixture();
     let before = s.snapshot().unwrap();
     let plain = save(&s);
-    assert_ne!(board_format(&plain), "pcbcraft-board/97");
+    assert_ne!(board_format(&plain), "pcbcraft-board/101");
     let layers = copper_layers(&s);
     let rev = current_stack_rev(&s);
 
@@ -554,7 +554,7 @@ fn persists_under_board_format_97_with_undo_redo_and_strict_header_gates() {
     );
     let id = imported["external_impedance_result"]["id"].clone();
     let with_import = save(&s);
-    assert_eq!(board_format(&with_import), "pcbcraft-board/97");
+    assert_eq!(board_format(&with_import), "pcbcraft-board/101");
     let diff = crate::board::diff::compare_all(&before, s.project().unwrap(), before.board_target().unwrap()).unwrap();
     assert_eq!(diff.also_changed, [crate::board::diff::BoardData::ExternalImpedanceResults]);
 
@@ -588,22 +588,22 @@ fn persists_under_board_format_97_with_undo_redo_and_strict_header_gates() {
     assert_eq!(missing_setup["reasons"], json!(["board has no stackup setup"]));
     assert!(!missing_setup["label"].as_str().unwrap().contains("changed"));
 
-    for earlier in ["pcbcraft-board/88", "pcbcraft-board/95", "pcbcraft-board/96"] {
+    for earlier in ["pcbcraft-board/88", "pcbcraft-board/95", "pcbcraft-board/96", "pcbcraft-board/97", "pcbcraft-board/100"] {
         let mut relabeled = with_import.clone();
-        relabeled.insert(path.clone(), text.replacen("pcbcraft-board/97", earlier, 1).into_bytes());
-        assert!(decode_documents(&relabeled).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/97"));
+        relabeled.insert(path.clone(), text.replacen("pcbcraft-board/101", earlier, 1).into_bytes());
+        assert!(decode_documents(&relabeled).unwrap_err().contains("external_impedance_results require board format pcbcraft-board/101"));
     }
 
     let plain_text = String::from_utf8(plain[&path].clone()).unwrap();
     let start = plain_text.find("pcbcraft-board/").unwrap();
     let end = start + plain_text[start..].find('"').unwrap();
-    let mut empty_97 = plain.clone();
-    empty_97.insert(path.clone(), format!("{}pcbcraft-board/97{}", &plain_text[..start], &plain_text[end..]).into_bytes());
-    assert!(decode_documents(&empty_97).unwrap_err().contains("requires a nonempty array"));
+    let mut empty_101 = plain.clone();
+    empty_101.insert(path.clone(), format!("{}pcbcraft-board/101{}", &plain_text[..start], &plain_text[end..]).into_bytes());
+    assert!(decode_documents(&empty_101).unwrap_err().contains("requires a nonempty array"));
 
-    let mut as_98 = with_import.clone();
-    as_98.insert(path.clone(), text.replacen("pcbcraft-board/97", "pcbcraft-board/98", 1).into_bytes());
-    assert!(decode_documents(&as_98).unwrap_err().contains("saved by a newer PCBCraft in format pcbcraft-board/98"));
+    let mut as_102 = with_import.clone();
+    as_102.insert(path.clone(), text.replacen("pcbcraft-board/101", "pcbcraft-board/102", 1).into_bytes());
+    assert!(decode_documents(&as_102).unwrap_err().contains("saved by a newer PCBCraft in format pcbcraft-board/102"));
 
     // Coexists with format 88 solder mask rules, and stale historical records persist cleanly!
     let board_id = s.project().unwrap().board_target().unwrap().board;
@@ -616,7 +616,7 @@ fn persists_under_board_format_97_with_undo_redo_and_strict_header_gates() {
     setup["stackup"]["strata"][1]["thickness_nm"] = json!(240_000);
     apply(&mut s, SET_BOARD_SETUP, json!({"setup": setup}));
     let stale_saved = save(&s);
-    assert_eq!(board_format(&stale_saved), "pcbcraft-board/97");
+    assert_eq!(board_format(&stale_saved), "pcbcraft-board/101");
     let reopened_stale = decode_documents(&stale_saved).unwrap();
     assert_eq!(encode_documents(reopened_stale.clone()).unwrap(), stale_saved);
     let mut stale_session = Session::default();
