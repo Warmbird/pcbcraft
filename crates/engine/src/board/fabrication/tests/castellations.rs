@@ -1223,7 +1223,7 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     assert!(s.project().unwrap().board.castellations.is_empty());
     let inspected = s.inspect();
     assert!(inspected["project"]["boards"][0].get("castellations").is_none(), "{inspected}");
-    let board_path = s.project().unwrap().board_document_path();
+    let board_path = s.project().unwrap().board_document_path().unwrap();
     let saved_after_fp = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_after_fp = std::str::from_utf8(&saved_after_fp[&board_path]).unwrap();
     assert!(!board_after_fp.contains("pcbcraft-board/101"), "{board_after_fp}");
