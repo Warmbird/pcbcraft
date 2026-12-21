@@ -298,6 +298,14 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in ratings.into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
+    if let Some(pairs) = report.differential_pair() {
+        for finding in &pairs.findings {
+            add(finding.severity, finding.rule, &finding.message, None);
+        }
+        for finding in &pairs.shared_net_findings {
+            add(finding.severity, finding.rule, &finding.message, None);
+        }
+    }
     let unlisted = report.total_findings.saturating_sub(found.len());
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);

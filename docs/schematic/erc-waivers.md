@@ -34,6 +34,8 @@ for example, keeps its voltage rating waiver.
 | Net with inputs but no driver, or with conflicting drivers | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
+| Missing differential-pair net | The pair's ID, the missing side and member ID, its state, and the present side's net ID and name |
+| Net in more than one differential pair | The shared net's ID and name, and each pair's ID, name, polarity and original member ID |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
 report counts but does not list.
@@ -78,7 +80,7 @@ large for one reply, `waived` is shortened last, and `waived_truncated` is then 
 the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
-hierarchy, driver, pin conflict or voltage rating rules. For a count of every rule that ignores waivers, use
+hierarchy, driver, pin conflict, voltage rating or differential pair rules. For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a

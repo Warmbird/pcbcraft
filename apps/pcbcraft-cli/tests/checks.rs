@@ -12,7 +12,7 @@ use std::{
 use pcbcraft_engine::{
     ADD_TRACKS, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, Session, SessionScope,
     board::{drawing::ADD_DRAWING, fabrication::review::Package, output_recipe::SET_OUTPUT_RECIPE, setup::LayerPurpose, zones::ADD_ZONE},
-    erc,
+    erc, net_labels, nets,
 };
 use serde_json::{Value, json};
 
@@ -287,4 +287,72 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     assert!(!dir.path().join("none.zip").exists());
     let taken = run(dir.path(), &["export", "board.pc", "Fab", "by-id.zip"]);
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
+}
+
+/// Differential-pair ERC errors (both missing members and a net in multiple pairs) are listed
+/// in full, fail `check --erc` with status 3, and pass once waived.
+#[test]
+fn differential_pair_errors_are_listed_and_pass_when_waived() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    for (index, name) in ["A_P", "A_N", "B_P", "B_N"].iter().enumerate() {
+        let params = json!({"name": name, "style": "local", "x_nm": index as i64 * 25_400_000, "y_nm": 0, "expected_revision": session.revision()});
+        session.apply(net_labels::ADD, &params).unwrap();
+    }
+    let inspected = session.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = |name: &str| {
+        inspected["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|net| net["names"].as_array().unwrap().iter().any(|n| n.as_str() == Some(name)))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (a_p, a_n, b_p, b_n) = (net_id("A_P"), net_id("A_N"), net_id("B_P"), net_id("B_N"));
+    let b_p_label = session.project().unwrap().net_labels().iter().find(|label| label.name == "B_P").unwrap().object_id();
+    for (id, name, positive, negative) in [
+        ("00000000-0000-0000-0000-000000009001", "A", a_p.as_str(), a_n.as_str()),
+        ("00000000-0000-0000-0000-000000009002", "B", b_p.as_str(), b_n.as_str()),
+    ] {
+        let params = json!({"pair": id, "name": name, "positive": positive, "negative": negative, "expected_revision": session.revision()});
+        session.apply(nets::CREATE_PAIR, &params).unwrap();
+    }
+    let merge = json!({"id": b_p_label, "name": "A_P", "style": "local", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": session.revision()});
+    session.apply(net_labels::SET, &merge).unwrap();
+    save(&session, dir.path());
+
+    let failing = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(failing.status.code(), Some(3), "{} {}", text(&failing.stdout), text(&failing.stderr));
+    let summary = text(&failing.stdout);
+    assert!(summary.starts_with("ERC: 3 errors, 0 warnings\n"), "{summary}");
+    assert!(summary.contains("  error: missing positive net · Missing positive net for differential pair A (negative net A_N).\n"), "{summary}");
+    assert!(summary.contains("  error: missing positive net · Missing positive net for differential pair B (negative net B_N).\n"), "{summary}");
+    assert!(
+        summary.contains("  error: net in multiple pairs · Net A_P belongs to more than one differential pair: A (positive) and B (positive).\n"),
+        "{summary}"
+    );
+    assert!(!summary.contains("not listed in detail"), "{summary}");
+
+    let dp = &session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][7]["result"]["differential_pair_check"];
+    let keys = dp["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(dp["shared_net_findings"].as_array().unwrap())
+        .map(|finding| finding["key"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 3);
+    for key in keys {
+        let waiver = json!({"finding": {"key": key}, "reason": "Reviewed pair topology", "expected_revision": session.revision()});
+        session.apply(erc::waivers::WAIVE, &waiver).unwrap();
+    }
+    save(&session, dir.path());
+
+    let passed = run(dir.path(), &["check", "board.pc", "--erc"]);
+    assert_eq!(passed.status.code(), Some(0), "{} {}", text(&passed.stdout), text(&passed.stderr));
+    assert_eq!(text(&passed.stdout), "ERC: 0 errors, 0 warnings\n  note: 3 findings waived\n");
 }
