@@ -446,9 +446,10 @@ impl PcbApp {
         }
     }
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
+    /// A submitted edit supersedes the Properties via-type preview, even when that edit is then refused.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
-        tracks.preparation.cancel_via_type_preview();
+        tracks.cancel_via_type_preview();
         let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
         if let Err(error) = tracks.preparation.request(edit, self.views.active.board.active_layer.clone(), sizes, true) {
             self.message = Some(error.into());
@@ -579,8 +580,6 @@ impl PcbApp {
                         }
                     }
                     ctx.request_repaint();
-                } else if !tracks.preparation.is_via_type_preview() && tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()) {
-                    tracks.via_type_preview = None;
                 }
             } else if let Some(completion) = completion {
                 let mut route = None;
@@ -654,6 +653,12 @@ impl PcbApp {
                         }
                     }
                 }
+                ctx.request_repaint();
+            }
+            // Escape, a tool, or another edit can cancel or replace the preview job before this poll,
+            // so a loading preview is kept only while its own job is still wanted.
+            if !tracks.preparation.is_via_type_preview() && tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()) {
+                tracks.via_type_preview = None;
                 ctx.request_repaint();
             }
             if tracks.preparation.busy()
