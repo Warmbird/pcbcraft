@@ -2,10 +2,10 @@
 //!
 //! The document carries board limits, net classes and scoped design rules in the fields and
 //! integer nanometres their own commands use, checked by the same functions. It leaves out
-//! everything tied to one design: which nets are in a class, differential pairs, matching groups,
+//! class memberships, differential pairs, matching groups,
 //! zones, keepouts, decoupling and waivers, as well as fabrication profiles and the stackup.
 //! A class's electrical intent, such as its working voltage, is left out too; an import keeps the
-//! value the receiving project has.
+//! value the receiving project has. Net selectors retain the exact persistent net IDs.
 //!
 //! [`plan`] compares a document with a project without changing it, and [`commands`] publishes an
 //! accepted comparison as one undo step.
@@ -33,10 +33,14 @@ mod tests;
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
 
-/// Rule sets without drill or slot extensions.
+/// Rule sets without drill or slot extensions or net scopes.
 pub const FORMAT: &str = "pcbcraft-rule-set/1";
-/// Rule sets with board or class drill or slot limits.
+/// Rule sets with board or class drill or slot limits but no net scopes.
 pub const HOLE_FORMAT: &str = "pcbcraft-rule-set/2";
+/// Rule sets with persistent net scopes, with or without drill or slot limits.
+pub const NET_FORMAT: &str = "pcbcraft-rule-set/3";
+/// Rule sets with board plane rules, with or without net scopes or drill or slot limits.
+pub const PLANE_FORMAT: &str = "pcbcraft-rule-set/4";
 /// Largest document in bytes, for input before parsing and for the canonical text.
 pub const MAX_BYTES: usize = 1_048_576;
 /// Return the rule set of one board without changing history.
@@ -148,7 +152,7 @@ pub struct ScopedRule {
     /// The dimension the rule sets.
     #[serde(deserialize_with = "crate::design_rules::rule_kind")]
     pub kind: Property,
-    /// The boards and classes the rule applies to, by their IDs in this file.
+    /// Board and class IDs in this file, and persistent net IDs that must be active at import.
     pub scope: Scope,
     /// The value in integer nanometres.
     pub value_nm: i64,
@@ -239,8 +243,14 @@ impl RuleSet {
         self.write_bounded(std::io::sink()).map(|_| ())
     }
 
-    /// Match the tag to the keys emitted by the board and class serializers.
+    /// Match the tag to the keys emitted by the scope, board and class serializers.
     fn required_format(&self) -> &'static str {
+        if self.board.as_ref().is_some_and(|board| board.planes.is_some()) {
+            return PLANE_FORMAT;
+        }
+        if self.scoped_rules.iter().flatten().any(|rule| rule.scope.nets.is_some()) {
+            return NET_FORMAT;
+        }
         let board = self.board.as_ref().is_some_and(|board| board.values.has_hole_limits());
         let classes = self.net_classes.iter().flatten().any(|class| net_classes::has_hole_limits(&class.rules));
         if board || classes { HOLE_FORMAT } else { FORMAT }
@@ -250,7 +260,12 @@ impl RuleSet {
     fn validate_fields(&self) -> Result<(), String> {
         let required = self.required_format();
         if self.format != required {
-            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}.", self.format));
+            let reason = match required {
+                PLANE_FORMAT => " for board.planes",
+                NET_FORMAT => " for scope.nets",
+                _ => "",
+            };
+            return Err(format!("Rule set format \"{}\" does not match the rules; expected {required}{reason}.", self.format));
         }
         if self.source_board.is_nil() {
             return Err("A rule set needs the ID of the board it came from.".into());
@@ -335,7 +350,7 @@ impl BoardView<'_> {
 pub(crate) fn document_schema() -> Value {
     json!({
         "type":"object", "required":["format","name","source_board"],
-        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT]}},
-        "description":format!("A complete {FORMAT} document, or {HOLE_FORMAT} with drill or slot limits")
+        "properties":{"format":{"type":"string","enum":[FORMAT, HOLE_FORMAT, NET_FORMAT, PLANE_FORMAT]}},
+        "description":format!("A complete {FORMAT} document, {HOLE_FORMAT} with drill or slot limits, {NET_FORMAT} with net scopes, or {PLANE_FORMAT} with plane rules")
     })
 }

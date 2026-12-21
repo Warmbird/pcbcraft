@@ -383,7 +383,7 @@ fn hatched_plane_is_unavailable_and_combines_with_saved_rule() {
     let mut params = crate::board::rules::set_rules_params(board, s.revision(), Some(limits));
     s.apply(SET_RULES, &params).unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&combined[&path]).contains("pcbcraft-board/99"));
+    assert!(String::from_utf8_lossy(&combined[&path]).contains(crate::persistence::PLANE_RULE_BOARD_FORMAT));
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
     params["expected_revision"] = json!(s.revision());
     params["planes"] = json!({});
@@ -393,4 +393,38 @@ fn hatched_plane_is_unavailable_and_combines_with_saved_rule() {
 
     set_rules(&mut s, json!(Values::default()), Some(json!({}))).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), hatched_only);
+}
+
+/// A waiver for a request-local `plane_perforation` finding (with no saved board plane rule)
+/// selects `PLANE_RULE_BOARD_FORMAT`, round-trips, and is refused under older board headers.
+#[test]
+fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
+    let (mut s, _, _) = plane(Connection::Solid);
+    let pitch = pitch(&s, 100_000);
+    via(&mut s, 10 * MM);
+    via(&mut s, 10 * MM + pitch);
+    let report = s.check_design(&json!({"min_plane_web_nm": 250_000})).unwrap();
+    let finding = &row(&report)[0];
+    let params = json!({
+        "finding": finding,
+        "reason": "Request-local plane web waiver",
+        "expected_revision": s.revision()
+    });
+    s.apply(crate::board::drc::waivers::WAIVE, &params).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&saved);
+    let text = String::from_utf8_lossy(&saved[&path]);
+    assert!(text.contains(crate::persistence::PLANE_RULE_BOARD_FORMAT), "{text}");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    // Older headers must refuse a `plane_perforation` waiver.
+    for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99"] {
+        let mut downgraded = saved.clone();
+        downgraded.insert(
+            path.clone(),
+            text.replace(crate::persistence::PLANE_RULE_BOARD_FORMAT, older).into_bytes(),
+        );
+        let err = decode_documents(&downgraded).err().unwrap();
+        assert!(err.contains(crate::persistence::PLANE_RULE_BOARD_FORMAT), "{older}: {err}");
+    }
 }

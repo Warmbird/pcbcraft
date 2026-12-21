@@ -244,7 +244,7 @@ null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
 
 A non-default plated or non-plated drill diameter or slot width limit selects
-`pcbcraft-rules/2` inside `pcbcraft-board/98` (or format 99 with a plane web rule). Only non-default bounds are written.
+`pcbcraft-rules/2` inside `pcbcraft-board/98` (`/99` when the board also has a blind or buried via, or `/100` with a plane web rule or its waiver). Only non-default bounds are written.
 Older rule records reject these keys, even when set to their default values. Resetting
 all eight bounds restores `pcbcraft-rules/1` and the board format required by the
 remaining data. Via limits alone do not change the format.
@@ -273,9 +273,9 @@ record, an empty list keeps that record with its ID; resetting to built-in defau
 
 The minimum plane web is written as an optional `planes` object
 (`{"min_plane_web_nm": 150000}`) after `parallel_runs`, only when it is set. A board that sets
-it saves as [`pcbcraft-board/99`](../formats/native-project-storage.md#plane-rules), so builds
+it (or carries a `plane_perforation` waiver) saves as [`pcbcraft-board/100`](../formats/native-project-storage.md#plane-rules), so builds
 that only read earlier formats report a newer board file. An empty, null or out-of-range
-`planes` is refused on load. A board that leaves it unset keeps its format and exact bytes,
+`planes` is refused on load. A board that leaves it unset (with no `plane_perforation` waiver) keeps its format and exact bytes,
 and clearing it restores them.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
@@ -286,7 +286,7 @@ the same intent. The legacy diagnostic single-document encoder refuses to discar
 rules. This slice does not change the project, board-folder or archive layout.
 
 Scoped [design rules](design-rules.md), with a stable id, a kind, a project,
-board or net-class scope, a priority and live/full enabling, are saved in the
+board, net-class or persistent-net scope, a priority and live/full enabling, are saved in the
 project beside the net classes; they do not change these defaults.
 
 The [net-class catalog and explicit-set resolver](../formats/net-classes.md) are available

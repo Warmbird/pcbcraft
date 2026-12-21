@@ -751,7 +751,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::CLASS_HOLE_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::PLANE_RULE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
@@ -1379,7 +1379,7 @@ fn no_pairs_cold_save_step_256_is_linear_and_byte_exact() {
         for i in 0..(16 * scale) as i64 {
             let x = (i % 16) * 10_160_000;
             let y = (i / 16) * 10_160_000;
-            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y}));
+            apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":y,"connect_pins":false}));
             let symbol = s.project().unwrap().symbols().last().unwrap().id();
             symbol_ids.push(symbol.clone());
             apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}));
