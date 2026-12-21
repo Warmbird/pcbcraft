@@ -19,6 +19,11 @@ pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wir
 pub mod bus;
 pub mod name_loss;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TOPOLOGY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Text labels are sheet-scoped, global or a sheet-scoped vector bus; power symbols use
 /// native definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +323,8 @@ impl Project {
         source_page: Option<(usize, usize)>,
         mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
     ) -> Connectivity {
+        #[cfg(test)]
+        TOPOLOGY_BUILDS.set(TOPOLOGY_BUILDS.get() + 1);
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
             let symbols: Vec<_> = self.all_symbols().cloned().collect();
             let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
