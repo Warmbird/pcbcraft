@@ -815,7 +815,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
         assert!(decode_documents(&restored).unwrap().output_recipes()[0].content.placement_columns.is_none());
     }
 
-    // Decoupling remains optional in /83 and keeps its value after reset.
+    // Decoupling remains optional alongside custom placement columns in /87 and keeps its value after reset.
     let combined = replace_entry(&saved, |entry| entry["decoupling"] = json!({"max_distance_nm":3_000_000}));
     session.open_snapshot(decode_documents(&combined).unwrap());
     let both = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -830,7 +830,7 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(entry["decoupling"]["max_distance_nm"], 3_000_000);
 
-    // Page references remain optional in /83, and keep their value after reset.
+    // Page references remain optional alongside custom placement columns in /87, and keep their value after reset.
     let combined = replace_entry(&saved, |entry| entry["page_references"] = json!({"limit":5}));
     session.open_snapshot(decode_documents(&combined).unwrap());
     set(&mut session, ID, &base_content).unwrap();
@@ -841,8 +841,9 @@ fn recipe_placement_columns_round_trip_and_refuse_invalid_layouts() {
     let downgraded = replace_entry(&combined, |entry| entry["format"] = json!("pcbcraft-project/78"));
     assert!(decode_documents(&downgraded).err().unwrap().contains("placement_columns requires pcbcraft-project/83"));
 
-    // Review comments combine with /83 via `"comments": true`, keep comment ownership after reset
-    // to the standard layout, and reject false/null flags or unowned comment documents.
+    // Review comments combine with custom placement columns via `"comments": true` in /83 and /87,
+    // keep comment ownership after reset to the standard layout, and reject false/null flags or
+    // unowned comment documents.
     session.open_snapshot(decode_documents(&saved).unwrap());
     let comment_id = session
         .execute(

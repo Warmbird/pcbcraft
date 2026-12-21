@@ -92,15 +92,15 @@ fn write_raw_folder(root: &Path, documents: &pcbcraft_engine::persistence::Docum
     }
 }
 
-/// Folder and packed saves write `pcbcraft-project/70` only when a model record is pinned, keep
-/// `pcbcraft-project/68` and `pcbcraft-project/69` for unpinned bindings, combine pinned models
-/// with assembly variants (preserving unmanaged `variants/` paths until the first variant save),
-/// and refuse `library/models/...` under older project headers in both formats.
+/// Folder and packed saves write `pcbcraft-project/87` for both pinned and unpinned model
+/// bindings, combine pinned models with assembly variants (preserving unmanaged `variants/` paths
+/// until the first variant save), and refuse `library/models/...` under older pre-UUID project
+/// headers (`pcbcraft-project/68` and `pcbcraft-project/69`) in both formats.
 #[test]
 fn pinned_model_folder_and_packed_saves_with_variants() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Pinned model without assembly variants: folder + packed save use project/76, and
+    // 1. Pinned model without assembly variants: folder + packed save use project/87, and
     //    `variants/` remains unowned until the project actually creates a variant.
     let mut session = bound_session(true);
     let model_only = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -119,7 +119,7 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     assert!(!opened_baseline.needs_upgrade());
     assert_eq!(encode_documents(reopened_packed).unwrap(), model_only);
 
-    // Unmanaged `variants/` paths stay untouched while project/70 has no assembly variants, and
+    // Unmanaged `variants/` paths stay untouched while project/87 has no assembly variants, and
     // adding the first variant refuses to clobber an unregistered variant filename.
     session.apply(CREATE_VARIANT, &json!({"variant":LITE,"name":"Lite","expected_revision":session.revision()})).unwrap();
     let with_variant = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -160,7 +160,7 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     assert_eq!(reopened_packed.assembly_variants().len(), 1);
     assert_eq!(encode_documents(reopened_packed).unwrap(), with_variant);
 
-    // Deleting the part while keeping the variant drops the pinned model while keeping project/76.
+    // Deleting the part while keeping the variant drops the pinned model while keeping project/87.
     let symbol = session.project().unwrap().symbols()[0].id();
     session.apply(DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
     let variant_only = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -170,8 +170,8 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     assert!(!folder.join(MODEL_PATH).exists());
     assert_eq!(open(&folder).unwrap().assembly_variants().len(), 1);
 
-    // 3. Model binding WITHOUT a pinned record keeps project/68 (and project/69 with variants) in
-    //    both folder and packed saves.
+    // 3. Model binding WITHOUT a pinned record omits `library/models/...` and keeps project/87 in
+    //    both folder and packed saves (with or without variants).
     let mut unpinned = bound_session(false);
     let unpinned_docs = encode_documents(unpinned.snapshot().unwrap()).unwrap();
     assert_eq!(document_format(&unpinned_docs[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
@@ -192,7 +192,7 @@ fn pinned_model_folder_and_packed_saves_with_variants() {
     in_place::create(unpinned.snapshot().unwrap(), None, unpinned_variant_archive.clone(), Encoding::Zip, false).unwrap();
     assert_eq!(decode_packed(&fs::read(&unpinned_variant_archive).unwrap()).unwrap().documents, unpinned_variant_docs);
 
-    // Deleting the variant restores the unpinned project/76 documents cleanly.
+    // Deleting the variant restores the unpinned project/87 documents cleanly.
     unpinned.apply(DELETE_VARIANT, &json!({"variant":LITE,"expected_revision":unpinned.revision()})).unwrap();
     let restored = encode_documents(unpinned.snapshot().unwrap()).unwrap();
     assert_eq!(document_format(&restored[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));

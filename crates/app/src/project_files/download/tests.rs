@@ -61,7 +61,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         assert!(!Arc::ptr_eq(&saved, &current));
         let baseline = original_for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
-        assert!(baseline.unchanged(&saved).is_none(), "pre-UUID project/68 input needs upgrading to project/76");
+        assert!(baseline.unchanged(&saved).is_none(), "pre-UUID project/68 input needs upgrading to project/87");
         let downloaded = encode(current.clone(), Some(baseline));
         let reopened = decode_documents(&downloaded).unwrap();
         assert!(reopened.has_sheet_occurrences());
