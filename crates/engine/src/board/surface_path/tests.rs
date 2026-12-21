@@ -730,11 +730,8 @@ fn command_pour_cleared_to_limit_gives_no_false_finding() {
     );
     session.execute(REFILL_ZONES, &json!({})).unwrap();
 
-    let at_limit = measure_command(
-        &mut session,
-        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]}),
-    )
-    .unwrap();
+    let at_limit =
+        measure_command(&mut session, json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]})).unwrap();
     assert_eq!(at_limit["copper_tolerance_nm"], 0.0);
     let face = &at_limit["pairs"][0]["faces"][0];
     assert_eq!(face["state"], "measured", "{at_limit}");
@@ -743,11 +740,9 @@ fn command_pour_cleared_to_limit_gives_no_false_finding() {
     assert_eq!(face["below_required_creepage"], false, "{at_limit}");
     assert!(at_limit["findings"].as_array().unwrap().is_empty(), "{at_limit}");
 
-    let above_gap = measure_command(
-        &mut session,
-        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":distance + 1}]}),
-    )
-    .unwrap();
+    let above_gap =
+        measure_command(&mut session, json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":distance + 1}]}))
+            .unwrap();
     assert_eq!(above_gap["pairs"][0]["faces"][0]["below_required_creepage"], true, "{above_gap}");
     assert_eq!(above_gap["findings"].as_array().unwrap().len(), 1, "{above_gap}");
 }
@@ -815,22 +810,16 @@ fn command_arc_track_at_exact_limit_gives_no_false_finding() {
         json!({"layer":outline_layer,"closed":true,"points":[at(-10_000_000, -10_000_000), at(45_000_000, -10_000_000), at(45_000_000, 22_000_000), at(-10_000_000, 22_000_000)]}),
     );
 
-    let at_limit = measure_command(
-        &mut session,
-        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]}),
-    )
-    .unwrap();
+    let at_limit =
+        measure_command(&mut session, json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]})).unwrap();
     let face = &at_limit["pairs"][0]["faces"][0];
     assert_eq!(face["state"], "measured", "{at_limit}");
     assert_eq!(face["distance_nm"], 4_000_000, "{at_limit}");
     assert_eq!(face["below_required_creepage"], false, "{at_limit}");
     assert!(at_limit["findings"].as_array().unwrap().is_empty(), "{at_limit}");
 
-    let above_limit = measure_command(
-        &mut session,
-        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_001}]}),
-    )
-    .unwrap();
+    let above_limit =
+        measure_command(&mut session, json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_001}]})).unwrap();
     assert_eq!(above_limit["pairs"][0]["faces"][0]["below_required_creepage"], true, "{above_limit}");
     assert_eq!(above_limit["findings"].as_array().unwrap().len(), 1, "{above_limit}");
 }

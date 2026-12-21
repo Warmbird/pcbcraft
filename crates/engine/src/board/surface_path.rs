@@ -490,12 +490,9 @@ impl Surface {
         let [left, top, right, bottom] = self.bounds;
         let (min_x, min_y, max_x, max_y) = match atom.shape {
             AtomShape::Segment { a, b } => (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
-            AtomShape::Arc(arc) => (
-                arc.center.0 - arc.arc_radius,
-                arc.center.1 - arc.arc_radius,
-                arc.center.0 + arc.arc_radius,
-                arc.center.1 + arc.arc_radius,
-            ),
+            AtomShape::Arc(arc) => {
+                (arc.center.0 - arc.arc_radius, arc.center.1 - arc.arc_radius, arc.center.0 + arc.arc_radius, arc.center.1 + arc.arc_radius)
+            }
         };
         if min_x < left + margin || max_x > right - margin || min_y < top + margin || max_y > bottom - margin {
             return Ok(false);
