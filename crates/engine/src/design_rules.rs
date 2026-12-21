@@ -551,7 +551,7 @@ impl Session {
             let LimitResolution { resolution, value_nm, profile } = project.resolve_design_limit(query.board, query.net, query.kind, query.mode)?;
             let mut result = json!(resolution);
             result["revision"] = json!(self.revision());
-            if let Some(pin) = profile {
+            if let (Some(value_nm), Some(pin)) = (value_nm, profile) {
                 result["effective"] = json!({"value_nm":value_nm,"fabrication_profile":pin});
             }
             return Ok(result);

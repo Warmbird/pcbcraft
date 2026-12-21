@@ -128,7 +128,7 @@ fn pinned_minimum_preserves_authored_winner_and_round_trips_with_rules() {
     // Board defaults remain stricter; the scoped 0.1 mm winner is raised by the retained first pin.
     assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm, 200_000);
     let resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::ClearanceNm, crate::design_rules::Mode::Full).unwrap();
-    assert_eq!(resolved.value_nm, 150_000);
+    assert_eq!(resolved.value_nm, Some(150_000));
     assert_eq!(resolved.profile.unwrap().revision, 1);
     let before = state(&session);
     for mode in ["live", "full"] {
@@ -140,6 +140,123 @@ fn pinned_minimum_preserves_authored_winner_and_round_trips_with_rules() {
         assert_eq!(result["effective"]["fabrication_profile"]["revision"], 1);
     }
     assert_unchanged(&session, &before);
+}
+
+#[test]
+fn pinned_floor_applies_despite_preference_conflict_in_live_and_full_queries() {
+    let (mut session, board) = project_with_board();
+    for (name, kind, value_nm) in [("Min width", "min_track_width_nm", 150_000), ("Preferred width", "preferred_track_width_nm", 100_000)] {
+        let revision = session.revision();
+        session
+            .apply(
+                crate::design_rules::CREATE,
+                &json!({"expected_revision":revision,"definition":{"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}}),
+            )
+            .unwrap();
+    }
+    let id = Uuid::from_u128(0xfab1);
+    set_profile(&mut session, id, sample_profile_json(id, 1, "Standard", 200_000)).unwrap();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
+
+    let project = session.project().unwrap();
+    for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
+        let resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::MinTrackWidthNm, mode).unwrap();
+        assert_eq!(resolved.resolution.winner.unwrap().value_nm, 150_000);
+        assert_eq!(resolved.resolution.conflicts.len(), 1);
+        assert_eq!(resolved.resolution.contributors.len(), 2);
+        assert_eq!(resolved.value_nm, Some(200_000));
+        assert_eq!(resolved.profile.unwrap().profile, id);
+        assert_eq!(resolved.profile.unwrap().revision, 1);
+
+        let query = json!({"resolve":{"board":board,"kind":"min_track_width_nm","mode":mode_name}});
+        let result = session.execute(crate::design_rules::INSPECT, &query).unwrap();
+        assert_eq!(result["winner"]["value_nm"], 150_000);
+        assert_eq!(result["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(result["contributors"].as_array().unwrap().len(), 2);
+        assert_eq!(result["effective"]["value_nm"], 200_000);
+        assert_eq!(result["effective"]["fabrication_profile"]["profile"], json!(id));
+        assert_eq!(result["effective"]["fabrication_profile"]["revision"], 1);
+
+        let pref_resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::PreferredTrackWidthNm, mode).unwrap();
+        assert!(pref_resolved.resolution.winner.is_none());
+        assert_eq!(pref_resolved.resolution.conflicts.len(), 1);
+        assert_eq!(pref_resolved.value_nm, None);
+        assert!(pref_resolved.profile.is_none());
+    }
+}
+
+#[test]
+fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_control_resolves() {
+    let (mut session, board) = project_with_board();
+    for (name, kind, value_nm) in [("Min drill", "min_via_drill_nm", 100_000), ("Max drill", "max_via_drill_nm", 200_000)] {
+        let revision = session.revision();
+        session
+            .apply(
+                crate::design_rules::CREATE,
+                &json!({"expected_revision":revision,"definition":{"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}}),
+            )
+            .unwrap();
+    }
+
+    // Incompatible pinned floor: plated tool drill minimum 250_000 > scoped max_via_drill_nm 200_000.
+    let id = Uuid::from_u128(0xfab2);
+    set_profile(&mut session, id, sample_profile_json(id, 1, "Strict drill", 150_000)).unwrap();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
+
+    for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
+        for (kind, kind_name) in [
+            (crate::net_classes::Property::MinViaDrillNm, "min_via_drill_nm"),
+            (crate::net_classes::Property::MaxViaDrillNm, "max_via_drill_nm"),
+        ] {
+            let resolved = session.project().unwrap().resolve_design_limit(board, None, kind, mode).unwrap();
+            assert!(resolved.resolution.winner.is_none(), "{mode_name} {kind_name}");
+            assert_eq!(resolved.resolution.contributors.len(), 2, "{mode_name} {kind_name}");
+            assert_eq!(resolved.resolution.conflicts.len(), 1, "{mode_name} {kind_name}");
+            assert_eq!(resolved.value_nm, None, "{mode_name} {kind_name}");
+            assert!(resolved.profile.is_none(), "{mode_name} {kind_name}");
+
+            let query = json!({"resolve":{"board":board,"kind":kind_name,"mode":mode_name}});
+            let result = session.execute(crate::design_rules::INSPECT, &query).unwrap();
+            assert!(result["winner"].is_null(), "{mode_name} {kind_name}");
+            assert_eq!(result["contributors"].as_array().unwrap().len(), 2, "{mode_name} {kind_name}");
+            assert_eq!(result["conflicts"].as_array().unwrap().len(), 1, "{mode_name} {kind_name}");
+            assert!(result.get("effective").is_none(), "{mode_name} {kind_name}");
+        }
+    }
+
+    // Compatible control: plated tool drill minimum 180_000 <= scoped max_via_drill_nm 200_000.
+    let mut compatible = sample_profile_json(id, 2, "Compatible drill", 150_000);
+    compatible["constraints"]["holes"]["min_finished_plated_hole_nm"] = json!(150_000);
+    compatible["constraints"]["holes"]["min_tool_drill_plated_nm"] = json!(180_000);
+    set_profile(&mut session, id, compatible).unwrap();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":2})).unwrap();
+
+    for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
+        let min_resolved = session.project().unwrap().resolve_design_limit(board, None, crate::net_classes::Property::MinViaDrillNm, mode).unwrap();
+        assert_eq!(min_resolved.resolution.winner.unwrap().value_nm, 100_000);
+        assert!(min_resolved.resolution.conflicts.is_empty());
+        assert_eq!(min_resolved.value_nm, Some(180_000));
+        assert_eq!(min_resolved.profile.unwrap().revision, 2);
+
+        let min_query = json!({"resolve":{"board":board,"kind":"min_via_drill_nm","mode":mode_name}});
+        let min_result = session.execute(crate::design_rules::INSPECT, &min_query).unwrap();
+        assert_eq!(min_result["winner"]["value_nm"], 100_000);
+        assert_eq!(min_result["conflicts"], json!([]));
+        assert_eq!(min_result["effective"]["value_nm"], 180_000);
+        assert_eq!(min_result["effective"]["fabrication_profile"]["revision"], 2);
+
+        let max_resolved = session.project().unwrap().resolve_design_limit(board, None, crate::net_classes::Property::MaxViaDrillNm, mode).unwrap();
+        assert_eq!(max_resolved.resolution.winner.unwrap().value_nm, 200_000);
+        assert!(max_resolved.resolution.conflicts.is_empty());
+        assert_eq!(max_resolved.value_nm, Some(200_000));
+        assert!(max_resolved.profile.is_none());
+
+        let max_query = json!({"resolve":{"board":board,"kind":"max_via_drill_nm","mode":mode_name}});
+        let max_result = session.execute(crate::design_rules::INSPECT, &max_query).unwrap();
+        assert_eq!(max_result["winner"]["value_nm"], 200_000);
+        assert_eq!(max_result["conflicts"], json!([]));
+        assert!(max_result.get("effective").is_none());
+    }
 }
 
 pub(crate) fn install_test_profile(session: &mut Session) -> Uuid {
