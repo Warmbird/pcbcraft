@@ -1209,12 +1209,8 @@ fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_
     .unwrap();
 
     // Place a typed via 2.5 mm below R1's center (2 mm, 10 mm).
-    let placed = s
-        .execute(
-            ADD_VIA,
-            &json!({"at": {"x_nm": 2_000_000, "y_nm": 12_500_000}, "via_type_id": t1, "expected_revision": s.revision()}),
-        )
-        .unwrap();
+    let placed =
+        s.execute(ADD_VIA, &json!({"at": {"x_nm": 2_000_000, "y_nm": 12_500_000}, "via_type_id": t1, "expected_revision": s.revision()})).unwrap();
     let via_id: Uuid = placed["via_id"].as_str().unwrap().parse().unwrap();
 
     // Attach a footprint rule area forbidding vias over that exact location.
@@ -1248,22 +1244,14 @@ fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_
     s.open_snapshot(Arc::new(project));
 
     // Explicit detach (via_type_id: null) changes no physical geometry and must succeed (dry-run & commit).
-    let dry_detach = s
-        .execute(
-            APPLY_VIA_TYPE,
-            &json!({"vias": [via_id], "via_type_id": null, "dry_run": true, "expected_revision": s.revision()}),
-        )
-        .unwrap();
+    let dry_detach =
+        s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": null, "dry_run": true, "expected_revision": s.revision()})).unwrap();
     assert_eq!(dry_detach["allowed"], true);
     assert_eq!(dry_detach["changed"], true);
 
     let rev_before = s.revision();
-    let detached = s
-        .execute(
-            APPLY_VIA_TYPE,
-            &json!({"vias": [via_id], "via_type_id": null, "dry_run": false, "expected_revision": rev_before}),
-        )
-        .unwrap();
+    let detached =
+        s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": null, "dry_run": false, "expected_revision": rev_before})).unwrap();
     assert_eq!(detached["changed"], true);
     assert_eq!(s.revision(), rev_before + 1);
     let v = view(&s).vias().iter().find(|v| v.id == via_id).unwrap();
@@ -1271,11 +1259,7 @@ fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_
 
     // Rebinding to the same-geometry type (metadata-only) must also succeed.
     let rebind_rev = s.revision();
-    s.execute(
-        APPLY_VIA_TYPE,
-        &json!({"vias": [via_id], "via_type_id": t1, "dry_run": false, "expected_revision": rebind_rev}),
-    )
-    .unwrap();
+    s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": t1, "dry_run": false, "expected_revision": rebind_rev})).unwrap();
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via_id).unwrap().via_type_id, Some(t1));
 
     // Undo restores the detached custom state cleanly.
@@ -1284,10 +1268,7 @@ fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_
 
     // Changing geometry inside the rule area must still be refused.
     let geom_err = s
-        .execute(
-            APPLY_VIA_TYPE,
-            &json!({"vias": [via_id], "via_type_id": t2, "dry_run": false, "expected_revision": s.revision()}),
-        )
+        .execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": t2, "dry_run": false, "expected_revision": s.revision()}))
         .unwrap_err()
         .to_string();
     assert!(geom_err.contains("NO_VIAS") || geom_err.contains("rule area"), "geometry change must still hit rule area: {geom_err}");

@@ -220,9 +220,7 @@ impl Preparation {
     }
     /// Whether the active copper preparation request is a Properties `pcb.apply_via_type` dry-run preview.
     pub(crate) fn is_via_type_preview(&self) -> bool {
-        self.wanted
-            .as_ref()
-            .is_some_and(|w| w.key.command == pcbcraft_engine::APPLY_VIA_TYPE && w.key.params["dry_run"].as_bool() == Some(true))
+        self.wanted.as_ref().is_some_and(|w| w.key.command == pcbcraft_engine::APPLY_VIA_TYPE && w.key.params["dry_run"].as_bool() == Some(true))
     }
     /// Cancel any in-flight Properties `pcb.apply_via_type` dry-run preview without disturbing other copper edits.
     pub(crate) fn cancel_via_type_preview(&mut self) {
@@ -581,9 +579,7 @@ impl PcbApp {
                         }
                     }
                     ctx.request_repaint();
-                } else if !tracks.preparation.is_via_type_preview()
-                    && tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none())
-                {
+                } else if !tracks.preparation.is_via_type_preview() && tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()) {
                     tracks.via_type_preview = None;
                 }
             } else if let Some(completion) = completion {
