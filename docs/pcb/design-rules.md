@@ -64,12 +64,20 @@ A scope is the AND of its present terms. Each set term is an OR of its ids.
 | `boards` | Objects on any listed board | board |
 | `net_classes` | Objects whose net belongs to any listed class | class |
 | `nets` | Objects on any listed persistent net | net |
+| `object_kinds` | Objects whose copper kind is any listed kind (`track`, `arc`, `via`, `pad`, `zone`) | filter (no level change) |
+| `regions` | Objects at a point inside any listed axis-aligned board rectangle (`{min, max}`, edges included) | filter (no level change) |
 
-Each list holds 1–256 distinct UUIDs from the corresponding project catalog.
-Commands sort them; saved files keep them in ascending order. A scope with
-all three terms selects objects on a listed board whose persistent net is
-listed and belongs to a listed class. A retired net's saved UUID stays in
-the scope; the rule does not silently transfer to its successors.
+Each id list (`boards`, `net_classes`, `nets`) holds 1–256 distinct UUIDs from
+the corresponding project catalog. `object_kinds` holds 1–5 distinct kinds in
+canonical order (`track`, `arc`, `via`, `pad`, `zone`). `regions` holds 1–64
+distinct axis-aligned rectangles `{min:{x_nm,y_nm}, max:{x_nm,y_nm}}` in board
+nanometres with `min <= max` on each axis (edges and corners included; a
+degenerate `min == max` rectangle matches that exact point) and requires
+`boards` to list **exactly one** board because coordinates belong to that
+board. Moving a board outline does not move rule regions. Commands sort every
+set term; saved files keep them in ascending order. A scope with several terms
+selects objects matching all of them. A retired net's saved UUID stays in the
+scope; the rule does not silently transfer to its successors.
 
 A unary scope can also specify **one** of `layer` (a board setup layer UUID)
 or `layer_group` (`outer`, `inner`, `plane`, `signal`, or a lowercase hyphenated
@@ -77,13 +85,14 @@ user-group UUID). For example, `{"layer_group":"inner"}` selects inner copper.
 Use `pcb.inspect_layer_groups` to see [current memberships](board-materials.md#layer-groups).
 Mixed-role copper matches both plane and signal. Membership follows stack edits;
 remove or retarget a referencing rule before deleting its layer or user group.
-Class-pair cells do not accept layer selectors.
+Class-pair cells do not accept layer, `object_kinds` or `regions` selectors.
 
 ## Resolving a dimension
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
- "net":"<persistent net UUID>","layer":"<layer UUID>","kind":"clearance_nm","mode":"live"}}}
+ "net":"<persistent net UUID>","layer":"<layer UUID>","object_kind":"track",
+ "at":{"x_nm":500000,"y_nm":500000},"kind":"clearance_nm","mode":"live"}}}
 ```
 
 Use `live` or `full` to choose the enable flag. The board must exist. If you
@@ -93,10 +102,15 @@ rules can match. Of the enabled matches of the requested kind, the highest
 level wins: net beats class, class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
 additional terms. Supply `layer` to resolve on a layer of this board; omit it
-to consider only rules without layer selectors. Within each level, an exact
-layer beats a matching group, which beats an unrestricted rule. Ties (including
-overlapping groups) go to the highest priority. For each kind, combine the
-rules tied at that level, layer specificity and priority:
+to consider only rules without layer selectors. Supply `object_kind` or `at`
+to evaluate rules with `object_kinds` or `regions` terms; omitting either
+skips rules that constrain that term. `object_kinds` and `regions` filter
+matches without changing specificity level or layer rank; to make a kind- or
+region-scoped rule beat an unrestricted rule at the same level, give it a
+higher priority. Within each level, an exact layer beats a matching group,
+which beats an unrestricted rule. Ties (including overlapping groups) go to
+the highest priority. For each kind, combine the rules tied at that level,
+layer specificity and priority:
 
 - Take the largest minimum (including clearance and edge clearance). For
   example, 0.20 mm and 0.30 mm clearances together require 0.30 mm.
@@ -190,8 +204,9 @@ To turn off live checking only, update the rule with `"enabled":{"live":false,"f
 ### Reusing rules on another project
 
 `rules.export_set` packages inline unary rules with board rules and net classes for
-`rules.import_set`. The portable formats cannot represent layer selectors, named sets
-or class-pair cells, so export refuses projects containing any of them. See [Rule sets](../formats/rule-sets.md).
+`rules.import_set`. The portable formats cannot represent layer, object-kind or
+region selectors, named sets or class-pair cells, so export refuses projects
+containing any of them. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 
@@ -207,13 +222,15 @@ features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. The record uses the oldest format
 that expresses its content: `pcbcraft-design-rules/1` for inline rules
-without a `nets`, `layer` or `layer_group` term, `pcbcraft-design-rules/2`
-when a rule has a `nets` term, `pcbcraft-design-rules/3` when the record holds
-a named set or a class-pair cell (with or without `nets` terms), and
-`pcbcraft-design-rules/4` when a rule has a `layer` or `layer_group` selector
-(with or without `nets` terms, sets or cells). Each label must match the
-content. Builds that read only an earlier format refuse newer record labels,
-but still open projects whose record needs no newer format:
+without a `nets`, `layer`, `layer_group`, `object_kinds` or `regions` term,
+`pcbcraft-design-rules/2` when a rule has a `nets` term,
+`pcbcraft-design-rules/3` when the record holds a named set or a class-pair
+cell (with or without `nets` terms), `pcbcraft-design-rules/4` when a rule has
+a `layer` or `layer_group` selector (with or without `nets` terms, sets or
+cells), and `pcbcraft-design-rules/5` when a rule has an `object_kinds` or
+`regions` term (with or without any earlier scope term, sets or cells). Each
+label must match the content. Builds that read only an earlier format refuse
+newer record labels, but still open projects whose record needs no newer format:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -222,8 +239,9 @@ but still open projects whose record needs no newer format:
 ```
 
 Each rule is on its own line, in ascending UUID order. Named sets and class-pair
-cells select `pcbcraft-design-rules/3`, and layer or layer-group selectors select
-`pcbcraft-design-rules/4`; both `/3` and `/4` also store a `sets` array.
+cells select `pcbcraft-design-rules/3`, layer or layer-group selectors select
+`pcbcraft-design-rules/4`, and `object_kinds` or `regions` terms select
+`pcbcraft-design-rules/5`; `/3`, `/4` and `/5` also store a `sets` array.
 A project without rules or sets omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
 
@@ -322,3 +340,12 @@ and sets, or omits `design_rules` if no rules or sets remain; verify that it
 opens in the target build. Clearing a layer selector makes a rule apply to all
 layers, so check each replacement before saving. Keep the original project (or
 verified first recovery export) untouched.
+
+A build that reads `/1` through `/4` but not `/5` likewise refuses a project
+once it holds an `object_kinds` or `regions` term, and refuses a recovery entry
+if either its recovery snapshot or its final replayed state holds one. Follow
+the same saved-project or recovery-entry steps above in a build that reads `/5`,
+removing each rule with `object_kinds` or `regions` or clearing those terms on
+a separate compatibility copy before saving for an earlier build. Clearing a
+kind or region filter makes the rule apply more broadly, so check each
+replacement before saving and keep the original project untouched.

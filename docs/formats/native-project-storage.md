@@ -1647,13 +1647,19 @@ the net-class catalog. Its format is the oldest that expresses the content:
 `pcbcraft-design-rules/1` for inline unary rules, `pcbcraft-design-rules/2`
 when a rule scope has a `nets` term, `pcbcraft-design-rules/3` when the
 record holds named sets or `class_pair` scopes (with or without `nets` terms),
-and `pcbcraft-design-rules/4` when a rule scope has a `layer` or `layer_group`
-selector (with or without `nets` terms, sets or `class_pair` scopes);
-decoding refuses a label that does not match the content. `/3` and `/4` add a
-`sets` array of `id`, `revision`, `name` and dimensional `values` records in
-ascending UUID order. A unary scope can store a `layer` UUID or a `layer_group`
-(derived group key or user group UUID), not both. Layer and user-group IDs must
-exist in board setup; derived memberships are never stored in the rule.
+`pcbcraft-design-rules/4` when a rule scope has a `layer` or `layer_group`
+selector (with or without `nets` terms, sets or `class_pair` scopes), and
+`pcbcraft-design-rules/5` when a rule scope has an `object_kinds` or `regions`
+term (with or without any earlier scope term, sets or `class_pair` scopes);
+decoding refuses a label that does not match the content. `/3`, `/4` and `/5`
+add a `sets` array of `id`, `revision`, `name` and dimensional `values` records
+in ascending UUID order. A unary scope can store a `layer` UUID or a
+`layer_group` (derived group key or user group UUID), not both, plus optional
+`object_kinds` (1–5 distinct values from `track`, `arc`, `via`, `pad`, `zone`
+in canonical order) and `regions` (1–64 distinct inclusive axis-aligned
+rectangles `{min, max}` in ascending order, requiring a single-board `boards`
+term). Layer and user-group IDs must exist in board setup; derived memberships
+are never stored in the rule.
 The two lists share a limit of 1,024 entries and cannot both be empty.
 No new project header is needed. Each rule stores its UUID, revision, name,
 kind, scope, integer-nanometre value or `rule_set` UUID, priority and live/full

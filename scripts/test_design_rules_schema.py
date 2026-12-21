@@ -153,6 +153,63 @@ class DesignRulesSchemaTests(unittest.TestCase):
         self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": nil_id}}))
         self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, "layer": None}}))
 
+    def test_object_kind_and_region_terms_validate_bounds_board_requirement_and_class_pair(self):
+        """Object-kind and region terms enforce bounds, single-board requirement and class-pair refusal."""
+        pair = [str(uuid.UUID(int=1)), str(uuid.UUID(int=2))]
+        rect = {"min": {"x_nm": 0, "y_nm": 0}, "max": {"x_nm": 1000, "y_nm": 1000}}
+        at_limit_regions = [
+            {"min": {"x_nm": index, "y_nm": 0}, "max": {"x_nm": index, "y_nm": 0}}
+            for index in range(64)
+        ]
+        over_limit_regions = [
+            {"min": {"x_nm": index, "y_nm": 0}, "max": {"x_nm": index, "y_nm": 0}}
+            for index in range(65)
+        ]
+        for command, validator in self.validators.items():
+            for scope in (
+                {"object_kinds": ["track"]},
+                {"object_kinds": ["track", "arc", "via", "pad", "zone"]},
+                {"boards": [SAMPLE_ID], "regions": [rect]},
+                {"boards": [SAMPLE_ID], "regions": at_limit_regions},
+                {"boards": [SAMPLE_ID], "object_kinds": ["track", "pad"], "regions": [rect]},
+            ):
+                with self.subTest(command=command, valid=scope):
+                    self.assertTrue(validator.is_valid(make_definition(scope=scope)))
+            for scope in (
+                {"object_kinds": []},
+                {"object_kinds": ["track", "track"]},
+                {"object_kinds": ["tracks"]},
+                {"object_kinds": ["TRACK"]},
+                {"object_kinds": None},
+                {"boards": [SAMPLE_ID], "regions": []},
+                {"boards": [SAMPLE_ID], "regions": over_limit_regions},
+                {"boards": [SAMPLE_ID], "regions": [rect, rect]},
+                {"boards": [SAMPLE_ID], "regions": None},
+                {"boards": [SAMPLE_ID], "regions": [{"min": {"x_nm": 987_300_001, "y_nm": 0}, "max": {"x_nm": 0, "y_nm": 0}}]},
+                {"regions": [rect]},
+                {"boards": pair, "regions": [rect]},
+                {"class_pair": pair, "object_kinds": ["track"]},
+                {"class_pair": pair, "boards": [SAMPLE_ID], "regions": [rect]},
+            ):
+                with self.subTest(command=command, invalid=scope):
+                    self.assertFalse(validator.is_valid(make_definition(scope=scope)))
+
+        base = {"board": SAMPLE_ID, "kind": "clearance_nm", "mode": "full"}
+        self.assertTrue(
+            self.inspect_validator.is_valid(
+                {"resolve": {**base, "object_kind": "track", "at": {"x_nm": 0, "y_nm": 0}}}
+            )
+        )
+        for bad_extra in (
+            {"object_kind": "tracks"},
+            {"object_kind": None},
+            {"at": None},
+            {"at": [0, 0]},
+            {"at": {"x_nm": 987_300_001, "y_nm": 0}},
+        ):
+            with self.subTest(bad_resolve=bad_extra):
+                self.assertFalse(self.inspect_validator.is_valid({"resolve": {**base, **bad_extra}}))
+
 
 if __name__ == "__main__":
     unittest.main()

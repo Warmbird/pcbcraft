@@ -108,6 +108,13 @@ fn portable_rules_preserve_native_sets_and_refuse_lossy_changes() {
         document["scoped_rules"][0]["scope"] = scope;
         assert!(RuleSet::from_value(&document).unwrap_err().contains("layer selector"));
     }
+    document["scoped_rules"][0]["scope"] = json!({"object_kinds":["track"]});
+    assert!(RuleSet::from_value(&document).unwrap_err().contains("object-kind selector"));
+    document["scoped_rules"][0]["scope"] = json!({
+        "boards":[other.project().unwrap().board_target().unwrap().board],
+        "regions":[{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10,"y_nm":10}}]
+    });
+    assert!(RuleSet::from_value(&document).unwrap_err().contains("region selector"));
     rule(&mut other, "Outer", json!({"layer_group":"outer"}));
     assert!(other.execute(EXPORT, &json!({"name":"Shared rules"})).is_err());
     let mut cells = empty();

@@ -1,5 +1,6 @@
 //! Resolve a single dimension for one board object without editing the project.
-use super::{CommandError, Level, Project, Property, Rule, Scope, Uuid, Value, json};
+use super::{CommandError, Level, ObjectKind, Project, Property, Rule, Scope, Uuid, Value, json};
+use crate::schematic::Point;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -94,7 +95,25 @@ impl Project {
         kind: Property,
         mode: Mode,
     ) -> Result<Resolution<'_>, CommandError> {
+        self.resolve_design_rule_for(board, net, layer, None, None, kind, mode)
+    }
+
+    /// Match optional layer, object-kind and board-point filters against the addressed board.
+    /// Omitted query terms skip rules that constrain those terms; object-kind and region terms
+    /// filter matches without changing specificity level or layer rank.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_design_rule_for(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        layer: Option<Uuid>,
+        object_kind: Option<ObjectKind>,
+        at: Option<Point>,
+        kind: Property,
+        mode: Mode,
+    ) -> Result<Resolution<'_>, CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
+        let terms = super::terms::TermContext::new(object_kind, at)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         let context = super::layers::LayerContext::new(view.setup(), layer)?;
         let mut classes = BTreeSet::new();
@@ -112,7 +131,7 @@ impl Project {
                 Mode::Live => rule.enabled.live,
                 Mode::Full => rule.enabled.full,
             };
-            if !enabled || !rule.scope.matches(board, net, &classes) || !context.matches(&rule.scope) {
+            if !enabled || !rule.scope.matches(board, net, &classes) || !context.matches(&rule.scope) || !terms.matches(&rule.scope) {
                 continue;
             }
             let group = groups.entry(rule.kind).or_default();
@@ -172,6 +191,8 @@ pub(crate) struct Query {
     pub(super) board: Uuid,
     pub(super) net: Option<Uuid>,
     pub(super) layer: Option<Uuid>,
+    pub(super) object_kind: Option<ObjectKind>,
+    pub(super) at: Option<Point>,
     pub(super) kind: Property,
     pub(super) mode: Mode,
 }
@@ -185,20 +206,29 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
         net: Option<Uuid>,
         #[serde(default, deserialize_with = "crate::persistence::present")]
         layer: Option<Uuid>,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        object_kind: Option<ObjectKind>,
+        #[serde(default, deserialize_with = "super::terms::parse_optional_point")]
+        at: Option<Point>,
         #[serde(deserialize_with = "super::rule_kind")]
         kind: Property,
         mode: String,
     }
-    let Raw { board, net, layer, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let Raw { board, net, layer, object_kind, at, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
     if layer == Some(Uuid::nil()) {
         return Err("Expected a non-nil layer UUID.".into());
+    }
+    if let Some(point) = at
+        && !crate::wire::valid_point(&point)
+    {
+        return Err("Query point is out of range.".into());
     }
     let mode = match mode.as_str() {
         "live" => Mode::Live,
         "full" => Mode::Full,
         _ => return Err("Expected live or full.".into()),
     };
-    Ok(Query { board, net, layer, kind, mode })
+    Ok(Query { board, net, layer, object_kind, at, kind, mode })
 }
 
 pub(crate) fn query_schema() -> Value {
@@ -207,6 +237,8 @@ pub(crate) fn query_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
         "layer":crate::non_nil_uuid_schema(),
+        "object_kind":super::terms::object_kind_schema(),
+        "at":crate::point_schema(),
         "kind":kind,"mode":{"type":"string","enum":["live","full"]}
     }})
 }

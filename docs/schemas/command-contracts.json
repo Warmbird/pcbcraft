@@ -34014,11 +34014,68 @@
               },
               "scope": {
                 "additionalProperties": false,
-                "if": {
-                  "required": [
-                    "class_pair"
-                  ]
-                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "class_pair"
+                      ]
+                    },
+                    "then": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "nets"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "net_classes"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "layer"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "layer_group"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "object_kinds"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "regions"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "regions"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "boards": {
+                          "maxItems": 1
+                        }
+                      },
+                      "required": [
+                        "boards"
+                      ]
+                    }
+                  }
+                ],
                 "not": {
                   "required": [
                     "layer",
@@ -34095,32 +34152,78 @@
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true
-                  }
-                },
-                "then": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "required": [
-                          "nets"
-                        ]
+                  },
+                  "object_kinds": {
+                    "items": {
+                      "enum": [
+                        "track",
+                        "arc",
+                        "via",
+                        "pad",
+                        "zone"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 5,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "regions": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "max": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "x_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            },
+                            "y_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "x_nm",
+                            "y_nm"
+                          ],
+                          "type": "object"
+                        },
+                        "min": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "x_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            },
+                            "y_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "x_nm",
+                            "y_nm"
+                          ],
+                          "type": "object"
+                        }
                       },
-                      {
-                        "required": [
-                          "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer_group"
-                        ]
-                      }
-                    ]
+                      "required": [
+                        "min",
+                        "max"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   }
                 },
                 "type": "object"
@@ -34285,6 +34388,26 @@
           "resolve": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "board": {
                 "format": "uuid",
                 "type": "string"
@@ -34321,6 +34444,16 @@
               },
               "net": {
                 "format": "uuid",
+                "type": "string"
+              },
+              "object_kind": {
+                "enum": [
+                  "track",
+                  "arc",
+                  "via",
+                  "pad",
+                  "zone"
+                ],
                 "type": "string"
               }
             },
@@ -34740,11 +34873,68 @@
               },
               "scope": {
                 "additionalProperties": false,
-                "if": {
-                  "required": [
-                    "class_pair"
-                  ]
-                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "class_pair"
+                      ]
+                    },
+                    "then": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "nets"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "net_classes"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "layer"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "layer_group"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "object_kinds"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "regions"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "regions"
+                      ]
+                    },
+                    "then": {
+                      "properties": {
+                        "boards": {
+                          "maxItems": 1
+                        }
+                      },
+                      "required": [
+                        "boards"
+                      ]
+                    }
+                  }
+                ],
                 "not": {
                   "required": [
                     "layer",
@@ -34821,32 +35011,78 @@
                     "minItems": 1,
                     "type": "array",
                     "uniqueItems": true
-                  }
-                },
-                "then": {
-                  "not": {
-                    "anyOf": [
-                      {
-                        "required": [
-                          "nets"
-                        ]
+                  },
+                  "object_kinds": {
+                    "items": {
+                      "enum": [
+                        "track",
+                        "arc",
+                        "via",
+                        "pad",
+                        "zone"
+                      ],
+                      "type": "string"
+                    },
+                    "maxItems": 5,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "regions": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "max": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "x_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            },
+                            "y_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "x_nm",
+                            "y_nm"
+                          ],
+                          "type": "object"
+                        },
+                        "min": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "x_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            },
+                            "y_nm": {
+                              "maximum": 987300000,
+                              "minimum": -987300000,
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "x_nm",
+                            "y_nm"
+                          ],
+                          "type": "object"
+                        }
                       },
-                      {
-                        "required": [
-                          "net_classes"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer"
-                        ]
-                      },
-                      {
-                        "required": [
-                          "layer_group"
-                        ]
-                      }
-                    ]
+                      "required": [
+                        "min",
+                        "max"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 64,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
                   }
                 },
                 "type": "object"

@@ -2021,7 +2021,9 @@ impl ParamKind {
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
             Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
-            Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net and layer, kind and mode"),
+            Self::DesignRuleQuery => design_rules::parse_query(value)
+                .map(|_| ())
+                .map_err(|_| "must identify a board, optional net, layer, object kind and point, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -6627,7 +6629,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
             required: false,
-            summary: "Board UUID, optional persistent net and layer UUIDs, kind and live/full mode",
+            summary: "Board UUID, optional persistent net, layer, object kind and point, kind and live/full mode",
         }],
     },
     Command {

@@ -2,6 +2,7 @@ use super::*;
 
 mod layers;
 mod named_sets;
+mod terms;
 use crate::{
     board::track::tests::routed_fixture,
     persistence::{CURRENT_PROJECT_FORMAT, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
@@ -408,9 +409,9 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
         assert_eq!(row.get("authoring_command"), Some(&expected));
         if owner == "design_rule" {
             let targets = if kind == "clearance_nm" {
-                json!(["project", "board", "net_class", "net", "layer", "layer_group", "class_pair"])
+                json!(["project", "board", "net_class", "net", "layer", "layer_group", "object_kind", "region", "class_pair"])
             } else {
-                json!(["project", "board", "net_class", "net", "layer", "layer_group"])
+                json!(["project", "board", "net_class", "net", "layer", "layer_group", "object_kind", "region"])
             };
             assert_eq!(row["targets"], targets);
         }
@@ -727,6 +728,13 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
             for schema in [&published["properties"]["scope"]["properties"][term], &committed["properties"]["scope"]["properties"][term]] {
                 assert_eq!(schema["minItems"], json!(1));
                 assert_eq!(schema["maxItems"], json!(MAX_SCOPE_IDS));
+                assert_eq!(schema["uniqueItems"], json!(true));
+            }
+        }
+        for (term, max) in [("object_kinds", ObjectKind::ALL.len()), ("regions", MAX_SCOPE_REGIONS)] {
+            for schema in [&published["properties"]["scope"]["properties"][term], &committed["properties"]["scope"]["properties"][term]] {
+                assert_eq!(schema["minItems"], json!(1));
+                assert_eq!(schema["maxItems"], json!(max));
                 assert_eq!(schema["uniqueItems"], json!(true));
             }
         }

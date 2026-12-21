@@ -5690,6 +5690,17 @@ export interface CommandSignatures {
         "layer_group"?: (("outer" | "inner" | "plane" | "signal") | string);
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
+        "object_kinds"?: Array<("track" | "arc" | "via" | "pad" | "zone")>;
+        "regions"?: Array<{
+          "max": {
+            "x_nm": number;
+            "y_nm": number;
+          };
+          "min": {
+            "x_nm": number;
+            "y_nm": number;
+          };
+        }>;
       };
       "value_nm"?: number;
       "values"?: {
@@ -5742,11 +5753,16 @@ export interface CommandSignatures {
   }): unknown;
   "rules.inspect"(options: {
     "resolve"?: {
+      "at"?: {
+        "x_nm": number;
+        "y_nm": number;
+      };
       "board": string;
       "kind": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
       "layer"?: string;
       "mode": ("live" | "full");
       "net"?: string;
+      "object_kind"?: ("track" | "arc" | "via" | "pad" | "zone");
     };
   }): unknown;
   "rules.kinds"(options: Record<string, never>): unknown;
@@ -5781,6 +5797,17 @@ export interface CommandSignatures {
         "layer_group"?: (("outer" | "inner" | "plane" | "signal") | string);
         "net_classes"?: Array<string>;
         "nets"?: Array<string>;
+        "object_kinds"?: Array<("track" | "arc" | "via" | "pad" | "zone")>;
+        "regions"?: Array<{
+          "max": {
+            "x_nm": number;
+            "y_nm": number;
+          };
+          "min": {
+            "x_nm": number;
+            "y_nm": number;
+          };
+        }>;
       };
       "value_nm"?: number;
       "values"?: {
