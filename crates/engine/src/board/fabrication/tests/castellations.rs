@@ -1158,8 +1158,8 @@ fn castellated_route_quality_reports_dangling_stub_on_detached_lobe() {
     let report = s.route_quality_query(&json!({})).unwrap();
     let findings = report["route_quality"]["findings"].as_array().unwrap();
     assert!(
-        findings.iter().any(|finding| finding["kind"] == "dangling_stub"),
-        "track ending on detached castellation lobe must report dangling_stub: {report}"
+        findings.iter().any(|finding| finding["kind"] == "dangling_end"),
+        "track ending on detached castellation lobe must report dangling_end: {report}"
     );
 }
 
