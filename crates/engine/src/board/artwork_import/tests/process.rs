@@ -1044,32 +1044,51 @@ fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
 #[test]
 fn jumper_waiver_and_imported_artwork_work_together() {
     use crate::board::drc::waivers;
+    use crate::library::footprint::USER_ARTWORK_FORMAT;
+
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": "jumper-artwork-fixture",
+        "name": "Jumper and artwork fixture",
+        "license": "MIT OR Apache-2.0"
+    });
+    let footprint = json!({
+        "format": USER_ARTWORK_FORMAT,
+        "library": "jumper-artwork-fixture",
+        "id": "jumper-2",
+        "revision": 1,
+        "name": "jumper-2",
+        "license": "MIT OR Apache-2.0",
+        "source": { "kind": "original", "reference": "test", "locator": "test" },
+        "pads": [
+            { "number": "1", "center": { "x_nm": -2_500_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" },
+            { "number": "2", "center": { "x_nm":  2_500_000, "y_nm": 0 }, "width_nm": 1_000_000, "height_nm": 1_000_000, "rotation": 0, "shape": "rectangle", "copper": "component_side" }
+        ],
+        "graphics": [],
+        "jumper_groups": [{ "id": "J1", "pads": ["1", "2"] }]
+    });
+    let documents = json!({ "library.json": manifest.to_string(), "footprints/jumper-2.json": footprint.to_string() });
 
     let mut s = session();
+    s.apply("library.load_source", &json!({ "source": "jumper-artwork-fixture", "documents": documents })).unwrap();
     drc::tests::outline(&mut s);
-    let footprint = json!({
-        "library": "test",
-        "id": "jumper-2",
-        "pads": [
-            {"id":"1","at":{"x_nm":-2_500_000,"y_nm":0},"size_nm":{"x_nm":1_200_000,"y_nm":1_200_000},"shape":"rect","side":"front"},
-            {"id":"2","at":{"x_nm":2_500_000,"y_nm":0},"size_nm":{"x_nm":1_200_000,"y_nm":1_200_000},"shape":"rect","side":"front"}
-        ],
-        "jumper_groups": [{"id":"J1","pads":["1","2"]}]
-    });
-    run(&mut s, crate::library::SAVE_FOOTPRINT, json!({"footprint":footprint})).unwrap();
-    run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
-    let sym = s.project().unwrap().symbols()[0].id().to_owned();
-    run(&mut s, crate::SET_COMPONENT_FOOTPRINT, json!({"symbol":sym,"footprint":"test:jumper-2"})).unwrap();
-    let comp = s.project().unwrap().symbols()[0].component;
-    run(&mut s, crate::ADD_NET_LABEL, json!({"name":"GND","x_nm":-25_400_000,"y_nm":0})).unwrap();
-    let gnd_label = s.project().unwrap().net_labels()[0].id;
-    run(&mut s, crate::ADD_NET_LABEL, json!({"name":"+5V","x_nm":25_400_000,"y_nm":0})).unwrap();
-    let v5_label = s.project().unwrap().net_labels()[1].id;
-    let term1 = json!({"kind":"terminal","symbol":sym,"terminal":"1"});
-    let term2 = json!({"kind":"terminal","symbol":sym,"terminal":"2"});
-    run(&mut s, crate::DRAW_WIRE, json!({"from":term1,"to":{"kind":"net_label","id":gnd_label},"bends":[]})).unwrap();
-    run(&mut s, crate::DRAW_WIRE, json!({"from":term2,"to":{"kind":"net_label","id":v5_label},"bends":[]})).unwrap();
-    run(&mut s, crate::PLACE_FOOTPRINT, json!({"component":comp,"at":pt(10_000_000,10_000_000)})).unwrap();
+    run(&mut s, crate::PLACE_RESISTOR, json!({ "x_nm": 0, "y_nm": 0 })).unwrap();
+    let (comp, pins) = {
+        let symbol = &s.project().unwrap().symbols[0];
+        (symbol.component_id(), symbol.pins())
+    };
+    for (name, pin) in ["GND", "+5V"].iter().zip(&pins) {
+        run(&mut s, crate::net_labels::ADD, json!({ "name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm })).unwrap();
+    }
+    run(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({ "component": comp, "library": "jumper-artwork-fixture", "definition": "jumper-2", "definition_revision": 1, "mapping": { "1": "1", "2": "2" } }),
+    )
+    .unwrap();
+    run(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({ "component": comp, "x_nm": 10_000_000, "y_nm": 10_000_000 })).unwrap();
+    run(&mut s, crate::INITIALIZE_BASELINE, json!({})).unwrap();
+
     let board = view(&s).target.board;
     let report = s.check_design(&json!({})).unwrap();
     let finding = report["findings"]
@@ -1079,14 +1098,14 @@ fn jumper_waiver_and_imported_artwork_work_together() {
         .find(|f| f["kind"] == "jumper_nets")
         .expect("jumper finding")
         .clone();
-    run(&mut s, waivers::WAIVE_FINDING, json!({"board":board,"finding":finding,"reason":"Intentional bridge"})).unwrap();
+    run(&mut s, waivers::WAIVE_FINDING, json!({ "board": board, "finding": finding, "reason": "Intentional bridge" })).unwrap();
 
     let with_jumper = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&with_jumper), crate::persistence::JUMPER_WAIVER_BOARD_FORMAT);
 
     let top = copper_layers(&s)[0];
     let gnd = s.project().unwrap().net_registry.records[0].id;
-    import(&mut s, json!({"layer":top,"net":gnd,"format":"dxf","text":dxf_text(&[ANTENNA],Some("4")),"stroke_nm":250_000,"origin":pt(0,20_000_000)}))
+    import(&mut s, json!({ "layer": top, "net": gnd, "format": "dxf", "text": dxf_text(&[ANTENNA], Some("4")), "stroke_nm": 250_000, "origin": pt(0, 20_000_000) }))
         .unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_format(&combined), crate::persistence::ARTWORK_COPPER_BOARD_FORMAT);

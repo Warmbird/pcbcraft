@@ -1097,7 +1097,7 @@ fn floating_copper_artwork_pour_does_not_block_reference_check() {
     let setup = json!(view(&s).setup().unwrap());
     edit(
         &mut s,
-        SET_BOARD_SETUP,
+        crate::SET_BOARD_SETUP,
         json!({"setup":setup,"reference_intent":{"profiles":[{
             "id":PROFILE,"name":"Single reference","signals":[
                 {"signal_layer":layers[1],"above":{"layer":layers[0],"net":gnd}}
