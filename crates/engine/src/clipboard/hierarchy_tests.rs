@@ -92,6 +92,13 @@ fn hierarchy_copy_carries_ranges_and_flat_copy_uses_the_destination() {
     let text = clipboard["clipboard"].as_str().unwrap();
     let mut envelope: Value = serde_json::from_str(text).unwrap();
     assert_eq!(envelope["format"], "pcbcraft-clipboard/18");
+    let emitted_version = envelope["format"].as_str().unwrap().strip_prefix("pcbcraft-clipboard/").unwrap();
+    let paste_schema = crate::command(PASTE).unwrap().to_json();
+    let paste_text_description = paste_schema["params"]["properties"]["text"]["description"].as_str().unwrap();
+    assert!(
+        paste_text_description.contains("16, 17 or 18") && paste_text_description.contains(emitted_version),
+        "schematic.paste text description must advertise format {emitted_version}: {paste_text_description}"
+    );
     assert!(envelope["root_sheet"].is_string());
     let mut downgraded = envelope.clone();
     downgraded["format"] = json!("pcbcraft-clipboard/2");

@@ -3484,7 +3484,7 @@ const CATALOG: &[Command] = &[
                 name: "text",
                 required: true,
                 kind: ParamKind::ClipboardText,
-                summary: "Schematic UTF-8 clipboard envelope in format 1, 2, 3, 6, 7, 8, 10, 16 or 17",
+                summary: "Schematic UTF-8 clipboard envelope in format 1, 2, 3, 6, 7, 8, 10, 16, 17 or 18",
             },
             SYMBOL_X,
             SYMBOL_Y,
