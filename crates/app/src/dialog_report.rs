@@ -236,6 +236,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
         Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
+        Dialog::RemoveLoops(edit) => ("remove_loops", Some("Remove Loops"), owned(edit.dismiss_target())),
         Dialog::Decoupling(edit) => ("decoupling", Some("Decoupling"), owned(edit.dismiss_target())),
         Dialog::Fanout(edit) => ("fanout", Some("Fan out to planes"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
@@ -464,6 +465,7 @@ mod tests {
             | Dialog::Versions(_)
             | Dialog::OutlineCorners(_)
             | Dialog::StraightenTracks(_)
+            | Dialog::RemoveLoops(_)
             | Dialog::Fanout(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)

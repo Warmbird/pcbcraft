@@ -1602,6 +1602,10 @@ impl PcbApp {
                 }
                 _ => None,
             },
+            remove_loops: match &self.dialog {
+                Dialog::RemoveLoops(edit) if edit.matches_board(project.target.board, &self.session) => Some(edit),
+                _ => None,
+            },
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
             read_only: false,

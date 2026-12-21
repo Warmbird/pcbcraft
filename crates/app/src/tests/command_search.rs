@@ -587,3 +587,171 @@ fn command_search_refuses_unknown_archive_options_before_saving() {
     assert!(field(&h).is_some());
     assert!(h.state().fabrication_exports.captured.is_none());
 }
+
+/// Build a board with a straight spine, two parallel removable loops, and one locked parallel
+/// loop so Remove Loops exercises both candidate selection and protected-copper exclusions.
+fn parallel_loops_board() -> (Harness<'static, PcbApp>, String, uuid::Uuid) {
+    let mut h = super::board_views::board_harness();
+    let top = super::board_tracks::layer_named(&h, "Top");
+    let target = h.state().session.project().unwrap().board_target().unwrap().board;
+    let p = |x: i64, y: i64| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000});
+    let add = |h: &mut Harness<'_, PcbApp>, points: Vec<Value>| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board": target, "layer": top, "width_nm": 250_000, "points": points, "expected_revision": rev}),
+        );
+    };
+    add(&mut h, vec![p(0, 0), p(10, 0)]);
+    let spine = super::board_tracks::tracks(&h)[0].id;
+    add(&mut h, vec![p(-4, 0), p(0, 0)]);
+    add(&mut h, vec![p(10, 0), p(14, 0)]);
+    add(&mut h, vec![p(0, 0), p(0, 6), p(10, 6), p(10, 0)]);
+    add(&mut h, vec![p(0, 0), p(0, -6), p(10, -6), p(10, 0)]);
+    add(&mut h, vec![p(0, 0), p(0, 3), p(10, 3), p(10, 0)]);
+    let locked_seg = super::board_tracks::tracks(&h)
+        .into_iter()
+        .find(|t| t.start.y_nm == 3_000_000 && t.end.y_nm == 3_000_000)
+        .unwrap()
+        .id;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_COPPER_LOCKED,
+        &json!({"board": target, "tracks": [locked_seg], "locked": true, "expected_revision": rev}),
+    );
+    h.run();
+    (h, top, spine)
+}
+
+/// Wait up to ~2 seconds for a background Remove Loops preview or apply job to render `needle`.
+fn wait_for_label(h: &mut Harness<'_, PcbApp>, needle: &str) {
+    for _ in 0..200 {
+        if h.query_by_label_contains(needle).is_some() {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for label containing `{needle}`");
+}
+
+/// Running Remove Loops from Command Search opens a persistent review dialog bound to the
+/// preview revision, shows retained/removed paths, lengths, exclusions, and canvas overlay,
+/// lets the user choose the retained path and check a subset, cancels cleanly without edits,
+/// applies only the checked loop in one Undo step, and restores exact bytes on Undo/Redo.
+#[test]
+fn command_search_remove_loops_reviews_selects_cancels_and_applies_with_undo() {
+    use pcbcraft_engine::persistence::encode_documents;
+    let (mut h, top, spine) = parallel_loops_board();
+    let initial_tracks = super::board_tracks::tracks(&h).len();
+    let before_rev = h.state().session.revision();
+    let before_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // 1. Plain "Remove Loops" from Command Search opens an ambiguous read-only preview.
+    search(&mut h, "remove loops");
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 0 eligible");
+    assert_eq!(h.state().session.revision(), before_rev, "preview must not edit the board");
+    assert!(h.query_by_label_contains("ambiguous: identify the complete retained path with keep_tracks").is_some());
+    assert!(h.query_by_label_contains("Retained (solid):").is_some());
+    assert!(h.query_by_label_contains("Proposed removal (dashed):").is_some());
+    assert!(h.query_by_label_contains("locked track").is_some(), "protected copper exclusions must be shown");
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    {
+        let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let (retained, removed, _, _) = edit.visible_counts(board, &BTreeSet::new());
+        assert!(retained > 0 && removed > 0, "canvas overlay shows retained and proposed removed copper");
+        assert_eq!(edit.visible_counts(board, &BTreeSet::from([top.clone()])), (0, 0, 0, 0), "hidden layer hides overlay");
+    }
+    // Cancel leaves bytes, revision, and history unchanged.
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), before_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // 2. Typed `pcb.remove_loops {"keep_tracks":[...]}` opens with usable selection IDs; Cancel changes nothing.
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"keep_tracks": [spine]})));
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 2 eligible");
+    assert!(h.query_by_label_contains("Selection ID:").is_some());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.get_by_label("Loop 1 · No net").click();
+    h.run();
+    assert!(h.query_by_label_contains("Selected: 1 of 2 eligible").is_some());
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), before_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // 3. Choose retained path inside the dialog via canvas selection, check 1 of 2 loops, Apply, Undo, Redo.
+    h.state_mut().views.active.board.tracks.selected = BTreeSet::from([spine]);
+    h.run();
+    search(&mut h, "remove loops");
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 0 eligible");
+    h.get_by_label("Use canvas selection as keep_tracks").click();
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 2 eligible");
+    h.get_by_label("Loop 1 · No net").click();
+    h.run();
+    assert!(h.query_by_label_contains("Selected: 1 of 2 eligible").is_some());
+    h.get_by_label("Apply").click();
+    for _ in 0..200 {
+        if matches!(h.state().dialog, Dialog::None) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(matches!(h.state().dialog, Dialog::None), "dialog closes after apply");
+    assert_eq!(h.state().session.revision(), before_rev + 1, "exactly one Undo step");
+    let after_tracks = super::board_tracks::tracks(&h).len();
+    assert_eq!(after_tracks, initial_tracks - 3, "only the checked loop's 3 segments are removed");
+    let after_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    // Undo restores exact original bytes; Redo restores the applied state.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+    h.state_mut().run("edit.redo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_bytes);
+}
+
+/// Invalid parameters stay in Command Search with an error, and external edits invalidate an
+/// open Remove Loops preview so Apply is disabled and only Cancel remains.
+#[test]
+fn command_search_remove_loops_refuses_bad_params_and_invalidates_stale_preview() {
+    let (mut h, _, spine) = parallel_loops_board();
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"typo": true})));
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(field(&h).is_some(), "invalid params keep Command Search open with error");
+    assert!(!matches!(h.state().dialog, Dialog::RemoveLoops(_)));
+    h.key_press(Key::Escape);
+    h.run();
+
+    search(&mut h, &format!("{} {}", pcbcraft_engine::REMOVE_LOOPS, json!({"keep_tracks": [spine]})));
+    h.key_press(Key::Enter);
+    h.run();
+    wait_for_label(&mut h, "Selected: 0 of 2 eligible");
+    h.get_by_label("Loop 1 · No net").click();
+    h.run();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+
+    // An external edit invalidates the preview revision; Apply disables immediately.
+    h.state_mut().session.apply("project.rename", &json!({"name": "Edited"})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Board or revision changed").is_some());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.get_by_label("Cancel").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+}

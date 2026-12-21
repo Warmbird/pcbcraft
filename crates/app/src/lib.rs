@@ -44,6 +44,7 @@ mod board_properties;
 mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
+mod board_remove_loops;
 mod board_renumber;
 mod board_rules;
 mod board_select_matching;
@@ -479,6 +480,8 @@ enum Dialog {
     OutlineCorners(Box<board_outline_corners::Edit>),
     /// The length and corner change of each net before Straighten Tracks is applied.
     StraightenTracks(Box<board_straighten::Edit>),
+    /// Candidate parallel loops, exclusions, and explicit selection review for Remove Loops.
+    RemoveLoops(Box<board_remove_loops::Edit>),
     /// Preview of the selected pads' proposed plane connections.
     Fanout(Box<board_fanout::Edit>),
     /// Choice of the properties other board objects must share to be selected.
@@ -1741,6 +1744,7 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
+            Dialog::RemoveLoops(edit) => self.views.owner(edit.view),
             Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -4086,6 +4090,7 @@ impl PcbApp {
             Dialog::Versions(edit) => self.versions_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
+            Dialog::RemoveLoops(edit) => self.remove_loops_dialog(ctx, edit),
             Dialog::Fanout(edit) => self.fanout_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),

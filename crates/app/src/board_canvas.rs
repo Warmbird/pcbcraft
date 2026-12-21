@@ -216,6 +216,8 @@ pub(super) struct Overlays<'a> {
     pub(super) test_points: Option<&'a crate::board_test_points::Edit>,
     /// The new routes of an open Straighten Tracks review.
     pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
+    /// Retained and proposed removed copper of an open Remove Loops review.
+    pub(super) remove_loops: Option<&'a crate::board_remove_loops::Edit>,
     pub(super) fanout: Option<&'a crate::board_fanout::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1396,6 +1398,9 @@ pub(super) fn show(
     }
     if let Some(review) = overlays.straighten {
         review.paint_canvas(&p, rect, camera, &state.hidden_layers);
+    }
+    if let Some(review) = overlays.remove_loops {
+        review.paint_canvas(&p, rect, camera, project, &state.hidden_layers);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = &overlays.compare {

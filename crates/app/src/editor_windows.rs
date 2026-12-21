@@ -637,6 +637,9 @@ impl PcbApp {
             Dialog::StraightenTracks(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::RemoveLoops(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::SelectMatching(edit) => {
                 self.views.bind(edit.source.view());
             }
