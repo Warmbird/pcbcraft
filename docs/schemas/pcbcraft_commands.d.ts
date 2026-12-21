@@ -1223,7 +1223,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1251,7 +1251,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1315,7 +1315,7 @@ export interface CommandSignatures {
       "kind": ("label" | "port" | "terminal");
       "label"?: never;
       "net_label"?: never;
-      "object": number;
+      "object": (number | string);
       "occurrence": string;
       "project": string;
       "scope": {
@@ -1389,7 +1389,7 @@ export interface CommandSignatures {
       "kind": ("label" | "port" | "terminal");
       "label"?: never;
       "net_label"?: never;
-      "object": number;
+      "object": (number | string);
       "occurrence": string;
       "project": string;
       "scope": {
@@ -1424,7 +1424,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1454,7 +1454,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1492,7 +1492,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1844,7 +1844,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1923,7 +1923,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -1978,7 +1978,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -2029,7 +2029,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -3276,7 +3276,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -4547,7 +4547,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -5154,7 +5154,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -5248,7 +5248,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -5296,7 +5296,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
@@ -5435,7 +5435,7 @@ export interface CommandSignatures {
     } | {
       "anchor": {
         "kind": ("label" | "port" | "terminal");
-        "object": number;
+        "object": (number | string);
         "occurrence": string;
         "project": string;
         "scope": {
