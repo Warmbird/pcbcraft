@@ -324,11 +324,9 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         ..Rules::default()
     };
     s.apply(crate::SET_RULES, &json!({"board":board,"rules":authored,"expected_revision":s.revision()})).unwrap();
-    for err in [
-        s.execute(CHECK_DESIGN, &json!({})).unwrap_err(),
-        s.check_design(&json!({})).unwrap_err(),
-        s.design_check_job(&json!({})).err().unwrap(),
-    ] {
+    for err in
+        [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()]
+    {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("Maximum via diameter"), "{err}");
     }
@@ -360,11 +358,9 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
     s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":ring_profile})).unwrap();
     s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":2}}))
         .unwrap();
-    for err in [
-        s.execute(CHECK_DESIGN, &json!({})).unwrap_err(),
-        s.check_design(&json!({})).unwrap_err(),
-        s.design_check_job(&json!({})).err().unwrap(),
-    ] {
+    for err in
+        [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()]
+    {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("annular ring"), "{err}");
     }

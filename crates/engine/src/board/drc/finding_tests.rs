@@ -573,17 +573,11 @@ fn pinned_fabrication_profile_report_validates_against_schema() {
 
     let pinned = report(&mut s, json!({}));
     assert_eq!(pinned.profile_differences.len(), 1);
-    assert_eq!(
-        pinned.sources["clearance_nm"],
-        crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: false }
-    );
+    assert_eq!(pinned.sources["clearance_nm"], crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: false });
 
     let overridden = report(&mut s, json!({"clearance_nm": 120_000}));
     assert_eq!(overridden.profile_differences.len(), 1);
-    assert_eq!(
-        overridden.sources["clearance_nm"],
-        crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: true }
-    );
+    assert_eq!(overridden.sources["clearance_nm"], crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: true });
 }
 
 /// Fail-closed Draft 2020-12 subset evaluator for the checked-in `drc-report-v1.schema.json`.

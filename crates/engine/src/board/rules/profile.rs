@@ -11,9 +11,7 @@ impl FabricationProfile {
             "edge_clearance_nm" => constraints.copper.as_ref()?.copper_to_edge_clearance_nm,
             "min_annular_ring_nm" => constraints.holes.as_ref()?.min_annular_ring_nm,
             "min_via_diameter_nm" => constraints.holes.as_ref()?.min_via_land_diameter_nm,
-            "min_via_drill_nm" | "min_plated_drill_nm" | "min_plated_slot_width_nm" => {
-                constraints.holes.as_ref()?.min_finished_plated_hole_nm
-            }
+            "min_via_drill_nm" | "min_plated_drill_nm" | "min_plated_slot_width_nm" => constraints.holes.as_ref()?.min_finished_plated_hole_nm,
             "min_non_plated_drill_nm" | "min_non_plated_slot_width_nm" => {
                 let holes = constraints.holes.as_ref()?;
                 match (holes.min_finished_unplated_hole_nm, holes.min_tool_drill_unplated_nm) {
