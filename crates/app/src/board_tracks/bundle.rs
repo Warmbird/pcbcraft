@@ -50,6 +50,9 @@ struct Member {
     /// The track width its net class asks for, or the board's preferred width.
     width_nm: i64,
     clearance_nm: i64,
+    /// The pair gap declared by a bound differential impedance profile on the draft's layer, or
+    /// the refusal when the pad's classes bind multiple impedance profiles.
+    profile_gap_nm: Result<Option<i64>, String>,
     /// The other net of its saved differential pair, picked or not.
     partner: Option<usize>,
     /// Whether it was chosen for the wide gap on both sides.
@@ -551,6 +554,9 @@ impl BundleTool {
     /// The open ends offered to the tracks at their present sizes, with how they meet them or why
     /// they cannot; see [`OpenGroup::meet`].
     fn open(&self) -> Vec<Offer<'_>> {
+        if self.resolved_pair_gap_nm().is_err() {
+            return Vec::new();
+        }
         let wanted = Wanted {
             widths_nm: self.widths(),
             gaps: self.gaps(),
@@ -567,10 +573,36 @@ impl BundleTool {
         paired.filter(|(_, partner)| partner.is_some()).map(|(member, _)| member.clearance_nm).max().unwrap_or(self.board_gap_nm)
     }
 
-    /// The gap within every differential pair: the one chosen, or the one that the pair tool starts
-    /// with for the pair with the largest clearance.
+    /// Resolve the gap within every picked differential pair: the one chosen, else the gap
+    /// declared by a bound differential impedance profile on the draft's layer when every paired
+    /// member with one agrees, else the one that the pair tool starts with for the pair with the
+    /// largest clearance. Refused when paired members declare conflicting profile gaps or bind
+    /// multiple profiles without an explicit `Pair gap`.
+    fn resolved_pair_gap_nm(&self) -> Result<i64, String> {
+        if let Some(gap) = self.pair_gap_override {
+            return Ok(gap);
+        }
+        let mut gap = None::<i64>;
+        let paired = self.draft.iter().flat_map(|draft| draft.members.iter().zip(draft.partners()));
+        for (member, _) in paired.filter(|(_, partner)| partner.is_some()) {
+            let declared = match &member.profile_gap_nm {
+                Ok(value) => *value,
+                Err(_) => return Err("Picked differential pairs bind multiple impedance profiles. Choose an explicit Pair gap.".into()),
+            };
+            if let Some(value) = declared
+                && gap.replace(value).is_some_and(|previous| previous != value)
+            {
+                return Err("Picked differential pairs declare conflicting impedance gaps. Choose an explicit Pair gap.".into());
+            }
+        }
+        Ok(gap.unwrap_or_else(|| default_gap(self.pair_clearance_nm())))
+    }
+
+    /// The gap within every differential pair: the one chosen, else the gap declared by a bound
+    /// differential impedance profile on the draft's layer when paired members agree, else the one
+    /// that the pair tool starts with for the pair with the largest clearance.
     fn pair_gap_nm(&self) -> i64 {
-        self.pair_gap_override.unwrap_or_else(|| default_gap(self.pair_clearance_nm()))
+        self.resolved_pair_gap_nm().unwrap_or_else(|_| default_gap(self.pair_clearance_nm()))
     }
 
     /// The gap beside the nets chosen for a wider one: the one entered, or twice the track gap. Never less
@@ -718,12 +750,17 @@ fn member(
     let membership = hit.membership.ok_or_else(|| format!("Pad {} has no net. Pick pads with a net to route.", hit.pad.number))?;
     let base = view.effective_rules().values;
     let (mut width_nm, mut clearance_nm) = (base.preferred_track_width_nm, base.clearance_nm);
+    let mut profile_gap_nm = Ok(None);
 
     if let Some(policy) = rules.filter(|policy| policy.has_dimensions()) {
         width_nm = policy.track_width(explicit, Some(layer)).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
+        profile_gap_nm = match policy.impedance_dimensions(layer) {
+            Ok(dimensions) => Ok(dimensions.and_then(|row| row.gap_nm).map(i64::from)),
+            Err(error) => Err(error.to_string()),
+        };
     }
-    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm, partner: None, wide: false })
+    Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm, profile_gap_nm, partner: None, wide: false })
 }
 
 /// A net's name for a message.
@@ -894,6 +931,9 @@ fn arcs_fit(line: &[Point], style: Style) -> bool {
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
+    if tool.resolved_pair_gap_nm().is_err() {
+        return None;
+    }
     let (centerline, steps) = course(tool, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
     if centerline.len() < 2 {
         return None;
@@ -948,6 +988,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     if draft.members.len() < 2 {
         return Err("Pick at least two pads on different nets.".into());
     }
+    tool.resolved_pair_gap_nm()?;
     let target = match (target, draft.points.last()) {
         (Some(target), _) => target,
         (None, Some(last)) => Target::Free(*last, None),
@@ -1082,6 +1123,9 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
     }
     let ambiguous = ambiguous.into_iter().find(|membership| draft.member(*membership).is_none());
     state.bundle.draft = Some(draft).filter(|draft| !draft.members.is_empty());
+    if refusal.is_none() {
+        refusal = state.bundle.resolved_pair_gap_nm().err();
+    }
     match (refusal, ambiguous) {
         (Some(refusal), _) => Err(refusal),
         (None, Some(membership)) => {
@@ -1301,10 +1345,14 @@ pub(super) fn interact(
         },
         Target::Free(..) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
         Target::Free(at, on_row) => {
-            state.bundle.pending = Some(((at, on_row), response.double_clicked() && left, state.bundle.style(state.corners)));
-            settle_click(state, view.target.board, &mut out);
-            if state.bundle.pending.is_some() {
-                ui.ctx().request_repaint();
+            if let Err(error) = state.bundle.resolved_pair_gap_nm() {
+                out.error = Some(error);
+            } else {
+                state.bundle.pending = Some(((at, on_row), response.double_clicked() && left, state.bundle.style(state.corners)));
+                settle_click(state, view.target.board, &mut out);
+                if state.bundle.pending.is_some() {
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }

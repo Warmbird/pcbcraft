@@ -1008,9 +1008,12 @@ allow; single-ended buses usually want more room against crosstalk. A chosen gap
 groups in this view until the board or its rules change.
 
 While both nets of a saved differential pair are picked, **Pair gap** joins the fields. It is the gap
-within every picked pair and starts as for [the pair tool](#interactive-pair-routing): the larger clearance of
-the two nets, or the largest one over several pairs. **Track gap** is then the space between the pairs
-and other tracks. The tool sends the two as `pair_gap_nm` and `gap_nm`.
+within every picked pair and starts as for [the pair tool](#interactive-pair-routing): the gap declared
+by a bound differential impedance profile on the active layer when every picked paired net with one agrees,
+otherwise the larger clearance of the two nets (or the largest one over several pairs). When picked paired
+nets declare conflicting profile gaps or bind multiple impedance profiles, routing refuses until an explicit
+**Pair gap** is chosen. **Track gap** is then the space between the pairs and other tracks. The tool sends
+the two as `pair_gap_nm` and `gap_nm`.
 
 While a net has the wider gap, **Wide gap** joins the fields. It is twice the **Track gap**, also when that
 changes, until you enter one, and never less than the **Track gap**. **Alt+.** and **Alt+,** step the

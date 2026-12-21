@@ -416,8 +416,8 @@ impl PcbApp {
             (GroupSize::Radius, "Corner radius", "Corner radius of the innermost track", "group_radius"),
         ];
         let unit = self.preferences.units;
-        let row =
-            SizeRow { view: self.views.active.id(), unit, enabled: !self.views.active.board.tracks.committing(), compact, confirm_unchanged: false };
+        let view = self.views.active.id();
+        let enabled = !self.views.active.board.tracks.committing();
         let group = &mut self.views.active.board.tracks.bundle;
         for (size, title, name, key) in fields {
             let index = size.index();
@@ -431,6 +431,7 @@ impl PcbApp {
                 (group.editing[index], group.edited[index]) = (false, false);
                 continue;
             }
+            let row = SizeRow { view, unit, enabled, compact, confirm_unchanged: size == GroupSize::PairGap };
             let shown = group.label(size, unit);
             let entered = row.field(
                 ui,

@@ -807,3 +807,153 @@ fn a_pair_at_the_edge_meets_its_other_half_with_kept_spacing() {
         assert_eq!(near.count(), 2, "each new track ends on an old one: {met:?}");
     }
 }
+
+/// Create a net class with empty rules and return its UUID.
+fn create_empty_class(h: &mut Harness<'_, PcbApp>, name: &str) -> Uuid {
+    let previous: BTreeSet<_> = h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":revision}));
+    assert_eq!(h.state().message, None, "create class {name}");
+    h.state().session.project().unwrap().net_classes().definitions.iter().find(|class| !previous.contains(&class.id)).unwrap().id
+}
+
+/// Assign `classes` to the `index`-th promoted net in the project's net registry.
+fn assign_net_classes(h: &mut Harness<'_, PcbApp>, index: usize, classes: &[Uuid]) {
+    let report = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = report["nets"][index]["anchor"].clone();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::nets::SET_CLASSES,
+        &json!({"target":{"kind":"derived","anchor":anchor},"classes":classes,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None, "assign classes to net {index}");
+}
+
+/// A differential impedance profile bound to a picked pair supplies both its layer track width and
+/// its `pair_gap_nm` in Track Group, while an explicit Pair gap overrides it.
+#[test]
+fn impedance_profile_supplies_group_pair_width_and_gap() {
+    let mut h = pair_board(true);
+    let class = create_empty_class(&mut h, "USB");
+    assign_net_classes(&mut h, 0, &[class]);
+    assign_net_classes(&mut h, 1, &[class]);
+    let layers: Vec<_> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[{"id":"00000000-0000-0000-0000-000000000044","name":"USB","classes":[class],
+            "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+            "layers":[{"signal":layers[1],"dimensions":{"width_nm":150000,"gap_nm":240000}},
+                      {"signal":layers[0],"dimensions":{"width_nm":170000,"gap_nm":320000}}]}],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    pick_left(&mut h);
+    assert_eq!(group(&h).label(Size::PairGap, Unit::Mm), pcbcraft_chrome::units::edit_label(320_000, Unit::Mm));
+    let above = p(0, -2_540_000);
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["pair_gap_nm"], json!(320_000));
+
+    let revision = h.state().session.revision();
+    click_board(&mut h, above);
+    settled(&mut h);
+    h.key_press(Key::End);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let routed = tracks(&h);
+    assert!(!routed.is_empty() && routed.iter().all(|track| track.width_nm == 170_000), "{routed:?}");
+
+    // Undo and confirm an explicit Pair gap overrides the bound profile's gap.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    pick_left(&mut h);
+    h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, 260_000).unwrap();
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["pair_gap_nm"], json!(260_000));
+}
+
+/// Conflicting differential impedance profile gaps (or multi-profile bindings with an explicit
+/// track width) refuse Track Group routing until an explicit Pair gap is chosen or confirmed.
+#[test]
+fn conflicting_impedance_pair_gaps_require_explicit_pair_gap() {
+    let mut h = pair_board(true);
+    let class_a = create_empty_class(&mut h, "USB_A");
+    let class_b = create_empty_class(&mut h, "USB_B");
+    assign_net_classes(&mut h, 0, &[class_a]);
+    assign_net_classes(&mut h, 1, &[class_b]);
+    let top = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[
+            {"id":"00000000-0000-0000-0000-000000000045","name":"USB_A","classes":[class_a],
+             "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":240000}}]},
+            {"id":"00000000-0000-0000-0000-000000000046","name":"USB_B","classes":[class_b],
+             "target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":10000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":320000}}]}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let left = footprint_at(&h, 0);
+    let pad1 = pad_center(&h, &left, "1");
+    let pad2 = pad_center(&h, &left, "2");
+    click_board(&mut h, pad1);
+    assert_eq!(h.state().message, None);
+    click_board(&mut h, pad2);
+    assert!(
+        h.state().message.as_deref().is_some_and(|msg| msg.contains("conflicting impedance gaps") && msg.contains("Pair gap")),
+        "{:?}",
+        h.state().message
+    );
+    assert_eq!(group(&h).progress(), (2, false));
+    assert!(group(&h).has_pairs());
+
+    let above = p(0, -2_540_000);
+    h.hover_at(at(&h, above));
+    h.run();
+    assert_eq!(group(&h).requested(), None, "no dry-run preview while pair gap conflicts");
+    click_board(&mut h, above);
+    assert!(group(&h).fixed_centerline().0.is_empty());
+
+    // Confirming the displayed Pair gap via Enter locks it in as an explicit choice and unblocks routing.
+    h.get_by_label("Gap within each differential pair").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    previewed(&mut h, above);
+    assert!(group(&h).requested().unwrap().get("pair_gap_nm").and_then(Value::as_i64).is_some());
+
+    // Multi-profile binding on a paired net with explicit width still requires an explicit Pair gap.
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assign_net_classes(&mut h, 0, &[class_a, class_b]);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    h.state_mut().views.active.board.tracks.bundle.select(Size::Width, 200_000).unwrap();
+    click_board(&mut h, pad1);
+    assert_eq!(h.state().message, None);
+    click_board(&mut h, pad2);
+    assert!(
+        h.state().message.as_deref().is_some_and(|msg| msg.contains("multiple impedance profiles") && msg.contains("Pair gap")),
+        "{:?}",
+        h.state().message
+    );
+    h.hover_at(at(&h, above));
+    h.run();
+    assert_eq!(group(&h).requested(), None);
+    h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, 280_000).unwrap();
+    previewed(&mut h, above);
+    let request = group(&h).requested().unwrap();
+    assert_eq!((request["width_nm"].as_i64(), request["pair_gap_nm"].as_i64()), (Some(200_000), Some(280_000)));
+}
