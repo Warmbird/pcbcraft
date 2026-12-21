@@ -1181,3 +1181,106 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     let ipc_err = s.execute(EXPORT_IPC2581, &json!({})).unwrap_err().to_string();
     assert!(ipc_err.contains(&blind_via_id.to_string()), "IPC-2581 export must refuse naming blind via: {ipc_err}");
 }
+
+#[test]
+fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_area() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    use std::sync::Arc;
+
+    let mut s = four_layer_two_net_board();
+    let ids = copper_ids(&s);
+    let t1 = Uuid::from_u128(0xF301);
+    let t2 = Uuid::from_u128(0xF302);
+    set_types(
+        &mut s,
+        json!({
+            "via_types": [
+                {"id": t1, "name": "Std Through", "kind": "through", "start": ids[0], "end": ids[3], "diameter_nm": 600_000, "drill_nm": 300_000},
+                {"id": t2, "name": "Large Through", "kind": "through", "start": ids[0], "end": ids[3], "diameter_nm": 800_000, "drill_nm": 400_000}
+            ]
+        }),
+    )
+    .unwrap();
+
+    // Place a typed via 2.5 mm below R1's center (2 mm, 10 mm).
+    let placed = s
+        .execute(
+            ADD_VIA,
+            &json!({"at": {"x_nm": 2_000_000, "y_nm": 12_500_000}, "via_type_id": t1, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    let via_id: Uuid = placed["via_id"].as_str().unwrap().parse().unwrap();
+
+    // Attach a footprint rule area forbidding vias over that exact location.
+    let rule_area = RuleArea {
+        id: "no-vias".into(),
+        name: Some("NO_VIAS".into()),
+        boundary: vec![
+            Point { x_nm: -2_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 2_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 2_000_000, y_nm: 3_000_000 },
+            Point { x_nm: -2_000_000, y_nm: 3_000_000 },
+        ],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Vias],
+        allow_pad_nets: Vec::new(),
+    };
+    let mut project = (*s.snapshot().unwrap()).clone();
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format =
+            crate::board::definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &[rule_area.clone()]).into();
+        definition.rule_areas = vec![rule_area.clone()];
+        definition.validate().unwrap();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    // Explicit detach (via_type_id: null) changes no physical geometry and must succeed (dry-run & commit).
+    let dry_detach = s
+        .execute(
+            APPLY_VIA_TYPE,
+            &json!({"vias": [via_id], "via_type_id": null, "dry_run": true, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(dry_detach["allowed"], true);
+    assert_eq!(dry_detach["changed"], true);
+
+    let rev_before = s.revision();
+    let detached = s
+        .execute(
+            APPLY_VIA_TYPE,
+            &json!({"vias": [via_id], "via_type_id": null, "dry_run": false, "expected_revision": rev_before}),
+        )
+        .unwrap();
+    assert_eq!(detached["changed"], true);
+    assert_eq!(s.revision(), rev_before + 1);
+    let v = view(&s).vias().iter().find(|v| v.id == via_id).unwrap();
+    assert_eq!((v.via_type_id, v.diameter_nm, v.drill_nm), (None, 600_000, 300_000));
+
+    // Rebinding to the same-geometry type (metadata-only) must also succeed.
+    let rebind_rev = s.revision();
+    s.execute(
+        APPLY_VIA_TYPE,
+        &json!({"vias": [via_id], "via_type_id": t1, "dry_run": false, "expected_revision": rebind_rev}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via_id).unwrap().via_type_id, Some(t1));
+
+    // Undo restores the detached custom state cleanly.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via_id).unwrap().via_type_id, None);
+
+    // Changing geometry inside the rule area must still be refused.
+    let geom_err = s
+        .execute(
+            APPLY_VIA_TYPE,
+            &json!({"vias": [via_id], "via_type_id": t2, "dry_run": false, "expected_revision": s.revision()}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(geom_err.contains("NO_VIAS") || geom_err.contains("rule area"), "geometry change must still hit rule area: {geom_err}");
+}

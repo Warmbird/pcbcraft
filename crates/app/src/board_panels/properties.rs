@@ -143,7 +143,7 @@ pub(crate) struct ViaTypePreview {
     pub(crate) vias: Vec<uuid::Uuid>,
     pub(crate) via_type_id: Option<uuid::Uuid>,
     pub(crate) target_label: String,
-    pub(crate) report: Result<serde_json::Value, String>,
+    pub(crate) report: Option<Result<serde_json::Value, String>>,
 }
 
 impl ViaTypePreview {
@@ -626,7 +626,16 @@ pub(super) fn via_type_preview_panel(
     ui.separator();
     ui.add(egui::Label::new(format!("Via type preview: {}", preview.target_label)).wrap());
     match &preview.report {
-        Ok(report) => {
+        None => {
+            ui.label("Preparing preview...");
+            ui.horizontal_wrapped(|ui| {
+                let _ = pcbcraft_chrome::controls::named_button(ui, false, "Apply via type", format!("{handle}:via_type:apply"));
+                if pcbcraft_chrome::controls::named_button(ui, true, "Cancel via type", format!("{handle}:via_type:cancel")).clicked() {
+                    action = Some(ViaTypePreviewAction::Cancel);
+                }
+            });
+        }
+        Some(Ok(report)) => {
             let allowed = report["allowed"].as_bool().unwrap_or(false);
             let changed = report["changed"].as_bool().unwrap_or(false);
             if let Some(rows) = report["affected_vias"].as_array() {
@@ -667,7 +676,7 @@ pub(super) fn via_type_preview_panel(
                 }
             });
         }
-        Err(error) => {
+        Some(Err(error)) => {
             ui.colored_label(ui.visuals().error_fg_color, error);
             ui.horizontal_wrapped(|ui| {
                 let _ = pcbcraft_chrome::controls::named_button(ui, false, "Apply via type", format!("{handle}:via_type:apply"));

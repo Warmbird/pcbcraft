@@ -778,6 +778,7 @@ impl State {
             self.via_target = None;
             self.via_choices = None;
             self.via_type_preview = None;
+            self.preparation.cancel_via_type_preview();
         }
         let reset = target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some());
         if reset || self.rules_source.is_none() {
@@ -862,6 +863,7 @@ impl State {
         self.via_target = None;
         self.via_choices = None;
         self.via_type_preview = None;
+        self.preparation.cancel_via_type_preview();
         self.draft = None;
         self.reduced_corners = Default::default();
         self.take_key_requests();
