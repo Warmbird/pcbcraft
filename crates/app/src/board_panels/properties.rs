@@ -99,13 +99,12 @@ pub(super) fn outline_dimensions(
     view: crate::editor_view::ViewId,
     revision: u64,
 ) -> Option<(&'static str, serde_json::Value)> {
-    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent};
+    use pcbcraft_engine::board::drawing::dimensions::MAX_DIMENSION_NM;
     let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
     let salt = (view, drawing.id);
-    let points = &drawing.points;
     let mut edit = None;
     for (axis, label, name) in [(0, "Width", "width"), (1, "Height", "height")] {
-        let Some((low, high)) = extent(points, axis) else { continue };
+        let Some((low, high)) = drawing.extent(axis).filter(|_| drawing.arcs.is_empty() || drawing.can_stretch(axis)) else { continue };
         ui.label(label);
         let accessible = if axis == 0 { "Outline width" } else { "Outline height" };
         let target = format!("{handle}:{name}");
@@ -139,6 +138,13 @@ fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::
 pub(super) enum CopperAction {
     Command(&'static str, serde_json::Value),
     ChooseViaNet(Vec<uuid::Uuid>),
+}
+
+/// The selected via when the selection holds nothing else.
+pub(super) fn sole_via(target: pcbcraft_engine::board::view::BoardView<'_>, selected: &std::collections::BTreeSet<uuid::Uuid>) -> Option<uuid::Uuid> {
+    let mut ids = selected.iter();
+    let id = ids.next().filter(|_| ids.next().is_none())?;
+    target.vias().iter().find(|via| via.id == *id).map(|via| via.id)
 }
 
 /// Inspect selected copper and atomically change its lock state; locked or mixed-locked selections keep sizes read-only.
@@ -294,6 +300,12 @@ pub(super) fn copper_properties(
         ui.end_row();
         if let Some(action) = via_protection(ui, &vias, &handle, salt) {
             // As with Net, a width committed earlier in this frame is published first.
+            return Some(match edit {
+                Some((command, params)) => CopperAction::Command(command, params),
+                None => action,
+            });
+        }
+        if let Some(action) = via_type(ui, target, &vias, unit, any_locked, &handle, salt) {
             return Some(match edit {
                 Some((command, params)) => CopperAction::Command(command, params),
                 None => action,
@@ -479,6 +491,72 @@ fn via_protection(
     ))
 }
 
+/// Apply a named via type from Board Setup or detach the selected vias to custom geometry through
+/// `pcb.apply_via_type`. Differing type IDs show "Mixed"; an edited type whose placed geometry no
+/// longer matches shows "{name} (modified)". Publishes `{handle}:via_type`, `{handle}:via_type:{id}`
+/// and `{handle}:via_type:detach`.
+fn via_type(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    vias: &[&pcbcraft_engine::board::track::Via],
+    unit: units::Unit,
+    any_locked: bool,
+    handle: &str,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> Option<CopperAction> {
+    let first = vias.first()?;
+    let types = target.setup().map(|setup| setup.stackup().via_types.as_slice()).unwrap_or_default();
+    let any_typed = vias.iter().any(|via| via.via_type_id.is_some());
+    if types.is_empty() && !any_typed {
+        return None;
+    }
+    let common = vias.iter().all(|via| via.via_type_id == first.via_type_id).then_some(first.via_type_id);
+    let shown = match common {
+        None => "Mixed".to_owned(),
+        Some(None) => "Custom".to_owned(),
+        Some(Some(id)) => {
+            let name = types.iter().find(|t| t.id == id).map_or("Unknown type", |t| t.name.as_str());
+            let all_match = vias.iter().all(|via| target.resolved_via_construction(via).is_ok_and(|c| c.matches_type));
+            if all_match { name.to_owned() } else { format!("{name} (modified)") }
+        }
+    };
+    let mut chosen: Option<Option<uuid::Uuid>> = None;
+    ui.label("Via type");
+    let response = ui
+        .add_enabled_ui(!any_locked || any_typed, |ui| {
+            pcbcraft_chrome::controls::Choice::from_id_salt(("via_type", salt)).selected_text(&shown).show_ui(ui, |ui| {
+                for t in types {
+                    let label = format!("{} ({} / {})", t.name, units::label(t.diameter_nm, unit), units::label(t.drill_nm, unit));
+                    let selected = common == Some(Some(t.id));
+                    let option = ui.add_enabled(!any_locked, egui::Button::selectable(selected, label));
+                    automation::publish(ui, &option, format!("{handle}:via_type:{}", t.id));
+                    if option.clicked() {
+                        chosen = Some(Some(t.id));
+                    }
+                }
+                if any_typed {
+                    let option = ui.selectable_label(false, "Detach (Custom)");
+                    automation::publish(ui, &option, format!("{handle}:via_type:detach"));
+                    if option.clicked() {
+                        chosen = Some(None);
+                    }
+                }
+            })
+        })
+        .inner;
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via type"));
+    automation::publish(ui, &response.response, format!("{handle}:via_type"));
+    ui.end_row();
+    let target_type = chosen?;
+    Some(CopperAction::Command(
+        pcbcraft_engine::APPLY_VIA_TYPE,
+        serde_json::json!({
+            "vias": vias.iter().map(|via| via.id).collect::<Vec<_>>(),
+            "via_type_id": target_type,
+        }),
+    ))
+}
+
 /// An in-progress length edit, tied to the model value, display unit and project revision it
 /// started from, and to a field shown in every pass since. A changed selection or view, any
 /// other edit (including a peer's), undo or a unit switch discards it instead of submitting
@@ -580,6 +658,9 @@ fn length_edit(
         }
         if let Some(error) = &draft.error {
             ui.label(pcbcraft_chrome::shell::error(error.as_str()));
+        }
+        if !retain_hidden && response.has_focus() && draft.edited && (draft.text != shown || mixed) {
+            super::mark_property_edit(ui);
         }
         if response.has_focus() || draft.text != shown || draft.error.is_some() {
             ui.data_mut(|data| data.insert_temp(id, draft.clone()));

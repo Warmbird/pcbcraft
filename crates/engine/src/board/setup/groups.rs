@@ -141,6 +141,10 @@ fn prune_removed_members(layers: &mut Vec<Uuid>, removed: &BTreeSet<Uuid>) -> Re
 /// treat an explicit `[]` as clearing them, and validate submitted memberships before pruning
 /// removed copper. The separate pruning list includes submitted memberships of new groups as well.
 pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(BoardSetup, Vec<PrunedGroupMembership>), crate::CommandError> {
+    // Positional struct decoding would bypass preservation of omitted fields below.
+    if value.get("stackup").is_some_and(|stack| !stack.is_object()) {
+        return Err(crate::CommandError::InvalidParams("setup.stackup must be an object".into()));
+    }
     let mut value = value.clone();
     let mut pruned = Vec::new();
     if let Some(before) = project.board_setup() {
@@ -153,7 +157,32 @@ pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(Boar
             .collect();
         let removed: BTreeSet<_> =
             before.layers.iter().filter(|l| l.purpose == LayerPurpose::Copper && !current.contains(&l.id)).map(|l| l.id).collect();
+        if !removed.is_empty() && !project.board.vias.is_empty() {
+            let mut affected: Vec<Uuid> = project
+                .board
+                .vias
+                .iter()
+                .filter(|via| via.span.as_ref().is_some_and(|span| removed.contains(&span.start()) || removed.contains(&span.end())))
+                .map(|via| via.id)
+                .collect();
+            if !affected.is_empty() {
+                affected.sort_unstable();
+                let listed: Vec<String> = affected.iter().take(5).map(Uuid::to_string).collect();
+                let more = if affected.len() > 5 { format!(", and {} more", affected.len() - 5) } else { String::new() };
+                return Err(crate::CommandError::InvalidParams(format!(
+                    "placed via(s) ({}{more}) would reference a copper layer that is not on the board; change or remove those vias first",
+                    listed.join(", ")
+                )));
+            }
+        }
         if let Some(stackup) = value.get_mut("stackup").and_then(Value::as_object_mut) {
+            if let Some(types) = stackup.get("via_types") {
+                if types != &json!(before.stackup.via_types) {
+                    return Err(crate::CommandError::InvalidParams("Use pcb.set_via_types to change named constructions".into()));
+                }
+            } else if !before.stackup.via_types.is_empty() {
+                stackup.insert("via_types".into(), json!(before.stackup.via_types));
+            }
             if !stackup.contains_key("layer_groups") && !before.stackup.layer_groups.is_empty() {
                 stackup.insert("layer_groups".into(), json!(before.stackup.layer_groups));
             }

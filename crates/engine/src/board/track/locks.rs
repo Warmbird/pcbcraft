@@ -26,6 +26,9 @@ pub(crate) fn protect_locked(before: &Project, after: &Project) -> Result<(), Co
             geometry.locked = previous.locked;
             geometry.test_points = previous.test_points;
             geometry.protection = previous.protection;
+            if next.via_type_id.is_none() {
+                geometry.via_type_id = previous.via_type_id;
+            }
             geometry == *previous
         }) {
             return Err(locked("Via", previous.id));

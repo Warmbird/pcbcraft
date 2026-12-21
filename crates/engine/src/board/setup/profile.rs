@@ -45,7 +45,9 @@ pub struct SetupProfile {
 }
 impl SetupProfile {
     /// Capture a new shareable snapshot without changing board or material identities.
-    pub fn new(name: String, setup: BoardSetup, silkscreen: Settings) -> Result<Self, String> {
+    pub fn new(name: String, mut setup: BoardSetup, silkscreen: Settings) -> Result<Self, String> {
+        // Physical setup profiles cannot transport board-bound via endpoints.
+        setup.stackup.via_types.clear();
         let profile = Self { format: CURRENT_FORMAT.into(), id: crate::fresh_id().map_err(|e| e.to_string())?, revision: 1, name, setup, silkscreen };
         profile.validate()?;
         Ok(profile)
@@ -99,6 +101,9 @@ impl SetupProfile {
             || self.revision == 0
         {
             return Err("Unsupported or invalid setup profile identity/version.".into());
+        }
+        if !self.setup.stackup.via_types.is_empty() {
+            return Err("Use portable fabrication profile selectors for via types.".into());
         }
         if self.format != CURRENT_FORMAT && self.setup.has_solder_mask() {
             return Err(format!("Solder mask stackup entries require setup profile format {CURRENT_FORMAT}."));
@@ -186,7 +191,7 @@ impl BoardSetup {
                 materials.push(material.clone());
             }
         }
-        let mut stackup = Stackup { id: target.stackup.id, strata, ..incoming.stackup.clone() };
+        let mut stackup = Stackup { id: target.stackup.id, strata, via_types: target.stackup.via_types.clone(), ..incoming.stackup.clone() };
         for group in &mut stackup.layer_groups {
             for layer in &mut group.layers {
                 *layer = ids.get(layer).copied().unwrap_or(*layer);

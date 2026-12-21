@@ -79,6 +79,22 @@ adoption and rule-floor resolution belong to later slices; see the
   profile, on materials embedded in `offered_stackups` and on the source of every nested material
   report (`tg`, `dielectric`, `thermal_conductivity`, `cte`, `dielectric_strength` and `cti`).
 
+## Portable via constructions
+
+The optional top-level `via_types` list holds up to 64 named constructions. Each keyed record has
+`id` (unique non-nil UUID), `name` (unique ignoring case and surrounding whitespace), `kind`
+(`through`, `blind` or `buried`), `diameter_nm`, `drill_nm` (finished hole), `start`, `end` and
+optional `requirements` text. Endpoints are keyed selectors: `{"side":"mounting"}` (front),
+`{"side":"opposite"}` (back), `{"side":"inner","index":1}` (first inner copper from the front,
+indices 1–62), or `{"role":"signal"}` for a unique matching role. Do not put board-bound
+`via_types` in an offered stackup, even as an empty list.
+
+`pcb.set_via_types` previews destination candidates. Missing or ambiguous selectors, reversed
+or coincident endpoints and incompatible kinds prevent import. Comparison reports process
+conflicts; explicit enforcement blocks them. An unspecified capability remains unverified.
+A finished hole at least as large as a plated tool minimum proves that minimum; a smaller hole
+leaves the tool size unverified. Import replaces definitions, not engineering rules or placed vias.
+
 ## Constraint groups
 
 - `constraints.copper`: `min_trace_width_nm` (`1..=100_000_000`), `min_copper_spacing_nm`
