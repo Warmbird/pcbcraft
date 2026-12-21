@@ -3021,7 +3021,7 @@ fn custom_unconnected_lands_must_fit_within_normal_inner_lands() {
 fn netless_annulus_only_endpoint_preserves_and_restores_land_for_both_edit_orders() {
     use crate::board::track::{CopperItems, islands_with_arcs, lands};
 
-    let via_at = pt(35_000_000, 35_000_000);
+    let via_at = pt(20_000_000, 20_000_000);
     let stub_start = pt(via_at.x_nm + 3_000_000, via_at.y_nm);
     let stub_end = pt(via_at.x_nm + 650_000, via_at.y_nm);
 
@@ -3203,14 +3203,12 @@ fn netless_annulus_only_endpoint_preserves_and_restores_land_for_both_edit_order
 #[test]
 fn set_via_pad_stack_rejects_missing_operation_without_clearing_custom_via() {
     let mut session = four_layer_fixture();
-    let via_at = pt(25_000_000, 25_000_000);
+    let via_at = pt(20_000_000, 20_000_000);
     let custom_stack = json!({
         "copper": [
             {"layer": {"side": "inner", "index": 1}, "feature": {"kind": "circle", "diameter_nm": 900_000}}
         ],
-        "mask": {
-            "front": {"kind": "open", "expansion_nm": 50_000}
-        },
+        "front_mask": {"kind": "circle", "diameter_nm": 1_100_000},
         "unconnected_lands": "remove",
     });
     session
