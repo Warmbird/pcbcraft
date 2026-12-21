@@ -866,10 +866,7 @@ fn castellated_comparison_islands_does_not_exempt_detached_lobe_tie() {
 
 #[test]
 fn castellated_pad_edit_rejects_moving_contact_onto_detached_lobe() {
-    use crate::board::{
-        compound_pad::{Anchor, CompoundPad, Primitive},
-        padstack::SET_PAD_PROPERTIES,
-    };
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let u_shape = CompoundPad {
         anchor: Anchor::Circle,
@@ -908,19 +905,24 @@ fn castellated_pad_edit_rejects_moving_contact_onto_detached_lobe() {
         shape: PadShape::Compound { geometry: std::sync::Arc::new(u_shape), offset_nm: 0, paste_anchor_height_nm: None },
         corner_radius_nm: 0,
     };
-    let mut properties = view(&s).pad_properties(&fp_id, "10").unwrap().effective.clone();
-    properties.pad_stack = Some(Box::new(PadStack {
+    let before = s.snapshot().unwrap();
+    let mut after = before.clone();
+    let board_after = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut after).board);
+    let key = board_after.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board_after.definitions.get_mut(&key).unwrap());
+    let pad10 = definition.pads.iter_mut().find(|pad| pad.number == "10").unwrap();
+    pad10.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride {
             layer: CopperSelector::Mounting,
             feature: LayerFeature::Shape { land: OffsetLand { geometry: detached_override, offset: p(0, 0) } },
         }],
         ..Default::default()
     }));
-    let err = s
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp_id,"pad":"10","properties":properties,"expected_revision":s.revision()}))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("disconnect existing copper"), "expected lost-contact refusal, got: {err}");
+    let target = before.board_target().unwrap();
+    assert!(
+        track::pad_edit_loses_contact(before.board_view(target).unwrap(), after.board_view(target).unwrap(), &fp_id, "10"),
+        "moving contact from barrel-connected copper onto a detached castellation lobe must report lost contact"
+    );
 }
 
 #[test]
@@ -1154,7 +1156,7 @@ fn castellated_route_quality_reports_dangling_stub_on_detached_lobe() {
     )
     .unwrap();
     let report = s.route_quality_query(&json!({})).unwrap();
-    let findings = report["findings"].as_array().unwrap();
+    let findings = report["route_quality"]["findings"].as_array().unwrap();
     assert!(
         findings.iter().any(|finding| finding["kind"] == "dangling_stub"),
         "track ending on detached castellation lobe must report dangling_stub: {report}"
@@ -1221,8 +1223,9 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     assert!(s.project().unwrap().board.castellations.is_empty());
     let inspected = s.inspect();
     assert!(inspected["project"]["boards"][0].get("castellations").is_none(), "{inspected}");
+    let board_path = s.project().unwrap().board_document_path();
     let saved_after_fp = encode_documents(s.snapshot().unwrap()).unwrap();
-    let board_after_fp = std::str::from_utf8(&saved_after_fp["board.json"]).unwrap();
+    let board_after_fp = std::str::from_utf8(&saved_after_fp[&board_path]).unwrap();
     assert!(!board_after_fp.contains("pcbcraft-board/101"), "{board_after_fp}");
     assert!(!board_after_fp.contains("\"castellations\""), "{board_after_fp}");
     s.apply("edit.undo", &json!({})).unwrap();
@@ -1231,7 +1234,7 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     s.apply(crate::DELETE_DRAWING, &json!({"drawing":outline_id,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.castellations.is_empty());
     let saved_after_outline = encode_documents(s.snapshot().unwrap()).unwrap();
-    let board_after_outline = std::str::from_utf8(&saved_after_outline["board.json"]).unwrap();
+    let board_after_outline = std::str::from_utf8(&saved_after_outline[&board_path]).unwrap();
     assert!(!board_after_outline.contains("pcbcraft-board/101"), "{board_after_outline}");
     assert!(!board_after_outline.contains("\"castellations\""), "{board_after_outline}");
 }

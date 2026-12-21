@@ -973,7 +973,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
 
 /// Compare direct contacts against one edited pad while keeping the rest of the copper
 /// fixed. A pad may gain or lose geometry groups without changing its electrical identity.
-pub(super) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>, id: &str, number: &str) -> bool {
+pub(in crate::board) fn pad_edit_loses_contact(before: BoardView<'_>, after: BoardView<'_>, id: &str, number: &str) -> bool {
     let groups = |view: BoardView<'_>| {
         view.footprint(id)
             .into_iter()
