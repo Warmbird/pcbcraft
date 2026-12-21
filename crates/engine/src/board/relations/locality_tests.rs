@@ -1386,3 +1386,27 @@ fn project_rename_refuses_a_new_short_in_a_relation_island() {
     assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// The plated part and the loose pieces of a split castellated pad stay separate nodes, so an
+/// unrelated edit does not look like a change to a pad that was already shorted.
+#[test]
+fn castellated_split_pad_keeps_an_existing_short_unmarked() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (s, module) = crate::board::definition::tests::split_castellation(true);
+    let layer = copper_layers(&s)[0];
+    let peer = view(&s).footprints().find(|f| f.position == p(10_000_000, 5_000_000)).unwrap();
+    let peer = peer.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    let with = |project: &crate::Project, id: u128, start, end| {
+        let mut next = project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        board.tracks.push(crate::board::track::Track { id: uuid::Uuid::from_u128(id), locked: false, layer, width_nm: 150_000, start, end });
+        board.tracks.sort_by_key(|track| track.id);
+        next
+    };
+    let clean = s.project().unwrap();
+    let shorted = with(clean, 1, p(600_000, 19_000_000), peer);
+    let remote = with(&shorted, 2, p(15_000_000, 15_000_000), p(16_000_000, 15_000_000));
+    let bodies = [module].into();
+    assert!(super::islands::check_with(clean, &shorted, &bodies, None).is_err(), "a new short is refused");
+    assert!(super::islands::check_with(&shorted, &remote, &bodies, None).is_ok(), "a remote track leaves the old short alone");
+}

@@ -1970,3 +1970,20 @@ fn probe_access_api_exposes_per_point_accessibility_for_drc_reuse() {
     assert_eq!(without_origin.points.len(), 6);
     assert_eq!(without_origin.points, access.points);
 }
+
+/// A via on copper that profiling cut off a castellated pad has no net; one on a track from the
+/// plated part has the pad's net.
+#[test]
+fn castellated_lobe_via_does_not_take_the_pad_net() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, _) = crate::board::definition::tests::split_castellation(true);
+    let front = copper_layers(&s)[0];
+    route(&mut s, front, &[p(600_000, 19_000_000), p(3_000_000, 19_000_000)]).unwrap();
+    for at in [p(1_000_000, 22_000_000), p(3_000_000, 19_000_000)] {
+        apply(&mut s, ADD_VIA, json!({"at":at}));
+    }
+    let nets = via_nets(view(&s), |_| Some(7)).unwrap();
+    let at = |x_nm| view(&s).vias().iter().find(|via| via.at.x_nm == x_nm).unwrap().id;
+    assert!(!nets.contains_key(&at(1_000_000)));
+    assert!(matches!(nets.get(&at(3_000_000)), Some(ViaNet::Assigned(7))));
+}

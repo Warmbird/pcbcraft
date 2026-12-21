@@ -1047,6 +1047,40 @@ mod tie_clearance_tests {
             assert_eq!(probe.clearance_violation, expected.is_none() || !unchanged_bridge);
         }
     }
+
+    /// A piece that profiling cut off a member pad shares the pad's name, not its approval.
+    #[test]
+    fn castellated_detached_piece_has_no_tie_approval() {
+        let object = |name: &str, kind, detached, net| Object {
+            name: name.into(),
+            kind,
+            contour: Contour::capsule(Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, 50_000.),
+            layers: Vec::new(),
+            intended_nets: vec![net],
+            at: Point { x_nm: 0, y_nm: 0 },
+            island: 0,
+            net: None,
+            mechanical: false,
+            local_clearance_nm: 0,
+            piece: LandPiece { ordinal: usize::from(detached), detached },
+        };
+        let policy = TieClearance {
+            pads: [("a".into(), (7, Some(0))), ("b".into(), (7, Some(1)))].into(),
+            bridges: [("bridge".into(), (7, vec![0, 1]))].into(),
+            ..Default::default()
+        };
+        let (bridge, b) = (object("bridge", ObjectKind::Other, false, 0), object("b", ObjectKind::Pad, false, 1));
+        for detached in [false, true] {
+            let a = object("a", ObjectKind::Pad, detached, 0);
+            assert_eq!(policy.approves_bridge_contact(&policy.bridges["bridge"], &a), !detached);
+            for other in [&bridge, &b] {
+                let mut hit = decision(None, 0, 0., true, &[], false, 0);
+                (hit.clearance_violation, hit.conflicting_nets) = (true, true);
+                policy.apply(&mut hit, &a, other);
+                assert_eq!((hit.clearance_violation, hit.conflicting_nets), (detached, detached), "{}", other.name);
+            }
+        }
+    }
 }
 
 // Used by the capacity regression to fail immediately if a doomed command starts

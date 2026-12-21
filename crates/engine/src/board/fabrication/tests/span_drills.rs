@@ -160,3 +160,12 @@ fn a_package_with_many_layer_pair_files_opens() {
     let plated = package.layers.iter().filter(|layer| layer.role == review::LayerRole::PlatedDrill).count();
     assert_eq!(plated, pairs.len() + 1);
 }
+
+/// The drill drawing has no layer-pair form yet, so asking for it is refused, not approximated.
+#[test]
+fn drill_maps_refuse_blind_and_buried_vias() {
+    let s = span_board();
+    assert!(s.export_fabrication(&json!({})).is_ok());
+    let error = s.export_fabrication(&json!({"drill_maps":true})).unwrap_err().to_string();
+    assert!(error.contains("Drill-map export does not support blind or buried vias yet"), "{error}");
+}

@@ -469,3 +469,17 @@ fn circular_path_replacement_preserves_vias_and_arc_contacts() {
         assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
     }
 }
+
+/// A loose piece of a castellated pad is its own contact: the pad's plated part cannot stand in.
+#[test]
+fn castellated_replacement_keeps_the_contact_with_a_loose_piece() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, _) = crate::board::definition::tests::split_castellation(true);
+    let front = copper_layers(&s)[0];
+    let (start, barrel, end) = (p(3_000_000, 18_000_000), p(500_000, 19_000_000), p(3_000_000, 23_500_000));
+    route(&mut s, front, &[start, barrel, p(1_200_000, 22_000_000), end]).unwrap();
+    let run: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let error = replace(&mut s, json!({"tracks":run,"points":[start, barrel, p(3_000_000, 20_000_000), end]})).unwrap_err();
+    assert!(error.contains("cut-off piece"), "{error}");
+    assert_eq!(view(&s).tracks().len(), 3);
+}

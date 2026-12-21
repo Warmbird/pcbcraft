@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     BIND_CASTELLATIONS,
     board::{
-        definition::tests::{castellated_module_item, module_with_pads, place_castellated_board},
+        definition::tests::{castellated_module_item, module_with_pads, place_castellated_board, split_castellation},
         drc::{Kind, Rules},
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
         track,
@@ -267,102 +267,21 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
 
 #[test]
 fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
-    use crate::{
-        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
-        UNROUTE_CONNECTION,
-        board::{
-            compound_pad::{Anchor, CompoundPad, Primitive},
-            definition::basic_components,
-            setup::LayerPurpose,
-        },
-    };
+    use crate::UNROUTE_CONNECTION;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let u_shape = CompoundPad {
-        anchor: Anchor::Circle,
-        primitives: vec![
-            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
-            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
-            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
-        ],
-    };
-    let item = module_with_pads(true, |pad| {
-        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
-        if pad.number == "10" {
-            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
-        }
-    });
-    let definition = item.footprint().unwrap();
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
-    let manifest =
-        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated U fixture","license":definition.license})
-            .to_string();
-    let native = item.export_native().unwrap().to_string();
-    s.execute(
-        "library.load_source",
-        &json!({"source":"castellated-u-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}),
-    )
-    .unwrap();
-    for x in [0_i64, 10_000_000, 20_000_000] {
-        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    }
-    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
-    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "1" && pad.number != "10").map(|pad| &pad.number).collect();
-    s.apply(
-        ASSIGN_FOOTPRINT,
-        &json!({
-            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
-            "definition_revision":definition.revision,"mapping":{"1":"1","2":"10"},"unconnected_pads":unused,"expected_revision":s.revision()
-        }),
-    )
-    .unwrap();
-    let peer_def = basic_components("resistor-0402").unwrap();
-    for (_, component) in &symbols[1..] {
-        s.apply(
-            ASSIGN_FOOTPRINT,
-            &json!({
-                "component":component,"library":peer_def.library,"definition":peer_def.id,
-                "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
-            }),
-        )
-        .unwrap();
-    }
-    // Net A connects module pad 10 (symbol pin 2) to R1 pad 1; Net B connects module pad 1 to R2 pad 1.
-    s.apply(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
-    )
-    .unwrap();
-    s.apply(
-        CONNECT_PINS,
-        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
-    )
-    .unwrap();
-    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
-    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
-    // Place module at (0,0) and R1 at (5mm, 22mm), add the outline and bind castellations so
-    // pad 10 (at y = 19mm) is clipped, then place R2 at (2mm, 22mm) so R2 pad 1 overlaps only the detached top arm.
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
-        .unwrap();
-    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    s.apply(
-        crate::ADD_DRAWING,
-        &json!({
-            "layer":outline_layer,"closed":true,
-            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":25_000_000},{"x_nm":0,"y_nm":25_000_000}],
-            "expected_revision":s.revision()
-        }),
-    )
-    .unwrap();
+    let (mut s, module) = split_castellation(true);
     let board = view(&s).target.board;
-    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
-        .unwrap();
+    // Move R2 so that its pad 1 overlaps only the detached top arm.
+    let r2 = view(&s).footprints().find(|f| f.position == p(10_000_000, 5_000_000)).unwrap().id;
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":r2,"x_nm":2_000_000,"y_nm":22_000_000,"rotation":0,"side":"front","expected_revision":s.revision()}),
+    )
+    .unwrap();
 
     let layers = copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
-    let module_fp = view(&s).footprints().find(|f| f.position == p(0, 0)).unwrap();
+    let module_fp = view(&s).footprints().find(|f| f.id == module).unwrap();
     let r1_fp = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
     let r2_fp = view(&s).footprints().find(|f| f.position == p(2_000_000, 22_000_000)).unwrap();
     let (module_id, r1_id, r2_id) = (module_fp.id.clone(), r1_fp.id.clone(), r2_fp.id.clone());
@@ -1237,4 +1156,260 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     let board_after_outline = std::str::from_utf8(&saved_after_outline[&board_path]).unwrap();
     assert!(!board_after_outline.contains("pcbcraft-board/101"), "{board_after_outline}");
     assert!(!board_after_outline.contains("\"castellations\""), "{board_after_outline}");
+}
+
+fn add_tracks(s: &mut Session, layer: Uuid, points: &[Point]) {
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Net-tie artwork may touch the plated part of a member pad, not copper cut off it.
+#[test]
+fn castellated_tie_bridge_does_not_approve_a_detached_lobe() {
+    use crate::{
+        board::{
+            clearance::BoardGeometry,
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::{Artwork, USER_ARTWORK_FORMAT},
+            pad_groups::Group,
+            user_artwork::{CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| match pad.number.as_str() {
+        "9" => {
+            pad.castellated = false;
+            pad.center = p(1_000_000, 15_700_000);
+        }
+        "10" => {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+        _ => {}
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let mut next = s.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.net_ties.push(Group { id: "tie-1".into(), pads: vec!["9".into(), "10".into()] });
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "tie-1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: p(500_000, 15_600_000), max: p(900_000, 15_800_000) },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    s.open_snapshot(next);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let contacts = |s: &Session| -> Vec<String> {
+        let geometry = BoardGeometry::try_with_arcs(view(s)).unwrap();
+        geometry.unauthorized_tie_contacts().into_iter().map(|(_, pad)| pad.to_owned()).collect()
+    };
+    let pad10 = format!("{}:10", view(&s).footprints().next().unwrap().id);
+    assert_eq!(contacts(&s), [pad10], "the bridge touches only the lobe that profiling cut off");
+    // With the edge clear of the pad its copper is whole again, so the same contact is approved.
+    move_edge(&mut s, -2_000_000, 0);
+    assert!(contacts(&s).is_empty());
+}
+
+/// Tracks on the plated part and on a loose piece both follow a moved module.
+#[test]
+fn castellated_module_move_carries_barrel_and_lobe_tracks() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_castellation(true);
+    let front = copper_layers(&s)[0];
+    add_tracks(&mut s, front, &[p(600_000, 19_000_000), p(3_000_000, 19_000_000)]);
+    add_tracks(&mut s, front, &[p(1_200_000, 22_000_000), p(3_000_000, 22_000_000)]);
+    let before = s.snapshot().unwrap();
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":module,"x_nm":0,"y_nm":500_000,"rotation":0,"side":"front","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let ends = |tracks: &[track::Track]| {
+        let mut ends: Vec<_> = tracks.iter().map(|track| [track.start, track.end].map(|at| (at.x_nm, at.y_nm))).collect();
+        ends.sort_unstable();
+        ends
+    };
+    let expected = [[(600_000, 19_500_000), (3_000_000, 19_000_000)], [(1_200_000, 22_500_000), (3_000_000, 22_000_000)]];
+    assert_eq!(ends(view(&s).tracks()), expected);
+
+    // The direct and the stepped pass agree when each starts from the unmoved tracks.
+    let mut candidate = s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut candidate.board).tracks = before.board.tracks.clone();
+    let target = before.board_target().unwrap();
+    let moved: std::collections::BTreeSet<_> = [module].into();
+    let carried = track::carry(before.board_view(target).unwrap(), candidate.board_view(target).unwrap(), &moved).unwrap();
+    assert_eq!(ends(&carried), expected);
+    let mut pass = track::CarryPass::new(candidate, moved, target);
+    assert!((0..64).any(|_| pass.step(&before, 1).unwrap()), "the stepped pass finishes");
+    let (finished, _, added) = pass.finish();
+    assert_eq!(added.len(), 2);
+    assert_eq!(ends(&finished.board.tracks), expected);
+}
+
+/// Without an accepted netlist, a loose piece must not turn its pad into a made-up net.
+#[test]
+fn castellated_lobe_track_gets_no_made_up_net_without_a_baseline() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, _) = split_castellation(false);
+    let front = copper_layers(&s)[0];
+    add_tracks(&mut s, front, &[p(1_200_000, 22_000_000), p(3_000_000, 22_000_000)]);
+    let mut next = s.snapshot().unwrap();
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board).baseline = None;
+    s.open_snapshot(next);
+    let output = view(&s).fabrication_outputs().unwrap();
+    let copper = file(&output, "-Top.gbr");
+    assert!(copper.contains("CastellatedPad"));
+    assert!(!copper.contains("Unconnected"), "{copper}");
+}
+
+/// A binding to an edge that a footprint helps to draw outlives unrelated edits.
+#[test]
+fn castellated_joined_profile_bindings_survive_unrelated_edits() {
+    use crate::board::{definition::USER_ARTWORK_FORMAT, setup::LayerPurpose};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, module) = split_castellation(true);
+    let board = view(&s).target.board;
+    let mut next = s.snapshot().unwrap();
+    let data = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut next).board);
+    let key = data.footprints().iter().find(|f| format!("footprint-{}", f.id) == module).unwrap().key().unwrap();
+    let definition = std::sync::Arc::make_mut(data.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.outline_segments = vec![vec![p(0, 0), p(0, 25_000_000)]];
+    s.open_snapshot(next);
+    let outline = view(&s).authored_outline()[0].id;
+    let open = [p(0, 25_000_000), p(20_000_000, 25_000_000), p(20_000_000, 0), p(0, 0)];
+    s.apply(crate::SET_DRAWING, &json!({"drawing":outline,"closed":false,"points":open,"expected_revision":s.revision()})).unwrap();
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let bindings = s.project().unwrap().board.castellations.clone();
+    assert_eq!(bindings.len(), 10);
+    assert!(bindings.values().all(|binding| binding.drawing() != outline), "the joined contour has its own identity");
+    assert!(view(&s).fabrication_outputs().is_ok());
+
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":silk,"closed":false,"stroke_nm":150_000,"points":[p(12_000_000, 12_000_000), p(14_000_000, 12_000_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let r2 = view(&s).footprints().find(|f| f.position == p(10_000_000, 5_000_000)).unwrap().id;
+    s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[r2],"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations, bindings);
+    assert!(view(&s).fabrication_outputs().is_ok());
+
+    s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[module],"expected_revision":s.revision()})).unwrap();
+    assert!(s.project().unwrap().board.castellations.is_empty());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations, bindings);
+}
+
+/// An accepted board update drops the bindings of a package that has no castellated pads.
+#[test]
+fn castellated_board_update_drops_bindings_with_the_package() {
+    let update = |s: &mut Session, library: &str, id: &str, revision: Value, unused: Vec<String>| {
+        let component = s.project().unwrap().components().next().unwrap().id();
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":library,"definition":id,"definition_revision":revision,"mapping":{"1":"1","2":"2"},"unconnected_pads":unused,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+        s.apply(crate::APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
+    };
+    let mut s = bound();
+    let plain = crate::board::definition::basic_components("resistor-0402").unwrap();
+    update(&mut s, &plain.library, &plain.id, json!(plain.revision), Vec::new());
+    assert!(s.project().unwrap().board.castellations.is_empty());
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = s.project().unwrap().board_document_path().unwrap();
+    assert!(!std::str::from_utf8(&saved[&path]).unwrap().contains("pcbcraft-board/101"));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 10);
+
+    // The same module from another library still has the pads, so their intent stays.
+    let mut s = bound();
+    let item = castellated_module_item(true);
+    let definition = item.footprint().unwrap();
+    let old = format!("\"library\":{}", json!(definition.library));
+    let native = item.export_native().unwrap().to_string().replace(&old, "\"library\":\"castellated-copy\"");
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":"castellated-copy","name":"Castellated copy","license":definition.license}).to_string();
+    s.execute("library.load_source", &json!({"source":"castellated-copy","documents":{"library.json":manifest,"footprints/module.json":native}}))
+        .unwrap();
+    let unused = definition.pads.iter().skip(2).map(|pad| pad.number.clone()).collect();
+    let bindings = s.project().unwrap().board.castellations.clone();
+    update(&mut s, "castellated-copy", &definition.id, json!(definition.revision), unused);
+    assert_eq!(s.project().unwrap().board.footprints()[0].key().unwrap().0, "castellated-copy");
+    assert_eq!(s.project().unwrap().board.castellations, bindings);
+}
+
+/// Replacing the whole outline prunes its bindings in the same undo step; a dry run does not.
+#[test]
+fn castellated_outline_replacement_prunes_bindings_in_one_undo_step() {
+    use crate::board::{artwork_import::IMPORT_ARTWORK, setup::LayerPurpose};
+    const SVG: &str =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 40 20"><rect x="0" y="0" width="40" height="20"/></svg>"#;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = |s: &Session, purpose| view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
+    let mut s = bound();
+    let points = [p(2_000_000, 2_000_000), p(18_000_000, 2_000_000), p(18_000_000, 18_000_000), p(2_000_000, 18_000_000)];
+    let silk = layer(&s, LayerPurpose::Silkscreen);
+    s.apply(crate::ADD_DRAWING, &json!({"layer":silk,"closed":true,"stroke_nm":150_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let square = view(&s).drawings().into_iter().find(|drawing| drawing.layer == silk).unwrap().id;
+    let import = json!({"format":"svg","text":SVG,"layer":layer(&s, LayerPurpose::Outline),"origin":p(0, 0),"replace_outline":true});
+    for (command, params) in [(crate::SET_OUTLINE_FROM_DRAWINGS, json!({"drawings":[square]})), (IMPORT_ARTWORK, import)] {
+        for dry_run in [true, false] {
+            let mut params = params.clone();
+            params["dry_run"] = json!(dry_run);
+            params["expected_revision"] = json!(s.revision());
+            s.execute(command, &params).unwrap();
+            assert_eq!(s.project().unwrap().board.castellations.len(), if dry_run { 10 } else { 0 }, "{command}");
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project().unwrap().board.castellations.len(), 10, "{command}");
+    }
+}
+
+/// The drill-map package records its origin like every other package.
+#[test]
+fn castellated_drill_map_package_records_its_origin() {
+    let s = bound();
+    let archive = s.export_fabrication_archive(&json!({"drill_maps":true})).unwrap();
+    let package = review::Package::read(archive.bytes()).unwrap();
+    assert_eq!(package.origin_record, Some(view(&s).placement_origin().unwrap().record().unwrap()));
+}
+
+/// A proposal may route a split pad's plated part; its loose pieces carry no net to protect.
+#[test]
+fn castellated_split_pad_accepts_a_routing_proposal() {
+    use crate::board::routing_proposal::RoutingProposal;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (mut s, _) = split_castellation(true);
+    let layer = copper_layers(&s)[0];
+    let query = s.clearance_query(view(&s).target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let track = track::Track {
+        id: Uuid::from_u128(0x7261),
+        locked: false,
+        layer,
+        width_nm: 150_000,
+        start: p(600_000, 19_000_000),
+        end: p(3_000_000, 19_000_000),
+    };
+    proposal.add_track(track, None, None).unwrap();
+    proposal.check_drc().unwrap();
+    s.apply_routing_proposal(&proposal).unwrap();
+    assert_eq!(view(&s).tracks().len(), 1);
 }

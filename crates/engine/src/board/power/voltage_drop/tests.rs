@@ -269,3 +269,22 @@ fn invalid_resistance_is_not_a_parallel_copper_loop() {
         assert_eq!(solve_network(2, &edges, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::DegenerateNetwork);
     }
 }
+
+/// Copper that profiling cut off a castellated pad carries no current from that pad.
+#[test]
+fn castellated_loose_piece_is_not_part_of_the_pad_island() {
+    use crate::board::track::tests::{copper_layers, route, view};
+    let p = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
+    let (mut s, module) = crate::board::definition::tests::split_castellation(true);
+    let r1 = view(&s).footprints().find(|f| f.position == p(5_000_000, 22_000_000)).unwrap();
+    let pad = r1.pads.iter().find(|pad| pad.number == "1").unwrap();
+    let (r1, at, net) = (format!("{}:1", r1.id), pad.center, pad.net_membership.unwrap());
+    let front = copper_layers(&s)[0];
+    route(&mut s, front, &[at, p(1_200_000, 22_000_000)]).unwrap();
+    let source = format!("{module}:10");
+    let topology = graph::topology(view(&s), net, None, graph::ZoneCopper::Ignore).unwrap();
+    let islands = serde_json::to_value(topology.disconnected(&source)).unwrap();
+    assert_eq!(islands[0]["source"], true);
+    assert_eq!(islands[0]["pins"], serde_json::json!([source]), "{islands}");
+    assert!(islands.as_array().unwrap()[1..].iter().any(|island| island["pins"] == serde_json::json!([r1])), "{islands}");
+}

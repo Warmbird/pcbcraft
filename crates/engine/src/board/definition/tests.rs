@@ -2365,3 +2365,102 @@ fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
     let centre = FootprintDefinition::body_centre_from(body);
     assert!((centre.x_nm - -312_500).abs() <= 2 && (centre.y_nm - 450_000).abs() <= 2, "{centre:?}");
 }
+
+/// Ten castellated pads on the left edge of a 20 mm x 25 mm board, bound to it. Profiling cuts
+/// pad 10, at (0, 19 mm), into its plated barrel and one loose copper piece per face along
+/// y = 22 mm, 0 to 1.65 mm from the edge. R1 at (5, 22) mm is wired to pad 10 only when `wired`;
+/// R2 at (10, 5) mm is wired to pad 1. Return the session and the module's placement ID.
+pub(crate) fn split_castellation(wired: bool) -> (Session, String) {
+    use crate::{
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR,
+        board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            setup::LayerPurpose,
+            track::tests::view,
+        },
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
+        if pad.number == "10" {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+    });
+    let definition = item.footprint().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated U fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"castellated-u-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}),
+    )
+    .unwrap();
+    for x in [0_i64, 10_000_000, 20_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
+    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "1" && pad.number != "10").map(|pad| &pad.number).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"10"},"unconnected_pads":unused,"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let peer_def = basic_components("resistor-0402").unwrap();
+    for (_, component) in &symbols[1..] {
+        s.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component":component,"library":peer_def.library,"definition":peer_def.id,
+                "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+    }
+    if wired {
+        s.apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"1"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":22_000_000,"expected_revision":s.revision()}))
+        .unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":s.revision()}))
+        .unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":outline_layer,"closed":true,
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":25_000_000},{"x_nm":0,"y_nm":25_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(crate::BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let module = view(&s).footprints().find(|f| f.position == p(0, 0)).unwrap().id;
+    (s, module)
+}
