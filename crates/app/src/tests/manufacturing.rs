@@ -402,7 +402,7 @@ fn ribbon_export_fabrication_recipe_updates_and_clears_pcb_output_preflight() {
     assert!(h.query_by_label_contains("Output preflight ·").is_some(), "ribbon recipe export populates Output preflight");
     let generation_first = h.state().views.active.board.output_preflight.generation();
     assert!(generation_first > 0);
-    let (name, _) = h.state().fabrication_exports.captured.clone().unwrap();
+    let (name, _) = h.state_mut().fabrication_exports.captured.take().unwrap();
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
     h.run();
 
