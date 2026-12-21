@@ -1,4 +1,4 @@
-use super::{PadLocations, PcbApp, ViewId};
+use super::{Arc, PadLocations, PcbApp, SourceMatch, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use pcbcraft_chrome::{Tokens, automation, board, canvas_navigation, controls};
@@ -63,11 +63,20 @@ impl PcbApp {
                                 source.accepted_findings.len()
                             ));
                             if ui.button("Compare source with open project").clicked() {
-                                state.source_match =
-                                    self.session.snapshot().and_then(|project| source.matches(project).ok()).map(|same| (revision, same));
+                                state.source_match = self.session.snapshot().and_then(|project| {
+                                    let compared = Arc::downgrade(&project);
+                                    let same = source.matches(project).ok()?;
+                                    Some(SourceMatch { revision, project: compared, same })
+                                });
                             }
-                            ui.label(match state.source_match {
-                                Some((checked, true)) if checked == revision && self.session.project().is_some_and(|p| source.fill_matches(p)) => {
+                            ui.label(match &state.source_match {
+                                Some(checked)
+                                    if checked.same
+                                        && checked.revision == revision
+                                        && self.session.snapshot().is_some_and(|current| {
+                                            checked.project.ptr_eq(&Arc::downgrade(&current)) && source.fill_matches(&current)
+                                        }) =>
+                                {
                                     "Checks match open snapshot"
                                 }
                                 Some(_) => "Stale for open project — compare again",

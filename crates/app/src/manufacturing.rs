@@ -56,6 +56,15 @@ struct Checked {
     report: Report,
 }
 
+/// A completed save can replace project metadata without advancing the revision.
+/// Remember the compared allocation without keeping an old project alive.
+#[derive(Debug)]
+struct SourceMatch {
+    revision: u64,
+    project: std::sync::Weak<pcbcraft_engine::Project>,
+    same: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     binding: Arc<()>,
@@ -66,7 +75,7 @@ pub(super) struct State {
     highlighted: Option<Point>,
     tab: usize,
     connectivity: Option<Checked>,
-    source_match: Option<(u64, bool)>,
+    source_match: Option<SourceMatch>,
 }
 
 impl State {

@@ -2661,7 +2661,7 @@ or the disk cannot accept another entry.
 The store groups versions by project UUID, so copies with the same UUID share a
 list. Folder documents share objects by SHA-256; archive versions keep the
 original package bytes. By default the list retains the newest 20 versions for
-up to 30 days after replacement. Set `PCBCRAFT_HISTORY_VERSIONS` (1–101) or
+up to 30 days after replacement. Set `PCBCRAFT_HISTORY_VERSIONS` (1–100) or
 `PCBCRAFT_HISTORY_DAYS` (1–365) before starting the app and CLI to change those
 limits. Expired entries are hidden immediately and their unshared objects are
 removed on the next recorded save of that project.
