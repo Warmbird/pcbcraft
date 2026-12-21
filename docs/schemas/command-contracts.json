@@ -107,6 +107,421 @@
         "type": "object"
       }
     },
+    "comment.add": {
+      "params": {
+        "additionalProperties": false,
+        "if": {
+          "not": {
+            "properties": {
+              "object": {
+                "not": {
+                  "required": [
+                    "net"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "object"
+            ]
+          }
+        },
+        "not": {
+          "required": [
+            "sheet",
+            "board"
+          ]
+        },
+        "properties": {
+          "at": {
+            "additionalProperties": false,
+            "properties": {
+              "x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "x_nm",
+              "y_nm"
+            ],
+            "type": "object"
+          },
+          "author": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "object": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "symbol": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "symbol"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pin": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "symbol": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "terminal": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "symbol",
+                      "terminal"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "pin"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "net": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "net"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "footprint": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "footprint"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "pad": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "pad": {
+                        "maxLength": 64,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "pad"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "track": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "track"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "arc": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "arc"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "via": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "via"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "zone": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "zone"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "author",
+          "expected_revision"
+        ],
+        "then": {
+          "required": [
+            "at"
+          ]
+        },
+        "type": "object"
+      }
+    },
+    "comment.delete": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "comment",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "comment.list": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "resolved": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "comment.reply": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "author": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "comment": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "comment",
+          "text",
+          "author",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "comment.set_resolved": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "comment": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "comment",
+          "resolved",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "decoupling.edit": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "default_max_distance_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remove": {
+            "items": {
+              "pattern": "^component-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "ties": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "capacitor": {
+                  "pattern": "^component-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "max_distance_nm": {
+                  "maximum": 987300000,
+                  "minimum": 1,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "part": {
+                  "pattern": "^component-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pins": {
+                  "items": {
+                    "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "capacitor",
+                "part",
+                "pins"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "decoupling.inspect": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
     "edit.redo": {
       "params": {
         "additionalProperties": false,
@@ -478,6 +893,29 @@
         "type": "object"
       }
     },
+    "library.apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -537,6 +975,14 @@
                 ],
                 "type": "string"
               },
+              "hole.annular_ring.non_plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "package.pad.not_in_footprint": {
                 "enum": [
                   "error",
@@ -565,10 +1011,26 @@
                 ],
                 "type": "string"
               },
+              "pad.annular_ring.plated": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
               "pad.number.repeated": {
                 "enum": [
                   "error",
                   "warning"
+                ],
+                "type": "string"
+              },
+              "pad.paste.area_ratio": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
                 ],
                 "type": "string"
               },
@@ -1328,6 +1790,82 @@
         "type": "object"
       }
     },
+    "library.generate_symbol_from_pin_table": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "delimiter": {
+            "enum": [
+              "auto",
+              "comma",
+              "tab",
+              "semicolon"
+            ],
+            "type": "string"
+          },
+          "has_header": {
+            "type": "boolean"
+          },
+          "mapping": {
+            "additionalProperties": false,
+            "properties": {
+              "electrical_type": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "number": {
+                "oneOf": [
+                  {
+                    "maximum": 63,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "items": {
+                      "maximum": 63,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "type": "array"
+                  }
+                ]
+              },
+              "number_separator": {
+                "maxLength": 8,
+                "type": "string"
+              },
+              "side": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unit": {
+                "maximum": 63,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "text": {
+            "maxLength": 262144,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
     "library.lifecycle_assertion": {
       "params": {
         "additionalProperties": false,
@@ -1417,6 +1955,40 @@
         "required": [
           "quantity",
           "value"
+        ],
+        "type": "object"
+      }
+    },
+    "library.part_pin_map": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "library",
+          "definition",
+          "definition_revision",
+          "package"
         ],
         "type": "object"
       }
@@ -1688,6 +2260,28 @@
         "type": "object"
       }
     },
+    "library.preview_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item"
+        ],
+        "type": "object"
+      }
+    },
     "library.preview_pin_remap": {
       "params": {
         "additionalProperties": false,
@@ -1771,6 +2365,9 @@
           },
           "has_header": {
             "type": "boolean"
+          },
+          "item": {
+            "type": "object"
           },
           "mapping": {
             "additionalProperties": false,
@@ -2691,6 +3288,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "max_plated_drill_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_plated_slot_width_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
               "max_via_diameter_nm": {
                 "maximum": 10000000,
                 "minimum": 50001,
@@ -2703,6 +3310,16 @@
               },
               "min_annular_ring_nm": {
                 "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_plated_drill_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_plated_slot_width_nm": {
+                "maximum": 100000000,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -2786,6 +3403,9 @@
           "class": {
             "format": "uuid",
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
@@ -2881,6 +3501,16 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "max_plated_drill_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "max_plated_slot_width_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
               "max_via_diameter_nm": {
                 "maximum": 10000000,
                 "minimum": 50001,
@@ -2893,6 +3523,16 @@
               },
               "min_annular_ring_nm": {
                 "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_plated_drill_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_plated_slot_width_nm": {
+                "maximum": 100000000,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -3542,6 +4182,46 @@
         "required": [
           "expected_revision",
           "anchor"
+        ],
+        "type": "object"
+      }
+    },
+    "nets.propose_pairs": {
+      "params": {
+        "additionalProperties": false,
+        "dependentRequired": {
+          "negative_suffix": [
+            "positive_suffix"
+          ],
+          "positive_suffix": [
+            "negative_suffix"
+          ]
+        },
+        "properties": {
+          "expected_revision": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative_suffix": {
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          },
+          "positive_suffix": {
+            "maxLength": 32,
+            "minLength": 1,
+            "not": {
+              "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]|^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]|[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]$"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision"
         ],
         "type": "object"
       }
@@ -5025,11 +5705,18 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
           },
           "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rebind": {
             "format": "uuid",
             "type": "string"
           }
@@ -5061,6 +5748,30 @@
           "expected_revision",
           "group",
           "name"
+        ],
+        "type": "object"
+      }
+    },
+    "part_instances.find_group_candidates": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u001f\\u007f-\\u009f\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+            "type": "string"
+          },
+          "pattern": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "pattern"
         ],
         "type": "object"
       }
@@ -9163,6 +9874,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "target": {
             "oneOf": [
               {
@@ -9354,6 +10083,24 @@
             "minimum": 1,
             "type": "integer"
           },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
           "step": {
             "additionalProperties": false,
             "properties": {
@@ -9483,6 +10230,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -10367,6 +11139,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10423,6 +11220,30 @@
           "expected_revision",
           "layer",
           "acceptance"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.apply_reference_rename": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "token",
+          "expected_revision"
         ],
         "type": "object"
       }
@@ -10505,6 +11326,15 @@
               "type": "string"
             },
             "maxItems": 4096,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
             "type": "array",
             "uniqueItems": true
           },
@@ -10693,6 +11523,58 @@
           "mapping",
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.board_mass": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "laminate_density_kg_m3": {
+            "maximum": 10000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.board_statistics": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -11316,6 +12198,26 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_non_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_non_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -11333,6 +12235,26 @@
           },
           "min_mask_sliver_nm": {
             "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_non_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_non_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_plated_slot_width_nm": {
+            "maximum": 100000000,
             "minimum": 0,
             "type": "integer"
           },
@@ -11411,6 +12333,97 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.check_heights": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "area": {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "min": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "heights": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 4096,
+            "type": "object"
+          },
+          "max_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "max_nm",
+          "heights"
+        ],
         "type": "object"
       }
     },
@@ -14002,6 +15015,89 @@
         "type": "object"
       }
     },
+    "pcb.escape_pads": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "all_or_nothing": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "direction": {
+            "enum": [
+              "auto",
+              "outward",
+              "left",
+              "right",
+              "up",
+              "down"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_reach_nm": {
+            "default": 1000000,
+            "maximum": 5000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pads": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "footprint": {
+                  "pattern": "^footprint-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "pad": {
+                  "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "footprint",
+                "pad"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "width_nm": {
+            "maximum": 10000000,
+            "minimum": 10000,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "pads"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.estimate_impedance": {
       "params": {
         "additionalProperties": false,
@@ -14141,6 +15237,485 @@
             "format": "uuid",
             "type": "string"
           },
+          "configuration": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "anyOf": [
+                  {
+                    "properties": {
+                      "drill": {
+                        "const": true
+                      }
+                    }
+                  },
+                  {
+                    "properties": {
+                      "gerber_layers": {
+                        "minItems": 1
+                      }
+                    }
+                  }
+                ],
+                "properties": {
+                  "assembly_layers": {
+                    "type": "boolean"
+                  },
+                  "assembly_profile": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "profile": {
+                        "format": "uuid",
+                        "not": {
+                          "const": "00000000-0000-0000-0000-000000000000"
+                        },
+                        "type": "string"
+                      },
+                      "revision": {
+                        "maximum": 4294967295,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "profile",
+                      "revision"
+                    ],
+                    "type": "object"
+                  },
+                  "board": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "drill": {
+                    "type": "boolean"
+                  },
+                  "file_stem": {
+                    "maxLength": 48,
+                    "minLength": 1,
+                    "not": {
+                      "enum": [
+                        "con",
+                        "prn",
+                        "aux",
+                        "nul",
+                        "com1",
+                        "com2",
+                        "com3",
+                        "com4",
+                        "com5",
+                        "com6",
+                        "com7",
+                        "com8",
+                        "com9",
+                        "lpt1",
+                        "lpt2",
+                        "lpt3",
+                        "lpt4",
+                        "lpt5",
+                        "lpt6",
+                        "lpt7",
+                        "lpt8",
+                        "lpt9"
+                      ]
+                    },
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  "gerber_layers": {
+                    "items": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "maxItems": 128,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "name": {
+                    "maxLength": 80,
+                    "minLength": 1,
+                    "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  "origin": {
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "board_zero"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "outline_lower_left"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "kind": {
+                            "const": "point"
+                          },
+                          "x_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          },
+                          "y_nm": {
+                            "maximum": 987300000,
+                            "minimum": -987300000,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "x_nm",
+                          "y_nm"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "test_netlist": {
+                    "type": "boolean"
+                  },
+                  "units": {
+                    "enum": [
+                      "mm",
+                      "in"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "board",
+                  "units",
+                  "file_stem",
+                  "gerber_layers",
+                  "drill"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "placement_columns": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "enum": [
+                    "reference",
+                    "value",
+                    "footprint",
+                    "x_mm",
+                    "y_mm",
+                    "rotation_deg",
+                    "side",
+                    "component_id"
+                  ],
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "field"
+              ],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "not": {
+              "anyOf": [
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "reference"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "value"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "footprint"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "x_mm"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "y_mm"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "rotation_deg"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "side"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                },
+                {
+                  "contains": {
+                    "properties": {
+                      "field": {
+                        "const": "component_id"
+                      }
+                    },
+                    "required": [
+                      "field"
+                    ]
+                  },
+                  "minContains": 2
+                }
+              ]
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
           "variant": {
             "oneOf": [
               {
@@ -14170,6 +15745,114 @@
           },
           "notes_layer": {
             "format": "uuid",
+            "type": "string"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_dxf": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "holes": {
+            "type": "boolean"
+          },
+          "layers": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "maxItems": 128,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "board_zero"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "outline_lower_left"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "point"
+                  },
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "separate_files": {
+            "type": "boolean"
+          },
+          "units": {
+            "enum": [
+              "mm",
+              "inch"
+            ],
             "type": "string"
           }
         },
@@ -14352,6 +16035,148 @@
                       }
                     ]
                   },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
+                  },
                   "test_netlist": {
                     "type": "boolean"
                   },
@@ -14408,6 +16233,19 @@
         "type": "object"
       }
     },
+    "pcb.export_fabrication_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_ipc2581": {
       "params": {
         "additionalProperties": false,
@@ -14461,6 +16299,58 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_test_points": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_under_part": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "density_cell_mm": {
+            "exclusiveMinimum": 0,
+            "maximum": 1000000,
+            "type": "number"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "max_probes_per_cm2": {
+            "exclusiveMinimum": 0,
+            "maximum": 1000000,
+            "type": "number"
+          },
+          "min_part_gap_mm": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "min_probe_spacing_mm": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "purpose": {
+            "enum": [
+              "assembly",
+              "fabrication"
+            ],
+            "type": "string"
+          },
+          "raw_csv": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "board",
+          "purpose"
+        ],
         "type": "object"
       }
     },
@@ -17284,6 +19174,31 @@
             ],
             "type": "object"
           },
+          "trace": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "x_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                },
+                "y_nm": {
+                  "maximum": 987300000,
+                  "minimum": -987300000,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "x_nm",
+                "y_nm"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "minItems": 0,
+            "type": "array"
+          },
           "width_nm": {
             "maximum": 10000000,
             "minimum": 10000,
@@ -17330,6 +19245,28 @@
           "units",
           "closed"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.preroute_check": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grid_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -18647,6 +20584,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -18730,6 +20692,26 @@
           "board",
           "footprint",
           "reference",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_reference_renumber": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
           "expected_revision"
         ],
         "type": "object"
@@ -21144,6 +23126,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -21667,6 +23658,31 @@
         "type": "object"
       }
     },
+    "pcb.remove_waiver": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waiver": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "waiver"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.replace_track_path": {
       "params": {
         "additionalProperties": false,
@@ -21912,6 +23928,65 @@
         "type": "object"
       }
     },
+    "pcb.resolve_bus_connections": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "bus": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "sheet": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "label": {
+                    "pattern": "^net-label-[1-9][0-9]*$",
+                    "type": "string"
+                  },
+                  "sheet": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sheet",
+                  "label"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bus"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.round_track_corners": {
       "params": {
         "additionalProperties": false,
@@ -22084,9 +24159,17 @@
             "minimum": 1,
             "type": "integer"
           },
+          "keep_start_spacing": {
+            "type": "boolean"
+          },
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "pair_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
           },
           "sideways_steps": {
             "items": {
@@ -22173,6 +24256,22 @@
             },
             "maxItems": 32,
             "minItems": 2,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "wide_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "wide_starts": {
+            "items": {
+              "maximum": 31,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 32,
+            "minItems": 1,
             "type": "array",
             "uniqueItems": true
           },
@@ -25637,6 +27736,26 @@
           "end_negative": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -25655,6 +27774,26 @@
           "end_positive": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -25747,6 +27886,26 @@
           "start_negative": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -25765,6 +27924,26 @@
           "start_positive": {
             "additionalProperties": false,
             "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
               "footprint": {
                 "pattern": "^footprint-[1-9][0-9]*$",
                 "type": "string"
@@ -28238,6 +30417,49 @@
         "type": "object"
       }
     },
+    "pcb.set_outline_from_drawings": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "drawings": {
+            "items": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "type": "string"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "drawings"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_output_recipe": {
       "params": {
         "additionalProperties": false,
@@ -28403,6 +30625,148 @@
                         "type": "object"
                       }
                     ]
+                  },
+                  "placement_columns": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "field": {
+                          "enum": [
+                            "reference",
+                            "value",
+                            "footprint",
+                            "x_mm",
+                            "y_mm",
+                            "rotation_deg",
+                            "side",
+                            "component_id"
+                          ],
+                          "type": "string"
+                        },
+                        "title": {
+                          "maxLength": 64,
+                          "minLength": 1,
+                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?(?![\\s\\S])",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "field"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 8,
+                    "minItems": 1,
+                    "not": {
+                      "anyOf": [
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "reference"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "value"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "footprint"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "x_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "y_mm"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "rotation_deg"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "side"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        },
+                        {
+                          "contains": {
+                            "properties": {
+                              "field": {
+                                "const": "component_id"
+                              }
+                            },
+                            "required": [
+                              "field"
+                            ]
+                          },
+                          "minContains": 2
+                        }
+                      ]
+                    },
+                    "type": "array",
+                    "uniqueItems": true
                   },
                   "test_netlist": {
                     "type": "boolean"
@@ -28587,6 +30951,46 @@
             },
             "type": "object"
           },
+          "max_non_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_non_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_non_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_non_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_plated_drill_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_plated_slot_width_nm": {
+            "maximum": 100000000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "parallel_runs": {
             "items": {
               "additionalProperties": false,
@@ -28654,6 +31058,26 @@
                     "minimum": 0,
                     "type": "integer"
                   },
+                  "max_non_plated_drill_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_non_plated_slot_width_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_plated_drill_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "max_plated_slot_width_nm": {
+                    "maximum": 100000000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
                   "max_via_diameter_nm": {
                     "maximum": 10000000,
                     "minimum": 50001,
@@ -28666,6 +31090,26 @@
                   },
                   "min_annular_ring_nm": {
                     "maximum": 987300000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_non_plated_drill_nm": {
+                    "maximum": 100000000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_non_plated_slot_width_nm": {
+                    "maximum": 100000000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_plated_drill_nm": {
+                    "maximum": 100000000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "min_plated_slot_width_nm": {
+                    "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -29161,6 +31605,58 @@
         "type": "object"
       }
     },
+    "pcb.set_via_span": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "span": {
+            "additionalProperties": false,
+            "properties": {
+              "end": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "start": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "expected_revision",
+          "vias",
+          "span"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_via_stitch_group": {
       "params": {
         "additionalProperties": false,
@@ -29311,6 +31807,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -30708,6 +33229,127 @@
         "type": "object"
       }
     },
+    "pcb.waive_finding": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": true,
+            "properties": {
+              "at": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "items": {
+                "items": {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "kind": {
+                "enum": [
+                  "zone_disconnected",
+                  "thermal_spokes",
+                  "short",
+                  "clearance",
+                  "track_width",
+                  "via_diameter",
+                  "via_drill",
+                  "plated_drill",
+                  "plated_slot_width",
+                  "non_plated_drill",
+                  "non_plated_slot_width",
+                  "annular_ring",
+                  "hole_to_hole",
+                  "hole_to_copper",
+                  "unconnected",
+                  "outside_board",
+                  "edge_clearance",
+                  "courtyard_overlap",
+                  "silkscreen_clearance",
+                  "solder_mask_bridge",
+                  "mask_sliver",
+                  "parallel_run",
+                  "decoupling_distance",
+                  "rule_area",
+                  "jumper_nets"
+                ]
+              },
+              "measure": {
+                "additionalProperties": false,
+                "properties": {
+                  "crosses": {
+                    "type": "boolean"
+                  },
+                  "gap_limit": {
+                    "type": "integer"
+                  },
+                  "layer": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "value": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "value",
+                  "limit"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "items",
+              "at"
+            ],
+            "type": "object"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "replaces": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "finding",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
     "project.adopt_lifecycle": {
       "params": {
         "additionalProperties": false,
@@ -30971,15 +33613,122 @@
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "required": [
+            "pin_map"
+          ]
+        },
+        "oneOf": [
+          {
+            "required": [
+              "netlist"
+            ]
+          },
+          {
+            "required": [
+              "inputs"
+            ]
+          }
+        ],
         "properties": {
+          "inputs": {
+            "items": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "open"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "netlist": {
+                      "maxLength": 8388608,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "netlist"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
           "netlist": {
             "maxLength": 8388608,
             "type": "string"
+          },
+          "pin_map": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "reference": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "part": {
+                      "type": "string"
+                    },
+                    "terminal": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "part",
+                    "terminal"
+                  ],
+                  "type": "object"
+                },
+                "twin": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "part": {
+                      "type": "string"
+                    },
+                    "terminal": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "part",
+                    "terminal"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "reference",
+                "twin"
+              ],
+              "type": "object"
+            },
+            "maxItems": 16384,
+            "minItems": 1,
+            "type": "array"
+          },
+          "report": {
+            "enum": [
+              "summary",
+              "full"
+            ],
+            "type": "string"
           }
         },
-        "required": [
-          "netlist"
-        ],
+        "required": [],
+        "then": {
+          "properties": {
+            "inputs": {
+              "maxItems": 2
+            },
+            "report": {
+              "const": "summary"
+            }
+          }
+        },
         "type": "object"
       }
     },
@@ -31079,6 +33828,32 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "project.export_variant_matrix": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "project.import_altium_schematic": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 8388608,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
         "type": "object"
       }
     },
@@ -31503,6 +34278,864 @@
           "variant",
           "component",
           "substitute"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.create": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "clearance_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_track_width_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "edge_clearance_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_annular_ring_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "max_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "max_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_track_width_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "enabled": {
+                "additionalProperties": false,
+                "properties": {
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "live": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "live",
+                  "full"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "clearance_nm",
+                  "min_track_width_nm",
+                  "edge_clearance_nm",
+                  "min_annular_ring_nm",
+                  "min_via_diameter_nm",
+                  "max_via_diameter_nm",
+                  "min_via_drill_nm",
+                  "max_via_drill_nm",
+                  "preferred_track_width_nm",
+                  "preferred_via_diameter_nm",
+                  "preferred_via_drill_nm"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "priority": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "additionalProperties": false,
+                "properties": {
+                  "boards": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "net_classes": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "nets": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  }
+                },
+                "type": "object"
+              },
+              "value_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "scope",
+              "value_nm",
+              "priority",
+              "enabled"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "definition"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.export_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "rules.import_set": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "document": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "document",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.inspect": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "resolve": {
+            "additionalProperties": false,
+            "properties": {
+              "board": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "clearance_nm",
+                  "min_track_width_nm",
+                  "edge_clearance_nm",
+                  "min_annular_ring_nm",
+                  "min_via_diameter_nm",
+                  "max_via_diameter_nm",
+                  "min_via_drill_nm",
+                  "max_via_drill_nm",
+                  "preferred_track_width_nm",
+                  "preferred_via_diameter_nm",
+                  "preferred_via_drill_nm"
+                ],
+                "type": "string"
+              },
+              "mode": {
+                "enum": [
+                  "live",
+                  "full"
+                ],
+                "type": "string"
+              },
+              "net": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "board",
+              "kind",
+              "mode"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "rules.kinds": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "rules.preview_set_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "apply_looser_limits": {
+            "type": "boolean"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "document": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          },
+          "remove_missing": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "document"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.remove": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rule": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rule"
+        ],
+        "type": "object"
+      }
+    },
+    "rules.update": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "clearance_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_track_width_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "edge_clearance_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_annular_ring_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 987300000,
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "max_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "min_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "max_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_track_width_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 10000
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_via_diameter_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 10000000,
+                      "minimum": 50001
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "preferred_via_drill_nm"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "value_nm": {
+                      "maximum": 9999999,
+                      "minimum": 50000
+                    }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "enabled": {
+                "additionalProperties": false,
+                "properties": {
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "live": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "live",
+                  "full"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "enum": [
+                  "clearance_nm",
+                  "min_track_width_nm",
+                  "edge_clearance_nm",
+                  "min_annular_ring_nm",
+                  "min_via_diameter_nm",
+                  "max_via_diameter_nm",
+                  "min_via_drill_nm",
+                  "max_via_drill_nm",
+                  "preferred_track_width_nm",
+                  "preferred_via_diameter_nm",
+                  "preferred_via_drill_nm"
+                ],
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "priority": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope": {
+                "additionalProperties": false,
+                "properties": {
+                  "boards": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "net_classes": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "nets": {
+                    "items": {
+                      "format": "uuid",
+                      "type": "string"
+                    },
+                    "maxItems": 256,
+                    "minItems": 1,
+                    "type": "array",
+                    "uniqueItems": true
+                  }
+                },
+                "type": "object"
+              },
+              "value_nm": {
+                "maximum": 987300000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "scope",
+              "value_nm",
+              "priority",
+              "enabled"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rule": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rule",
+          "definition"
         ],
         "type": "object"
       }
@@ -34005,6 +37638,20 @@
               "color"
             ],
             "type": "string"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [],
@@ -34326,6 +37973,14 @@
         "type": "object"
       }
     },
+    "schematic.inspect_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.inspect_sheet": {
       "params": {
         "additionalProperties": false,
@@ -34615,6 +38270,10 @@
             ],
             "type": "string"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -34768,6 +38427,9 @@
             },
             "type": "object"
           },
+          "join_nets": {
+            "type": "boolean"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -34792,12 +38454,19 @@
             ],
             "type": "string"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -34832,6 +38501,10 @@
         "additionalProperties": false,
         "properties": {
           "auto_heal": {
+            "default": true,
+            "type": "boolean"
+          },
+          "connect_pins": {
             "default": true,
             "type": "boolean"
           },
@@ -35001,6 +38674,9 @@
               }
             },
             "type": "object"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -35194,6 +38870,10 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "disconnect": {
             "default": false,
             "type": "boolean"
@@ -35204,6 +38884,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "rotation": {
             "enum": [
@@ -35439,9 +39122,16 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "net_name_suffix": {
             "type": "string"
@@ -35863,6 +39553,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -35880,6 +39574,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "library": {
             "maxLength": 64,
@@ -36159,9 +39856,16 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -36230,6 +39934,10 @@
             "default": true,
             "type": "boolean"
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "definition": {
             "maxLength": 64,
             "minLength": 1,
@@ -36247,6 +39955,9 @@
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "library": {
             "maxLength": 64,
@@ -36373,9 +40084,16 @@
               }
             ]
           },
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "rotation": {
             "enum": [
@@ -36814,6 +40532,40 @@
         "type": "object"
       }
     },
+    "schematic.remove_erc_waiver": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sheet": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "finding"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.remove_sheet": {
       "params": {
         "additionalProperties": false,
@@ -36844,6 +40596,83 @@
         },
         "required": [
           "id",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.replace_text": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "find": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^(net-label|label|text|component)-[1-9][0-9]*$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "net_labels",
+                "hierarchical_labels",
+                "notes",
+                "fields"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "match_case": {
+            "type": "boolean"
+          },
+          "replace": {
+            "maxLength": 200,
+            "minLength": 0,
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "whole": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "find",
+          "replace",
           "expected_revision"
         ],
         "type": "object"
@@ -36912,12 +40741,19 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "connect_pins": {
+            "default": true,
+            "type": "boolean"
+          },
           "dry_run": {
             "type": "boolean"
           },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "sheet": {
             "format": "uuid",
@@ -37582,11 +41418,76 @@
         "type": "object"
       }
     },
+    "schematic.set_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "category": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "library": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "library",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "field": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "percent": {
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "category",
+                "field",
+                "percent"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rules"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.set_symbol_fields": {
       "params": {
         "additionalProperties": false,
         "properties": {
           "auto_heal": {
+            "default": true,
+            "type": "boolean"
+          },
+          "connect_pins": {
             "default": true,
             "type": "boolean"
           },
@@ -37672,6 +41573,9 @@
             },
             "maxProperties": 66,
             "type": "object"
+          },
+          "join_nets": {
+            "type": "boolean"
           },
           "metadata": {
             "additionalProperties": false,
@@ -38393,6 +42297,44 @@
         "type": "object"
       }
     },
+    "schematic.waive_erc_finding": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "sheet": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "finding",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
     "sheet.create": {
       "params": {
         "additionalProperties": false,
@@ -38662,6 +42604,27 @@
         "required": [
           "path",
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
         ],
         "type": "object"
       },
@@ -39016,6 +42979,89 @@
                     "jumper_groups"
                   ]
                 }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "generate_from_pin_table"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "pins": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "electrical_type": {
+                            "enum": [
+                              "passive",
+                              "input",
+                              "output",
+                              "bidirectional",
+                              "power_in",
+                              "power_out",
+                              "unspecified",
+                              "tri_state",
+                              "open_collector",
+                              "open_emitter",
+                              "no_connect"
+                            ],
+                            "type": "string"
+                          },
+                          "name": {
+                            "oneOf": [
+                              {
+                                "maxLength": 32,
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "number": {
+                            "maxLength": 8,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "side": {
+                            "enum": [
+                              "left",
+                              "right",
+                              "top",
+                              "bottom"
+                            ],
+                            "type": "string"
+                          },
+                          "unit": {
+                            "maxLength": 64,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "number",
+                          "electrical_type",
+                          "unit",
+                          "side"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 1024,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "pins"
+                  ]
+                }
               }
             ],
             "if": {
@@ -39054,6 +43100,7 @@
                   "set_footprint_rule_areas",
                   "set_mechanical_slots",
                   "generate_courtyard",
+                  "generate_from_pin_table",
                   "undo",
                   "redo"
                 ],
@@ -39155,6 +43202,58 @@
         "required": [
           "view",
           "kind"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_import_kicad_symbols": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "copy_as": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "source",
+          "symbols"
         ],
         "type": "object"
       },
@@ -39508,8 +43607,15 @@
               "relocate",
               "remove",
               "delete",
-              "export"
+              "export",
+              "git",
+              "cancel_git"
             ],
+            "type": "string"
+          },
+          "folder": {
+            "maxLength": 512,
+            "minLength": 1,
             "type": "string"
           },
           "library_id": {
@@ -39527,8 +43633,18 @@
             "minLength": 1,
             "type": "string"
           },
+          "origin": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reference": {
+            "maxLength": 256,
             "minLength": 1,
             "type": "string"
           },
@@ -39792,6 +43908,115 @@
         },
         "required": [
           "part"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.part_pin_map": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "enum": [
+                  "preview",
+                  "apply"
+                ]
+              }
+            },
+            "required": [
+              "edit"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "edit"
+              ]
+            },
+            "properties": {
+              "action": {
+                "const": "cancel"
+              }
+            }
+          }
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "preview",
+              "apply",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "edit": {
+            "additionalProperties": false,
+            "properties": {
+              "new_pad": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              },
+              "old_pad": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              },
+              "package": {
+                "maxLength": 64,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^a-z0-9-]"
+                },
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              "released": {
+                "enum": [
+                  "swap",
+                  "unconnected"
+                ]
+              },
+              "terminal": {
+                "maxLength": 8,
+                "minLength": 1,
+                "not": {
+                  "pattern": "[^A-Za-z0-9+_-]"
+                },
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "terminal",
+              "old_pad",
+              "new_pad",
+              "released"
+            ],
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision",
+          "action"
         ],
         "type": "object"
       },
@@ -40485,6 +44710,46 @@
       },
       "scope": "window"
     },
+    "file.restore_local_version": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination",
+          "id"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.restore_version": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "commit": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.save": {
       "params": {
         "additionalProperties": false,
@@ -40515,6 +44780,15 @@
           "path",
           "format"
         ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.versions": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       },
       "scope": "window"
@@ -41230,6 +45504,28 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.go_to_part_or_pin": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "query"
         ],
         "type": "object"
       },
@@ -42035,7 +46331,11 @@
               "layers",
               "properties",
               "selection_filters",
-              "preview"
+              "preview",
+              "net_inspector",
+              "comments",
+              "pour_inspector",
+              "browser"
             ],
             "type": "string"
           },
@@ -42243,6 +46543,46 @@
       },
       "scope": "window"
     },
+    "view.set_render_opacity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "enum": [
+              "substrate",
+              "tracks",
+              "pours",
+              "smd",
+              "through_hole",
+              "vias",
+              "plating",
+              "components"
+            ],
+            "type": "string"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "percent": {
+            "maximum": 100,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "percent"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.set_render_orientation": {
       "params": {
         "additionalProperties": false,
@@ -42360,6 +46700,26 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_test_point_visibility": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "view",
+          "visible"
         ],
         "type": "object"
       },
@@ -42514,8 +46874,11 @@
               "browser",
               "parts",
               "nets",
+              "comments",
               "properties",
-              "selection_filters"
+              "selection_filters",
+              "layers",
+              "pours"
             ],
             "type": "string"
           },

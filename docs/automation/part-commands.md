@@ -23,9 +23,10 @@ that value follows too, and other text stays; read them back with
 [library data in instance fields](../libraries/part-schema.md#library-data-in-instance-fields).
 
 `library.check` takes transported `documents` with an optional footprint `item`
-or generic part `record` and returns typed findings for repeated pad numbers and
-incomplete or inconsistent package maps, each with its severity, plus counts per
-severity, totals per rule and `blocks_publish`, even with `inspect: false`. A
+or generic part `record` and returns typed findings for repeated pad numbers,
+incomplete or inconsistent package maps, annular rings and paste area ratios,
+each with its severity, plus counts per severity, totals per rule and
+`blocks_publish`, even with `inspect: false`. A
 report lists at most 4 MiB of findings, the first in report order; `truncated`
 and `omitted` say how many more it counted. Optional `stage` and
 per-rule `severity` parameters choose which rules run and how much their
@@ -178,5 +179,5 @@ component in the same edit: it is one undo step. Reordering the list changes the
 [BOM columns](../manufacturing/bom-and-placement.md#columns) and nothing on the
 board. Project inspection lists `alternates` on each component that has them.
 Saves keep the order and notes, under
-[`pcbcraft-project/79`](../formats/native-project-storage.md#alternate-part-records).
+[`pcbcraft-project/87`](../formats/native-project-storage.md#alternate-part-records).
 This command does not check that an alternate fits the same footprint and pin map.

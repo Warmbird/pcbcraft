@@ -596,6 +596,48 @@ fn legacy(project: &Arc<Project>) -> Documents {
     documents
 }
 
+/// Recreate the released writer, upgrade without an edit, then compare every non-ID document
+/// and record by writing the reopened snapshot back through that writer.
+pub(crate) fn check_legacy_upgrade(session: &Session, format: &str) {
+    let old = legacy(&session.snapshot().unwrap());
+    assert_eq!(persistence::document_format(&old[ENTRY_POINT]).as_deref(), Some(format));
+    let raw = decode_documents(&old).unwrap();
+    assert!(!raw.saves_object_ids());
+    let opened = persistence::adopt_object_ids(raw).unwrap();
+    let current = encode_documents(opened.clone()).unwrap();
+    assert_eq!(persistence::document_format(&current[ENTRY_POINT]).as_deref(), Some(persistence::CURRENT_PROJECT_FORMAT));
+    assert_eq!(persistence::project_owns_comments(&old[ENTRY_POINT]), persistence::project_owns_comments(&current[ENTRY_POINT]));
+    if !object_ids(&opened).is_empty() {
+        let mut mislabeled = current.clone();
+        let mut header: Value = serde_json::from_slice(&current[ENTRY_POINT]).unwrap();
+        header["format"] = json!(format);
+        mislabeled.insert(ENTRY_POINT.into(), serde_json::to_vec(&header).unwrap());
+        assert!(decode_documents(&mislabeled).is_err(), "{format} must not accept schematic UUIDs");
+    }
+    let packed = persistence::decode_packed(&persistence::encode_packed(opened.clone()).unwrap()).unwrap();
+    assert_eq!(packed.documents, current);
+    for reopened in [decode_documents(&current).unwrap(), packed.project] {
+        assert_eq!(object_ids(&reopened), object_ids(&opened));
+        assert_eq!(legacy(&reopened), old);
+    }
+}
+
+#[test]
+fn review_comments_upgrade_even_without_objects_or_comment_files() {
+    for populated in [false, true] {
+        let mut session = Session::default();
+        apply(&mut session, "project.new", json!({"create_board":true}));
+        if populated {
+            apply(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        }
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
+        let id = session.execute(crate::review_comments::ADD, &params).unwrap()["comment"].clone();
+        check_legacy_upgrade(&session, "pcbcraft-project/79");
+        apply(&mut session, crate::review_comments::DELETE, json!({"comment":id}));
+        check_legacy_upgrade(&session, "pcbcraft-project/79");
+    }
+}
+
 /// Add a `uuid` from `uuid_of` (by kind and counter) to every schematic object record, as a
 /// tool that assigns its own ids would save. No document changes its format.
 fn with_saved_uuids(documents: &Documents, uuid_of: impl Fn(identity::Key) -> uuid::Uuid) -> Documents {
@@ -922,16 +964,33 @@ fn malformed_saved_object_ids_are_refused() {
     let mut repeated = valid.clone();
     repeated.insert(sheet.clone(), text.replacen(field, &format!("{field},{field}"), 1).into_bytes());
     assert!(decode_documents(&repeated).unwrap_err().contains("duplicate field `uuid`"));
-    // Component UUIDs require the current project format (project/79); older formats including
-    // 68 and 75 refuse them, and format 80 is refused as saved by a newer PCBCraft.
+    // Component UUIDs require the current project format (project/87); older formats including
+    // 68, 75 and 79 refuse them, format 86 is reserved for BOM-only parts and refused explicitly,
+    // and format 88 is refused as saved by a newer PCBCraft.
     let component_requirement = format!("component uuids require {}", persistence::CURRENT_PROJECT_FORMAT);
-    for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75"] {
+    for older in ["pcbcraft-project/23", "pcbcraft-project/25", "pcbcraft-project/68", "pcbcraft-project/75", "pcbcraft-project/79"] {
         let error = edit(ENTRY_POINT, &|value| value["format"] = json!(older));
         assert!(error.contains(&component_requirement), "{older}: {error}");
     }
-    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/80"));
+    let reserved = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/86"));
     assert!(
-        future.contains("saved by a newer PCBCraft in format pcbcraft-project/80; this version reads formats up to pcbcraft-project/79."),
+        reserved.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
+        "{reserved}"
+    );
+    let reserved_bom = edit(ENTRY_POINT, &|value| {
+        value["format"] = json!("pcbcraft-project/86");
+        for part in value["components"].as_array_mut().unwrap() {
+            part.as_object_mut().unwrap().remove("uuid");
+        }
+        value["components"][0]["bom_parts"] = json!([{"mpn": "HEATSINK-1"}]);
+    });
+    assert!(
+        reserved_bom.contains("project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version."),
+        "{reserved_bom}"
+    );
+    let future = edit(ENTRY_POINT, &|value| value["format"] = json!("pcbcraft-project/88"));
+    assert!(
+        future.contains("saved by a newer PCBCraft in format pcbcraft-project/88; this version reads formats up to pcbcraft-project/87."),
         "{future}"
     );
     let project_id = project.id.to_string();
@@ -940,15 +999,15 @@ fn malformed_saved_object_ids_are_refused() {
     assert!(edit(&sheet, &|value| value["symbols"][0]["uuid"] = component.clone()).contains("not unique"), "ids are unique across documents");
     assert!(edit(ENTRY_POINT, &|value| _ = value["components"][0].as_object_mut().unwrap().remove("uuid")).contains(REQUIRED));
 
-    // Removing every component uuid in project/79 is refused because project/79 requires them.
+    // Removing every component uuid in project/87 is refused because project/87 requires them.
     let error = edit(ENTRY_POINT, &|value| {
         for part in value["components"].as_array_mut().unwrap() {
             part.as_object_mut().unwrap().remove("uuid");
         }
     });
-    assert!(error.contains("pcbcraft-project/79 requires a uuid on every component"), "{error}");
+    assert!(error.contains("pcbcraft-project/87 requires a uuid on every component"), "{error}");
 
-    // Labeling a UUID-less document set as project/79 is also refused.
+    // Labeling a UUID-less document set as project/87 is also refused.
     let mut mislabeled = documents.clone();
     let mut entry: Value = serde_json::from_slice(&mislabeled[ENTRY_POINT]).unwrap();
     entry["format"] = json!(persistence::CURRENT_PROJECT_FORMAT);

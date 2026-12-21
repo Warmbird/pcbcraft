@@ -688,6 +688,15 @@ fn read_only_sessions_cannot_import() {
     assert!(matches!(result, Err(CommandError::OutOfScope { .. })), "{result:?}");
 }
 
+/// Pins that touch in the file connect there as one stack. Placing a mirrored part does not connect its
+/// pins on the way, which a stack that is not connected yet would refuse.
+#[test]
+fn a_mirrored_part_joins_a_stack_of_touching_pins() {
+    let items = place("T:Tri", "Q1", 0.0, 0.0, 0, "") + &place("T:Tri", "Q2", -7.62, 0.0, 180, "") + &place("T:Tri", "Q3", -7.62, 0.0, 0, "y");
+    let project = import(&file(&items), "Mirrored stack").unwrap().project;
+    assert!(nets(&project).iter().any(|pins| pins.is_superset(&net(&["Q1.1", "Q2.1", "Q3.1"]))), "{:?}", nets(&project));
+}
+
 #[test]
 fn the_net_check_refuses_a_project_whose_connections_differ_from_the_file() {
     let imported = import(DIVIDER, "Divider").unwrap();
@@ -765,6 +774,21 @@ fn a_name_used_by_a_label_and_a_power_symbol_is_refused_with_its_name() {
             .concat();
     let refused = import(&file(&items), "Clash");
     assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("`GND`") && m.contains("power symbol")), "{refused:?}");
+}
+
+/// KiCad joins a local label to the power symbol of the same name on its sheet.
+#[test]
+fn a_local_label_joins_the_power_symbol_of_its_name() {
+    let items = [
+        place("T:R", "R1", 0.0, 0.0, 0, ""),
+        place("power:GND", "#PWR01", 0.0, 3.81, 0, ""),
+        place("T:R", "R2", 20.32, 0.0, 0, ""),
+        r#"(label "GND" (at 20.32 3.81 0))"#.into(),
+    ]
+    .concat();
+    let found = nets(&import(&file(&items), "Shared name").unwrap().project);
+    let shared = found.iter().filter(|net| net.iter().any(|pin| pin.starts_with("R1.")) && net.iter().any(|pin| pin.starts_with("R2."))).count();
+    assert_eq!(shared, 1, "{found:?}");
 }
 
 #[test]
@@ -1783,7 +1807,7 @@ fn buses_entries_and_bus_labels_import() {
     assert_eq!(label.style, crate::net_labels::Style::Bus);
     let analysis = project.bus_analysis();
     assert_eq!(analysis.entries.iter().map(|entry| entry.member.clone()).collect::<Vec<_>>(), [Some("D0".into()), Some("D1".into())]);
-    assert_eq!(project.check_buses().total_findings, 0);
+    assert_eq!(project.check_buses(&mut Default::default()).total_findings, 0);
     let notes: Vec<_> = imported.report.notes().collect();
     assert!(!notes.iter().any(|(what, _)| *what == "wire ends that touch nothing"), "wires ending on entries touch them: {notes:?}");
     let saved = encode_documents(imported.project.clone()).unwrap();
@@ -1839,11 +1863,11 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// Imports that worked before #1029 still give the same bytes. Each committed fixture, each
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
-/// recorded from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
+/// refreshed for the project/87 UUID envelope. Before that upgrade the reference came
+/// from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
 /// kept imported notes' line breaks, and the two `divider.kicad_sch+…kicad_pcb` lines,
 /// recorded after #1110 derived board IDs from narrower seeds. After
-/// blessing on pre-#1029 code, restore those lines from Git (or bless again on current code
-/// and keep only those lines). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// any deliberate envelope change, review the new bytes. Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
 /// that record instead; do so only on the code whose output is the reference.
 #[test]
 fn existing_fixtures_import_byte_identical() {
@@ -1891,13 +1915,7 @@ fn existing_fixtures_import_byte_identical() {
     // (#897), and the paired board lines when board IDs got stable seeds (#1110), and the
     // `zone-keepout.kicad_pcb` pair when a zone's minimum width was imported (#855), so code
     // before #1029 no longer reproduces those digests.
-    assert_eq!(
-        recorded, found,
-        "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
-         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes, \
-         and the paired board lines, recorded on the code after #1110's stable board IDs \
-         (zone-keepout.kicad_pcb after #855's imported minimum width)"
-    );
+    assert_eq!(recorded, found, "review import differences against the project/87 reference before refreshing with PCBCRAFT_BLESS_IMPORT_DIGESTS=1");
 }
 
 /// Each sheet of a hierarchy is checked even after one is refused, so one refusal names every

@@ -29,6 +29,7 @@ mod model_format_tests;
 #[cfg(test)]
 mod model_storage_tests;
 mod trash;
+pub mod versions;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
 /// as the same path, and `path` unchanged otherwise (#154). `std::fs::canonicalize` produces the
@@ -142,6 +143,34 @@ fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Resul
     result
 }
 
+/// An exclusively locked file handle that explicitly unlocks on drop.
+///
+/// Explicit unlock prevents a concurrently forked child retaining our advisory lock after
+/// this handle drops; closing this process's descriptor alone need not release that lock.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl LockedFile {
+    /// Acquire an exclusive non-blocking advisory lock on `file` and wrap it in a guard
+    /// that unlocks on drop.
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        try_lock(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Borrow the underlying locked file for metadata or identity checks.
+    pub(crate) fn as_file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    /// Release the advisory lock before closing the underlying file descriptor.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
 /// is checked again after a running child process ends (see `retry_after_children`).
 pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
@@ -186,7 +215,7 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
     let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
-    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), &[]);
     Ok(project)
 }
 
@@ -197,10 +226,17 @@ pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
     pcbcraft_engine::persistence::prepare_opened(project)
 }
 
+/// Read a disposable preview and its split folder root without running opening upgrades
+/// (`prepare_opened`), leaving unsaved legacy object IDs unallocated. Intended for consumers
+/// such as three-way merge that compare saved projects before adopting fresh in-memory IDs.
+pub fn preview_raw_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    read_project_with(path, folder::bound_preview)
+}
+
 /// Preview a project and return the folder the storage reader used, if it was a split project.
 /// Packed archives do not have a folder root, even if the archive is named `project.pc`.
 pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
-    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
+    let (project, folder_root) = preview_raw_with_folder_root(path)?;
     Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
@@ -402,6 +438,164 @@ mod tests {
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
     }
 
+    /// A released /79 owns even an empty comments folder. Opening prepares IDs but does not
+    /// publish them. An experimental /79 with UUID fields is not a released project.
+    #[test]
+    fn implicit_comment_ownership_survives_the_first_uuid_save() {
+        use pcbcraft_engine::persistence::{CURRENT_PROJECT_FORMAT, document_format, project_owns_comments};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy");
+        let mut old = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut old {
+            if path != ENTRY_POINT && !path.starts_with("sheets/") {
+                continue;
+            }
+            let mut value: Value = serde_json::from_slice(bytes).unwrap();
+            let records = if path == ENTRY_POINT {
+                value["format"] = json!("pcbcraft-project/79");
+                "components"
+            } else {
+                "symbols"
+            };
+            for record in value[records].as_array_mut().unwrap() {
+                record.as_object_mut().unwrap().remove("uuid").unwrap();
+            }
+            *bytes = serde_json::to_vec(&value).unwrap();
+        }
+        save(&root, None, &old, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("comments")).unwrap();
+        let before = tree(&root);
+        let first = encode_documents(open(&root).unwrap()).unwrap();
+        let second = encode_documents(open(&root).unwrap()).unwrap();
+        assert_ne!(first[ENTRY_POINT], second[ENTRY_POINT]);
+        assert_eq!(before, tree(&root));
+        assert_eq!(document_format(&first[ENTRY_POINT]).as_deref(), Some(CURRENT_PROJECT_FORMAT));
+        assert!(project_owns_comments(&first[ENTRY_POINT]));
+        save(&root, Some(&old), &first, &mut |_| Ok(())).unwrap();
+        assert_eq!(encode_documents(open(&root).unwrap()).unwrap(), first);
+        let mut entry: Value = serde_json::from_slice(&first[ENTRY_POINT]).unwrap();
+        entry["format"] = json!("pcbcraft-project/79");
+        entry.as_object_mut().unwrap().remove("comments");
+        fs::write(root.join(ENTRY_POINT), serde_json::to_vec(&entry).unwrap()).unwrap();
+        let malformed = tree(&root);
+        assert!(open(&root).unwrap_err().contains("component uuids require"));
+        assert_eq!(malformed, tree(&root));
+    }
+
+    /// A folder save writes each review comment to its own file and removes that file, and the
+    /// emptied folder, with the comment. A comment file merged in from another branch opens with
+    /// the rest, also after this branch deleted its last comment. Before a project has comments, files in `comments/` are the user's: they stay
+    /// untouched, and a first comment is not saved over one with a comment's name.
+    #[test]
+    fn review_comments_save_as_one_file_each() {
+        use pcbcraft_engine::review_comments::{ADD, DELETE};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("reviewed-board");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Reviewed board"})).unwrap();
+        let empty = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &empty, &mut |_| Ok(())).unwrap();
+        let comments = root.join("comments");
+        fs::create_dir(&comments).unwrap();
+        fs::write(comments.join("README.md"), "notes").unwrap();
+
+        let add = |session: &mut Session| {
+            let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+            session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned()
+        };
+        let id = add(&mut session);
+        let authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let file = comments.join(format!("{id}.json"));
+        fs::write(&file, "mine").unwrap();
+        assert!(open(&root).unwrap().review_comments().is_empty());
+        let before = tree(&root);
+        let error = save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap_err();
+        assert!(error.contains("comments"), "{error}");
+        assert_eq!(tree(&root), before);
+        fs::remove_file(&file).unwrap();
+
+        save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), authored);
+        let mut other = Session::default();
+        other.open_snapshot(decode_documents(&empty).unwrap());
+        let other_id = add(&mut other);
+        let path = format!("comments/{other_id}.json");
+        fs::write(root.join(&path), &encode_documents(other.snapshot().unwrap()).unwrap()[&path]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 2);
+        fs::remove_file(root.join(&path)).unwrap();
+
+        session.execute(DELETE, &json!({"comment":id,"expected_revision":session.revision()})).unwrap();
+        let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&authored), &deleted, &mut |_| Ok(())).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
+        assert_eq!(load(&root).unwrap(), deleted);
+        fs::write(root.join(&path), &encode_documents(other.snapshot().unwrap()).unwrap()[&path]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
+    /// Save a project whose entry point has `record` as its `field` and so needs `format`, beside a
+    /// `comments` folder of the user's own. That folder stays theirs until the first comment, and
+    /// is the project's from then on, also after the last comment is deleted.
+    fn check_comments_folder_ownership(format: &str, field: &str, record: serde_json::Value) {
+        use pcbcraft_engine::{
+            PLACE_SYMBOL,
+            review_comments::{ADD, DELETE},
+        };
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("board");
+        let header = |documents: &pcbcraft_engine::persistence::Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap();
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Board"})).unwrap();
+        let mut authored = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry = header(&authored);
+        entry["format"] = json!(format);
+        entry[field] = record;
+        authored.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
+        session.open_snapshot(pcbcraft_engine::persistence::adopt_object_ids(decode_documents(&authored).unwrap()).unwrap());
+        let format = pcbcraft_engine::persistence::CURRENT_PROJECT_FORMAT;
+        let saved = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+        let first = saved(&session);
+        assert_eq!((&header(&first)["format"], header(&first).get("comments")), (&json!(format), None));
+        save(&root, None, &first, &mut |_| Ok(())).unwrap();
+
+        let comments = root.join("comments");
+        let theirs = comments.join("00000000-0000-0000-0000-000000000084.json");
+        fs::create_dir(&comments).unwrap();
+        fs::write(comments.join("README.md"), "notes").unwrap();
+        fs::write(&theirs, "mine").unwrap();
+        let place = json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(PLACE_SYMBOL, &place).unwrap();
+        let unowned = saved(&session);
+        save(&root, Some(&first), &unowned, &mut |_| Ok(())).unwrap();
+        assert!(open(&root).unwrap().review_comments().is_empty());
+        assert_eq!(fs::read(&theirs).unwrap(), b"mine");
+        fs::remove_file(&theirs).unwrap();
+
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
+        let commented = saved(&session);
+        assert_eq!((&header(&commented)["format"], &header(&commented)["comments"]), (&json!(format), &json!(true)));
+        save(&root, Some(&unowned), &commented, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), commented);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+
+        session.open_snapshot(open(&root).unwrap());
+        session.execute(DELETE, &json!({"comment":id,"expected_revision":session.revision()})).unwrap();
+        let emptied = saved(&session);
+        assert_eq!(header(&emptied)["comments"], json!(true));
+        save(&root, Some(&commented), &emptied, &mut |_| Ok(())).unwrap();
+        let file = comments.join(format!("{id}.json"));
+        assert!(!file.exists());
+        assert_eq!(fs::read(comments.join("README.md")).unwrap(), b"notes");
+        assert_eq!(load(&root).unwrap(), emptied);
+        fs::write(&file, &commented[&format!("comments/{id}.json")]).unwrap();
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
     /// Older entry points keep the variants namespace unowned. A first variant save may
     /// claim it only if the folder and its document paths are available.
     #[test]
@@ -442,8 +636,16 @@ mod tests {
         assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
     }
 
+    /// A project with decoupling settings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_decoupling_project_owns_comments_from_the_first_one() {
+        check_comments_folder_ownership("pcbcraft-project/80", "decoupling", serde_json::json!({"max_distance_nm":3_000_000}));
+    }
+
     /// An older project whose layout root is named `variants` keeps unrelated files in it and
     /// beside its board: only the variant documents directly in `variants/` are read.
+    ///
+    /// A `comments` layout root holds its board beside the review comments in the same way.
     #[test]
     fn a_variants_layout_root_keeps_registry_only_reads() {
         use serde_json::json;
@@ -460,6 +662,33 @@ mod tests {
         fs::write(root.join("variants/README.md"), "notes").unwrap();
         open(&root).unwrap();
         preview(&root).unwrap();
+
+        let root = dir.path().join("reviewed");
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("comments").unwrap());
+        session.open_snapshot(project);
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, None, &before, &mut |_| Ok(())).unwrap();
+        let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check this","author":"Ada","expected_revision":session.revision()});
+        session.execute(pcbcraft_engine::review_comments::ADD, &params).unwrap();
+        let after = encode_documents(session.snapshot().unwrap()).unwrap();
+        save(&root, Some(&before), &after, &mut |_| Ok(())).unwrap();
+        assert_eq!(load(&root).unwrap(), after);
+        assert_eq!(open(&root).unwrap().review_comments().len(), 1);
+    }
+
+    /// A project with voltage rating rules owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_rating_rules_project_owns_comments_from_the_first_one() {
+        let rule = serde_json::json!({"category":{"library":"rating-test","id":"capacitor"},"field":"fixture:voltage-rating","percent":50});
+        check_comments_folder_ownership("pcbcraft-project/81", "rating_rules", serde_json::json!([rule]));
+    }
+
+    /// A project with waived ERC findings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_waiver_project_owns_comments_from_the_first_one() {
+        let waiver =
+            serde_json::json!({"finding":{"key":"no_connect:component-1:1"},"circuit":"0123456789abcdef0123456789abcdef","reason":"Not used"});
+        check_comments_folder_ownership("pcbcraft-project/82", "erc_waivers", serde_json::json!([waiver]));
     }
 
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
@@ -645,5 +874,48 @@ mod tests {
         let error = r"\\?\UNC\nas\projects\Relay\board.json: exceeds size limit".to_owned();
         assert_eq!(spell_as_shown(error.clone(), resolved, shown), r"N:\Relay\board.json: exceeds size limit");
         assert_eq!(spell_as_shown(error.clone(), resolved, resolved), error);
+    }
+
+    /// Raw preview leaves pre-UUID projects unallocated while ordinary preview still allocates
+    /// independent in-memory UUIDs on every open.
+    #[test]
+    fn raw_preview_defers_legacy_object_id_allocation_unlike_normal_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut documents = encode_documents(project()).unwrap();
+        for (path, bytes) in &mut documents {
+            let lists: &[&str] = if path == ENTRY_POINT {
+                &["components"]
+            } else if path.starts_with("sheets/") {
+                &["symbols", "wires", "junctions", "net_labels", "labels", "subsheets"]
+            } else {
+                continue;
+            };
+            let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if path == ENTRY_POINT {
+                value["format"] = serde_json::json!("pcbcraft-project/68");
+            }
+            for list in lists {
+                for record in value.get_mut(*list).and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+                    record.as_object_mut().unwrap().remove("uuid");
+                }
+            }
+            *bytes = serde_json::to_vec_pretty(&value).unwrap();
+        }
+        let folder = dir.path().join("legacy");
+        save(&folder, None, &documents, &mut |_| Ok(())).unwrap();
+        let archive = dir.path().join("legacy.pc");
+        fs::write(&archive, pcbcraft_engine::persistence::encode_packed_documents(documents).unwrap()).unwrap();
+
+        for path in [&folder, &archive] {
+            let (raw, root) = preview_raw_with_folder_root(path).unwrap();
+            assert!(!raw.saves_object_ids(), "{}", path.display());
+            assert_eq!(root.is_some(), path == &folder);
+            let first = preview(path).unwrap();
+            let second = preview(path).unwrap();
+            assert!(first.saves_object_ids() && second.saves_object_ids());
+            let ids = |opened: &Project| opened.object_keys().map(|(k, c)| opened.object_uuid(k, c).unwrap()).collect::<Vec<_>>();
+            assert!(!ids(&first).is_empty());
+            assert_ne!(ids(&first), ids(&second), "independent opens must allocate fresh UUID sets");
+        }
     }
 }
