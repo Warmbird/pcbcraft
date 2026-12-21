@@ -274,6 +274,18 @@ fn optional_string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d
     Option::<String>::deserialize(deserializer)?.map(|value| T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(value))).transpose()
 }
 
+/// Commands accept JSON Schema integers such as 2.0; native records retain strict integer syntax.
+fn optional_pollution_degree<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<PollutionDegree>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    crate::board::assembly_profile::integer(&value)
+        .and_then(|number| u8::try_from(number).ok())
+        .and_then(PollutionDegree::from_u8)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("pollution_degree must be an integer from 1 to 4"))
+}
+
 /// Recognize explicit clears before decoding nullable context fields.
 fn decode_requirement<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<RequirementInput>, D::Error> {
     let value = Value::deserialize(deserializer)?;
@@ -332,7 +344,7 @@ pub fn canonical_pair(a: Uuid, b: Uuid) -> Result<(Uuid, Uuid), CommandError> {
 struct RequirementInput {
     #[serde(deserialize_with = "string_enum")]
     insulation: InsulationType,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_pollution_degree")]
     pollution_degree: Option<PollutionDegree>,
     #[serde(default, deserialize_with = "optional_string_enum")]
     material_group: Option<MaterialGroup>,
@@ -476,8 +488,11 @@ impl Session {
                 (Err(_), None) => {}
             }
             validate_stored(&next, &original.net_classes).map_err(CommandError::InvalidParams)?;
-            let mut candidate =
-                if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
+            let mut candidate = if original.layout.is_none() || original.numeric_id_high_water.is_none() {
+                original.with_board_folders(original.layout_root().unwrap_or(".")).map_err(CommandError::InvalidParams)?
+            } else {
+                original.clone()
+            };
             if !candidate.has_sheet_occurrences() {
                 candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
             }

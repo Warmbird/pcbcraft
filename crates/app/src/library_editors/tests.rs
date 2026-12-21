@@ -450,6 +450,43 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
     }
 }
 
+/// Visiting an editor creates a starter that nobody has to save or discard. An edit brings the
+/// question back, and Undo takes it away again unless another document still needs it.
+#[test]
+fn visiting_an_editor_leaves_nothing_to_save() {
+    for (workspace, other) in [("symbol_editor", "footprint_editor"), ("footprint_editor", "symbol_editor")] {
+        let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), PcbApp::default());
+        let ctx = h.ctx.clone();
+        let enter = |h: &mut Harness<'_, PcbApp>, key: &str| {
+            h.state_mut().enter_workspace(&ctx, key, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+            h.run();
+            h.state().library_editors.active.unwrap()
+        };
+        let id = enter(&mut h, workspace);
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().select(Some(1)).unwrap();
+        h.run();
+        let second = enter(&mut h, other);
+        assert!(!h.state().library_editors.unsaved(), "{workspace}");
+        let edit = |h: &mut Harness<'_, PcbApp>, id: u64, action: Action| {
+            let session = &mut h.state_mut().library_editors.documents.get_mut(&id).unwrap().session;
+            session.execute(session.revision(), action).unwrap();
+            h.run();
+        };
+        edit(&mut h, id, Action::Delete { objects: vec![1] });
+        edit(&mut h, second, Action::Delete { objects: vec![1] });
+        edit(&mut h, id, Action::Undo);
+        assert!(h.state().library_editors.unsaved(), "the other document is still edited");
+        h.state_mut().begin_project_close(&ctx);
+        assert!(matches!(h.state().dialog, Dialog::LibraryClose(None)));
+        h.state_mut().dialog = Dialog::None;
+        edit(&mut h, second, Action::Undo);
+        assert!(!h.state().library_editors.unsaved());
+        h.state_mut().run_window_command(&ctx, "app.library_close", &json!({"document": id})).unwrap();
+        h.state_mut().begin_project_close(&ctx);
+        assert!(!matches!(h.state().dialog, Dialog::LibraryClose(_)));
+    }
+}
+
 /// The actual compact and expanded forms share one draft; a bad length is retained and cannot
 /// change geometry, undo history or the project. Close and Quit both protect unapplied input.
 #[test]
@@ -612,6 +649,45 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     )?;
     assert!(passed.load(Ordering::SeqCst));
     Ok(())
+}
+
+/// Closing the polygon commits one revision; Escape leaves revision zero. Both release review.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_polygon_pad_vertices() {
+    use crate::tests::manufacturing::{assert_canvas_review, finish_canvas_export, pending_canvas_export};
+    use pcbcraft_engine::schematic::Point;
+
+    for commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        h.set_size(egui::vec2(1600., 900.));
+        h.state_mut().new_library_item(Kind::Footprint);
+        h.run();
+        let editor = h.state().views.active.id();
+        let id = h.state().library_editors.active.unwrap();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(8.);
+        crate::tests::click(&mut h, "Polygon pad");
+        assert!(!h.state().has_library_gesture());
+        let area = h.get_by_label("Library canvas").rect();
+        let vertex = |h: &mut Harness<'_, PcbApp>, x_nm, y_nm| {
+            let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
+            crate::tests::same_frame_click(h, position);
+        };
+        vertex(&mut h, -600_000, -600_000);
+        vertex(&mut h, 600_000, -600_000);
+        vertex(&mut h, 600_000, 600_000);
+        finish_canvas_export(&mut h, dir.path());
+        assert!(matches!(&h.state().library_editors.documents[&id].tool, canvas::Tool::Polyline { points, .. } if points.len() == 3));
+        if commit {
+            vertex(&mut h, -600_000, 600_000);
+            vertex(&mut h, -600_000, -600_000);
+        } else {
+            h.key_press(egui::Key::Escape);
+        }
+        assert_canvas_review(&mut h, editor);
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), u64::from(commit));
+    }
 }
 
 /// The shared toolbar arms a real pad placement and closing the outline commits one insertion.
@@ -1338,6 +1414,10 @@ fn library_detach_dock_and_host_retirement_keep_the_document_owned() {
     let document = h.state().library_editors.active.unwrap();
     let original = h.state().views.active.id();
     let ctx = Context::default();
+    // Only an edited starter asks before it is closed with the last host.
+    let session = &mut h.state_mut().library_editors.documents.get_mut(&document).unwrap().session;
+    session.execute(session.revision(), Action::Delete { objects: vec![1] }).unwrap();
+    h.run();
     let snapshot = h.state().library_editors.documents[&document].session.snapshot();
     h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view":original.0})).unwrap();
     h.run();
@@ -1425,6 +1505,9 @@ fn native_definition_window_survives_original_close() -> eframe::Result {
                     0 => {
                         self.app.enter_workspace(&ctx, "footprint_editor", pcbcraft_chrome::workspace::Placement::Window).unwrap();
                         self.child = self.app.views.detached_hosts().first().copied();
+                        // Only an edited starter asks before its last window closes.
+                        let id = self.app.library_editors.active.unwrap();
+                        self.app.library_editors.edit(id, 0, Action::Delete { objects: vec![1] }).unwrap();
                         self.stage = 1;
                     }
                     1 => {
