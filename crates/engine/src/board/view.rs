@@ -166,6 +166,36 @@ impl AnalyticLand {
         Self { regions: std::sync::Arc::new(regions), layout_mesh: Default::default() }
     }
 
+    pub(super) fn contour(&self, center: Point) -> super::geometry::Contour {
+        super::geometry::Contour::from_regions(self.regions.clone(), center)
+    }
+
+    pub(super) fn layout_mesh(&self) -> Option<&pcbcraft_geometry::planar::DisplayMesh> {
+        self.layout_mesh.get_or_init(|| self.regions.display_mesh(500).ok()).as_ref()
+    }
+
+    pub(super) fn contains_point(&self, center: Point, point: Point) -> bool {
+        crate::wire::valid_point(&point) && self.contour(center).overlaps_segment(point, point, 0.)
+    }
+
+    /// Select an on-board point inside this analytic region: `preferred` when covered,
+    /// otherwise the centroid (or a vertex) of the largest display-mesh triangle.
+    pub(super) fn contact_point(&self, preferred: Point) -> Option<Point> {
+        if self.contains_point(preferred, preferred) {
+            return Some(preferred);
+        }
+        let mesh = self.layout_mesh()?;
+        let corners = mesh.triangles.iter().filter_map(|triangle| {
+            let [a, b, c] = triangle.map(|index| mesh.vertices_nm.get(index as usize).copied());
+            Some([a?, b?, c?])
+        });
+        let area = |[a, b, c]: &[[f64; 2]; 3]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        let largest = corners.max_by(|a, b| area(a).total_cmp(&area(b)))?;
+        let middle = [0, 1].map(|axis| largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.);
+        let whole = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+        std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(preferred, *point))
+    }
+
     /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.
     fn preview_at(&self, from: Point, to: Point, turn: u16, flip: bool) -> Option<Self> {
         let local = self.regions.place_profile([-from.x_nm, -from.y_nm])?;
@@ -319,16 +349,72 @@ impl PadView {
         self.default_copper_land()
     }
 
-    /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise a point
-    /// on the pad's copper there, its centre where that is covered. A plated barrel remains a contact even when the land is omitted.
+    fn contact_group_on(&self, layer: Uuid) -> Option<usize> {
+        let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
+        if !layers.contains(&layer) {
+            return None;
+        }
+        match self.copper_overrides().iter().position(|(key, _)| *key == layer) {
+            Some(index) => Some(index + 1),
+            None => Some(0),
+        }
+    }
+
+    fn barrel_pieces_on(&self, layer: Uuid) -> Option<impl Iterator<Item = &AnalyticLand>> {
+        let contact = self.contact.as_ref()?;
+        let group = self.contact_group_on(layer)?;
+        let pieces = contact.groups.get(&group)?;
+        Some(pieces.iter().filter(|piece| piece.barrel_connected).map(|piece| &piece.material))
+    }
+
+    /// Where a track on `layer` meets this pad: for an active bound castellation, an on-board
+    /// point on its retained barrel-connected copper (the hole centre when still on-board);
+    /// otherwise the hole of a through-hole pad, or a point on the pad's copper there.
+    /// A plated barrel remains a contact even when the land is omitted.
     /// Returns `None` if the layer has no copper or no usable contact point.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
+        if let Some(pieces) = self.barrel_pieces_on(layer) {
+            let mut fallback = None;
+            for piece in pieces {
+                if piece.contains_point(self.center, self.center) {
+                    return Some(self.center);
+                }
+                if fallback.is_none() {
+                    fallback = piece.contact_point(self.center);
+                }
+            }
+            return fallback;
+        }
         if self.through_hole {
             let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
             layers.contains(&layer).then_some(self.center)
         } else {
             self.copper_land_on(layer)?.contact_point()
         }
+    }
+
+    /// Resolve the electrical contact contour on `layer` for routing land resolution and pair
+    /// fan-out: for an active bound castellation, the retained barrel-connected clipped piece
+    /// (preferring one covering `at`); otherwise the pad's copper land.
+    pub(crate) fn contact_contour_on(&self, layer: Uuid, at: Option<Point>) -> Option<super::geometry::Contour> {
+        if let Some(pieces) = self.barrel_pieces_on(layer) {
+            let pieces: Vec<_> = pieces.collect();
+            let chosen = at
+                .and_then(|point| pieces.iter().copied().find(|piece| piece.contains_point(self.center, point)))
+                .or_else(|| pieces.iter().copied().find(|piece| piece.contains_point(self.center, self.center)))
+                .or_else(|| pieces.first().copied())?;
+            return Some(chosen.contour(self.center));
+        }
+        self.copper_land_on(layer).map(|land| land.contour())
+    }
+
+    /// Whether `at` lies on this pad's electrical contact copper on `layer` (clipped to the
+    /// retained barrel-connected material for an active bound castellation).
+    pub(crate) fn contact_covers(&self, layer: Uuid, at: Point) -> bool {
+        if let Some(mut pieces) = self.barrel_pieces_on(layer) {
+            return pieces.any(|piece| piece.contains_point(self.center, at));
+        }
+        self.copper_land_on(layer).is_some_and(|land| land.contour().touches(&super::geometry::Contour::capsule(at, at, 0.)))
     }
 
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.

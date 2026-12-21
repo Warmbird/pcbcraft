@@ -2,7 +2,6 @@
 use crate::{
     board::{
         Pad,
-        geometry::Contour,
         view::{FootprintView, PadView},
     },
     schematic::{MAX_CENTER_NM, Point},
@@ -64,7 +63,7 @@ pub(crate) fn land_on<'a>(footprint: &'a FootprintView<'_>, number: &str, at: Op
     // Lands can overlap, so the one whose contact point is nearest is meant: the point itself, as a
     // refusal lists it, always names its own land.
     let distance = |from: &Point| (i128::from(from.x_nm) - i128::from(at.x_nm)).pow(2) + (i128::from(from.y_nm) - i128::from(at.y_nm)).pow(2);
-    let covers = |pad: &PadView| pad.copper_land_on(layer).is_some_and(|land| land.contour().touches(&Contour::capsule(at, at, 0.)));
+    let covers = |pad: &PadView| pad.contact_covers(layer, at);
     contacts
         .iter()
         .filter(|(contact, pad)| *contact == at || covers(pad))

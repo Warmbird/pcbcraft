@@ -883,31 +883,55 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
             let mut kept_drill = false;
             return pieces
                 .iter()
-                .map(|piece| {
-                    let barrel = piece.barrel_connected;
-                    let drill = if barrel && !kept_drill {
-                        kept_drill = true;
-                        round_drill
+                .flat_map(|piece| {
+                    if piece.barrel_connected {
+                        let drill = if !kept_drill {
+                            kept_drill = true;
+                            round_drill
+                        } else {
+                            None
+                        };
+                        vec![Land {
+                            castellated: pad.castellated,
+                            barrel_connected: true,
+                            contact: Some((c.edge, piece.material.clone())),
+                            key: key.clone(),
+                            corners: land.corners,
+                            layers: layers.clone(),
+                            net: net.clone(),
+                            role_membership,
+                            plated_slot,
+                            group,
+                            round_drill: drill,
+                            center: land.center,
+                            shape: land.shape.clone(),
+                            analytic: land.analytic.clone(),
+                            corner_radius_nm: land.corner_radius_nm,
+                            size_nm: land.size_nm,
+                        }]
                     } else {
-                        None
-                    };
-                    Land {
-                        castellated: pad.castellated,
-                        barrel_connected: barrel,
-                        contact: Some((c.edge, piece.material.clone())),
-                        key: key.clone(),
-                        corners: land.corners,
-                        layers: layers.clone(),
-                        net: if barrel { net.clone() } else { None },
-                        role_membership: if barrel { role_membership } else { None },
-                        plated_slot,
-                        group,
-                        round_drill: drill,
-                        center: land.center,
-                        shape: land.shape.clone(),
-                        analytic: land.analytic.clone(),
-                        corner_radius_nm: land.corner_radius_nm,
-                        size_nm: land.size_nm,
+                        // Without a plated barrel, detached copper does not conduct between layers.
+                        layers
+                            .iter()
+                            .map(|&layer| Land {
+                                castellated: pad.castellated,
+                                barrel_connected: false,
+                                contact: Some((c.edge, piece.material.clone())),
+                                key: key.clone(),
+                                corners: land.corners,
+                                layers: vec![layer],
+                                net: None,
+                                role_membership: None,
+                                plated_slot,
+                                group,
+                                round_drill: None,
+                                center: land.center,
+                                shape: land.shape.clone(),
+                                analytic: land.analytic.clone(),
+                                corner_radius_nm: land.corner_radius_nm,
+                                size_nm: land.size_nm,
+                            })
+                            .collect()
                     }
                 })
                 .collect::<Vec<_>>();

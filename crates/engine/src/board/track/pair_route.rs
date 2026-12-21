@@ -202,7 +202,7 @@ fn pad_on_net(
     }
     // The copper of this very pad: another one with the same number has its own outline.
     let at = contact.ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
-    Ok((at, params[key].clone(), pad.copper_land_on(layer).map_or_else(|| object.contour.clone(), |land| land.contour())))
+    Ok((at, params[key].clone(), pad.contact_contour_on(layer, Some(at)).unwrap_or_else(|| object.contour.clone())))
 }
 
 /// How far a track of `half_width_nm` leaving the pad copper `land` from `at` along the unit

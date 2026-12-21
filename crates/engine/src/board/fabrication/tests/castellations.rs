@@ -197,18 +197,25 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
     let mut s = place_castellated_board(&item, 0);
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let layers = copper_layers(&s);
+    assert_eq!(layers.len(), 2);
+    let (front, back) = (layers[0], layers[1]);
     let lands = track::lands(view(&s));
     let fp_id = view(&s).footprints().next().unwrap().id;
     let pad10_key = (fp_id, "10".to_owned());
     let pad10_lands: Vec<_> = lands.iter().filter(|land| land.key == pad10_key).collect();
-    assert_eq!(pad10_lands.len(), 2, "clipped U-shaped compound land splits into drilled and detached arms");
+    assert_eq!(pad10_lands.len(), 1 + layers.len(), "drilled arm shares barrel; detached arm splits per copper layer");
     assert_eq!(pad10_lands.iter().filter(|land| land.barrel_connected).count(), 1);
-    let detached_land = pad10_lands.iter().find(|land| !land.barrel_connected).unwrap();
-    assert!(detached_land.net.is_none());
-    assert!(detached_land.role_membership.is_none());
-    assert!(detached_land.round_drill.is_none());
-    let layer = pad10_lands[0].layers[0];
-    let probe = |id: u128, x_nm: i64, y_nm: i64| track::Track {
+    let detached_lands: Vec<_> = pad10_lands.iter().filter(|land| !land.barrel_connected).collect();
+    assert_eq!(detached_lands.len(), layers.len());
+    for detached in &detached_lands {
+        assert_eq!(detached.layers.len(), 1);
+        assert!(detached.net.is_none());
+        assert!(detached.role_membership.is_none());
+        assert!(detached.round_drill.is_none());
+    }
+    assert_eq!(detached_lands.iter().map(|land| land.layers[0]).collect::<Vec<_>>(), layers);
+    let probe_on = |id: u128, layer: Uuid, x_nm: i64, y_nm: i64| track::Track {
         id: Uuid::from_u128(id),
         locked: false,
         layer,
@@ -216,17 +223,29 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
         start: Point { x_nm, y_nm },
         end: Point { x_nm, y_nm: y_nm + 100_000 },
     };
-    let drilled_arm = probe(1, 500_000, 12_700_000);
-    let detached_arm_a = probe(2, 500_000, 15_700_000);
-    let detached_arm_b = probe(3, 1_200_000, 15_700_000);
-    let discarded_bridge = probe(4, -1_500_000, 14_200_000);
-    let tracks = [drilled_arm.clone(), detached_arm_a.clone(), detached_arm_b.clone(), discarded_bridge.clone()];
+    let drilled_arm = probe_on(1, front, 500_000, 12_700_000);
+    let detached_arm_a = probe_on(2, front, 500_000, 15_700_000);
+    let detached_arm_b = probe_on(3, front, 1_200_000, 15_700_000);
+    let discarded_bridge = probe_on(4, front, -1_500_000, 14_200_000);
+    let bottom_detached_a = probe_on(5, back, 500_000, 15_700_000);
+    let bottom_detached_b = probe_on(6, back, 1_200_000, 15_700_000);
+    let tracks = [
+        drilled_arm.clone(),
+        detached_arm_a.clone(),
+        detached_arm_b.clone(),
+        discarded_bridge.clone(),
+        bottom_detached_a.clone(),
+        bottom_detached_b.clone(),
+    ];
     let (islands, _) = track::islands(&lands, &tracks, &[]);
     let pad_island = islands.pads[&pad10_key];
     assert_eq!(islands.tracks[&drilled_arm.id], pad_island);
     assert_ne!(islands.tracks[&detached_arm_a.id], pad_island);
     assert_ne!(islands.tracks[&detached_arm_a.id], islands.tracks[&drilled_arm.id]);
     assert_eq!(islands.tracks[&detached_arm_a.id], islands.tracks[&detached_arm_b.id]);
+    assert_ne!(islands.tracks[&bottom_detached_a.id], pad_island);
+    assert_ne!(islands.tracks[&bottom_detached_a.id], islands.tracks[&detached_arm_a.id]);
+    assert_eq!(islands.tracks[&bottom_detached_a.id], islands.tracks[&bottom_detached_b.id]);
     assert_ne!(islands.tracks[&discarded_bridge.id], pad_island);
     assert_ne!(islands.tracks[&discarded_bridge.id], islands.tracks[&detached_arm_a.id]);
     check_in_steps(&s);
@@ -241,6 +260,7 @@ fn castellated_compound_split_keeps_detached_arm_disconnected() {
     let (unclipped_islands, _) = track::islands(&unclipped_lands, &tracks, &[]);
     assert_eq!(unclipped_islands.tracks[&drilled_arm.id], unclipped_islands.pads[&pad10_key]);
     assert_eq!(unclipped_islands.tracks[&detached_arm_a.id], unclipped_islands.pads[&pad10_key]);
+    assert_eq!(unclipped_islands.tracks[&bottom_detached_a.id], unclipped_islands.pads[&pad10_key]);
     assert!(s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).is_err());
     assert!(view(&s).fabrication_outputs().is_err());
 }
@@ -415,4 +435,127 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
         .unwrap();
     assert_eq!(moved.project().unwrap().board.castellations.len(), 10);
     assert!(view(&moved).fabrication_outputs().is_ok());
+}
+
+#[test]
+fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
+    use crate::{
+        SET_RULES,
+        board::{
+            geometry::Contour,
+            power::resolve_net_membership,
+            rules::Values,
+            track::{bundle_route::ROUTE_BUNDLE, pair_route::ROUTE_PAIR},
+        },
+        nets::{CREATE_PAIR, PROMOTE, State, new_pair_id},
+        rules::ClassTarget,
+    };
+    let mut s = place_castellated_board(&castellated_module_item(true), 0);
+    move_edge(&mut s, 200_000, 0);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let fp = view(&s).footprints().next().unwrap();
+    let fp_id = fp.id.clone();
+    let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap();
+    let pad2 = fp.pads.iter().find(|pad| pad.number == "2").unwrap();
+    let c1 = pad1.contact_on(front).expect("offset castellation pad 1 has an on-board contact");
+    let c2 = pad2.contact_on(front).expect("offset castellation pad 2 has an on-board contact");
+    assert!(c1.x_nm > 200_000 && c2.x_nm > 200_000, "contacts must lie on retained material: {c1:?} {c2:?}");
+    assert!(pad1.contact_contour_on(front, Some(c1)).unwrap().touches(&Contour::capsule(c1, c1, 0.)));
+    assert!(!pad1.contact_covers(front, pad1.center), "discarded drill center is excluded from route land coverage");
+
+    // Promote pads 1 and 2 into a differential pair so both bundle and pair routing exercise the offset pads.
+    let symbol_id = s.project().unwrap().symbols[0].id();
+    for terminal in ["1", "2"] {
+        let rev = s.revision();
+        s.apply(PROMOTE, &json!({"anchor":{"symbol":symbol_id,"terminal":terminal},"expected_revision":rev})).unwrap();
+    }
+    let net_of = |s: &Session, number: &str| {
+        let board_view = view(s);
+        let membership = board_view
+            .footprints()
+            .find(|f| f.id == fp_id)
+            .and_then(|f| f.pads.into_iter().find(|p| p.number == number))
+            .and_then(|p| p.net_membership)
+            .unwrap();
+        let project = s.project().unwrap();
+        project
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .find(|record| {
+                let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+                matches!(resolve_net_membership(project, board_view, &target), Ok((resolved, _)) if resolved == membership)
+            })
+            .unwrap()
+            .id
+    };
+    let (pos_net, neg_net) = (net_of(&s, "1"), net_of(&s, "2"));
+    let pair = new_pair_id().unwrap();
+    s.apply(
+        CREATE_PAIR,
+        &json!({"pair":pair,"name":"CAST_D","positive":pos_net,"negative":neg_net,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let start_pos = json!({"footprint":fp_id,"pad":"1"});
+    let start_neg = json!({"footprint":fp_id,"pad":"2"});
+    let centerline = [Point { x_nm: 3_000_000, y_nm: 1_905_000 }, Point { x_nm: 10_000_000, y_nm: 1_905_000 }];
+
+    // Under default 300 um edge clearance, routing resolves the on-board contact and enforces ordinary track edge clearance.
+    let bundle_err = s
+        .execute(
+            ROUTE_BUNDLE,
+            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,"expected_revision":s.revision()}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(bundle_err.contains("edge clearance"), "expected ordinary edge clearance refusal, got: {bundle_err}");
+    assert!(!bundle_err.contains("beside the pad's own point"), "contact must resolve on clipped piece: {bundle_err}");
+
+    // An explicit "at" point in the discarded material is rejected by route land resolution.
+    let discarded_err = s
+        .execute(
+            ROUTE_PAIR,
+            &json!({
+                "pair":pair,"layer":front,"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,
+                "start_positive":{"footprint":fp_id,"pad":"1","at":{"x_nm":0,"y_nm":1_270_000}},
+                "start_negative":start_neg,"expected_revision":s.revision()
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(discarded_err.contains("has no copper on this layer"), "{discarded_err}");
+
+    // With 100 um edge clearance, both bundle routing and pair fan-out succeed from the retained clipped copper
+    // and pass DRC with ordinary track clearance enforced.
+    let tight = Values { edge_clearance_nm: 100_000, ..Values::default() };
+    s.apply(SET_RULES, &json!({"board":board,"rules":tight,"expected_revision":s.revision()})).unwrap();
+    let bundle_reply = s
+        .execute(
+            ROUTE_BUNDLE,
+            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(bundle_reply["tracks"].as_array().unwrap().len(), 2);
+    assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
+    let bundle_drc = view(&s).check_design(Rules { edge_clearance_nm: 100_000, ..Default::default() });
+    assert!(!bundle_drc.counts.contains_key(&Kind::EdgeClearance), "{bundle_drc:?}");
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    let pair_reply = s
+        .execute(
+            ROUTE_PAIR,
+            &json!({
+                "pair":pair,"layer":front,"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,
+                "start_positive":start_pos,"start_negative":start_neg,"expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+    assert!(pair_reply["tracks"].as_array().is_some_and(|tracks| tracks.len() == 2));
+    assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
+    let pair_drc = view(&s).check_design(Rules { edge_clearance_nm: 100_000, ..Default::default() });
+    assert!(!pair_drc.counts.contains_key(&Kind::EdgeClearance), "{pair_drc:?}");
 }
