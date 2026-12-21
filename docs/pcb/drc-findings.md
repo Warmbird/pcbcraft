@@ -18,7 +18,7 @@ checked snapshot. A net index is local to that snapshot, not a persistent net ID
 
 For a `rule_source` of `sources`, look up `design_check.sources[rule_id]`:
 `builtin`, `board` (with its `rule` UUID), or `request`. The corresponding values
-live in `rules`, `hole_spacing` or `solder_mask`. A request can have the same
+live in `rules`, `hole_spacing`, `copper_features` or `solder_mask`. A request can have the same
 value as the board. Use the source, not value equality, to distinguish those two.
 
 - `class_rules`: the effective limit differs from the baseline. For each copper
@@ -53,6 +53,7 @@ Do not floor it or use the rounded pair to rerun the decision.
 | Rule ID | Requirement |
 | --- | --- |
 | `clearance_nm`, `hole_to_hole_nm`, `hole_to_copper_nm`, `pad_clearance_nm`, `min_mask_sliver_nm` | Minimum gap or strip width; the checker's contact and overlap predicates still apply. |
+| `min_connection_width_nm`, `min_copper_sliver_nm` | Minimum copper neck width or copper sliver width. |
 | `edge_clearance_nm` | Minimum gap; `measure.crosses: true` also fails independently of the gap. Omitted means false. |
 | `min_track_width_nm`, `min_annular_ring_nm` | Minimum width (including hatch lines) or radial copper. |
 | `min_via_diameter_nm`, `min_via_drill_nm` | Lower bound: value must be at least the limit. |

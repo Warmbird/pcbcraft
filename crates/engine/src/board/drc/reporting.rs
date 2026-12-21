@@ -73,6 +73,8 @@ impl Violation {
             NonPlatedSlotWidth => (Field::MaxNonPlatedSlotWidthNm.as_str(), "sources"),
             HoleToHole => ("hole_to_hole_nm", "sources"),
             HoleToCopper => ("hole_to_copper_nm", "sources"),
+            ConnectionWidth => ("min_connection_width_nm", "sources"),
+            CopperSliver => ("min_copper_sliver_nm", "sources"),
             MaskSliver => ("min_mask_sliver_nm", "sources"),
             SilkscreenClearance => ("pad_clearance_nm", "silkscreen"),
             ParallelRun => ("length_nm", "parallel_runs"),

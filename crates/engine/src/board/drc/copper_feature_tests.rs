@@ -1385,3 +1385,99 @@ fn long_stepped_zone_with_legal_end_passes_at_limit_and_flags_above() {
         }
     }
 }
+
+/// Fixture board with both a 0.08 mm pour neck (`connection_width`) and an isolated 0.08 mm
+/// copper strip (`copper_sliver`) for report-schema coverage in `finding_tests`.
+pub(super) fn report_board() -> Session {
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let dumbbell = [
+        [5 * MM, 5 * MM],
+        [9 * MM, 5 * MM],
+        [9 * MM, 6_960_000],
+        [11 * MM, 6_960_000],
+        [11 * MM, 5 * MM],
+        [15 * MM, 5 * MM],
+        [15 * MM, 9 * MM],
+        [11 * MM, 9 * MM],
+        [11 * MM, 7_040_000],
+        [9 * MM, 7_040_000],
+        [9 * MM, 9 * MM],
+        [5 * MM, 9 * MM],
+    ];
+    add_zone(
+        &mut s,
+        top,
+        &target,
+        &dumbbell,
+        &[],
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+    );
+    let strip = [[5 * MM, 15 * MM], [12 * MM, 15 * MM], [12 * MM, 15_080_000], [5 * MM, 15_080_000]];
+    add_zone(
+        &mut s,
+        top,
+        &target,
+        &strip,
+        &[],
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+    );
+    s
+}
+
+/// Long 160 mm pour island whose widest spot is bounded by `y = 0`, `x = 0`, and a convex
+/// copper arc of center `(ox + 20_000, oy + 10_000)` and radius `100_000` (cut by a foreign
+/// arc track). The unique inscribed disk at `(ox + 50_000, oy + 50_000)` has radius `50_000`
+/// (internally tangent to the convex arc, `r < R`): `min_copper_sliver_nm = 100_000` must give
+/// 0 findings and `100_001` must give 1 finding in both `check_design` and budget-1 `CheckJob`.
+#[test]
+fn long_arc_cut_pour_with_internally_tangent_limit_disk_passes_and_flags_above() {
+    let ox = 5 * MM;
+    let oy = 5 * MM;
+    let (mut s, target) = board_with_net_sized(200 * MM, 40 * MM);
+    let top = copper_layers(&s)[0];
+    let board = s.project().unwrap().board_target().unwrap().board;
+    // Foreign arc track of radius 290_000 (20-21-29 triple × 10_000), width 200_000, zone clearance 90_000
+    // leaves an exact inner clearance arc of center (ox + 20_000, oy + 10_000) and radius 100_000.
+    let arc = json!({
+        "id": Uuid::from_u128(0xa11c_0001),
+        "layer": top,
+        "width_nm": 200_000,
+        "center": {"x_nm": ox + 20_000, "y_nm": oy + 10_000},
+        "start": {"x_nm": ox + 230_000, "y_nm": oy + 210_000},
+        "end": {"x_nm": ox - 180_000, "y_nm": oy + 220_000},
+        "direction": "counterclockwise"
+    });
+    s.apply(crate::board::arc::SET_ARCS, &json!({"board": board, "expected_revision": s.revision(), "arcs": [arc]})).unwrap();
+    let pts = [
+        [ox, oy],
+        [ox + 160 * MM, oy],
+        [ox + 160 * MM, oy + 80_000],
+        [ox + 100_000, oy + 80_000],
+        [ox + 100_000, oy + 120_000],
+        [ox, oy + 120_000],
+    ];
+    add_zone(
+        &mut s,
+        top,
+        &target,
+        &pts,
+        &[],
+        Options {
+            connection: Connection::Solid,
+            clearance_nm: Some(90_000),
+            min_island_area_nm2: 0,
+            min_width_nm: 0,
+            ..Options::default()
+        },
+    );
+    for (limit_nm, expected) in [(100_000_i64, 0_usize), (100_001_i64, 1_usize)] {
+        let params = json!({"min_copper_sliver_nm": limit_nm});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "copper_sliver");
+        assert_eq!(found.len(), expected, "limit_nm={limit_nm}: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}

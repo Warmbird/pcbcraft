@@ -18,7 +18,7 @@
 //! Kernel operations (including bounds, offsets and booleans) are not time-sliced internally;
 //! the quota bounds calls, not their running time. Both hosts poll the same continuation.
 
-use super::{Findings, Kind, Point, Violation, mm, waivers::Measure};
+use super::{Findings, Kind, Origin, Point, Violation, mm, waivers::Measure};
 use crate::board::{
     clearance::{BoardGeometry, ObjectKind},
     fill::Fill,
@@ -377,6 +377,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                     publish(
                         found,
                         Violation {
+                            origin: Origin::Standard,
                             kind: Kind::ConnectionWidth,
                             message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                             at,
@@ -403,6 +404,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                     publish(
                         found,
                         Violation {
+                            origin: Origin::Standard,
                             kind: Kind::CopperSliver,
                             message: format!("Copper sliver width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                             at,
@@ -459,6 +461,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                         publish(
                             found,
                             Violation {
+                                origin: Origin::Standard,
                                 kind: Kind::ConnectionWidth,
                                 message: format!("Copper connection width {} on {layer} is below the {} rule", mm(width), mm(limit as f64)),
                                 at,
@@ -623,6 +626,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, mar
             publish(
                 found,
                 Violation {
+                    origin: Origin::Standard,
                     kind: Kind::ConnectionWidth,
                     message: format!("Copper connection width {} on {} is below the {} rule", mm(width), ctx.layer, mm(limit)),
                     at: point_round(mid),
@@ -983,7 +987,10 @@ async fn publish(found: &mut Findings, v: Violation) {
     let Some(mut v) = found.waivers.take(v) else { return };
     const ITEMS_EMPTY: &[u8] = b",\"items\":[]";
     let names = std::mem::take(&mut v.items);
-    let empty = serde_json::to_vec(&v).unwrap_or_default();
+    let mut empty = Vec::new();
+    if v.serialize_fields(&mut serde_json::Serializer::new(&mut empty), false).is_err() {
+        empty.clear();
+    }
     let mut hash = Sha256::new();
     let split = empty.windows(ITEMS_EMPTY.len()).position(|window| window == ITEMS_EMPTY);
     debug_assert!(split.is_some());
@@ -1069,6 +1076,7 @@ fn publishing_many_items_streams_names_and_preserves_pages() {
         let mut actual = Findings::new(page.clone());
         for kind in [Kind::CopperSliver, Kind::ConnectionWidth, Kind::ConnectionWidth] {
             let v = Violation {
+                origin: Origin::Standard,
                 kind,
                 at: Point { x_nm: 0, y_nm: 1 },
                 items: (0..257).map(|i| format!("pad-\"{i:03}\"")).collect(),
@@ -2148,7 +2156,7 @@ fn medial_llc(n1: [f64; 2], d1: f64, n2: [f64; 2], d2: f64, c: [f64; 2], radius:
                 let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
                 for &t in &roots[..n_roots] {
                     let r = a0 + b * t;
-                    if r >= -1e-9 && r + sc * radius >= -1e-9 {
+                    if r >= -1e-9 {
                         out.push(([o[0] + u[0] * t, o[1] + u[1] * t], r.max(0.0)));
                     }
                 }
@@ -2186,7 +2194,7 @@ fn medial_lcc(n: [f64; 2], d: f64, c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64,
                     let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
                     for &x in &roots[..n_roots] {
                         let y = -(alpha * x + gamma) / beta;
-                        if y >= -1e-9 && y + s1 * r1 >= -1e-9 && y + s2 * r2 >= -1e-9 {
+                        if y >= -1e-9 {
                             out.push(([o[0] + u[0] * x + nc[0] * y, o[1] + u[1] * x + nc[1] * y], y.max(0.0)));
                         }
                     }
@@ -2199,7 +2207,7 @@ fn medial_lcc(n: [f64; 2], d: f64, c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64,
                     let qc = ga * ga + c1_const;
                     let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
                     for &y in &roots[..n_roots] {
-                        if y >= -1e-9 && y + s1 * r1 >= -1e-9 && y + s2 * r2 >= -1e-9 {
+                        if y >= -1e-9 {
                             let x = -(beta * y + gamma) / alpha;
                             out.push(([o[0] + u[0] * x + nc[0] * y, o[1] + u[1] * x + nc[1] * y], y.max(0.0)));
                         }
@@ -2243,7 +2251,7 @@ fn medial_ccc(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, c3: [f64; 2], r3: f6
                     }
                     let x = (e2_const * m3 - m2 * e3_const) / cdet;
                     let r = (2.0 * u2 * e3_const - e2_const * 2.0 * u3) / cdet;
-                    if r < -1e-9 || r + s1 * r1 < -1e-9 || r + s2 * r2 < -1e-9 || r + s3 * r3 < -1e-9 {
+                    if r < -1e-9 {
                         continue;
                     }
                     let rad1 = r + s1 * r1;
@@ -2277,7 +2285,7 @@ fn medial_ccc(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, c3: [f64; 2], r3: f6
                 let qc = ax * ax + ay * ay - r1 * r1;
                 let n_roots = solve_quadratic(qa, qb, qc, &mut roots);
                 for &r in &roots[..n_roots] {
-                    if r >= -1e-9 && r + s1 * r1 >= -1e-9 && r + s2 * r2 >= -1e-9 && r + s3 * r3 >= -1e-9 {
+                    if r >= -1e-9 {
                         out.push(([c1[0] + ax + bx * r, c1[1] + ay + by * r], r.max(0.0)));
                     }
                 }
@@ -2314,7 +2322,23 @@ fn medial_triple_candidates(s1: MedialSiteKind, s2: MedialSiteKind, s3: MedialSi
     }
 }
 
-async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved: f64, refined: &mut Vec<[f64; 2]>) -> Option<bool> {
+/// Record a near-limit point on a 1 nm integer grid, checking only its 3×3 neighborhood
+/// (at most 9 ordered-set lookups) so deduplication never scans linearly over prior points.
+fn mark_near_limit(refined: &mut BTreeSet<(i64, i64)>, pt: [f64; 2]) -> bool {
+    let gx = pt[0].round() as i64;
+    let gy = pt[1].round() as i64;
+    for dx in -1_i64..=1 {
+        for dy in -1_i64..=1 {
+            if refined.contains(&(gx.saturating_add(dx), gy.saturating_add(dy))) {
+                return false;
+            }
+        }
+    }
+    refined.insert((gx, gy));
+    true
+}
+
+async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved: f64, refined: &mut BTreeSet<(i64, i64)>) -> Option<bool> {
     if !pt[0].is_finite() || !pt[1].is_finite() || !r_solved.is_finite() {
         return Some(false);
     }
@@ -2326,11 +2350,8 @@ async fn probe_medial_candidate(ctx: &MedialProbeCtx<'_>, pt: [f64; 2], r_solved
     if r_island >= ctx.required {
         return Some(true);
     }
-    if r_island >= ctx.required - 2.0 && !refined.iter().any(|&prev| dist(prev, pt) <= 1.0) {
-        refined.push(pt);
-        if refine_inscribed_center(ctx.island, pt, r_island, ctx.required).await? {
-            return Some(true);
-        }
+    if r_island >= ctx.required - 2.0 && mark_near_limit(refined, pt) && refine_inscribed_center(ctx.island, pt, r_island, ctx.required).await? {
+        return Some(true);
     }
     Some(false)
 }
@@ -2343,7 +2364,7 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
     yield_unit().await;
     let core_bounds = core.bounds_nm()?;
     let ctx = MedialProbeCtx { island, required, min_r: (delta - 1.0).max(0.0), max_r: max_core_r + 1.0, bounds: core_bounds };
-    let mut refined: Vec<[f64; 2]> = Vec::new();
+    let mut refined: BTreeSet<(i64, i64)> = BTreeSet::new();
 
     // 0-site check: interior point of each connected core component.
     yield_unit().await;
@@ -2355,11 +2376,8 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
             if r_island >= required {
                 return Some(true);
             }
-            if r_island >= required - 2.0 && !refined.iter().any(|&prev| dist(prev, pt) <= 1.0) {
-                refined.push(pt);
-                if refine_inscribed_center(island, pt, r_island, required).await? {
-                    return Some(true);
-                }
+            if r_island >= required - 2.0 && mark_near_limit(&mut refined, pt) && refine_inscribed_center(island, pt, r_island, required).await? {
+                return Some(true);
             }
         }
     }
@@ -3103,4 +3121,62 @@ fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
 
 fn point_round(p: [f64; 2]) -> Point {
     Point { x_nm: p[0].round() as i64, y_nm: p[1].round() as i64 }
+}
+
+#[cfg(test)]
+mod medial_solver_tests {
+    use super::*;
+
+    fn has_candidate(candidates: &[([f64; 2], f64)], expected_pt: [f64; 2], expected_r: f64) -> bool {
+        candidates.iter().any(|&(pt, r)| dist(pt, expected_pt) <= 1e-3 && (r - expected_r).abs() <= 1e-3)
+    }
+
+    #[test]
+    fn medial_llc_finds_internally_tangent_arc_disk() {
+        let mut out = Vec::new();
+        // Disk at (50_000, 50_000) with r = 50_000: tangent to y = 0, x = 0,
+        // and internally tangent to circle (20_000, 10_000) of radius R = 100_000 (r < R).
+        medial_llc([0.0, 1.0], 0.0, [1.0, 0.0], 0.0, [20_000.0, 10_000.0], 100_000.0, &mut out);
+        assert!(has_candidate(&out, [50_000.0, 50_000.0], 50_000.0), "got {out:?}");
+    }
+
+    #[test]
+    fn medial_lcc_finds_internally_tangent_arc_disk() {
+        let mut out = Vec::new();
+        // Disk at (50_000, 50_000) with r = 50_000: tangent to y = 0,
+        // internally tangent to (20_000, 10_000) R = 100_000, and externally tangent to (-10_000, 50_000) R = 10_000.
+        medial_lcc([0.0, 1.0], 0.0, [20_000.0, 10_000.0], 100_000.0, [-10_000.0, 50_000.0], 10_000.0, &mut out);
+        assert!(has_candidate(&out, [50_000.0, 50_000.0], 50_000.0), "got {out:?}");
+    }
+
+    #[test]
+    fn medial_ccc_finds_internally_tangent_arc_disk_non_collinear_and_collinear() {
+        let mut out = Vec::new();
+        // Non-collinear centers: disk at (50_000, 50_000), r = 50_000.
+        medial_ccc(
+            [20_000.0, 10_000.0],
+            100_000.0,
+            [50_000.0, -10_000.0],
+            10_000.0,
+            [-10_000.0, 50_000.0],
+            10_000.0,
+            &mut out,
+        );
+        assert!(has_candidate(&out, [50_000.0, 50_000.0], 50_000.0), "non-collinear got {out:?}");
+
+        // Collinear centers on y = 0: disk at (0, 40) with r = 30 is internally tangent
+        // to (0, 0) R = 70 and (30, 0) R = 80, and externally tangent to (-30, 0) R = 20.
+        out.clear();
+        medial_ccc([0.0, 0.0], 70.0, [-30.0, 0.0], 20.0, [30.0, 0.0], 80.0, &mut out);
+        assert!(has_candidate(&out, [0.0, 40.0], 30.0), "collinear +y got {out:?}");
+        assert!(has_candidate(&out, [0.0, -40.0], 30.0), "collinear -y got {out:?}");
+    }
+
+    #[test]
+    fn mark_near_limit_deduplicates_within_unit_neighborhood() {
+        let mut refined = BTreeSet::new();
+        assert!(mark_near_limit(&mut refined, [100.2, 200.4]));
+        assert!(!mark_near_limit(&mut refined, [100.8, 200.6]));
+        assert!(mark_near_limit(&mut refined, [102.0, 200.0]));
+    }
 }

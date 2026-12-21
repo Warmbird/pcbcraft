@@ -101,6 +101,8 @@
         "annular_ring",
         "hole_to_hole",
         "hole_to_copper",
+        "connection_width",
+        "copper_sliver",
         "mask_sliver",
         "silkscreen_clearance",
         "parallel_run",
@@ -463,6 +465,26 @@
         },
         {
           "properties": {
+            "kind": {"const": "connection_width"},
+            "rule_id": {"const": "min_connection_width_nm"},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "copper_sliver"},
+            "rule_id": {"const": "min_copper_sliver_nm"},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
             "kind": {"const": "mask_sliver"},
             "rule_id": {"const": "min_mask_sliver_nm"},
             "rule_source": {"const": "sources"},
@@ -623,6 +645,8 @@
         "preferred_via_drill_nm": {"$ref": "#/$defs/source"},
         "hole_to_hole_nm": {"$ref": "#/$defs/source"},
         "hole_to_copper_nm": {"$ref": "#/$defs/source"},
+        "min_connection_width_nm": {"$ref": "#/$defs/source"},
+        "min_copper_sliver_nm": {"$ref": "#/$defs/source"},
         "min_mask_sliver_nm": {"$ref": "#/$defs/source"}
       },
       "additionalProperties": false,
@@ -676,6 +700,14 @@
           "properties": {"hole_to_hole_nm": {"type": "integer", "minimum": 0}, "hole_to_copper_nm": {"type": "integer", "minimum": 0}},
           "additionalProperties": false
         },
+        "copper_features": {
+          "type": "object",
+          "properties": {
+            "min_connection_width_nm": {"type": "integer", "minimum": 0},
+            "min_copper_sliver_nm": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
         "solder_mask": {
           "type": "object",
           "properties": {"min_mask_sliver_nm": {"type": "integer", "minimum": 0}},
@@ -720,6 +752,8 @@
             "annular_ring": {"type": "integer", "minimum": 0},
             "hole_to_hole": {"type": "integer", "minimum": 0},
             "hole_to_copper": {"type": "integer", "minimum": 0},
+            "connection_width": {"type": "integer", "minimum": 0},
+            "copper_sliver": {"type": "integer", "minimum": 0},
             "mask_sliver": {"type": "integer", "minimum": 0},
             "silkscreen_clearance": {"type": "integer", "minimum": 0},
             "parallel_run": {"type": "integer", "minimum": 0},
