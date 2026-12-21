@@ -342,9 +342,11 @@ fn saved_plane_rule_round_trips_and_unset_keeps_bytes() {
     let older = &plain_text[start..start + plain_text[start..].find('"').unwrap()];
     assert_ne!(older, crate::persistence::PLANE_RULE_BOARD_FORMAT);
     let mut relabelled = saved.clone();
-    relabelled.insert(path.clone(), text.replacen(&header, &format!("\"format\": \"{older}\""), 1).into_bytes());
     let expected = format!("plane rules require board format {}", crate::persistence::PLANE_RULE_BOARD_FORMAT);
-    assert!(decode_documents(&relabelled).unwrap_err().contains(&expected));
+    for downgraded in [older, "pcbcraft-board/100"] {
+        relabelled.insert(path.clone(), text.replacen(&header, &format!("\"format\": \"{downgraded}\""), 1).into_bytes());
+        assert!(decode_documents(&relabelled).unwrap_err().contains(&expected), "{downgraded}");
+    }
     relabelled.insert(path.clone(), plain_text.replacen(older, crate::persistence::PLANE_RULE_BOARD_FORMAT, 1).into_bytes());
     assert!(decode_documents(&relabelled).unwrap_err().contains(&expected));
 }
@@ -419,7 +421,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 
     // Older headers must refuse a `plane_perforation` waiver.
-    for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99"] {
+    for older in ["pcbcraft-board/97", "pcbcraft-board/98", "pcbcraft-board/99", "pcbcraft-board/100"] {
         let mut downgraded = saved.clone();
         downgraded.insert(path.clone(), text.replace(crate::persistence::PLANE_RULE_BOARD_FORMAT, older).into_bytes());
         let err = decode_documents(&downgraded).err().unwrap();

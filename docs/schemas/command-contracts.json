@@ -32718,7 +32718,8 @@
                   "parallel_run",
                   "decoupling_distance",
                   "rule_area",
-                  "plane_perforation"
+                  "plane_perforation",
+                  "jumper_nets"
                 ]
               },
               "measure": {

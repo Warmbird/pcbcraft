@@ -273,7 +273,7 @@ record, an empty list keeps that record with its ID; resetting to built-in defau
 
 The minimum plane web is written as an optional `planes` object
 (`{"min_plane_web_nm": 150000}`) after `parallel_runs`, only when it is set. A board that sets
-it (or carries a `plane_perforation` waiver) saves as [`pcbcraft-board/100`](../formats/native-project-storage.md#plane-rules), so builds
+it (or carries a `plane_perforation` waiver) saves as [`pcbcraft-board/101`](../formats/native-project-storage.md#plane-rules), so builds
 that only read earlier formats report a newer board file. An empty, null or out-of-range
 `planes` is refused on load. A board that leaves it unset (with no `plane_perforation` waiver) keeps its format and exact bytes,
 and clearing it restores them.
