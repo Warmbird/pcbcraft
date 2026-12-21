@@ -412,6 +412,7 @@ mod tests {
                 let (mut session, base_params) = build();
                 let log = Arc::new(Log::default());
                 session.observe_edits(Some(log.clone()));
+                log.0.lock().unwrap().clear();
                 let rev = session.revision();
 
                 let mut dry = base_params.clone();
@@ -424,6 +425,7 @@ mod tests {
                 }
                 assert_eq!(session.revision(), rev, "{command} dry_run must not advance revision");
                 assert!(log.0.lock().unwrap().is_empty(), "{command} dry_run must not notify observer");
+                assert!(log.1.lock().unwrap().is_empty(), "{command} dry_run must not record params");
 
                 let mut request = base_params.clone();
                 request["expected_revision"] = json!(rev);
