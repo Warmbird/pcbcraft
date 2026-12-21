@@ -482,21 +482,30 @@ fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_
     );
     let short_sha = format!("{:x}", Sha256::digest(&short_step));
     let tall_sha = format!("{:x}", Sha256::digest(&tall_step));
-    let short_path = format!("models/assets/{short_sha}.step");
-    let tall_path = format!("models/assets/{tall_sha}.step");
+    let short_path = asset(&short_step);
+    let tall_path = format!("parts/{tall_sha}.step");
 
-    let parts = [Part { id: "imported-a", model: Json::Null }, Part { id: "bound-b", model: bound("short-cube") }];
+    let parts = [Part { id: "bound-b", model: bound("short-cube") }];
     let mut session = board(&parts, &[("short-cube", &short_step, "allowed")], library(&[short_step.as_ref()]), Arc::default());
     try_set(&mut session, json!({"default":"embed"})).unwrap();
 
-    // Attach one packaged short body, one linked tall body, and one hidden unavailable body to R1.
+    // Place a second footprint without a library model binding to host imported STEP bodies.
+    apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm": 10_000_000, "y_nm": 0}));
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    apply(
+        &mut session,
+        crate::PLACE_FOOTPRINT,
+        json!({"symbol": symbol, "definition": "resistor-0402", "mapping": {"1": "1", "2": "2"}, "x_nm": 10_000_000, "y_nm": 0}),
+    );
+
+    // Attach one packaged short body, one linked tall body, and one hidden unavailable body to the second footprint.
     let mut candidate = session.project().unwrap().clone();
     Arc::make_mut(&mut candidate.asset_payloads).insert(short_path.clone(), Arc::clone(&short_step));
     Arc::make_mut(&mut candidate.linked_steps).insert(tall_sha.clone(), Arc::clone(&tall_step));
-    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let fp_key = candidate.board.footprints()[1].key().unwrap();
     let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
     fp_def.assets = vec![
-        Asset { id: "short-pkg".into(), sha256: short_sha, media_type: MediaType::Step, storage: Storage::Packaged, path: short_path },
+        Asset { id: "short-pkg".into(), sha256: short_sha, media_type: MediaType::Step, storage: Storage::Packaged, path: short_path.clone() },
         Asset { id: "tall-link".into(), sha256: tall_sha, media_type: MediaType::Step, storage: Storage::LibraryRelative, path: tall_path },
     ];
     fp_def.imported_body_models = vec![
@@ -533,17 +542,18 @@ fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_
 
     let params = json!({"min_clearance_nm": 500_000, "max_height_nm": 2_000_000});
 
-    // While linked_steps carries the tall linked body, R1 exceeds the 2 mm height limit and clears R2.
+    // While linked_steps carries the tall linked body, the imported placement exceeds the 2 mm height limit and clears bound-b.
     let before_reopen = session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
     let before_cc = &before_reopen["component_clearance"];
     assert_eq!(before_cc["findings"][0]["outcome"], "approximate_clear", "{before_cc}");
-    assert_eq!(before_cc["height_checks"][0]["outcome"], "exceeds_limit", "{before_cc}");
-    assert_eq!(before_cc["height_checks"][0]["height_nm"], 5_000_000, "{before_cc}");
-    assert_eq!(before_cc["height_checks"][1]["outcome"], "within_limit", "{before_cc}");
+    assert_eq!(before_cc["height_checks"][0]["outcome"], "within_limit", "{before_cc}");
+    assert_eq!(before_cc["height_checks"][1]["outcome"], "exceeds_limit", "{before_cc}");
+    assert_eq!(before_cc["height_checks"][1]["height_nm"], 5_000_000, "{before_cc}");
 
     // Save and reopen: packaged asset persists, linked STEP is unavailable in the reopened session.
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.open_snapshot(decode_documents(&saved).unwrap());
+    assert!(session.project().unwrap().asset_payload(&short_path).is_some(), "packaged imported body must survive reopen");
 
     let after_reopen = session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
     let after_cc = &after_reopen["component_clearance"];
@@ -552,8 +562,8 @@ fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_
     assert_eq!(after_cc["counts"]["missing"], 1, "{after_cc}");
     assert!(after_cc["counts"].get("approximate_clear").is_none(), "{after_cc}");
     assert!(after_cc["counts"].get("verified_clear").is_none(), "{after_cc}");
-    assert_eq!(after_cc["height_checks"][0]["outcome"], "missing", "{after_cc}");
-    assert_eq!(after_cc["height_checks"][1]["outcome"], "within_limit", "{after_cc}");
+    assert_eq!(after_cc["height_checks"][0]["outcome"], "within_limit", "{after_cc}");
+    assert_eq!(after_cc["height_checks"][1]["outcome"], "missing", "{after_cc}");
 }
 
 /// A board with a single bound STEP placement colliding with a STEP enclosure reports both
