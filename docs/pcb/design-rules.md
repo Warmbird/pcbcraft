@@ -10,7 +10,7 @@ Copy and Cut leave design rules in the source project. Schematic fragments,
 board circuits and reusable blocks do not carry them. A project created from
 a template keeps its rules, with board selectors pointing to the copied boards.
 
-Use `rules.inspect` to find the winning rule for one dimension on one board
+Use `rules.inspect` to resolve one dimension on one board
 object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
@@ -48,7 +48,7 @@ reference coverage. Use the owner's inspection command for actual records.
 | `id` | Stable UUID. It never changes when the rule or the objects it names are edited. |
 | `revision` | 1 when created; increased by each update that changes a field. |
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
-| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
+| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. The plated drill and slot limits of the net-class list are not rule kinds; set them as [board rules](board-rules.md) or net-class overrides. |
 | `scope` | The objects the rule applies to (below). |
 | `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
 | `priority` | An integer from 0 to 4,294,967,295. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
@@ -71,7 +71,7 @@ all three terms selects objects on a listed board whose persistent net is
 listed and belongs to a listed class. A retired net's saved UUID stays in
 the scope; the rule does not silently transfer to its successors.
 
-## Finding the winner
+## Resolving a dimension
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
@@ -84,13 +84,32 @@ Omit `net` for an object without a persistent net: only project and board
 rules can match. Of the enabled matches of the requested kind, the highest
 level wins: net beats class, class beats board, and board beats project.
 The most specific term determines the level, regardless of list length or
-additional terms. Within a level, the highest priority wins, then the lowest
-rule UUID. The result contains `revision`, the complete `winner` rule and its
-`level`. With no match, `winner` and `level` are both null.
+additional terms. Within a level, the highest priority wins. For each kind,
+combine the rules tied at that level and priority:
+
+- Take the largest minimum (including clearance and edge clearance). For
+  example, 0.20 mm and 0.30 mm clearances together require 0.30 mm.
+- Take the smallest maximum for via diameter and drill.
+- Preferences must agree. A preference cannot relax a hard bound.
+
+The result contains `revision`, the requested `level` and the complete `winner`
+rule. Only when several rules supply the same effective value does the lowest
+UUID choose which one to display. `contributors` lists the top-ranked inputs
+(`kind`, `id`, `revision`, `value_nm`), grouped by kind and ordered by UUID
+within each kind. It includes related inputs for reported conflicts.
+
+Check `conflicts` for incompatible requirements involving this dimension.
+Each entry names the `properties` and gives a `message`. For example, a via
+minimum above its maximum leaves both unresolved. Conflicting preferences
+are unresolved too, but a preference outside a hard limit leaves the hard
+limit in force. An unresolved dimension has a null `winner` and retains its
+`level`. With no match, both are null and both lists are empty.
+
 If a [pinned fabrication minimum](../formats/fabrication-profiles.md#pinned-minima-in-design-checks)
 raises the winning value (or the board default when no rule matches), `effective.value_nm`
 gives the raised limit and `effective.fabrication_profile` gives the exact pin. The
-`winner` still shows the authored rule. Otherwise `effective` is omitted.
+`winner` still shows the authored rule. Otherwise, or when conflicts leave the dimension
+unresolved, `effective` is omitted.
 
 ## Commands
 
@@ -116,6 +135,11 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 ```
 
 To turn off live checking only, update the rule with `"enabled":{"live":false,"full":true}`.
+
+### Reusing rules on another project
+
+`rules.export_set` returns the design rules with the board rules and net classes as one file, and
+`rules.import_set` applies such a file to another project. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 

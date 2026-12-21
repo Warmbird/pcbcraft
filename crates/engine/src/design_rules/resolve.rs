@@ -1,7 +1,7 @@
 //! Resolve a single dimension for one board object without editing the project.
-use super::{CommandError, Project, Property, Rule, Scope, Uuid, Value, json};
-use serde::Deserialize;
-use std::{cmp::Reverse, collections::BTreeSet};
+use super::{CommandError, Level, Project, Property, Rule, Scope, Uuid, Value, json};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Which enable flag participates in the lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,33 +20,82 @@ impl Scope {
     }
 }
 
-/// Authored scope selection and the limit after applying the board's fabrication floor.
-#[derive(Clone, Debug)]
+/// A top-ranked input, without duplicating potentially large scope lists.
+#[derive(Debug, Serialize)]
+pub struct Contributor {
+    pub id: Uuid,
+    pub revision: u32,
+    pub kind: Property,
+    pub value_nm: i64,
+}
+
+/// Incompatible dimensions or equally ranked preferences that disagree.
+#[derive(Debug, Serialize)]
+pub struct Conflict {
+    pub properties: Vec<Property>,
+    pub message: &'static str,
+}
+
+/// One requested dimension and the sources of its value or conflicts.
+#[derive(Debug, Default, Serialize)]
 pub struct Resolution<'a> {
-    /// Most specific enabled design rule, if present.
+    pub level: Option<Level>,
+    /// Representative of the tightest bound or agreed preference; absent if unresolved.
     pub winner: Option<&'a Rule>,
+    pub contributors: Vec<Contributor>,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// Authored scope resolution and the limit after applying the board's fabrication floor.
+#[derive(Debug)]
+pub struct LimitResolution<'a> {
+    /// Authored scope selection, contributors and conflicts.
+    pub resolution: Resolution<'a>,
     /// Effective limit from the winner or board defaults, raised by any stricter profile minimum.
     pub value_nm: i64,
-    /// Exact pin responsible for raising the limit, absent for ties and tighter design rules.
+    /// Exact pin responsible for raising the limit, absent for ties, tighter design rules, or unresolved conflicts.
     pub profile: Option<&'a crate::board::fabrication_profile::Adoption>,
+}
+
+/// Keep the tightest bound, or require agreement for preferences. Rules arrive in UUID
+/// order, so the first equivalent representative is stable without ranking values by ID.
+fn combine<'a>(rules: &[&'a Rule]) -> Option<&'a Rule> {
+    let mut best = *rules.first()?;
+    for &rule in &rules[1..] {
+        if rule.value_nm == best.value_nm {
+            continue;
+        }
+        if rule.kind.is_preference() {
+            return None;
+        }
+        let tighter = if rule.kind.is_maximum() { rule.value_nm < best.value_nm } else { rule.value_nm > best.value_nm };
+        if tighter {
+            best = rule;
+        }
+    }
+    Some(best)
 }
 
 impl Project {
     /// Resolve one dimension for a board object without changing the authored rule or board defaults.
-    pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
-        let winner = self.resolve_design_rule(board, net, kind, mode)?;
+    pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<LimitResolution<'_>, CommandError> {
+        let resolution = self.resolve_design_rule(board, net, kind, mode)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
-        let value_nm = winner.map_or_else(|| kind.value(&view.base_rules().values), |rule| rule.value_nm);
-        if let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm) {
-            return Ok(Resolution { winner, value_nm: minimum, profile: view.fabrication_profile() });
+        let value_nm = resolution.winner.map_or_else(|| kind.value(&view.base_rules().values), |rule| rule.value_nm);
+        if resolution.conflicts.is_empty()
+            && let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm)
+        {
+            return Ok(LimitResolution { resolution, value_nm: minimum, profile: view.fabrication_profile() });
         }
-        Ok(Resolution { winner, value_nm, profile: None })
+        Ok(LimitResolution { resolution, value_nm, profile: None })
     }
 
-    /// Select the most specific enabled rule for one kind. Class membership comes from the
-    /// current persistent net, never a caller-supplied class list. An object without a net
-    /// matches only board and project scopes. Equal priorities at one level favor the lowest UUID.
-    pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Option<&Rule>, CommandError> {
+    /// Resolve enabled rules for one object using its current class bindings. Without a net
+    /// only board and project scopes match. Rank each kind by level then priority before
+    /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
+    /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
+    pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
+        super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         if !self.boards().any(|view| view.target.board == board) {
             return Err(CommandError::NotFound(format!("Unknown board {board}.")));
         }
@@ -58,19 +107,60 @@ impl Project {
             }
             classes.extend(record.class_bindings.iter().map(|binding| binding.class));
         }
-        Ok(self
-            .design_rules()
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|rule: &&Rule| {
-                let enabled = match mode {
-                    Mode::Live => rule.enabled.live,
-                    Mode::Full => rule.enabled.full,
-                };
-                enabled && rule.kind == kind && rule.scope.matches(board, net, &classes)
-            })
-            .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id))))
+        let mut groups: BTreeMap<Property, Vec<&Rule>> = BTreeMap::new();
+        let rank = |rule: &Rule| (rule.scope.level(), rule.priority);
+        for rule in self.design_rules() {
+            let enabled = match mode {
+                Mode::Live => rule.enabled.live,
+                Mode::Full => rule.enabled.full,
+            };
+            if !enabled || !rule.scope.matches(board, net, &classes) {
+                continue;
+            }
+            let group = groups.entry(rule.kind).or_default();
+            if let Some(first) = group.first() {
+                match rank(rule).cmp(&rank(first)) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Greater => group.clear(),
+                    std::cmp::Ordering::Equal => {}
+                }
+            }
+            group.push(rule);
+        }
+        Ok(resolve_groups(&groups, kind))
     }
+}
+
+/// Check the same dimensional relationships as net classes, but only report conflicts
+/// involving the requested property. A bad preference cannot invalidate a hard limit.
+fn resolve_groups<'a>(groups: &BTreeMap<Property, Vec<&'a Rule>>, kind: Property) -> Resolution<'a> {
+    let Some(requested) = groups.get(&kind) else {
+        return Resolution::default();
+    };
+    let mut winner = combine(requested);
+    let mut conflicts = Vec::new();
+    let mut sources = BTreeSet::from([kind]);
+    if winner.is_none() {
+        conflicts.push(Conflict { properties: vec![kind], message: "Equally ranked preferences disagree." });
+    } else {
+        let values = groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
+        for (properties, message) in crate::net_classes::relationships(&values) {
+            if properties.contains(&kind) {
+                if kind.is_preference() || !properties.iter().any(|property| property.is_preference()) {
+                    winner = None;
+                }
+                sources.extend(properties.iter().copied());
+                conflicts.push(Conflict { properties, message });
+            }
+        }
+    }
+    let contributors = sources
+        .iter()
+        .filter_map(|property| groups.get(property))
+        .flatten()
+        .map(|rule| Contributor { id: rule.id, revision: rule.revision, kind: rule.kind, value_nm: rule.value_nm })
+        .collect();
+    Resolution { level: Some(requested[0].scope.level()), winner, contributors, conflicts }
 }
 
 pub(crate) struct Query {
@@ -101,9 +191,10 @@ pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
 }
 
 pub(crate) fn query_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|kind| kind.as_str()).collect();
+    // Inspection accepts the same rule vocabulary as authoring, not every net-class property.
+    let kind = super::draft_schema()["properties"]["kind"].take();
     json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
         "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
-        "kind":{"type":"string","enum":kinds},"mode":{"type":"string","enum":["live","full"]}
+        "kind":kind,"mode":{"type":"string","enum":["live","full"]}
     }})
 }
