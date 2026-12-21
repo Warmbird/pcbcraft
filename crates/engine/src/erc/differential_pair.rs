@@ -354,7 +354,7 @@ impl CheckState {
         project: &Project,
         pair: &crate::nets::Pair,
         member: &mut MemberScan,
-        mut other: Option<&mut MemberScan>,
+        other: Option<&mut MemberScan>,
         screen: &mut Screen,
     ) {
         let Some((component, terminal)) = member.terminals.first() else { return };
@@ -445,7 +445,7 @@ impl CheckState {
         }
 
         // 2. Independent wrong fixed-function physical partner error under every policy.
-        if let Some(other_member) = other.as_deref_mut()
+        if let Some(other_member) = other
             && let Some(other_pins) = other_member.by_component.get(&component)
             && !other_pins.contains(&partner_id)
             && let Some(actual_partner) = other_pins.iter().next().cloned()

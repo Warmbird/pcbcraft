@@ -365,7 +365,7 @@ struct TerminalFile {
 /// Reject explicit null or empty `partner_terminal_id` values on library terminals.
 pub(crate) fn authored_partner_terminal_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     let partner = String::deserialize(d)?;
-    if partner.trim().len() == 0 {
+    if partner.trim().is_empty() {
         return Err(serde::de::Error::custom("partner_terminal_id cannot be empty"));
     }
     Ok(Some(partner))

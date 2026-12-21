@@ -1200,6 +1200,7 @@ export interface CommandSignatures {
     "name": string;
     "negative": string;
     "pair": string;
+    "polarity_policy"?: ("unspecified" | "required" | "inversion_allowed");
     "positive": string;
   }): unknown;
   "nets.find_class_candidates"(options: {
@@ -1516,6 +1517,7 @@ export interface CommandSignatures {
     "name": string;
     "negative": string;
     "pair": string;
+    "polarity_policy"?: ("unspecified" | "required" | "inversion_allowed");
     "positive": string;
     "reviewed"?: boolean;
   }): unknown;
