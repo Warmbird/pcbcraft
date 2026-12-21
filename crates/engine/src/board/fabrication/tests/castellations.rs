@@ -180,20 +180,13 @@ fn castellated_clearance_is_local_and_electrical_contact_ends_at_the_profile() {
 #[test]
 fn castellated_compound_split_keeps_detached_arm_disconnected() {
     use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let u_shape = CompoundPad {
         anchor: Anchor::Circle,
         primitives: vec![
-            Primitive::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: -1_500_000, y_nm: 0 }, stroke_nm: 300_000 },
-            Primitive::Line {
-                start: Point { x_nm: -1_500_000, y_nm: 0 },
-                end: Point { x_nm: -1_500_000, y_nm: 3_000_000 },
-                stroke_nm: 300_000,
-            },
-            Primitive::Line {
-                start: Point { x_nm: -1_500_000, y_nm: 3_000_000 },
-                end: Point { x_nm: 1_500_000, y_nm: 3_000_000 },
-                stroke_nm: 300_000,
-            },
+            Primitive::Line { start: p(0, 0), end: p(-1_500_000, 0), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 0), end: p(-1_500_000, 3_000_000), stroke_nm: 300_000 },
+            Primitive::Line { start: p(-1_500_000, 3_000_000), end: p(1_500_000, 3_000_000), stroke_nm: 300_000 },
         ],
     };
     let item = module_with_pads(true, |pad| {
@@ -306,9 +299,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     let targets = |source: Uuid, dest: Uuid, x_nm: i64| json!({ source.to_string(): { "sheet": dest, "at": { "x_nm": x_nm, "y_nm": 0 } } });
 
     // Copying both placement and outline carries format /18 with explicit bindings.
-    let copied = s
-        .execute(COPY, &json!({"items":{"footprints":[fp_id],"drawings":[outline_id]},"expected_revision":s.revision()}))
-        .unwrap();
+    let copied = s.execute(COPY, &json!({"items":{"footprints":[fp_id],"drawings":[outline_id]},"expected_revision":s.revision()})).unwrap();
     let text = copied["clipboard"].as_str().unwrap();
     let mut env: Value = serde_json::from_str(text).unwrap();
     assert_eq!(env["format"], "pcbcraft-clipboard/18");
@@ -363,9 +354,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     let mut solo = bound();
     let solo_sheet = solo.project().unwrap().sheet_target().id();
     let solo_fp = view(&solo).footprints().next().unwrap().id;
-    let solo_copy = solo
-        .execute(COPY, &json!({"items":{"footprints":[solo_fp]},"expected_revision":solo.revision()}))
-        .unwrap();
+    let solo_copy = solo.execute(COPY, &json!({"items":{"footprints":[solo_fp]},"expected_revision":solo.revision()})).unwrap();
     let solo_text = solo_copy["clipboard"].as_str().unwrap();
     let solo_env: Value = serde_json::from_str(solo_text).unwrap();
     assert_ne!(solo_env["format"], "pcbcraft-clipboard/18");

@@ -1276,9 +1276,7 @@ impl BoardGeometry {
             let island = node_island[index];
             let at = Point { x_nm: land.corners.iter().map(|p| p.x_nm).sum::<i64>() / 4, y_nm: land.corners.iter().map(|p| p.y_nm).sum::<i64>() / 4 };
             let name = format!("{}:{}", land.key.0, land.key.1);
-            if land.barrel_connected
-                && let Some(member) = ties.owner(&land.key)
-            {
+            if land.barrel_connected && let Some(member) = ties.owner(&land.key) {
                 tie_clearance.pads.insert(name.clone(), member);
             }
             if land.barrel_connected

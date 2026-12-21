@@ -611,7 +611,7 @@ impl BoardFragment {
         let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format || castellation_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (has_castellations != castellation_format)
+        if has_castellations != castellation_format
             || (!grouped_format && !castellation_format && code != code_format)
             || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format

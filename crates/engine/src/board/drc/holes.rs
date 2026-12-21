@@ -122,9 +122,7 @@ impl HoleCheck {
         let mut copper_layers = Vec::new();
         if hole_to_copper.is_some() && !holes.is_empty() {
             for (index, item) in geometry.items.iter().enumerate() {
-                if matches!(item.kind, ObjectKind::Pad | ObjectKind::Via)
-                    && geometry.lands.get(index).is_none_or(|land| land.barrel_connected)
-                {
+                if matches!(item.kind, ObjectKind::Pad | ObjectKind::Via) && geometry.lands.get(index).is_none_or(|land| land.barrel_connected) {
                     owners.entry(item.name.clone()).or_default().push(index);
                 }
             }

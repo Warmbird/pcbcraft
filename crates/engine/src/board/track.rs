@@ -998,7 +998,9 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
         (index - start..index + end + 1).filter(|&i| new_lands[i].barrel_connected).collect()
     };
     let lost = |i: usize, j: usize| {
-        (moved[i] || moved[j]) && old.routed_contact(i, j) && !siblings(i).into_iter().any(|a| siblings(j).into_iter().any(|b| new.routed_contact(a, b)))
+        (moved[i] || moved[j])
+            && old.routed_contact(i, j)
+            && !siblings(i).into_iter().any(|a| siblings(j).into_iter().any(|b| new.routed_contact(a, b)))
     };
     for i in 0..moved.len() {
         if let Some(index) = &old.index {
