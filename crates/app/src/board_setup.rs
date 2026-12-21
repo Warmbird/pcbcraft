@@ -10,6 +10,7 @@ mod profiles;
 #[cfg(not(target_arch = "wasm32"))]
 mod reference;
 mod solder_mask;
+mod via_types;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
     setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
@@ -210,6 +211,7 @@ pub(super) struct Edit {
     silkscreen: [Length; 3],
     text_readability: pcbcraft_engine::board::silkscreen::TextReadability,
     candidate: Candidate,
+    vias: via_types::Draft,
     #[cfg(not(target_arch = "wasm32"))]
     reference: reference::Draft,
     initializing: bool,
@@ -234,7 +236,7 @@ impl Edit {
     }
     /// A setup Apply cannot close over unsaved content on another rule page.
     fn pending_rule_pages(&self) -> bool {
-        self.rules.as_ref().is_some_and(|edit| edit.changed()) || self.classes.as_ref().is_some_and(|edit| edit.changed())
+        self.vias.dirty || self.rules.as_ref().is_some_and(|edit| edit.changed()) || self.classes.as_ref().is_some_and(|edit| edit.changed())
     }
 }
 
@@ -316,6 +318,7 @@ impl PcbApp {
             original_copper: setup.stackup().strata.len().div_ceil(2) as u64,
             rules: None,
             classes: None,
+            vias: via_types::Draft::new(&setup),
             candidate: Candidate::new(setup, self.preferences.units),
             #[cfg(not(target_arch = "wasm32"))]
             reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
@@ -398,6 +401,7 @@ impl PcbApp {
         let can_apply = valid
             && edit.profile_ticket.is_none()
             && match edit.page {
+                Page::ViaTypes => !edit.initializing && edit.vias.ready(edit.source.revision),
                 Page::BoardDefaults => {
                     edit.material_edit.is_none() && edit.rules.as_ref().is_some_and(|rules| rules.source() == edit.source && rules.can_apply())
                 }
@@ -412,6 +416,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_action = None;
         let apply_label = match edit.page {
+            Page::ViaTypes => "Apply via types",
             Page::BoardDefaults => "Apply board defaults",
             Page::NetClasses => edit.classes.as_ref().map_or("Save class", |classes| classes.primary()),
             _ if edit.material_edit.is_some() => "Save material to draft",
@@ -435,6 +440,13 @@ impl PcbApp {
                     match page {
                         Page::Layers => edit.layers(ui),
                         Page::Stackup => edit.stackup(ui),
+                        Page::ViaTypes => {
+                            if let Some(board) = edit.board.filter(|_| !edit.initializing && valid) {
+                                edit.vias.show(ui, &mut self.session, board, edit.source.revision);
+                            } else {
+                                ui.label("Apply board setup first, then reopen to define via types.");
+                            }
+                        }
                         Page::Materials => edit.materials(ui),
                         Page::Silkscreen => edit.silkscreen(ui),
                         #[cfg(not(target_arch = "wasm32"))]
@@ -476,6 +488,38 @@ impl PcbApp {
         edit.page = page;
         if previous_page != page && valid {
             edit.error = None;
+        }
+        if page == Page::ViaTypes {
+            if action.primary
+                && can_apply
+                && page == previous_page
+                && edit.vias.ready(edit.source.revision)
+                && let Some(params) = edit.vias.apply_params()
+            {
+                self.run(pcbcraft_engine::SET_VIA_TYPES, &params);
+                if let Some(error) = self.message.take() {
+                    edit.error = Some(error);
+                } else if self.refresh_setup_rule_context(&mut edit)
+                    && let Some(setup) = self.session.project().and_then(|project| project.board_setup())
+                {
+                    edit.vias = via_types::Draft::new(setup);
+                    let mut draft = json!(edit.candidate.setup);
+                    if let Some(stackup) = draft.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
+                        if setup.stackup().via_types.is_empty() {
+                            stackup.remove("via_types");
+                        } else {
+                            stackup.insert("via_types".into(), json!(setup.stackup().via_types));
+                        }
+                    }
+                    match serde_json::from_value(draft) {
+                        Ok(updated) => edit.candidate.setup = updated,
+                        Err(_) => edit.error = Some("Via types saved. Reopen Board setup before changing the draft stack.".into()),
+                    }
+                    self.repaint_editors(ctx);
+                }
+            }
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
         }
         if page == Page::NetClasses {
             if let (Some(classes), Some(actions)) = (&mut edit.classes, class_actions) {
