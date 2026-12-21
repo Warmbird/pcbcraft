@@ -1647,15 +1647,15 @@ fn shared_net_waivers_and_check_job_match_run() {
     let c_n = add_net(&mut s, "C_N", 127_000_000);
     let b_p_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "B_P").unwrap().object_id();
     let c_p_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "C_P").unwrap().object_id();
-    for (id, name, pos, neg) in [
-        ("00000000-0000-0000-0000-000000009002", "B", b_p, b_n),
-        ("00000000-0000-0000-0000-000000009003", "C", c_p, c_n),
-    ] {
+    for (id, name, pos, neg) in [("00000000-0000-0000-0000-000000009002", "B", b_p, b_n), ("00000000-0000-0000-0000-000000009003", "C", c_p, c_n)] {
         let params = json!({"pair":id,"name":name,"positive":pos,"negative":neg,"expected_revision":s.revision()});
         s.apply(crate::nets::CREATE_PAIR, &params).unwrap();
     }
-    s.apply(crate::net_labels::SET, &json!({"id":b_p_label,"name":"USB_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":b_p_label,"name":"USB_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
 
     let initial = run(s.project().unwrap(), s.revision());
     let key = initial.differential_pair().unwrap().shared_net_findings[0].key.clone();
@@ -1674,8 +1674,11 @@ fn shared_net_waivers_and_check_job_match_run() {
     assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&direct).unwrap());
 
     // Merging a third pair onto the same net changes the circuit behind the waiver, so it becomes stale.
-    s.apply(crate::net_labels::SET, &json!({"id":c_p_label,"name":"USB_P","style":"local","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":c_p_label,"name":"USB_P","style":"local","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let changed = run(s.project().unwrap(), s.revision());
     assert_eq!(changed.waived.len(), 0);
     assert_eq!(changed.stale_waivers.len(), 1);
