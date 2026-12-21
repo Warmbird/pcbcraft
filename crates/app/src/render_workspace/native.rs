@@ -51,9 +51,11 @@ impl Request {
         self.revision == session.revision()
             && self.library_generation == session.libraries().generation()
             && self.fill_generation
-                == ((self.visibility.pours || self.net_inspected)
-                    .then(|| session.project()?.board_view(self.target)?.completed_zone_fill().map(|(generation, _)| generation))
-                    .flatten())
+                == session
+                    .project()
+                    .and_then(|project| project.board_view(self.target))
+                    .filter(|board| self.visibility.pours || self.net_inspected || board.has_dynamic_unconnected_inner())
+                    .and_then(|board| board.completed_zone_fill().map(|(generation, _)| generation))
     }
 }
 
@@ -1350,7 +1352,9 @@ impl PcbApp {
         let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
-        let completed_fill = board.filter(|_| state.visibility.pours || state.inspection.net.is_some()).and_then(|board| board.completed_zone_fill());
+        let completed_fill = board
+            .filter(|board| state.visibility.pours || state.inspection.net.is_some() || board.has_dynamic_unconnected_inner())
+            .and_then(|board| board.completed_zone_fill());
         let mut colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
         colors.1 = state.inspection.clone();
         if *state.colors != colors {

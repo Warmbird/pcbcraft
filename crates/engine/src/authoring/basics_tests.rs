@@ -752,3 +752,53 @@ fn ball_grid_array_refuses_bad_grids_atomically() {
     assert_eq!(s.snapshot(), before_collision);
     assert_eq!(s.revision(), rev_before);
 }
+
+/// A pad with an unconnected inner-layer policy selects item format 21, exports footprint
+/// format 27, survives Undo/Redo and encode/decode, and rejects older item format headers.
+#[test]
+fn unconnected_inner_pad_format_21_round_trip_and_downgrade_refusal() {
+    use crate::board::padstack::{PadStack, UnconnectedInner};
+
+    let definition = footprint::basic_components("header-1x02-254").unwrap();
+    let mut editor = Session::new(Item::edit_footprint(&definition).unwrap(), false).unwrap();
+    let before = editor.snapshot();
+    let (object, mut pad) = before
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            Primitive::Pad { pad } => Some((id, pad.clone())),
+            _ => None,
+        })
+        .expect("header has a plated pad");
+    pad.pad_stack = Some(Box::new(PadStack {
+        unconnected_inner: Some(UnconnectedInner::None),
+        ..PadStack::default()
+    }));
+    let revision = editor.revision();
+    assert_eq!(editor.execute(revision, Action::Replace { object, primitive: Primitive::Pad { pad } }).unwrap(), revision + 1);
+    let updated = editor.snapshot();
+    assert_eq!(updated.format, UNCONNECTED_INNER_ITEM_FORMAT);
+    apply(&mut editor, Action::Undo);
+    assert_eq!(editor.snapshot().export_native().unwrap(), before.export_native().unwrap());
+    assert_eq!(editor.snapshot().format, before.format);
+    apply(&mut editor, Action::Redo);
+    let bytes = updated.encode().unwrap();
+    assert_eq!(editor.snapshot().encode().unwrap(), bytes);
+    assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+
+    // Older item formats cannot carry unconnected inner-layer policies.
+    for older in [PADSTACK_ITEM_FORMAT, CASTELLATED_ITEM_FORMAT] {
+        let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(downgraded["format"], UNCONNECTED_INNER_ITEM_FORMAT);
+        downgraded["format"] = json!(older);
+        assert!(Item::decode(&serde_json::to_vec(&downgraded).unwrap()).is_err(), "format {older} must reject unconnected_inner");
+    }
+
+    let native = footprint::write_saved(&updated.footprint().unwrap()).unwrap();
+    let reopened = footprint::read_saved(&native).unwrap();
+    assert_eq!(footprint::write_saved(&reopened).unwrap(), native);
+    assert_eq!(reopened.format, footprint::UNCONNECTED_INNER_FOOTPRINT_FORMAT);
+    let reopened_item = Item::from_footprint(&reopened).unwrap();
+    assert_eq!(reopened_item.format, UNCONNECTED_INNER_ITEM_FORMAT);
+    assert_eq!(reopened_item.footprint().unwrap().pads, reopened.pads);
+}

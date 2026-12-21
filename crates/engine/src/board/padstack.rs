@@ -1,7 +1,7 @@
 //! Copper lands and holes resolve independently against a physical stackup.
 
 pub(crate) mod inner_lands;
-pub use inner_lands::{ResolvedPadLayer, ResolvedViaLayer};
+pub use inner_lands::{InnerLandPin, ResolvedPadLayer, ResolvedViaLayer};
 
 use super::{
     definition::{CopperBinding, PadShape, rectangle},

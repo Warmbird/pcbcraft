@@ -3720,3 +3720,174 @@ fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
     let failed = s.execute(SET_VIA_PAD_STACK, &params);
     assert!(failed.is_err(), "failed zone fill must refuse land-selection preview/apply");
 }
+
+/// Explicit-fill `copper_presentation_with_fill` must pin dynamic inner lands against the supplied
+/// fill even when the live `board_fill` slot is empty, preventing node-index shifts when a plated
+/// pad has a distinct inner-layer override connected only by that fill.
+#[test]
+fn copper_presentation_with_fill_pins_explicit_fill_for_dynamic_pad_override() {
+    use crate::{ASSIGN_FOOTPRINT, CONNECT_PINS, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR};
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, UnconnectedInner};
+
+    let mut s = super::tests::route_edit_fixture();
+    outline(&mut s);
+    let [front, in1, _in2, _back] = four_copper(&s);
+
+    // Connect a second resistor so pad 1 and pad 2 both have nets.
+    s.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|sym| sym.id()).collect();
+    for term in ["1", "2"] {
+        s.apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[0], "terminal": term},
+                "to": {"symbol": symbols[1], "terminal": term},
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    }
+    let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component": components[1],
+            "library": "original-padstack",
+            "definition": "dual-face",
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        PLACE_ASSIGNED_FOOTPRINT,
+        &json!({"component": components[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let pad1_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let pad2_center = view(&s).footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "2").unwrap().center;
+    let pad1_net = view(&s).net_class_target_for_copper(&format!("{fp_id}:1")).unwrap().unwrap();
+
+    // Give pad 1 of footprint-1 a distinct inner-layer copper override AND unconnected_inner = none,
+    // so the pad projects 1 land when In1 is unconnected and 2 lands when In1 is zone-connected.
+    let mut th_pad = view(&s).pad_properties(&fp_id, "1").unwrap().effective.clone();
+    th_pad.opposite_copper = None;
+    th_pad.process = None;
+    th_pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Inner { index: 1 },
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry {
+                        width_nm: 2_200_000,
+                        height_nm: 2_200_000,
+                        rotation: 0,
+                        shape: PadShape::Circle,
+                        corner_radius_nm: 0,
+                    },
+                    offset: pt(0, 0),
+                },
+            },
+        }],
+        unconnected_inner: Some(UnconnectedInner::None),
+        ..PadStack::default()
+    }));
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint": fp_id, "pad": "1", "properties": th_pad, "expected_revision": s.revision()})).unwrap();
+
+    // Add a track and via on pad 2's net (nodes AFTER pad 1 in the node index table).
+    let track_end = pt(pad2_center.x_nm + 4_000_000, pad2_center.y_nm);
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer": front, "width_nm": 250_000, "points": [pad2_center, track_end], "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({"at": track_end, "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    // Add a same-net zone on In1 covering pad 1, but do NOT refill the live board_fill slot yet.
+    s.apply(
+        ADD_ZONE,
+        &json!({
+            "layer": in1,
+            "target": pad1_net,
+            "options": ZoneOptions::default(),
+            "points": [
+                pt(pad1_center.x_nm - 3_000_000, pad1_center.y_nm - 3_000_000),
+                pt(pad1_center.x_nm + 3_000_000, pad1_center.y_nm - 3_000_000),
+                pt(pad1_center.x_nm + 3_000_000, pad1_center.y_nm + 3_000_000),
+                pt(pad1_center.x_nm - 3_000_000, pad1_center.y_nm + 3_000_000),
+            ],
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    assert!(view(&s).completed_zone_fill().is_none(), "live board_fill slot must be empty before explicit-fill call");
+
+    let computed_fill = crate::board::fill::compute(view(&s)).unwrap();
+    let explicit = view(&s).copper_presentation_with_fill(true, Some(&computed_fill)).unwrap();
+
+    // Compare against the refilled board where board_fill matches computed_fill.
+    s.execute(REFILL_ZONES, &json!({})).unwrap();
+    let refilled = view(&s).copper_presentation(true).unwrap();
+
+    assert!(!explicit.names.is_empty(), "track and via must have resolved net names");
+    assert_eq!(explicit.names, refilled.names);
+    assert_eq!(explicit.net_memberships, refilled.net_memberships);
+    assert_eq!(explicit.net_ids, refilled.net_ids);
+    assert_eq!(explicit.pad_nets, refilled.pad_nets);
+}
+
+/// `inspect_vias` must report `hole.span` as `"through"`, `"blind"`, or `"buried"` matching `via.span`.
+#[test]
+fn inspect_vias_reports_through_blind_and_buried_hole_span() {
+    let mut s = four_layer_fixture();
+    let [front, in1, in2, _back] = four_copper(&s);
+
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": pt(5_000_000, 10_000_000),
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": pt(10_000_000, 10_000_000),
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "span": {"start": front, "end": in1},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({
+            "at": pt(15_000_000, 10_000_000),
+            "via_diameter_nm": 600_000,
+            "via_drill_nm": 300_000,
+            "span": {"start": in1, "end": in2},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+
+    let inspected = view(&s).inspect_vias();
+    assert_eq!(inspected.len(), 3);
+    let span_at = |x_nm: i64| inspected.iter().find(|v| v["at"]["x_nm"] == json!(x_nm)).unwrap()["hole"]["span"].clone();
+    assert_eq!(span_at(5_000_000), "through");
+    assert_eq!(span_at(10_000_000), "blind");
+    assert_eq!(span_at(15_000_000), "buried");
+}

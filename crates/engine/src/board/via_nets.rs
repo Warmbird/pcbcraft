@@ -186,10 +186,18 @@ impl BoardView<'_> {
                 .iter()
                 .map(|via| {
                     let mut value = via.inspect();
+                    let hole_span = match &via.span {
+                        None => "through",
+                        Some(span) => {
+                            let touches_outer =
+                                order.first().is_some_and(|&top| span.covers(top)) || order.last().is_some_and(|&bottom| span.covers(bottom));
+                            if touches_outer { "blind" } else { "buried" }
+                        }
+                    };
                     value["hole"] = json!({
                         "diameter_nm": via.drill_nm,
                         "shape": "circle",
-                        "span": "through",
+                        "span": hole_span,
                         "plating": "plated",
                     });
                     value["resolved_lands"] = json!(match &inner_resolution {

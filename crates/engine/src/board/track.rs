@@ -728,6 +728,7 @@ impl<'a> BoardView<'a> {
     /// Returns an error for unsupported copper just like [`Self::copper_presentation`].
     pub fn copper_presentation_with_fill(self, include_ids: bool, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
+        let _inner_land_pin = self.pin_inner_lands_with_fill(fill);
         let (lands, pad_memberships) = lands_and_pad_memberships(self, include_ids);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let order = self.copper_order();

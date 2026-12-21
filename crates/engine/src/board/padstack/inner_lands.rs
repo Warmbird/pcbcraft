@@ -131,6 +131,39 @@ impl InnerLandResolution {
         Self::for_inspection_with_fill(view, fill)
     }
 
+    /// Resolve dynamic inner lands against an explicit borrowed `fill`, reusing the snapshot
+    /// cache whenever `fill` matches an active cached `Arc<Fill>` (including the live slot) and
+    /// computing directly against `fill` without cloning it otherwise.
+    pub(crate) fn for_fill_ref(view: BoardView<'_>, fill: Option<&fill::Fill>) -> Arc<Self> {
+        if !view.has_dynamic_unconnected_inner() {
+            return Arc::default();
+        }
+        let Some(fill_ref) = fill else {
+            return Self::for_fill(view, None);
+        };
+        if let Some(live) = view.filled_zones().and_then(Result::ok)
+            && std::ptr::eq(live.as_ref(), fill_ref)
+        {
+            return Self::for_fill(view, Some(&live));
+        }
+        let base_key = Key::with_fill(view, None);
+        if let Some(hit) = Cache::lock(view.project()).find_by_fill_ptr(&base_key, fill_ref) {
+            return hit;
+        }
+        let order = view.copper_order();
+        if order.is_empty() || (view.vias().is_empty() && view.project().board.footprints().is_empty()) {
+            return Arc::default();
+        }
+        #[cfg(test)]
+        {
+            crate::board::track::WHOLE_BOARD_ISLANDS.set(crate::board::track::WHOLE_BOARD_ISLANDS.get() + 1);
+            SYNCHRONOUS_RESOLUTIONS.set(SYNCHRONOUS_RESOLUTIONS.get() + 1);
+        }
+        let mut work = Work::with_key(view, base_key, None);
+        while !work.step_with(view, Some(fill_ref), usize::MAX) {}
+        Arc::new(work.resolved)
+    }
+
     /// Full per-layer connectivity and resolved lands for board inspection against an explicit
     /// `fill` (or `None` when pours are suppressed), sharing the snapshot cache keyed by `fill`.
     pub(crate) fn for_inspection_with_fill(view: BoardView<'_>, fill: Option<&Arc<fill::Fill>>) -> Arc<Self> {
@@ -350,6 +383,16 @@ impl Cache {
         self.entries.iter().find(|(entry, _)| entry.same(key)).and_then(|(_, resolution)| resolution.upgrade())
     }
 
+    fn find_by_fill_ptr(&self, base_key: &Key, fill: *const fill::Fill) -> Option<Arc<InnerLandResolution>> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| {
+                entry.same_inputs(base_key)
+                    && entry.fill.as_ref().and_then(Weak::upgrade).is_some_and(|arc| std::ptr::eq(arc.as_ref(), fill))
+            })
+            .and_then(|(_, resolution)| resolution.upgrade())
+    }
+
     /// Publish a finished resolution, dropping entries whose board or resolution nobody holds.
     /// Keep at most one strong recent slot per board allocation so a post-reconcile or post-fill
     /// resolution for the current board replaces its earlier slot without evicting the undo snapshot.
@@ -372,6 +415,9 @@ thread_local! {
 fn pinned(key: &Key) -> Option<Arc<InnerLandResolution>> {
     PINNED.with(|pins| pins.borrow().iter().rev().find(|(pinned, _)| pinned.same_inputs(key)).map(|(_, resolution)| resolution.clone()))
 }
+
+/// Keeps an explicit-fill dynamic inner-land resolution pinned on this thread until dropped.
+pub struct InnerLandPin(#[allow(dead_code)] Pin);
 
 /// Keeps a resolution pinned for lookups of its snapshot on this thread until dropped.
 pub(crate) struct Pin(bool);
@@ -579,6 +625,11 @@ impl Work {
     /// Advance by at most `budget` units of the current stage (see [`Work`]); `true` when done.
     /// A zero budget does no work.
     pub(crate) fn step(&mut self, view: BoardView<'_>, budget: usize) -> bool {
+        let fill = self.fill.clone();
+        self.step_with(view, fill.as_deref(), budget)
+    }
+
+    fn step_with(&mut self, view: BoardView<'_>, fill: Option<&fill::Fill>, budget: usize) -> bool {
         if budget == 0 || self.stage == Stage::Done {
             return self.stage == Stage::Done;
         }
@@ -590,9 +641,9 @@ impl Work {
                     self.stage = Stage::Index;
                 }
             }
-            Stage::Index => self.index(view),
-            Stage::Vias => self.resolve_vias(view, budget),
-            Stage::Pads => self.resolve_pads(budget),
+            Stage::Index => self.index(view, fill),
+            Stage::Vias => self.resolve_vias(view, fill, budget),
+            Stage::Pads => self.resolve_pads(fill, budget),
             Stage::Propagate => self.resolve_propagate(view, budget),
             Stage::Done => {}
         }
@@ -731,7 +782,7 @@ impl Work {
     }
 
     /// Group the baseline islands, resolve their nets, and index every layer's copper.
-    fn index(&mut self, view: BoardView<'_>) {
+    fn index(&mut self, view: BoardView<'_>, fill: Option<&fill::Fill>) {
         let project = view.project();
         let (tracks, vias) = (view.tracks(), view.vias());
         let items = CopperItems { lands: &self.lands, tracks, vias, arcs: &self.arcs, copper_order: &self.order, via_groups: Some(&self.via_groups) };
@@ -802,7 +853,7 @@ impl Work {
         for (idx, (arc, geom)) in self.arcs.iter().zip(&self.arc_geoms).enumerate() {
             add(arc.layer, Feature::Arc { node: arc_start + idx, geom: *geom }, Bounds::from_arc(geom));
         }
-        if let Some(fill) = &self.fill {
+        if let Some(fill) = fill {
             for (zone_idx, zone) in fill.zones.iter().enumerate() {
                 for (island_idx, island) in zone.islands.iter().enumerate() {
                     if let Some(bounds) = island.region.bounds_nm() {
@@ -837,8 +888,10 @@ impl Work {
     /// `layer`. Only items whose four-axis bounds meet the contour's are tested; the probe
     /// counts the bounds-tree records visited. Exclude the query via by node and all
     /// groups of the query pad by key, but allow other same-net conductors.
+    #[allow(clippy::too_many_arguments)]
     fn touches(
         &self,
+        fill: Option<&fill::Fill>,
         node: usize,
         persistent: Option<Uuid>,
         own_pad: Option<&(String, String)>,
@@ -849,7 +902,6 @@ impl Work {
         let Some(layer_index) = self.layers.get(&layer) else { return false };
         let islands = &self.islands;
         let lands = &self.lands;
-        let fill = self.fill.as_deref();
         layer_index.index.any_overlapping_counted(contour, &mut probe.search, &mut probe.visits, |item| match &layer_index.features[item] {
             Feature::Track { node: other, start, end, half_width, contour: track } => {
                 if islands.same_net(node, *other) {
@@ -877,7 +929,7 @@ impl Work {
     }
 
     /// Resolve whole vias, in board order, until `budget` index visits are spent.
-    fn resolve_vias(&mut self, view: BoardView<'_>, budget: usize) {
+    fn resolve_vias(&mut self, view: BoardView<'_>, fill: Option<&fill::Fill>, budget: usize) {
         let project = view.project();
         let vias = view.vias();
         let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
@@ -898,7 +950,7 @@ impl Work {
                     let static_diam = via.copper_diameter_on(&self.order, layer);
                     let test_diam = static_diam.unwrap_or(via.drill_nm);
                     let test_contour = PadContour::capsule(via.at, via.at, test_diam as f64 / 2.0);
-                    let connected = self.touches(node, persistent, None, layer, &test_contour, &mut probe);
+                    let connected = self.touches(fill, node, persistent, None, layer, &test_contour, &mut probe);
                     let land_diameter_nm = if !self.inner.contains(&layer) || connected || static_diam.is_none() {
                         static_diam
                     } else {
@@ -938,7 +990,7 @@ impl Work {
     }
 
     /// Resolve whole placed pads, in board order, until `budget` index visits are spent.
-    fn resolve_pads(&mut self, budget: usize) {
+    fn resolve_pads(&mut self, fill: Option<&fill::Fill>, budget: usize) {
         let mut probe = Probe { search: std::mem::take(&mut self.probe.search), visits: 0 };
         while self.cursor < self.pads.len() && probe.visits < budget {
             let pad = &self.pads[self.cursor];
@@ -956,7 +1008,7 @@ impl Work {
                 .map(|(&layer, static_land)| {
                     let test_contour = static_land.as_ref().map(PadLand::contour).or_else(|| pad.drill.clone());
                     let connected = match (pad_node, test_contour.as_ref()) {
-                        (Some(node), Some(contour)) => self.touches(node, persistent, Some(&pad.key), layer, contour, &mut probe),
+                        (Some(node), Some(contour)) => self.touches(fill, node, persistent, Some(&pad.key), layer, contour, &mut probe),
                         _ => false,
                     };
                     let land = if !self.inner.contains(&layer) || connected || static_land.is_none() {
@@ -1166,9 +1218,19 @@ impl<'a> BoardView<'a> {
     }
 
     /// Whether any via or placed pad on this board carries a dynamic `unconnected_inner` policy.
-    pub(crate) fn has_dynamic_unconnected_inner(self) -> bool {
+    pub fn has_dynamic_unconnected_inner(self) -> bool {
         let flags = self.dynamic_unconnected_inner();
         flags.vias || flags.pads
+    }
+
+    /// Resolve and pin dynamic inner lands against an explicit `fill` on this thread until the
+    /// returned guard is dropped. Does nothing on boards without a dynamic inner-land policy.
+    pub fn pin_inner_lands_with_fill(self, fill: Option<&fill::Fill>) -> InnerLandPin {
+        if !self.has_dynamic_unconnected_inner() {
+            return InnerLandPin(Pin(false));
+        }
+        let resolved = InnerLandResolution::for_fill_ref(self, fill);
+        InnerLandPin(Pin::new(self, Some(&resolved)))
     }
 
     /// Dynamically resolved per-copper-layer land and connection status for one via.

@@ -206,12 +206,16 @@ pub(super) fn visit_tagged(
         }
     }
     if !artwork_only && (visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias) {
+        let _inner_land_pin = board.pin_inner_lands_with_fill(fill);
         super::copper::visit(board, thickness_nm, copper_offset_mm, detail.chord_nm, visible_layers, visibility, |layer, points, tag| {
             append(Material::Copper, layer, points, None, tag)
         })
         .map_err(|err| err.to_string())?;
     }
-    if !artwork_only && let Some(fill) = fill {
+    if !artwork_only
+        && visibility.pours
+        && let Some(fill) = fill
+    {
         super::pours::visit(board, fill, thickness_nm, copper_offset_mm, visible_layers, |layer, net, points| {
             append(Material::Copper, Some(layer), points, None, Tag::Pour(net))
         })?;

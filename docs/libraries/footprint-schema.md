@@ -563,7 +563,9 @@ A courtyard height band or `courtyard_required` moves the draft to
 filled silkscreen artwork moves it to `pcbcraft-library-item/16`. A rule area that
 allows pad nets moves it to `pcbcraft-library-item/17`, and a hole tolerance or press-fit
 to `pcbcraft-library-item/18`, which carries all of these.
-A castellated pad selects `pcbcraft-library-item/19` instead.
+A castellated pad selects `pcbcraft-library-item/19` instead, and a pad with an
+unconnected inner-layer land policy (`pad_stack.unconnected_lands`) selects
+`pcbcraft-library-item/21`.
 Each format keeps stable primitive IDs, draft state and revision allocation. Drafts may have
 no pads; a footprint with at least one non-plated hole can also be exported with
 zero pads. Export validates the published definition against the footprint contract.

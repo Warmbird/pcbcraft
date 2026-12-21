@@ -65,6 +65,8 @@ const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
 /// A version-12 symbol draft with explicit pin or gate swap groups.
 const SWAP_GROUP_FORMAT: &str = "pcbcraft-library-item/20";
+/// Format 21 requires a pad with an unconnected inner-layer land policy and allows all format 19 features.
+const UNCONNECTED_INNER_ITEM_FORMAT: &str = "pcbcraft-library-item/21";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -997,6 +999,9 @@ impl Item {
     /// selects format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
     /// format 10 feature), so drafts without any of them keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_unconnected_inner())) {
+            return UNCONNECTED_INNER_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.castellated)) {
             return CASTELLATED_ITEM_FORMAT;
         }
@@ -1302,6 +1307,7 @@ impl Item {
                 | PAD_NET_AREA_ITEM_FORMAT
                 | FINISHED_HOLE_ITEM_FORMAT
                 | CASTELLATED_ITEM_FORMAT
+                | UNCONNECTED_INNER_ITEM_FORMAT
         ) || grouped == self.swap_groups.is_empty()
             || (grouped && self.kind != Kind::Symbol)
             || (self.kind == Kind::Footprint && self.format != self.footprint_format())
@@ -1327,6 +1333,7 @@ impl Item {
                         | PAD_NET_AREA_ITEM_FORMAT
                         | FINISHED_HOLE_ITEM_FORMAT
                         | CASTELLATED_ITEM_FORMAT
+                        | UNCONNECTED_INNER_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1450,9 +1457,15 @@ impl Item {
         }
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
-        let heights =
-            [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT, CASTELLATED_ITEM_FORMAT]
-                .contains(&item.format.as_str());
+        let heights = [
+            COURTYARD_HEIGHT_ITEM_FORMAT,
+            FILLED_SILK_ITEM_FORMAT,
+            PAD_NET_AREA_ITEM_FORMAT,
+            FINISHED_HOLE_ITEM_FORMAT,
+            CASTELLATED_ITEM_FORMAT,
+            UNCONNECTED_INNER_ITEM_FORMAT,
+        ]
+        .contains(&item.format.as_str());
         if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }

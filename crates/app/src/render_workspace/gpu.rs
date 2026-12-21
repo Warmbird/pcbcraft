@@ -67,7 +67,7 @@ pub(super) struct PreviewCache {
     slots: Slots,
     members: Option<(Option<u64>, Option<Membership>)>,
     pub(super) inspection: super::inspection::Inspection,
-    base: Option<(u128, Visibility, Bounds, GpuScene)>,
+    base: Option<(u128, Visibility, Option<u64>, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
 }
@@ -199,12 +199,15 @@ impl PreviewCache {
             }
         }
         let thickness = self.thickness.nm();
-        if self.base.as_ref().is_none_or(|(layers, filters, _, _)| (*layers, *filters) != (copper, visibility)) {
-            let (bounds, gpu) =
-                scene(&self.stock, board, thickness, Selection { layers: copper, visibility, fill: None, artwork_only: false }, &mut self.slots)?;
-            self.base = Some((copper, visibility, bounds, gpu));
+        let base_fill = fill.filter(|_| board.has_dynamic_unconnected_inner());
+        let base_fill_gen = base_fill.and(request.fill_generation);
+        let base_key = (copper, visibility, base_fill_gen);
+        if self.base.as_ref().is_none_or(|(layers, filters, generation, _, _)| (*layers, *filters, *generation) != base_key) {
+            let selection = Selection { layers: copper, visibility, fill: base_fill, artwork_only: false };
+            let (bounds, gpu) = scene(&self.stock, board, thickness, selection, &mut self.slots)?;
+            self.base = Some((copper, visibility, base_fill_gen, bounds, gpu));
         }
-        let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
+        let (_, _, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
         let no_copper = Visibility {
             substrate: false,
@@ -255,7 +258,8 @@ impl PreviewCache {
                     let tris = match cached.layers.entry(bit) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let selection = Selection { layers: bit, visibility: no_copper, fill: Some(fill), artwork_only: false };
+                            let selection =
+                                Selection { layers: bit, visibility: Visibility { pours: true, ..no_copper }, fill: Some(fill), artwork_only: false };
                             let (_, gpu) = scene(&self.stock, board, thickness, selection, &mut self.slots)?;
                             entry.insert(gpu.tris)
                         }
@@ -343,4 +347,225 @@ fn separates_ghosted_faces_and_keeps_only_the_probed_net_opaque() {
     assert_eq!(scene.tris[24], 1);
     assert_eq!(scene.trans.len(), 2 * face);
     assert_eq!(scene.trans[face + 24], 3);
+}
+
+#[test]
+fn zone_connected_inner_lands_update_in_explicit_fill_scene_and_preview_cache() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_RESISTOR, Session,
+        board::{
+            fill,
+            setup::LayerPurpose,
+            track::{ADD_VIA, SET_VIA_PAD_STACK},
+            zones::{ADD_ZONE, Options as ZoneOptions},
+        },
+    };
+    use serde_json::json;
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+    let outline_layer = session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|l| l.purpose == LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({
+                "layer": outline_layer,
+                "closed": true,
+                "points": [
+                    {"x_nm": 0, "y_nm": 0},
+                    {"x_nm": 40_000_000, "y_nm": 0},
+                    {"x_nm": 40_000_000, "y_nm": 20_000_000},
+                    {"x_nm": 0, "y_nm": 20_000_000},
+                ],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Place two resistors connected on pin 1 and assign standard through-hole footprints.
+    session.apply(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm": 20_000_000, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[0], "terminal": "1"},
+                "to": {"symbol": symbols[1], "terminal": "1"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    for (symbol, x_nm) in [(&symbols[0], 10_000_000), (&symbols[1], 30_000_000)] {
+        session
+            .apply(
+                PLACE_FOOTPRINT,
+                &json!({
+                    "symbol": symbol,
+                    "definition": "header-1x02-254",
+                    "mapping": {"1": "1", "2": "2"},
+                    "x_nm": x_nm,
+                    "y_nm": 10_000_000,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    session.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+
+    let board0 = session.project().unwrap().boards().next().unwrap();
+    let order = board0.copper_order();
+    let [_, in1, in2, _] = [order[0], order[1], order[2], order[3]];
+    let fp_id = board0.footprints().next().unwrap().id;
+    let pad_center = board0.footprints().find(|f| f.id == fp_id).unwrap().pads.into_iter().find(|p| p.number == "1").unwrap().center;
+    let net_target = board0.net_class_target_for_copper(&format!("{fp_id}:1")).unwrap().unwrap();
+
+    let via_at = json!({"x_nm": pad_center.x_nm + 4_000_000, "y_nm": pad_center.y_nm});
+    session
+        .apply(
+            ADD_VIA,
+            &json!({
+                "at": via_at,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+                "target": net_target,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    let via_id = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+
+    // Add a same-net zone on In1 covering both pad 1 and the via; leave In2 empty.
+    session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": in1,
+                "target": net_target,
+                "options": ZoneOptions::default(),
+                "points": [
+                    {"x_nm": pad_center.x_nm - 3_000_000, "y_nm": pad_center.y_nm - 3_000_000},
+                    {"x_nm": pad_center.x_nm + 7_000_000, "y_nm": pad_center.y_nm - 3_000_000},
+                    {"x_nm": pad_center.x_nm + 7_000_000, "y_nm": pad_center.y_nm + 3_000_000},
+                    {"x_nm": pad_center.x_nm - 3_000_000, "y_nm": pad_center.y_nm + 3_000_000},
+                ],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Enable dynamic unconnected inner-land removal on both the via and plated pad 1.
+    session
+        .execute(
+            SET_VIA_PAD_STACK,
+            &json!({
+                "vias": [via_id],
+                "pads": [{"footprint": fp_id, "pad": "1"}],
+                "unconnected_lands": "remove",
+                "dry_run": false,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Compute fill on demand WITHOUT populating project.board_fill (matching WASM/snapshot/raytrace).
+    let project = Arc::new(session.project().unwrap().clone());
+    let board = project.boards().next().unwrap();
+    assert!(board.completed_zone_fill().is_none(), "live board_fill slot must remain empty");
+    let computed_fill = fill::compute(board).unwrap();
+
+    // 1. Explicit-fill scene::visit_tagged must render In1 via and pad rings and omit pours when pours=false.
+    let (stock, thickness) = display_board(board, super::copper::CHORD_NM).unwrap();
+    let collect_inner = |explicit_fill: Option<&fill::Fill>| {
+        let mut inner_tags = std::collections::BTreeMap::<uuid::Uuid, (usize, usize, usize)>::new();
+        scene::visit_tagged(
+            &stock,
+            board,
+            thickness.nm(),
+            super::copper::RASTER_OFFSET_MM,
+            scene::Detail::STANDARD,
+            Selection {
+                layers: u128::MAX,
+                visibility: Visibility { pours: false, ..Visibility::ALL },
+                fill: explicit_fill,
+                artwork_only: false,
+            },
+            |material, layer, _, _, tag| {
+                if material != Material::Copper {
+                    return;
+                }
+                let Some(layer) = layer else { return };
+                let counts = inner_tags.entry(layer).or_default();
+                match tag {
+                    Tag::Via(_) => counts.0 += 1,
+                    Tag::Pad(..) => counts.1 += 1,
+                    Tag::Pour(_) => counts.2 += 1,
+                    _ => {}
+                }
+            },
+        )
+        .unwrap();
+        inner_tags
+    };
+
+    let without_fill = collect_inner(None);
+    assert_eq!(without_fill.get(&in1).copied().unwrap_or_default().0, 0, "unfilled In1 must omit via ring");
+    assert_eq!(without_fill.get(&in2).copied().unwrap_or_default().0, 0, "unused In2 must omit via ring");
+
+    let with_fill = collect_inner(Some(&computed_fill));
+    let (in1_via, in1_pad, in1_pour) = with_fill.get(&in1).copied().unwrap_or_default();
+    let (in2_via, in2_pad, _) = with_fill.get(&in2).copied().unwrap_or_default();
+    assert!(in1_via > 0, "explicit-fill scene must draw zone-connected via ring on In1");
+    assert!(in1_pad > without_fill.get(&in1).copied().unwrap_or_default().1, "explicit-fill scene must draw zone-connected plated pad ring on In1");
+    assert_eq!(in1_pour, 0, "visibility.pours=false must not emit pour triangles into base");
+    assert_eq!(in2_via, 0, "unused In2 must still omit via ring");
+    assert_eq!(in2_pad, without_fill.get(&in2).copied().unwrap_or_default().1, "unused In2 must still omit dynamic pad ring");
+
+    // 2. PreviewCache::scene must rebuild base when fill_generation transitions None -> Some(1) -> None.
+    let mut cache = PreviewCache::new(&project, board, session.revision()).unwrap();
+    let colors = Colors::default();
+    let mut request = super::native::Request {
+        #[cfg(not(target_arch = "wasm32"))]
+        view: crate::ViewId(0),
+        target: board.target,
+        revision: session.revision(),
+        net_inspected: false,
+        fill_generation: None,
+        library_generation: 0,
+        color_generation: 0,
+        visible_layers: u128::MAX,
+        visibility: Visibility { pours: false, components: false, ..Visibility::ALL },
+    };
+    let (_, scene_unfilled) = cache.scene(board, request, None, &colors).unwrap();
+    request.fill_generation = Some(1);
+    let (_, scene_filled) = cache.scene(board, request, Some(&computed_fill), &colors).unwrap();
+    assert!(
+        scene_filled.tris.len() > scene_unfilled.tris.len(),
+        "PreviewCache::base must rebuild and add zone-connected inner rings when fill arrives"
+    );
+    request.visibility.pours = true;
+    let (_, scene_with_pours) = cache.scene(board, request, Some(&computed_fill), &colors).unwrap();
+    assert!(
+        scene_with_pours.tris.len() > scene_filled.tris.len(),
+        "enabling visibility.pours must still emit pour triangles"
+    );
+    request.visibility.pours = false;
+    request.fill_generation = None;
+    let (_, scene_cleared) = cache.scene(board, request, None, &colors).unwrap();
+    assert_eq!(
+        scene_cleared.tris.len(),
+        scene_unfilled.tris.len(),
+        "PreviewCache::base must drop zone-connected inner rings when fill is cleared"
+    );
 }
