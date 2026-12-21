@@ -406,6 +406,7 @@ fn request_local_plane_perforation_waiver_uses_plane_rule_format() {
     let report = s.check_design(&json!({"min_plane_web_nm": 250_000})).unwrap();
     let finding = &row(&report)[0];
     let params = json!({
+        "board": view(&s).target.board,
         "finding": finding,
         "reason": "Request-local plane web waiver",
         "expected_revision": s.revision()
