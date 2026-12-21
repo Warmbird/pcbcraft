@@ -24,7 +24,10 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "differential_pair"]);
+    assert_eq!(
+        ids,
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "differential_pair"]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
@@ -49,8 +52,10 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
     assert!(!report.rules[5].truncated);
-    assert_eq!(report.rules[6].title, "Differential pairs");
+    assert_eq!(report.rules[6].title, "Voltage ratings");
     assert_eq!(report.rules[6].total_findings, 0);
+    assert_eq!(report.rules[7].title, "Differential pairs");
+    assert_eq!(report.rules[7].total_findings, 0);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -536,8 +541,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][6]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][6]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][7]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -557,7 +562,7 @@ fn frame_budget_trims_differential_pair_details_but_keeps_exact_errors() {
     let limit = serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() - 1;
     budget::fit(&mut report, limit);
     let pairs = report.differential_pair().unwrap();
-    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[6].truncated);
+    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[7].truncated);
     assert_eq!((pairs.total_findings, report.total_findings, report.total_errors()), (1, 1, 1));
     assert!(serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() <= limit);
 }
@@ -978,4 +983,43 @@ fn erc_check_job_matches_run_and_refuses_stale_reopened_publication() {
     assert!(!pre_source.is_current(&other));
     assert!(!other.publish_erc_report(&pre_source, pre_report));
     assert!(other.erc_report().is_none());
+}
+
+/// Differential-pair missing-member findings participate in ERC waivers and `CheckJob` matches
+/// `erc::run` byte-for-byte with both active and stale waivers.
+#[test]
+fn differential_pair_waivers_and_check_job_match_run() {
+    let (mut s, pair, pos_label, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    let key = format!("missing_negative_net/{}", pair.id);
+    s.apply(
+        waivers::WAIVE,
+        &json!({"finding":{"key":key},"reason":"Single-ended test fixture","expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let direct = run(s.project().unwrap(), s.revision());
+    assert_eq!(direct.total_findings, 0);
+    assert_eq!(direct.differential_pair().unwrap().total_findings, 0);
+    assert_eq!(direct.waived.len(), 1);
+    assert_eq!(direct.stale_waivers.len(), 0);
+    assert!(matches!(&direct.waived[0].finding, waivers::Finding::DifferentialPair(f) if f.key == key));
+
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    let job_report = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&direct).unwrap());
+
+    // Deleting the remaining positive net changes the circuit behind the waiver, so the waiver becomes stale.
+    s.apply(crate::net_labels::DELETE, &json!({"id":pos_label,"expected_revision":s.revision()})).unwrap();
+    let changed = run(s.project().unwrap(), s.revision());
+    assert_eq!(changed.waived.len(), 0);
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::Changed);
+    assert_eq!(changed.differential_pair().unwrap().total_findings, 2);
+
+    let mut stale_job = s.prepare_erc_job(&json!({})).unwrap();
+    while !stale_job.step(1) {}
+    let stale_job_report = stale_job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&stale_job_report).unwrap(), serde_json::to_vec(&changed).unwrap());
 }
