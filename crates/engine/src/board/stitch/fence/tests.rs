@@ -40,6 +40,10 @@ struct FenceFixture {
 /// footprints tucked along y = 20 mm well clear of the [-6..16 mm, -4..10 mm] routing corridor,
 /// and a closed outline [-10..30 mm, -10..30 mm].
 fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
+    build_fence_fixture(copper_layers_count, true)
+}
+
+fn build_fence_fixture(copper_layers_count: u8, promote_other: bool) -> FenceFixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers_count,"expected_revision":s.revision()})).unwrap();
@@ -82,8 +86,16 @@ fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
     let (gnd_net, gnd_target) = promote_net(0);
     let (sig_p_net, sig_p_target) = promote_net(2);
     let (sig_n_net, sig_n_target) = promote_net(4);
-    let (_other_net, other_target) = promote_net(6);
+    let other_target = if promote_other {
+        promote_net(6).1
+    } else {
+        serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[6])).unwrap().unwrap()).unwrap()
+    };
     FenceFixture { session: s, copper, gnd_net, gnd_target, sig_p_net, sig_p_target, sig_n_net, sig_n_target, other_target }
+}
+
+fn pad_center(s: &Session, footprint_id: &str, pad_number: &str) -> Point {
+    view(s).footprints().find(|fp| fp.id == footprint_id).unwrap().pads.into_iter().find(|pad| pad.number == pad_number).unwrap().center
 }
 
 /// Add a straight track segment (150 um width) and return its new UUID.
@@ -837,4 +849,199 @@ fn zoned_board_track_and_pair_nets_resolve_identically_on_cold_and_warm_caches()
     .unwrap();
     assert_eq!(applied["fence"]["placed"], cold_pair["fence"]["placed"]);
     assert_eq!(findings(&sig_fx.session), baseline);
+}
+
+/// Focused injected-baseline regression test: proves `plan_sites` resolves fenced track and
+/// differential-pair nets from the explicitly supplied `baseline_fill` rather than the live
+/// opportunistic fill cache (`copper_presentation(false)`). Reverting `plan_sites` to read
+/// `view.copper_presentation(false)` fails both assertions while the live cache is cold.
+#[test]
+fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
+    let mut fx = fence_fixture(2);
+    reference_plane(&mut fx);
+    // Two floating tracks with no direct pad or via contact (routed-only net is None).
+    let floating_gnd = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+    let floating_sig_p = add_track(&mut fx.session, fx.copper[0], pt(0, 3_000_000), pt(4_000_000, 3_000_000));
+    // Active SIG_N partner track for the differential-pair case.
+    add_net_via(&mut fx.session, pt(-4_000_000, 4_000_000), &fx.sig_n_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-4_000_000, 4_000_000), pt(0, 4_000_000));
+    let sig_n_leg = add_track(&mut fx.session, fx.copper[0], pt(0, 4_000_000), pt(4_000_000, 4_000_000));
+
+    let board_view = view(&fx.session);
+    assert!(board_view.filled_zones().is_none(), "live fill cache must start cold");
+
+    // Precondition: without fill, neither floating segment has routed net membership.
+    let routed_only = board_view.routed_copper_presentation().unwrap();
+    assert_eq!(routed_only.routed_members.get(&floating_gnd), None);
+    assert_eq!(routed_only.routed_members.get(&floating_sig_p), None);
+
+    // Build a controlled baseline Fill without populating the live session cache, merging each
+    // floating track into its respective pad island (GND for floating_gnd, SIG_P for floating_sig_p).
+    let mut controlled_fill = (*crate::board::fill::compute(board_view).unwrap()).clone();
+    assert!(board_view.filled_zones().is_none(), "fill::compute must not warm the live cache");
+    let fps: Vec<_> = board_view.footprints().map(|fp| fp.id.clone()).collect();
+    for (pad_fp, track_id) in [(&fps[0], floating_gnd), (&fps[2], floating_sig_p)] {
+        let pad_island = controlled_fill.copper.pads[&(pad_fp.clone(), "1".to_string())];
+        let track_island = controlled_fill.copper.tracks[&track_id];
+        assert_ne!(pad_island, track_island, "floating track must start in a distinct island");
+        let moved = std::mem::take(&mut controlled_fill.members[track_island]);
+        controlled_fill.members[pad_island].extend(moved);
+        controlled_fill.members[pad_island].sort_unstable();
+        controlled_fill.copper.tracks.insert(track_id, pad_island);
+    }
+
+    // Precondition: with the controlled fill, both segments gain net membership that differs from routed-only.
+    let filled = board_view.copper_presentation_with_fill(false, Some(&controlled_fill)).unwrap();
+    assert!(filled.routed_members.get(&floating_gnd).is_some());
+    assert_ne!(filled.routed_members.get(&floating_gnd), routed_only.routed_members.get(&floating_gnd));
+    assert!(filled.routed_members.get(&floating_sig_p).is_some());
+    assert_ne!(filled.routed_members.get(&floating_sig_p), routed_only.routed_members.get(&floating_sig_p));
+
+    // 1. Track mode: ignoring fill (None) would accept fencing floating_gnd with GND, whereas
+    //    supplying controlled_fill refuses it even while the live fill cache is cold.
+    let gnd_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[floating_gnd]).unwrap();
+    let without_fill_sites = plan_sites(
+        board_view,
+        ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs.clone() },
+        fx.gnd_net,
+        FenceSides::Both,
+        500_000,
+        1_000_000,
+        None,
+    )
+    .unwrap();
+    assert!(!without_fill_sites.is_empty(), "without fill, unassigned track bypasses same-net refusal");
+    let with_fill_err = plan_sites(
+        board_view,
+        ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs },
+        fx.gnd_net,
+        FenceSides::Both,
+        500_000,
+        1_000_000,
+        Some(&controlled_fill),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&with_fill_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
+        "expected same-net refusal from supplied baseline fill, got {with_fill_err:?}"
+    );
+
+    // 2. Pair mode: ignoring fill (None) rejects floating_sig_p as unresolved, whereas supplying
+    //    controlled_fill resolves it to SIG_P and samples fence sites while the live cache is cold.
+    let pos_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[floating_sig_p]).unwrap();
+    let neg_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[sig_n_leg]).unwrap();
+    let without_fill_pair_err = plan_sites(
+        board_view,
+        ResolvedMode::Pair {
+            positive: fx.sig_p_net,
+            negative: fx.sig_n_net,
+            positive_tracks: &[floating_sig_p],
+            negative_tracks: &[sig_n_leg],
+            positive_legs: pos_legs.clone(),
+            negative_legs: neg_legs.clone(),
+        },
+        fx.gnd_net,
+        FenceSides::Both,
+        500_000,
+        1_000_000,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&without_fill_pair_err, CommandError::InvalidParams(msg) if msg.contains("positive_tracks does not resolve")),
+        "expected unresolved positive_tracks error without fill, got {without_fill_pair_err:?}"
+    );
+    let with_fill_pair_sites = plan_sites(
+        board_view,
+        ResolvedMode::Pair {
+            positive: fx.sig_p_net,
+            negative: fx.sig_n_net,
+            positive_tracks: &[floating_sig_p],
+            negative_tracks: &[sig_n_leg],
+            positive_legs: pos_legs,
+            negative_legs: neg_legs,
+        },
+        fx.gnd_net,
+        FenceSides::Both,
+        500_000,
+        1_000_000,
+        Some(&controlled_fill),
+    )
+    .unwrap();
+    assert!(!with_fill_pair_sites.is_empty(), "supplied baseline fill must resolve positive_tracks");
+}
+
+/// Promoting an unpromoted derived shield anchor replaces `Project::net_registry` with a new `Arc`,
+/// which misses `FillCache::matches` even when the session's live fill cache was warm. Fencing
+/// must still refuse same-net tracks and preview/commit signal fences cleanly with zero regressions.
+#[test]
+fn unpromoted_derived_shield_target_invalidates_fill_cache_yet_fences_identically() {
+    let mut fx = build_fence_fixture(2, false);
+    // Keep a GND reference plane on the board so zone fill is active and cacheable.
+    add_net_via(&mut fx.session, pt(-6_000_000, 0), &fx.gnd_target);
+    for (layer, points) in [(fx.copper[0], rect_mm(-8, -6, -1, 23)), (fx.copper[1], rect_mm(-8, -6, 18, 23))] {
+        fx.session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "layer": layer,
+                    "target": fx.gnd_target,
+                    "points": points,
+                    "options": ZoneOptions::default(),
+                    "expected_revision": fx.session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+
+    // SIG_P track at y = 0 (x = 0..3 mm), clear of the top-layer GND pour.
+    add_net_via(&mut fx.session, pt(0, -3_000_000), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(0, -3_000_000), pt(0, 0));
+    let sig_leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+
+    // Route the unpromoted 4th net from its pad (fps[6]:1) down to y = 0.5 mm so right-side
+    // fence vias along sig_leg connect directly to that unpromoted net without promoting it yet.
+    let other_fp = view(&fx.session).footprints().nth(6).unwrap().id.clone();
+    let other_pad = pad_center(&fx.session, &other_fp, "1");
+    add_track(&mut fx.session, fx.copper[0], other_pad, pt(other_pad.x_nm, 500_000));
+    add_track(&mut fx.session, fx.copper[0], pt(other_pad.x_nm, 500_000), pt(3_000_000, 500_000));
+    let shield_leg = add_track(&mut fx.session, fx.copper[0], pt(3_000_000, 500_000), pt(0, 500_000));
+
+    // Warm the live fill cache and prove that promoting the unpromoted derived anchor replaces
+    // `net_registry` and misses `FillCache::matches`.
+    let baseline = findings(&fx.session);
+    assert!(view(&fx.session).filled_zones().is_some(), "live fill cache should be warm");
+    let original = fx.session.project().unwrap();
+    let before_records = original.net_registry.records.len();
+    let (mut working, _) = original.with_via_target(&fx.other_target).unwrap();
+    assert!(
+        !Arc::ptr_eq(&original.net_registry, &working.net_registry),
+        "unpromoted derived shield anchor must allocate a new working net_registry"
+    );
+    assert_eq!(working.net_registry.records.len(), before_records + 1);
+    working.board_fill = original.board_fill.clone();
+    let working_arc = Arc::new(working);
+    assert!(
+        working_arc.board_view(view(&fx.session).target).unwrap().filled_zones().is_none(),
+        "new working net_registry must miss FillCache::matches despite a warm session cache"
+    );
+
+    // 1. Fencing a track on the unpromoted net with its own derived target is refused.
+    let same_net_err = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [shield_leg], "dry_run": true})).unwrap_err();
+    assert!(
+        matches!(&same_net_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
+        "expected same-net refusal for unpromoted derived target, got {same_net_err:?}"
+    );
+    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records);
+
+    // 2. Fencing SIG_P on the right side with the unpromoted derived target previews and commits
+    //    cleanly, promoting the shield net only on commit with zero DRC regressions.
+    let preview = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [sig_leg], "sides": "right", "dry_run": true})).unwrap();
+    assert_eq!(preview["fence"]["placed"], 4);
+    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records);
+
+    let applied = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [sig_leg], "sides": "right"})).unwrap();
+    assert_eq!(applied["fence"]["placed"], 4);
+    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records + 1);
+    assert_eq!(findings(&fx.session), baseline);
 }
