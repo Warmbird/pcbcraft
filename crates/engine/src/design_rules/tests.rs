@@ -431,7 +431,7 @@ fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
     assert!(owners.is_empty());
     // Targets and units match what `rules.create` and `schematic.set_directives` accept.
     let row = |kind: &str| reply["kinds"].as_array().unwrap().iter().find(|row| row["kind"] == kind).unwrap().clone();
-    for property in Property::ALL {
+    for property in RULE_KINDS {
         assert_eq!(row(property.as_str())["targets"], json!(["project", "board", "net_class", "net"]));
     }
     assert_eq!(row("impedance_target")["unit"], "milliohm");

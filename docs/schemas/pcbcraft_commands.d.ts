@@ -6789,6 +6789,7 @@ export interface CommandSignatures {
         "net"?: never;
         "priority": number;
         "property": ("clearance_nm" | "min_track_width_nm" | "edge_clearance_nm" | "min_annular_ring_nm" | "min_via_diameter_nm" | "max_via_diameter_nm" | "min_via_drill_nm" | "max_via_drill_nm" | "preferred_track_width_nm" | "preferred_via_diameter_nm" | "preferred_via_drill_nm");
+        "target_milliohms"?: never;
         "value_nm": number;
       } | {
         "class": string;
@@ -6799,6 +6800,7 @@ export interface CommandSignatures {
         "net"?: never;
         "priority"?: never;
         "property"?: never;
+        "target_milliohms"?: never;
         "value_nm"?: never;
       } | {
         "class"?: never;
@@ -6809,6 +6811,7 @@ export interface CommandSignatures {
         "net"?: never;
         "priority"?: never;
         "property"?: never;
+        "target_milliohms"?: never;
         "value_nm"?: never;
       } | {
         "class"?: never;
@@ -6819,6 +6822,18 @@ export interface CommandSignatures {
         "net": string;
         "priority"?: never;
         "property"?: never;
+        "target_milliohms"?: never;
+        "value_nm"?: never;
+      } | {
+        "class"?: never;
+        "gap_nm"?: never;
+        "kind": "impedance";
+        "name"?: never;
+        "negative"?: never;
+        "net"?: never;
+        "priority"?: never;
+        "property"?: never;
+        "target_milliohms": number;
         "value_nm"?: never;
       })>;
       "id": string;
