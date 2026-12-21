@@ -303,7 +303,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
     let sheet_id = s.project().unwrap().sheet_target().id();
     let fp_id = view(&s).footprints().next().unwrap().id;
     let outline_id = view(&s).authored_outline()[0].id;
-    let targets = |x_nm: i64| json!({ sheet_id.to_string(): { "sheet": sheet_id, "at": { "x_nm": x_nm, "y_nm": 0 } } });
+    let targets = |source: Uuid, dest: Uuid, x_nm: i64| json!({ source.to_string(): { "sheet": dest, "at": { "x_nm": x_nm, "y_nm": 0 } } });
 
     // Copying both placement and outline carries format /18 with explicit bindings.
     let copied = s
@@ -329,7 +329,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
             "x_nm": 60_000_000,
             "y_nm": 0,
             "rotation": 90,
-            "schematic_targets": targets(60_000_000),
+            "schematic_targets": targets(sheet_id, sheet_id, 60_000_000),
             "expected_revision": s.revision()
         }),
     )
@@ -361,8 +361,10 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 
     // Copying placement alone omits bindings so the pasted copy stays unresolved and blocks export.
     let mut solo = bound();
+    let solo_sheet = solo.project().unwrap().sheet_target().id();
+    let solo_fp = view(&solo).footprints().next().unwrap().id;
     let solo_copy = solo
-        .execute(COPY, &json!({"items":{"footprints":[fp_id]},"expected_revision":solo.revision()}))
+        .execute(COPY, &json!({"items":{"footprints":[solo_fp]},"expected_revision":solo.revision()}))
         .unwrap();
     let solo_text = solo_copy["clipboard"].as_str().unwrap();
     let solo_env: Value = serde_json::from_str(solo_text).unwrap();
@@ -374,7 +376,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
             "text": solo_text,
             "x_nm": 40_000_000,
             "y_nm": 0,
-            "schematic_targets": targets(40_000_000),
+            "schematic_targets": targets(solo_sheet, solo_sheet, 40_000_000),
             "expected_revision": solo.revision()
         }),
     )
@@ -386,6 +388,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 
     // Pasting a paired copy onto an overlapping outline leaves unmatched edges unresolved.
     let mut overlap = bound();
+    let overlap_sheet = overlap.project().unwrap().sheet_target().id();
     overlap
         .apply(
             PASTE,
@@ -393,7 +396,7 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
                 "text": text,
                 "x_nm": 5_000_000,
                 "y_nm": 0,
-                "schematic_targets": targets(5_000_000),
+                "schematic_targets": targets(sheet_id, overlap_sheet, 5_000_000),
                 "expected_revision": overlap.revision()
             }),
         )
@@ -403,8 +406,10 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 
     // Cutting both objects prunes stale bindings and reusing them on paste restores valid bindings.
     let mut moved = bound();
+    let moved_fp = view(&moved).footprints().next().unwrap().id;
+    let moved_outline = view(&moved).authored_outline()[0].id;
     let cut = moved
-        .execute(CUT, &json!({"items":{"footprints":[fp_id],"drawings":[outline_id]},"expected_revision":moved.revision()}))
+        .execute(CUT, &json!({"items":{"footprints":[moved_fp],"drawings":[moved_outline]},"expected_revision":moved.revision()}))
         .unwrap();
     assert!(moved.project().unwrap().board.castellations.is_empty());
     moved
