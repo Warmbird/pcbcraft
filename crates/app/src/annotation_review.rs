@@ -113,6 +113,42 @@ fn authored_ranges(rows: &[RangeDraft]) -> Result<Vec<Range>, String> {
         .collect()
 }
 
+/// Summarize a sheet's saved ranges concisely for concurrent-edit conflict notices.
+fn summarize_ranges(ranges: &[RangeDraft]) -> String {
+    const MAX_LISTED: usize = 4;
+    if ranges.is_empty() {
+        return "none".into();
+    }
+    let listed = ranges
+        .iter()
+        .take(MAX_LISTED)
+        .map(|range| {
+            let prefix = if range.prefix.is_empty() { "fallback" } else { range.prefix.as_str() };
+            format!("{prefix} {}–{}", range.start, range.end)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ranges.len() > MAX_LISTED { format!("{listed}, and {} more", ranges.len() - MAX_LISTED) } else { listed }
+}
+
+/// Explain why saved-range editing or saving is paused after the project revision advanced.
+fn range_stale_notice(live_ranges: Option<&[RangeDraft]>, live_ranges_changed: bool, ranges_saved: bool) -> String {
+    match live_ranges {
+        None => "This sheet was removed from the project. Reload saved ranges to continue.".into(),
+        Some(live) if live_ranges_changed && !ranges_saved => format!(
+            "Saved ranges changed outside this dialog (now: {}). Reload saved ranges or keep your draft on the current revision before saving.",
+            summarize_ranges(live)
+        ),
+        Some(live) if live_ranges_changed => {
+            format!("Saved ranges changed outside this dialog (now: {}). Reload saved ranges before editing.", summarize_ranges(live))
+        }
+        Some(_) if !ranges_saved => {
+            "The design changed since these ranges were loaded. Reload saved ranges or keep your draft on the current revision before saving.".into()
+        }
+        Some(_) => "The design changed since these ranges were loaded. Reload saved ranges before editing.".into(),
+    }
+}
+
 /// Cached duplicate-reference notice text for the open project, invalidated when the project
 /// ID or session revision changes so idle repaints do not scan the component map.
 #[derive(Debug, Default)]
@@ -173,6 +209,10 @@ pub(super) struct Edit {
     sheets: Vec<SheetOptions>,
     ranges: Vec<RangeDraft>,
     saved_ranges: Vec<RangeDraft>,
+    /// Session revision at which `saved_ranges` was loaded, binding range saves to their baseline.
+    ranges_revision: u64,
+    /// Last session revision rendered by the dialog, so explicit reconciliation applies only to a seen state.
+    observed_revision: u64,
     confirm_discard: bool,
     review: Option<Review>,
     pending: Option<Pending>,
@@ -203,7 +243,9 @@ impl Edit {
     }
 
     /// Refresh sheet names and order from `project`, preserving any entered starts and suffixes.
-    fn sync_sheets(&mut self, project: &Project) {
+    /// Reloads the current sheet's saved ranges and baseline revision only when there is no
+    /// unsaved local range draft.
+    fn sync_sheets(&mut self, project: &Project, revision: u64) {
         let mut entered: BTreeMap<Uuid, (String, String)> = self.sheets.drain(..).map(|sheet| (sheet.id, (sheet.start, sheet.suffix))).collect();
         self.sheets = project
             .sheets()
@@ -213,19 +255,36 @@ impl Edit {
                 SheetOptions { id, name: sheet.name.to_owned(), start, suffix }
             })
             .collect();
-        if let Some((target, name)) = &mut self.sheet {
-            if let Some(sheet) = project.sheets().find(|sheet| sheet.target == *target) {
-                name.clear();
-                name.push_str(sheet.name);
-            }
-            if let Some(sheet) = project.for_sheet(*target) {
+        if let Some((target, name)) = &mut self.sheet
+            && let Some(sheet) = project.sheets().find(|sheet| sheet.target == *target)
+        {
+            name.clear();
+            name.push_str(sheet.name);
+        }
+        if self.ranges == self.saved_ranges {
+            self.reload_ranges(project, revision);
+        }
+    }
+
+    /// Replace the local range draft and baseline with the current sheet's saved ranges at
+    /// `revision`. If that sheet no longer exists, drop the sheet binding and fall back to
+    /// project scope.
+    fn reload_ranges(&mut self, project: &Project, revision: u64) {
+        if let Some((target, _)) = self.sheet {
+            if let Some(sheet) = project.for_sheet(target) {
                 let live: Vec<_> = sheet.annotation_ranges().iter().map(RangeDraft::from).collect();
-                if self.ranges == self.saved_ranges {
-                    self.ranges.clone_from(&live);
-                }
+                self.ranges.clone_from(&live);
                 self.saved_ranges = live;
+            } else {
+                self.sheet = None;
+                self.ranges.clear();
+                self.saved_ranges.clear();
+                if self.scope == Scope::Sheet {
+                    self.scope = Scope::Project;
+                }
             }
         }
+        self.ranges_revision = revision;
     }
 
     /// Convert form entries into `annotate.preview` parameters; blank starts stay automatic.
@@ -366,6 +425,8 @@ impl PcbApp {
             sheets: Vec::new(),
             ranges: Vec::new(),
             saved_ranges: Vec::new(),
+            ranges_revision: self.session.revision(),
+            observed_revision: self.session.revision(),
             confirm_discard: false,
             review: None,
             pending: None,
@@ -431,7 +492,7 @@ impl PcbApp {
         edit.review = None;
         edit.pending = None;
         if let Some(project) = self.session.project() {
-            edit.sync_sheets(project);
+            edit.sync_sheets(project, self.session.revision());
         }
         let params = match edit.query(self.session.revision()) {
             Ok(params) => params,
@@ -472,6 +533,9 @@ impl PcbApp {
             Ok(_) => {
                 edit.applied = Some(review.renames);
                 edit.error = None;
+                if let Some(project) = self.session.project() {
+                    edit.sync_sheets(project, self.session.revision());
+                }
             }
             Err(error) => {
                 review.refused = true;
@@ -508,9 +572,19 @@ impl PcbApp {
         let stale = context && edit.applied.is_none() && edit.review.is_some() && !reviewed;
         let current = reviewed && edit.review.as_ref().is_some_and(|review| !review.refused);
         let ranges_saved = edit.ranges_saved();
+        let live_ranges: Option<Vec<RangeDraft>> = context
+            .then(|| {
+                let (target, _) = edit.sheet.as_ref()?;
+                let sheet = self.session.project()?.for_sheet(*target)?;
+                Some(sheet.annotation_ranges().iter().map(RangeDraft::from).collect())
+            })
+            .flatten();
+        let ranges_stale = context && edit.sheet.is_some() && edit.ranges_revision != revision;
+        let live_ranges_changed = live_ranges.as_ref().is_some_and(|live| *live != edit.saved_ranges);
         let can_apply = current && ranges_saved && !read_only && edit.review.as_ref().is_some_and(|review| review.renames > 0 && review.errors == 0);
-        if stale != edit.stale {
-            edit.stale = stale;
+        let any_stale = stale || ranges_stale;
+        if any_stale != edit.stale {
+            edit.stale = any_stale;
             // An edit made outside the dialog changes the status; show it before the next click.
             self.repaint_editors(ctx);
         }
@@ -523,6 +597,8 @@ impl PcbApp {
         let mut text_changed = false;
         let mut ranges_changed = false;
         let mut save_ranges = false;
+        let mut reload_ranges = false;
+        let mut keep_draft_on_current = false;
         let mut keep = false;
         let mut discard = false;
         let mut again = false;
@@ -594,9 +670,19 @@ impl PcbApp {
             if edit.sheet.is_some() {
                 ranges_changed = controls::collapsing(ui, "saved_annotation_ranges", "Current sheet's saved ranges", false, None, |ui| {
                     ui.label("These ranges are inherited by child sheets unless overridden.");
-                    let changed = range_rows(ui, &mut edit.ranges, !read_only);
-                    let can_save = context && !read_only && edit.ranges != edit.saved_ranges;
+                    let ranges_editable = !read_only && live_ranges.is_some() && !(ranges_stale && edit.ranges_saved());
+                    let changed = range_rows(ui, &mut edit.ranges, ranges_editable);
+                    let can_save = context && !read_only && !ranges_stale && live_ranges.is_some() && edit.ranges != edit.saved_ranges;
                     save_ranges = controls::enabled_button(ui, can_save, "Save sheet ranges").clicked();
+                    if ranges_stale {
+                        ui.label(shell::error(range_stale_notice(live_ranges.as_deref(), live_ranges_changed, edit.ranges_saved())));
+                        ui.horizontal(|ui| {
+                            reload_ranges = controls::button(ui, "Reload saved ranges").clicked();
+                            if !edit.ranges_saved() && !read_only && live_ranges.is_some() {
+                                keep_draft_on_current = controls::button(ui, "Keep draft on current revision").clicked();
+                            }
+                        });
+                    }
                     changed
                 })
                 .unwrap_or(false);
@@ -610,6 +696,16 @@ impl PcbApp {
                 match (&edit.error, ranges_saved, &edit.review) {
                     (Some(error), _, _) => {
                         ui.label(shell::error(error));
+                    }
+                    (None, false, _) if ranges_stale => {
+                        let text = if live_ranges.is_none() {
+                            "The sheet was removed from the project. Reload saved ranges to continue."
+                        } else if live_ranges_changed {
+                            "Saved ranges changed outside this dialog. Reload or reconcile them before saving."
+                        } else {
+                            "The design changed since these ranges were loaded. Reload or reconcile before saving."
+                        };
+                        ui.label(shell::error(text));
                     }
                     (None, false, _) => {
                         ui.label("Save the sheet ranges before previewing annotation.");
@@ -636,6 +732,8 @@ impl PcbApp {
                 }
             }
         });
+        let observed_current = edit.observed_revision == revision;
+        edit.observed_revision = revision;
         if discard {
             self.repaint_editors(ctx);
             return;
@@ -652,6 +750,31 @@ impl PcbApp {
             self.repaint_editors(ctx);
             return;
         }
+        if reload_ranges && context {
+            if let Some(project) = self.session.project() {
+                edit.reload_ranges(project, revision);
+            }
+            edit.confirm_discard = false;
+            edit.error = None;
+            self.preview_annotation(&mut edit);
+            self.repaint_editors(ctx);
+            self.dialog = Dialog::Annotate(edit);
+            return;
+        }
+        if keep_draft_on_current && context && !read_only {
+            if observed_current && let Some(live) = live_ranges {
+                edit.saved_ranges = live;
+                edit.ranges_revision = revision;
+                edit.error = None;
+                if edit.ranges_saved() {
+                    edit.confirm_discard = false;
+                    self.preview_annotation(&mut edit);
+                }
+            }
+            self.repaint_editors(ctx);
+            self.dialog = Dialog::Annotate(edit);
+            return;
+        }
         if save_ranges
             && context
             && !read_only
@@ -659,13 +782,16 @@ impl PcbApp {
         {
             let saved = authored_ranges(&edit.ranges).and_then(|ranges| {
                 self.session
-                    .apply(SET, &json!({"sheet": target.id(), "ranges": ranges, "expected_revision": revision}))
+                    .apply(SET, &json!({"sheet": target.id(), "ranges": ranges, "expected_revision": edit.ranges_revision}))
                     .map_err(|error| error.to_string())
             });
             match saved {
                 Ok(_) => {
                     self.views.sync(&self.session);
                     edit.saved_ranges.clone_from(&edit.ranges);
+                    let current_rev = self.session.revision();
+                    edit.ranges_revision = current_rev;
+                    edit.observed_revision = current_rev;
                     edit.confirm_discard = false;
                     edit.error = None;
                     self.preview_annotation(&mut edit);

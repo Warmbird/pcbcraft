@@ -209,7 +209,10 @@ and ask for confirmation before discarding unsaved range edits.
 Open **Current sheet's saved ranges** in **Annotate** to assign inclusive
 number limits to the open sheet. **Save sheet ranges** records one undoable
 sheet edit; it does not renumber existing parts. Unsaved range edits must be
-saved or discarded before previewing. Use an uppercase reference
+saved or discarded before previewing. If the design changes while you are
+editing saved ranges, **Save sheet ranges** is blocked and your draft is kept
+until you reload the saved ranges or keep the draft on the current revision.
+Use an uppercase reference
 prefix of one to four letters, or leave it blank as a fallback. A named
 rule wins over the fallback on the same sheet. If a sheet has no applicable
 rule, it looks for one on its parent, then further up the tree. Descendants
