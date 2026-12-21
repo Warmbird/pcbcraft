@@ -941,7 +941,7 @@ impl Work {
                     }
                     if let Some(options) = self.zone_options.get(*zone).and_then(Option::as_ref) {
                         let process = self.pad_process.get(&pad.name).map_or_else(crate::board::pad_process::Process::default, |&(p, _)| p);
-                        if process.resolve(options, pad.through_hole).0 == crate::board::pad_process::Connection::None {
+                        if process.resolve(options, pad.through_hole).0 == crate::board::zones::Connection::None {
                             return false;
                         }
                     }

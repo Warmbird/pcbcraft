@@ -4006,16 +4006,15 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
             }),
         )
         .unwrap();
-        let created = s
-            .apply(
-                "net_classes.create",
-                &json!({"name": "IsolatedInner", "thermal": {"connection": "none"}, "expected_revision": s.revision()}),
-            )
-            .unwrap();
-        let class_id = created["class"]["id"].as_str().unwrap().to_owned();
         s.apply(
-            "net_classes.assign",
-            &json!({"class": class_id, "target": pad1_net, "expected_revision": s.revision()}),
+            "net_classes.create",
+            &json!({"name": "IsolatedInner", "thermal": {"connection": "none"}, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+        let class_id = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "IsolatedInner").unwrap().id;
+        s.apply(
+            "nets.set_classes",
+            &json!({"target": pad1_net, "classes": [class_id], "expected_revision": s.revision()}),
         )
         .unwrap();
         let fill = crate::board::fill::compute(view(&s)).expect("net class connection=none must stabilize");
@@ -4052,7 +4051,7 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
         assert!(!fill.zones[0].islands.is_empty());
         let resolved = super::inner_lands::InnerLandResolution::for_fill(board_view, Some(&fill));
         assert!(
-            resolved.pad_land_on(&(fp_id, "1".to_owned()), in1).is_none(),
+            resolved.pad_layers(&fp_id, "1").unwrap().iter().find(|entry| entry.layer == in1).unwrap().land.is_none(),
             "pad process connection=none must leave In1 land removed"
         );
     }
