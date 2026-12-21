@@ -287,8 +287,10 @@ The Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
 Analyze tab and exposes `erc_report:run_again`, `erc_report:close`
 (or `erc_report:cancel` while running), and
 revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
-and `erc_report:report:REVISION:row:INDEX:remove`. Multi-unit appearances offer
-`show` only; finding headers and part IDs have no actions. Output Setup
+and `erc_report:report:REVISION:row:INDEX:remove`. Multi-unit and reference
+finding headers offer **Waive…** as `dialog:no_connect_check:waive:KEY` (see
+[ERC waivers](../schematic/erc-waivers.md)); multi-unit appearances offer
+`show` only, and part ID rows have no actions. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,

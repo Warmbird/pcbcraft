@@ -5060,8 +5060,9 @@ fn named_erc_reference_designator_rows_publish_revision_scoped_handles() {
 }
 
 /// Multi-unit consistency appearance rows publish revision-scoped
-/// `erc_report:report:REVISION:row:INDEX:show` handles in the unified row order, while finding
-/// headers and multi-part `Part:` rows publish no buttons and no multi-unit row offers `:remove`.
+/// `erc_report:report:REVISION:row:INDEX:show` handles in the unified row order, finding headers
+/// publish `dialog:no_connect_check:waive:KEY` (no `:show` or `:remove`), multi-part `Part:`
+/// rows publish no buttons, and no multi-unit row offers `:remove`.
 #[test]
 fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
     use crate::editor_view::DocumentTarget;
@@ -5144,6 +5145,8 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
         assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
     }
+    let waive_handle = format!("dialog:no_connect_check:waive:{}/{part_id}/3", erc::multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":waive_handle})).is_ok(), "missing or disabled {waive_handle}");
     assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:show").as_str()), "multi-unit header has no show: {names:?}");
     assert!(!names.contains(&format!("erc_report:report:{rev0}:row:0:remove").as_str()), "multi-unit header has no remove: {names:?}");
     for appearance in [1, 2] {
@@ -5258,6 +5261,8 @@ fn named_erc_multi_unit_consistency_rows_publish_revision_scoped_handles() {
         assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
     }
+    let waive_handle = format!("dialog:no_connect_check:waive:unit_value_mismatch/U1/{}", parts.join(","));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":waive_handle})).is_ok(), "missing or disabled {waive_handle}");
     for non_button in [0, 3, 4] {
         assert!(!names.contains(&format!("erc_report:report:{rev2}:row:{non_button}:show").as_str()), "row {non_button} has no show: {names:?}");
         assert!(!names.contains(&format!("erc_report:report:{rev2}:row:{non_button}:remove").as_str()), "row {non_button} has no remove: {names:?}");
