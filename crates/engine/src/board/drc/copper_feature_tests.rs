@@ -1229,11 +1229,8 @@ fn copper_feature_findings_carry_measure_and_can_be_waived() {
         &json!({"at":{"x_nm":5_800_000,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}),
     )
     .unwrap();
-    s.apply(
-        ADD_VIA,
-        &json!({"at":{"x_nm":7 * MM,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_VIA, &json!({"at":{"x_nm":7 * MM,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}))
+        .unwrap();
     s.apply(
         ADD_TRACKS,
         &json!({
@@ -1249,11 +1246,8 @@ fn copper_feature_findings_carry_measure_and_can_be_waived() {
     let found = findings(&before, "connection_width");
     assert_eq!(found.len(), 1, "{before:#}");
     assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000}));
-    s.apply(
-        super::waivers::WAIVE_FINDING,
-        &json!({"board":board,"finding":found[0],"reason":"Reviewed neck","expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(super::waivers::WAIVE_FINDING, &json!({"board":board,"finding":found[0],"reason":"Reviewed neck","expected_revision":s.revision()}))
+        .unwrap();
     let after = s.check_design(&params).unwrap();
     assert!(findings(&after, "connection_width").is_empty(), "{after:#}");
     assert_eq!(after["waived"].as_array().map(Vec::len), Some(1), "{after:#}");
