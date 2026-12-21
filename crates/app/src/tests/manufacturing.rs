@@ -628,6 +628,8 @@ fn drill_map_menu_edits_symbols_and_exports_drill_map_zip_for_review() {
     let target = before.board_target().unwrap();
     assert_eq!(before.board_view(target).unwrap().drill_map_symbols().get("pth:356000").map(String::as_str), Some("R2"));
 
+    // Open the saved ZIP manually below so only one pane offers source comparison.
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Drill map…");
     h.state_mut().fabrication_exports.drill_map.as_mut().unwrap().offset_mm = 2.5;
     click(&mut h, "Export ZIP with drill map");
