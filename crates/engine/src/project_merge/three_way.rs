@@ -29,11 +29,14 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "assembly_variants",
     "part_group_memberships",
     TIES,
+    INSULATION_REQUIREMENTS,
 ];
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
 const DECOUPLING: &str = "decoupling";
 /// The decoupling ties in that record, one per capacitor.
 const TIES: &str = "ties";
+/// Pairwise net-class insulation requirements, keyed by `(class_a, class_b)` and omitted when empty.
+const INSULATION_REQUIREMENTS: &str = "insulation_requirements";
 /// The replies of a review comment, which are read in the order they were written.
 const REPLIES: &str = "replies";
 /// Fields that together say where an object is. They are taken from one side.
@@ -285,6 +288,7 @@ impl Merger {
             ("footprints", Key::Number(id)) => with(format!("footprint-{id}")),
             ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
             (TIES, Key::Number(id)) => format!("The decoupling tie of {}", self.part(*id)),
+            (INSULATION_REQUIREMENTS, Key::Pair(class_a, class_b)) => format!("The insulation requirement between {class_a} and {class_b}"),
             (_, Key::Number(id)) => format!("object {id} in `{list}`"),
             (_, Key::Text(id)) => format!("{id} in `{list}`"),
             (_, Key::Pair(part, group)) => format!("part instance {part} in group {group} in `{list}`"),
@@ -297,7 +301,7 @@ impl Merger {
 enum Key {
     Number(u64),
     Text(String),
-    /// A membership row, by part instance and then group, the order in which they are saved.
+    /// A record keyed by an ordered pair of IDs, such as `(part_instance, group)` or `(class_a, class_b)`.
     Pair(Box<Key>, Box<Key>),
 }
 
@@ -313,8 +317,9 @@ impl std::fmt::Display for Key {
 
 /// Every record of a list with its identity, or `None` when the list is not a set of identified
 /// records: a path's points, for example, are one shape. A record is identified by its `id` or
-/// `component`, a decoupling tie by its `capacitor`, a part-group membership row by its
-/// `part_instance` and `group` together, and an item of a list in [`SELF_IDENTIFIED`] by itself.
+/// `component`, a decoupling tie by its `capacitor`, an insulation requirement by its
+/// `(class_a, class_b)` pair, a part-group membership row by its `part_instance` and `group`
+/// together, and an item of a list in [`SELF_IDENTIFIED`] by itself.
 fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> {
     let scalar = |id: &Value| match id {
         Value::Number(id) => id.as_u64().map(Key::Number),
@@ -323,6 +328,9 @@ fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> 
     };
     let identity = |item: &Value| match item {
         Value::Object(fields) if list == TIES => scalar(fields.get("capacitor")?),
+        Value::Object(fields) if list == INSULATION_REQUIREMENTS => {
+            Some(Key::Pair(Box::new(scalar(fields.get("class_a")?)?), Box::new(scalar(fields.get("class_b")?)?)))
+        }
         Value::Object(fields) => match (fields.get("id").or_else(|| fields.get("component")), fields.get("part_instance"), fields.get("group")) {
             (Some(id), _, _) => scalar(id),
             (None, Some(part), Some(group)) => Some(Key::Pair(Box::new(scalar(part)?), Box::new(scalar(group)?))),
