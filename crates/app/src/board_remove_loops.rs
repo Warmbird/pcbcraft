@@ -369,12 +369,7 @@ fn item_summary(tracks: usize, arcs: usize, vias: usize) -> String {
 
 /// Parse an optional UUID array parameter (`keep_tracks`) into a set.
 fn parse_uuid_set(value: Option<&Value>) -> BTreeSet<Uuid> {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s).ok()))
-        .collect()
+    value.and_then(Value::as_array).into_iter().flatten().filter_map(|item| item.as_str().and_then(|s| Uuid::parse_str(s).ok())).collect()
 }
 
 impl PcbApp {
@@ -495,11 +490,8 @@ impl PcbApp {
                 Some(nets) => format!("{} selected net{}", nets.len(), if nets.len() == 1 { "" } else { "s" }),
                 None => "All nets".to_owned(),
             };
-            let keep_note = if edit.keep_tracks.is_empty() {
-                "no keep_tracks set".to_owned()
-            } else {
-                format!("keep_tracks: {}", edit.keep_tracks.len())
-            };
+            let keep_note =
+                if edit.keep_tracks.is_empty() { "no keep_tracks set".to_owned() } else { format!("keep_tracks: {}", edit.keep_tracks.len()) };
             ui.label(format!("Revision {} · {net_scope} · {keep_note}", edit.snapshot.revision()));
             ui.label(shell::dim("Canvas: solid = retained copper, dashed = proposed removal, solid ring = retained via, dashed × = removed via."));
             if edit.preview.is_some() {

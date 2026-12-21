@@ -617,16 +617,10 @@ fn parallel_loops_board() -> (Harness<'static, PcbApp>, String, uuid::Uuid) {
     add(&mut h, vec![p(0, 0), p(2, 6), p(8, 6), p(10, 0)]);
     add(&mut h, vec![p(0, 0), p(2, -6), p(8, -6), p(10, 0)]);
     add(&mut h, vec![p(0, 0), p(3, 3), p(7, 3), p(10, 0)]);
-    let locked_seg = super::board_tracks::tracks(&h)
-        .into_iter()
-        .find(|t| t.start.y_nm == 3_000_000 && t.end.y_nm == 3_000_000)
-        .unwrap()
-        .id;
+    let locked_seg = super::board_tracks::tracks(&h).into_iter().find(|t| t.start.y_nm == 3_000_000 && t.end.y_nm == 3_000_000).unwrap().id;
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::SET_COPPER_LOCKED,
-        &json!({"board": target, "tracks": [locked_seg], "locked": true, "expected_revision": rev}),
-    );
+    h.state_mut()
+        .run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board": target, "tracks": [locked_seg], "locked": true, "expected_revision": rev}));
     h.run();
     (h, top, spine)
 }
