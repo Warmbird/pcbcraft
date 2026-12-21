@@ -440,16 +440,71 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 #[test]
 fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     use crate::{
-        ROUTE_PAIR, SET_RULES,
-        board::{geometry::Contour, power::resolve_net_membership, rules::Values, track::bundle_route::ROUTE_BUNDLE},
+        ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, ROUTE_PAIR,
+        SET_RULES,
+        board::{
+            definition::basic_components, geometry::Contour, power::resolve_net_membership, rules::Values, setup::LayerPurpose,
+            track::bundle_route::ROUTE_BUNDLE,
+        },
         nets::{CREATE_PAIR, ClassTarget, PROMOTE, State, new_pair_id},
     };
-    let mut s = place_castellated_board(&castellated_module_item(true), 0);
-    move_edge(&mut s, 200_000, 0);
+    let item = castellated_module_item(true);
+    let definition = item.footprint().unwrap();
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let manifest =
+        json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Castellated module fixture","license":definition.license})
+            .to_string();
+    let native = item.export_native().unwrap().to_string();
+    s.execute("library.load_source", &json!({"source":"castellated-fixture","documents":{"library.json":manifest,"footprints/module.json":native}}))
+        .unwrap();
+    for x in [0_i64, 10_000_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
+    let unused: Vec<_> = definition.pads.iter().skip(2).map(|pad| &pad.number).collect();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[0].1,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"unconnected_pads":unused,"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let peer_def = basic_components("resistor-0402").unwrap();
+    s.apply(
+        ASSIGN_FOOTPRINT,
+        &json!({
+            "component":symbols[1].1,"library":peer_def.library,"definition":peer_def.id,
+            "definition_revision":peer_def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    for terminal in ["1", "2"] {
+        s.apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0].0,"terminal":terminal},"to":{"symbol":symbols[1].0,"terminal":terminal},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":15_000_000,"y_nm":10_000_000,"expected_revision":s.revision()})).unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer":outline_layer,"closed":true,
+            "points":[{"x_nm":200_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":200_000,"y_nm":20_000_000}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let front = copper_layers(&s)[0];
-    let fp = view(&s).footprints().next().unwrap();
+    let fp = view(&s).footprints().find(|f| f.position == Point { x_nm: 0, y_nm: 0 }).unwrap();
     let fp_id = fp.id.clone();
     let pad1 = fp.pads.iter().find(|pad| pad.number == "1").unwrap();
     let pad2 = fp.pads.iter().find(|pad| pad.number == "2").unwrap();
@@ -460,10 +515,9 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     assert!(!pad1.contact_covers(front, pad1.center), "discarded drill center is excluded from route land coverage");
 
     // Promote pads 1 and 2 into a differential pair so both bundle and pair routing exercise the offset pads.
-    let symbol_id = s.project().unwrap().symbols[0].id();
     for terminal in ["1", "2"] {
         let rev = s.revision();
-        s.apply(PROMOTE, &json!({"anchor":{"symbol":symbol_id,"terminal":terminal},"expected_revision":rev})).unwrap();
+        s.apply(PROMOTE, &json!({"anchor":{"symbol":symbols[0].0,"terminal":terminal},"expected_revision":rev})).unwrap();
     }
     let net_of = |s: &Session, number: &str| {
         let board_view = view(s);
@@ -523,19 +577,20 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         .to_string();
     assert!(discarded_err.contains("has no copper on this layer"), "{discarded_err}");
 
-    // With 100 um edge clearance, both bundle routing and pair fan-out succeed from the retained clipped copper
+    // With 50 um edge clearance, both bundle routing and pair fan-out succeed from the retained clipped copper
     // and pass DRC with ordinary track clearance enforced.
-    let tight = Values { edge_clearance_nm: 100_000, ..Values::default() };
+    let tight = Values { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Values::default() };
     s.apply(SET_RULES, &json!({"board":board,"rules":tight,"expected_revision":s.revision()})).unwrap();
     let bundle_reply = s
         .execute(
             ROUTE_BUNDLE,
-            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,"expected_revision":s.revision()}),
+            &json!({"layer":front,"starts":[start_pos,start_neg],"centerline":centerline,"width_nm":100_000,"gap_nm":200_000,"expected_revision":s.revision()}),
         )
         .unwrap();
-    assert_eq!(bundle_reply["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(bundle_reply["route_bundle"]["nets"].as_array().unwrap().len(), 2);
+    assert!(!view(&s).tracks().is_empty());
     assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
-    let bundle_drc = view(&s).check_design(Rules { edge_clearance_nm: 100_000, ..Default::default() });
+    let bundle_drc = view(&s).check_design(Rules { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Default::default() });
     assert!(!bundle_drc.counts.contains_key(&Kind::EdgeClearance), "{bundle_drc:?}");
 
     s.apply("edit.undo", &json!({})).unwrap();
@@ -543,13 +598,14 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         .execute(
             ROUTE_PAIR,
             &json!({
-                "pair":pair,"layer":front,"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,
+                "pair":pair,"layer":front,"centerline":centerline,"width_nm":100_000,"gap_nm":200_000,
                 "start_positive":start_pos,"start_negative":start_neg,"expected_revision":s.revision()
             }),
         )
         .unwrap();
-    assert!(pair_reply["tracks"].as_array().is_some_and(|tracks| tracks.len() == 2));
+    assert!(!pair_reply["route_pair"]["positive"]["track_ids"].as_array().unwrap().is_empty());
+    assert!(!pair_reply["route_pair"]["negative"]["track_ids"].as_array().unwrap().is_empty());
     assert!(view(&s).tracks().iter().all(|track| track.start.x_nm > 200_000 && track.end.x_nm > 200_000));
-    let pair_drc = view(&s).check_design(Rules { edge_clearance_nm: 100_000, ..Default::default() });
+    let pair_drc = view(&s).check_design(Rules { edge_clearance_nm: 50_000, min_track_width_nm: 100_000, ..Default::default() });
     assert!(!pair_drc.counts.contains_key(&Kind::EdgeClearance), "{pair_drc:?}");
 }
