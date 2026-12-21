@@ -453,11 +453,8 @@ fn bus_hierarchical_label_obstacle_uses_literal_text_width() {
     let bus_label = view.hierarchical_labels().iter().find(|label| label.bus).expect("bus label");
     let scalar_label = view.hierarchical_labels().iter().find(|label| !label.bus).expect("scalar label");
     let scene = Scene::new(&view);
-    let bus_obstacle = scene
-        .obstacles
-        .iter()
-        .find(|o| o.kind == Kind::HierarchicalLabel && &*o.id == format!("label-{}", bus_label.id))
-        .expect("bus obstacle");
+    let bus_obstacle =
+        scene.obstacles.iter().find(|o| o.kind == Kind::HierarchicalLabel && &*o.id == format!("label-{}", bus_label.id)).expect("bus obstacle");
     let scalar_obstacle = scene
         .obstacles
         .iter()
