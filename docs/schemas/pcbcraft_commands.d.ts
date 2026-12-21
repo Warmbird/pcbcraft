@@ -2974,6 +2974,14 @@ export interface CommandSignatures {
       "zones"?: Array<string>;
     };
   }): unknown;
+  "pcb.gloss_tracks"(options: {
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "scope"?: "selected";
+    "strength"?: ("off" | "weak" | "strong");
+    "tracks": Array<string>;
+  }): unknown;
   "pcb.import_artwork"(options: {
     "anchor"?: ("file_origin" | "center" | "top_left" | "top_right" | "bottom_left" | "bottom_right");
     "board"?: string;
@@ -4335,6 +4343,97 @@ export interface CommandSignatures {
     });
     "expected_revision"?: number;
   }): unknown;
+  "pcb.retrace_tracks"(options: ({
+    "all_routes"?: boolean;
+    "board": string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "largest_fit"?: boolean;
+    "match_preferred"?: boolean;
+    "reviewed"?: Record<string, {
+      "new_width_nm": number;
+      "old_width_nm": number;
+      "requested_width_nm": number;
+      "revision": number;
+    }>;
+    "target"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "targets"?: Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
+    "tracks"?: Array<string>;
+    "widen"?: {
+      "steps_nm": Record<string, Array<number>>;
+    };
+    "widen_scope"?: ("segment" | "whole_track");
+  } & ({
+    "all_routes"?: never;
+    "target"?: never;
+    "targets"?: never;
+    "tracks": unknown;
+  } | {
+    "all_routes"?: never;
+    "target": unknown;
+    "targets"?: never;
+    "tracks"?: never;
+  } | {
+    "all_routes"?: never;
+    "target"?: never;
+    "targets": unknown;
+    "tracks"?: never;
+  } | {
+    "all_routes": unknown;
+    "target"?: never;
+    "targets"?: never;
+    "tracks"?: never;
+  }))): unknown;
   "pcb.round_track_corners"(options: ({
     "board"?: string;
     "dry_run"?: boolean;
