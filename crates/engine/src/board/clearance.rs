@@ -537,7 +537,7 @@ impl ClearanceQuery {
                         continue;
                     }
                     let (first, second) = (index.min(other), index.max(other));
-                    let Some(decision) = self.geometry.evaluate(first, second, margin).filter(|decision| decision.clearance_violation) else {
+                    let Some(decision) = self.geometry.evaluate_margin(first, second, margin).filter(|decision| decision.clearance_violation) else {
                         continue;
                     };
                     let found = (decision.gap_nm.max(0.), first, second);
@@ -1592,11 +1592,21 @@ impl BoardGeometry {
         })
     }
 
+    /// Evaluate shape separation against a fixed search margin without substituting rule areas,
+    /// preserving layer, island, net and tie exclusions for physical clearance measurement.
+    pub(super) fn evaluate_margin(&self, i: usize, j: usize, margin_nm: i64) -> Option<Decision> {
+        self.evaluate_pair(i, j, margin_nm, false)
+    }
+
     /// Evaluate shape separation independently of the candidate-enumeration strategy.
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
+        self.evaluate_pair(i, j, clearance_nm, true)
+    }
+
+    fn evaluate_pair(&self, i: usize, j: usize, clearance_nm: i64, scoped: bool) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let rule = if a.mechanical || b.mechanical {
+            let rule = if !scoped || a.mechanical || b.mechanical {
                 super::rule_area::Explanation { clearance_nm, area: None }
             } else {
                 self.resolve_area(&a.contour, &a.layers, b, clearance_nm).with_floor(a.local_clearance_nm)

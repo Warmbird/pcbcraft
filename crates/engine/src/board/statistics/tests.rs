@@ -5,7 +5,7 @@ use crate::board::{
     test_points::SET_TEST_POINT,
     track::tests::{copper_layers, routed_fixture, view},
 };
-use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, error_codes::ErrorCode};
+use crate::{ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, SET_RULES, error_codes::ErrorCode};
 
 const MM: i64 = 1_000_000;
 
@@ -103,6 +103,34 @@ fn the_smallest_clearance_agrees_with_the_clearance_query() {
     let at =
         |clearance_nm| s.clearance_query(target, clearance_nm).unwrap().pairs().decisions.into_iter().filter(|pair| pair.clearance_violation).count();
     assert_eq!((at(400_000), at(400_001)), (0, 1), "the query flags the pair exactly above the reported gap");
+
+    // Rule areas change DRC spacing, never the physical gap reported in board statistics.
+    let mut covered = bare();
+    via(&mut covered, 0, 0, 600_000, 300_000);
+    via(&mut covered, 1, 0, 600_000, 300_000);
+    let before = report(&mut covered)["smallest"]["clearance"]["value"].clone();
+    assert_eq!(before["value_nm"], 400_000.);
+    let board = view(&covered).target.board;
+    let mut area = json!({"id":uuid::Uuid::from_u128(42),"name":"Field","layers":copper_layers(&covered),"containment":"entire",
+        "outline":{"min":{"x_nm":-MM,"y_nm":-MM},"max":{"x_nm":2 * MM,"y_nm":MM}},"clearance_nm":300_000});
+    let set_area = |s: &mut Session, area: &Value| {
+        let params = json!({"board":board,"rules":crate::board::rules::Values::default(),"rule_areas":[area],"expected_revision":s.revision()});
+        s.apply(SET_RULES, &params).unwrap();
+    };
+    let clearance_violations = |s: &Session| {
+        let report = s.check_design(&json!({})).unwrap();
+        report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "clearance").count()
+    };
+    set_area(&mut covered, &area);
+    let query = covered.clearance_query_with_rules(view(&covered).target, &json!({})).unwrap();
+    let explanation = query.explain_clearance(0, 1).unwrap();
+    assert_eq!((explanation.clearance_nm, explanation.area.map(|a| a.name.as_str())), (300_000, Some("Field")));
+    assert_eq!(report(&mut covered)["smallest"]["clearance"]["value"], before);
+    assert_eq!(clearance_violations(&covered), 0);
+    area["clearance_nm"] = json!(500_000);
+    set_area(&mut covered, &area);
+    assert_eq!(report(&mut covered)["smallest"]["clearance"]["value"], before);
+    assert_eq!(clearance_violations(&covered), 1);
 }
 
 /// The search finds the same gap as measuring every pair, with copper of several nets and of
