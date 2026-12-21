@@ -661,10 +661,10 @@ fn command_search_remove_loops_reviews_selects_cancels_and_applies_with_undo() {
     h.run();
     wait_for_label(&mut h, "Selected: 0 of 0 eligible");
     assert_eq!(h.state().session.revision(), before_rev, "preview must not edit the board");
-    assert!(h.query_by_label_contains("ambiguous: identify the complete retained path with keep_tracks").is_some());
-    assert!(h.query_by_label_contains("Retained (solid):").is_some());
-    assert!(h.query_by_label_contains("Proposed removal (dashed):").is_some());
-    assert!(h.query_by_label_contains("locked track").is_some(), "protected copper exclusions must be shown");
+    assert!(h.query_all_by_label_contains("ambiguous: identify the complete retained path with keep_tracks").next().is_some());
+    assert!(h.query_all_by_label_contains("Retained (solid):").next().is_some());
+    assert!(h.query_all_by_label_contains("Proposed removal (dashed):").next().is_some());
+    assert!(h.query_all_by_label_contains("locked track").next().is_some(), "protected copper exclusions must be shown");
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     {
         let Dialog::RemoveLoops(edit) = &h.state().dialog else { panic!("Remove Loops dialog is open") };
@@ -685,7 +685,7 @@ fn command_search_remove_loops_reviews_selects_cancels_and_applies_with_undo() {
     h.key_press(Key::Enter);
     h.run();
     wait_for_label(&mut h, "Selected: 0 of 2 eligible");
-    assert!(h.query_by_label_contains("Selection ID:").is_some());
+    assert!(h.query_all_by_label_contains("Selection ID:").next().is_some());
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     h.get_by_label("Loop 1 · No net").click();
     h.run();
