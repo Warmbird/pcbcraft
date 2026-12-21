@@ -587,6 +587,16 @@ impl Assistant {
         self.chat.generation()
     }
 
+    #[cfg(feature = "plugins")]
+    pub(super) fn plugin_control(&self) -> Option<&crate::live_control::LiveControl> {
+        self.chat.plugin_control()
+    }
+
+    #[cfg(all(test, feature = "plugins"))]
+    pub(super) fn open_plugin_turn(&mut self, control: crate::live_control::LiveControl) {
+        self.chat.open_plugin_turn(control);
+    }
+
     /// Retain endpoint revocation and reply ownership for queued ordinary UI input.
     pub(super) fn automation_owner(&self, generation: u64) -> Option<crate::ui_automation::Owner> {
         self.chat.automation_owner(generation)
@@ -1325,7 +1335,9 @@ mod chat_tests {
         )?;
         app.assistant.detection = Some(Default::default());
         let script = Arc::new(Mutex::new(Script::default()));
-        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        // Ending the chat stops its endpoint, whose worker asks for one more repaint as it exits. That
+        // can land in any frame, so leave room for frames beyond the default limit of four.
+        let mut harness = Harness::builder().with_max_steps(16).with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         click(&mut harness, "Assistant");
         let ctx = harness.ctx.clone();
