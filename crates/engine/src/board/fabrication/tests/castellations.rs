@@ -403,7 +403,8 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     )
     .unwrap();
     assert_eq!(view(&s).tracks().len(), 2);
-    let (front_track, back_track) = (view(&s).tracks()[0].id, view(&s).tracks()[1].id);
+    let front_track = view(&s).tracks().iter().find(|track| track.layer == front).unwrap().id;
+    let back_track = view(&s).tracks().iter().find(|track| track.layer == back).unwrap().id;
     let lands = track::lands(view(&s));
     let (islands, _) = track::islands(&lands, view(&s).tracks(), view(&s).vias());
     assert_ne!(islands.tracks[&front_track], islands.pads[&(module_id.clone(), "10".to_owned())]);
