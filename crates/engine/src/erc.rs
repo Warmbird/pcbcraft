@@ -9,19 +9,30 @@
 //! `schematic.check_no_connects` response stay as they were. The second rule checks bus
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
-//! Two driver rules check undriven inputs and conflicting drivers. The last rule checks part footprints against pinned copies, built-ins and active libraries.
+//! The fourth reports nets with input pins but no driver ([`undriven_input::check`]), and the fifth
+//! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
+//! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
+//! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth checks part
+//! footprints against pinned copies, built-ins and active libraries ([`footprint::screen`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, library::sources::Catalog, no_connect};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use waivers::{Screen, StaleWaiver, Waived};
 
+mod budget;
 pub mod conflict_table;
 pub mod footprint;
 pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
+pub mod pin_conflict;
 pub mod undriven_input;
+pub mod voltage_rating;
+pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.
@@ -35,13 +46,19 @@ pub struct Rule {
     pub id: &'static str,
     /// Plain label for reports and the editor.
     pub title: &'static str,
-    evaluate: fn(&Project, &Catalog, u64) -> RuleResult,
+    evaluate: fn(&Project, &Catalog, u64, &mut Screen) -> RuleResult,
 }
 
 impl Rule {
-    /// Evaluate only this rule on `project` against `libraries`, stamped with `revision`. Read-only.
+    /// Evaluate only this rule on `project` against `libraries`, stamped with `revision`, with
+    /// every finding counted, waived or not. Read-only.
     pub fn evaluate(&self, project: &Project, libraries: &Catalog, revision: u64) -> RuleResult {
-        (self.evaluate)(project, libraries, revision)
+        self.screened(project, libraries, revision, &mut Screen::default())
+    }
+
+    /// Evaluate this rule, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn screened(&self, project: &Project, libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+        (self.evaluate)(project, libraries, revision, screen)
     }
 }
 
@@ -55,18 +72,24 @@ pub const BUS: Rule = Rule { id: "bus", title: "Bus names and entries", evaluate
 /// The hierarchy pairing rule: unmatched hierarchical labels on sheets without a parent placement.
 pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unmatched hierarchical labels", evaluate: hierarchy_pairing_rule };
 
+/// The per-net pin-type and hierarchical-interface conflict rule.
+pub const PIN_CONFLICT: Rule = Rule { id: pin_conflict::RULE_ID, title: "Pin-type and interface conflicts", evaluate: pin_conflict_rule };
+
 /// Warn once per resolved net containing inputs but no driver.
 pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
 
 /// Report conflicting physical drivers once per resolved net.
 pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
 
+/// The voltage rating rule: parts whose declared voltage is over the usable share of their rating.
+pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ratings", evaluate: voltage_rating_rule };
+
 /// Check that every board-eligible placed part has an assigned footprint that resolves from
 /// pinned copies, built-in definitions or active libraries.
 pub const FOOTPRINT: Rule = Rule { id: "footprint", title: "Part footprints", evaluate: footprint_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, FOOTPRINT];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, FOOTPRINT];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -74,31 +97,43 @@ pub fn rules() -> &'static [Rule] {
 }
 
 /// Reuse the existing focused evaluator; its report, keys and limits are unchanged.
-fn no_connect_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
-    RuleResult::NoConnectCheck(project.check_no_connects(revision))
+fn no_connect_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::NoConnectCheck(project.screen_no_connects(revision, screen))
 }
 
 /// Evaluate part footprint assignment and resolution.
-fn footprint_rule(project: &Project, libraries: &Catalog, revision: u64) -> RuleResult {
-    RuleResult::FootprintCheck(footprint::check(project, libraries, revision))
+fn footprint_rule(project: &Project, libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::FootprintCheck(footprint::screen(project, libraries, revision, screen))
 }
 
 /// Evaluate every sheet's buses and entries; the revision is stamped by the report.
-fn bus_rule(project: &Project, _libraries: &Catalog, _revision: u64) -> RuleResult {
-    RuleResult::BusCheck(project.check_buses())
+fn bus_rule(project: &Project, _libraries: &Catalog, _revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::BusCheck(project.check_buses(screen))
 }
 
 /// Report hierarchical labels on sheets without a parent placement across the project.
-fn hierarchy_pairing_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
-    RuleResult::HierarchyPairing(hierarchy_pairing::check(project, revision))
+fn hierarchy_pairing_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::HierarchyPairing(hierarchy_pairing::screen(project, revision, screen))
 }
 
-fn undriven_input_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
-    RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
+/// Report nets with an input pin and no driver.
+fn undriven_input_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::UndrivenInputCheck(undriven_input::screen(project, revision, screen))
 }
 
-fn multiply_driven_rule(project: &Project, _libraries: &Catalog, revision: u64) -> RuleResult {
-    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+/// Report nets whose drivers conflict.
+fn multiply_driven_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen))
+}
+
+/// Evaluate per-net pin-type and hierarchical-interface conflicts against the default table.
+fn pin_conflict_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen))
+}
+
+/// Compare the parts of every category with a rating rule.
+fn voltage_rating_rule(project: &Project, _libraries: &Catalog, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
 /// The output of one rule, in that rule's existing result shape.
@@ -115,6 +150,10 @@ pub enum RuleResult {
     UndrivenInputCheck(undriven_input::Report),
     /// Conflicting physical drivers.
     MultiplyDrivenCheck(multiply_driven::Report),
+    /// The per-net pin-type and hierarchical-interface conflict report.
+    PinConflictCheck(pin_conflict::Report),
+    /// Parts over their voltage limit, and parts that could not be compared.
+    VoltageRating(voltage_rating::Report),
     /// Missing or unresolved part footprints.
     FootprintCheck(footprint::Report),
 }
@@ -128,6 +167,8 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(report) => report.total_findings,
             Self::MultiplyDrivenCheck(report) => report.total_findings,
+            Self::PinConflictCheck(report) => report.total_findings,
+            Self::VoltageRating(report) => report.total_findings,
             Self::FootprintCheck(report) => report.total_findings,
         }
     }
@@ -141,6 +182,8 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,
             Self::MultiplyDrivenCheck(report) => report.total_errors,
+            Self::PinConflictCheck(report) => report.error_count,
+            Self::VoltageRating(report) => report.total_errors,
             Self::FootprintCheck(report) => report.total_findings,
         }
     }
@@ -153,6 +196,8 @@ impl RuleResult {
             Self::HierarchyPairing(report) => report.truncated,
             Self::UndrivenInputCheck(report) => report.truncated,
             Self::MultiplyDrivenCheck(report) => report.truncated,
+            Self::PinConflictCheck(report) => report.truncated,
+            Self::VoltageRating(report) => report.truncated,
             Self::FootprintCheck(report) => report.truncated,
         }
     }
@@ -197,6 +242,22 @@ impl RuleResult {
         }
     }
 
+    /// Return the pin-conflict report for this rule only.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        match self {
+            Self::PinConflictCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the voltage rating report, when it is that rule's result.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        match self {
+            Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
     /// This result as the footprint report, when it is the footprint rule's result.
     pub fn footprint(&self) -> Option<&footprint::Report> {
         match self {
@@ -223,7 +284,17 @@ pub struct Report {
     pub project: uuid::Uuid,
     pub revision: u64,
     pub rules: Vec<RuleRun>,
+    /// Findings that count: those a waiver covers are only in `waived`.
     pub total_findings: usize,
+    /// Accepted findings with their reasons, in rule order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<Waived>,
+    /// Whether `waived` leaves out entries, or places of a pin, to keep the report within one reply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waived_truncated: bool,
+    /// Waivers whose finding changed or is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_waivers: Vec<StaleWaiver>,
 }
 
 /// Whether a report describes the project as it is now.
@@ -271,6 +342,16 @@ impl Report {
     /// The undriven-input rule's report, if present in this run.
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         self.rules.iter().find_map(|run| run.result.undriven_input())
+    }
+
+    /// The pin-conflict rule's report.
+    pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
+        self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// The voltage rating rule's report, which the schematic findings list navigates.
+    pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
+        self.rules.iter().find_map(|run| run.result.voltage_rating())
     }
 
     /// The footprint rule's report, which lists missing or unresolved part footprints.
@@ -330,6 +411,8 @@ pub struct Progress {
 pub struct RunJob {
     source: Source,
     phase: u8,
+    screen: Screen,
+    footprint_screen: Screen,
     no_connect: no_connect::CheckJob,
     footprint: footprint::CheckJob,
     no_connect_report: Option<no_connect::Report>,
@@ -359,19 +442,20 @@ impl RunJob {
     /// Advance no-connect or footprint work by `budget` units (at least one). Yield once
     /// more before finalization so callers can cancel by dropping the job. The final call
     /// ignores `budget`: bus entries can initialize the entire named connectivity graph,
-    /// hierarchy pairing sorts unmatched labels, and driver checks scan the nets. None yields.
+    /// hierarchy pairing sorts unmatched labels, and driver, pin-conflict and voltage-rating
+    /// checks scan the nets. None yields.
     pub fn step(&mut self, budget: usize) -> bool {
         let budget = budget.max(1);
         match self.phase {
             0 => {
-                if self.no_connect.step(budget) {
+                if self.no_connect.step(budget, &mut self.screen) {
                     self.no_connect_report = self.no_connect.take_report();
                     self.phase = 1;
                 }
                 false
             }
             1 => {
-                if self.footprint.step(budget) {
+                if self.footprint.step(budget, &mut self.footprint_screen) {
                     self.phase = 2;
                 }
                 false
@@ -379,10 +463,14 @@ impl RunJob {
             2 => {
                 if let (Some(nc), Some(fp)) = (self.no_connect_report.take(), self.footprint.take_report()) {
                     let project = &self.source.snapshot;
-                    let bus = project.check_buses();
-                    let pairing = hierarchy_pairing::check(project, self.source.revision);
-                    let inputs = undriven_input::check(project, self.source.revision);
-                    let drivers = multiply_driven::check(project, self.source.revision);
+                    let revision = self.source.revision;
+                    let bus = project.check_buses(&mut self.screen);
+                    let pairing = hierarchy_pairing::screen(project, revision, &mut self.screen);
+                    let inputs = undriven_input::screen(project, revision, &mut self.screen);
+                    let drivers = multiply_driven::screen(project, revision, &mut self.screen);
+                    let conflicts = project.screen_pin_conflicts(revision, &ConflictTable::defaults(), &mut self.screen);
+                    let ratings = voltage_rating::screen(project, revision, &mut self.screen);
+                    self.screen.merge_tail(std::mem::take(&mut self.footprint_screen));
                     let rules = vec![
                         RuleRun {
                             rule: NO_CONNECT.id,
@@ -420,6 +508,20 @@ impl RunJob {
                             result: RuleResult::MultiplyDrivenCheck(drivers),
                         },
                         RuleRun {
+                            rule: PIN_CONFLICT.id,
+                            title: PIN_CONFLICT.title,
+                            total_findings: conflicts.total_findings,
+                            truncated: conflicts.truncated,
+                            result: RuleResult::PinConflictCheck(conflicts),
+                        },
+                        RuleRun {
+                            rule: VOLTAGE_RATING.id,
+                            title: VOLTAGE_RATING.title,
+                            total_findings: ratings.total_findings,
+                            truncated: ratings.truncated,
+                            result: RuleResult::VoltageRating(ratings),
+                        },
+                        RuleRun {
                             rule: FOOTPRINT.id,
                             title: FOOTPRINT.title,
                             total_findings: fp.total_findings,
@@ -428,7 +530,18 @@ impl RunJob {
                         },
                     ];
                     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-                    self.report = Some(Report { project: self.source.snapshot.id(), revision: self.source.revision, rules, total_findings });
+                    let (waived, stale_waivers) = std::mem::take(&mut self.screen).finish();
+                    let mut report = Report {
+                        project: self.source.snapshot.id(),
+                        revision,
+                        rules,
+                        total_findings,
+                        waived,
+                        waived_truncated: false,
+                        stale_waivers,
+                    };
+                    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+                    self.report = Some(report);
                 }
                 self.phase = 3;
                 true
@@ -443,17 +556,22 @@ impl RunJob {
     }
 }
 
-/// Evaluate every registered rule on `project` against `libraries`, stamped with `revision`. Read-only.
+/// Evaluate every registered rule on `project` against `libraries`, stamped with `revision`, and
+/// apply its waivers. Read-only.
 pub fn run(project: &Project, libraries: &Catalog, revision: u64) -> Report {
+    let mut screen = Screen::new(project.erc_waivers());
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.evaluate(project, libraries, revision);
+            let result = rule.screened(project, libraries, revision, &mut screen);
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let (waived, stale_waivers) = screen.finish();
+    let mut report = Report { project: project.id(), revision, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 impl Session {
@@ -494,9 +612,15 @@ impl Session {
             library_identity: libraries.cache_identity(),
             library_generation: libraries.generation(),
         };
+        let screen = Screen::new(snapshot.erc_waivers());
+        let footprint_screen = Screen::filtered(snapshot.erc_waivers(), |id| {
+            id.sheet.is_none() && (id.key.starts_with("missing_footprint/") || id.key.starts_with("footprint_not_found/"))
+        });
         Ok(RunJob {
             source,
             phase: 0,
+            screen,
+            footprint_screen,
             no_connect: no_connect::CheckJob::new(snapshot.clone(), revision),
             footprint: footprint::CheckJob::new(snapshot, libraries, revision),
             no_connect_report: None,
@@ -540,7 +664,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => json!(budget::current(&report)),
         })
     }
 }

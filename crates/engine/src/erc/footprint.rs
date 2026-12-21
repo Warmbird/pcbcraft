@@ -7,6 +7,7 @@
 //! component-ID ordering so two runs on the same revision and library catalog serialize to
 //! identical bytes.
 
+use super::waivers::{self, Screen};
 use crate::{
     PartInstance, Project, SheetTarget,
     board::{FOOTPRINT_DEFINITION, FOOTPRINT_REVISION, assignment::Assignment},
@@ -123,7 +124,7 @@ fn materialize_appearances(project: &Project, units: &[(usize, usize)]) -> Vec<A
 }
 
 /// Evaluate one logical component's footprint assignment and resolution.
-/// Shared by [`check`] and [`CheckJob`] so synchronous and resumable runs emit identical bytes.
+/// Shared by [`screen`] and [`CheckJob`] so synchronous and resumable runs emit identical bytes.
 fn check_component(
     project: &Project,
     libraries: &Catalog,
@@ -131,6 +132,7 @@ fn check_component(
     part: &PartInstance,
     units: &[(usize, usize)],
     report: &mut Report,
+    screen: &mut Screen,
 ) {
     if part.metadata.attributes.exclude_from_board || units.is_empty() {
         return;
@@ -146,53 +148,56 @@ fn check_component(
         Assigned::None
     };
 
-    match assigned {
-        Assigned::None => {
-            if report.findings.len() < MAX_FINDINGS {
-                let target = Target { part: part.id(), reference: part.reference().to_owned() };
-                let appearances = materialize_appearances(project, units);
-                report.finding("missing_footprint", target, None, appearances);
-            } else {
-                report.record_truncated();
-            }
-        }
+    let (rule, footprint, circuit): (&'static str, Option<FootprintRef>, Vec<String>) = match assigned {
+        Assigned::None => ("missing_footprint", None, vec!["missing_footprint".into()]),
         Assigned::Catalog { library, definition, revision } => {
-            if !is_footprint_resolved(project, libraries, library, definition, revision) {
-                if report.findings.len() < MAX_FINDINGS {
-                    let target = Target { part: part.id(), reference: part.reference().to_owned() };
-                    let appearances = materialize_appearances(project, units);
-                    report.finding(
-                        "footprint_not_found",
-                        target,
-                        Some(FootprintRef { library: Some(library.to_owned()), definition: definition.to_owned(), revision }),
-                        appearances,
-                    );
-                } else {
-                    report.record_truncated();
-                }
+            if is_footprint_resolved(project, libraries, library, definition, revision) {
+                return;
             }
+            (
+                "footprint_not_found",
+                Some(FootprintRef { library: Some(library.to_owned()), definition: definition.to_owned(), revision }),
+                vec![library.to_owned(), definition.to_owned(), revision.to_string()],
+            )
         }
         Assigned::Legacy { definition, revision } => {
-            if definition != FOOTPRINT_DEFINITION || revision != FOOTPRINT_REVISION {
-                if report.findings.len() < MAX_FINDINGS {
-                    let target = Target { part: part.id(), reference: part.reference().to_owned() };
-                    let appearances = materialize_appearances(project, units);
-                    report.finding(
-                        "footprint_not_found",
-                        target,
-                        Some(FootprintRef { library: None, definition: definition.to_owned(), revision }),
-                        appearances,
-                    );
-                } else {
-                    report.record_truncated();
-                }
+            if definition == FOOTPRINT_DEFINITION && revision == FOOTPRINT_REVISION {
+                return;
             }
+            (
+                "footprint_not_found",
+                Some(FootprintRef { library: None, definition: definition.to_owned(), revision }),
+                vec![String::new(), definition.to_owned(), revision.to_string()],
+            )
         }
+    };
+
+    let listed = report.findings.len() < MAX_FINDINGS;
+    if !listed && !screen.watches() {
+        report.record_truncated();
+        return;
+    }
+    let part_id = part.id();
+    let key = format!("{rule}/{part_id}");
+    if screen.covers(&key, None, || circuit, || {
+        let target = Target { part: part_id.clone(), reference: part.reference().to_owned() };
+        let appearances = materialize_appearances(project, units);
+        waivers::Finding::Footprint(Finding { key: key.clone(), rule, severity: "error", target, footprint: footprint.clone(), appearances })
+    }) {
+        return;
+    }
+    if listed {
+        let target = Target { part: part_id, reference: part.reference().to_owned() };
+        let appearances = materialize_appearances(project, units);
+        report.finding(rule, target, footprint, appearances);
+    } else {
+        report.record_truncated();
     }
 }
 
-/// Check every board-eligible placed part in `project` against `libraries`, stamped with `revision`.
-pub(crate) fn check(project: &Project, libraries: &Catalog, revision: u64) -> Report {
+/// Check every board-eligible placed part in `project` against `libraries`, stamped with `revision`,
+/// leaving out findings `screen` covers.
+pub(crate) fn screen(project: &Project, libraries: &Catalog, revision: u64, screen: &mut Screen) -> Report {
     let mut appearances_by_component: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
     for (sheet_index, sheet) in project.sheets.iter().enumerate() {
         for (symbol_index, symbol) in sheet.symbols.iter().enumerate() {
@@ -205,7 +210,7 @@ pub(crate) fn check(project: &Project, libraries: &Catalog, revision: u64) -> Re
 
     for part in project.components() {
         let Some(units) = appearances_by_component.remove(&part.ordinal) else { continue };
-        check_component(project, libraries, assignments, part, &units, &mut report);
+        check_component(project, libraries, assignments, part, &units, &mut report, screen);
     }
 
     report
@@ -247,7 +252,7 @@ impl CheckJob {
         (self.completed.min(self.total), self.total)
     }
 
-    pub(crate) fn step(&mut self, budget: usize) -> bool {
+    pub(crate) fn step(&mut self, budget: usize, screen: &mut Screen) -> bool {
         let budget = budget.max(1);
         match self.phase {
             0 => {
@@ -291,7 +296,7 @@ impl CheckJob {
                     processed += 1;
                     self.completed += 1;
                     if let Some(units) = self.appearances_by_component.remove(&ordinal) {
-                        check_component(&self.project, &self.libraries, assignments, part, &units, report);
+                        check_component(&self.project, &self.libraries, assignments, part, &units, report, screen);
                     }
                 }
                 let more = processed == budget

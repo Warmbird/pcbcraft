@@ -1,9 +1,6 @@
 //! Bounded ERC execution and dialog row caching for the schematic editor.
-use super::{Navigation, Row, rule_label};
-use pcbcraft_engine::{
-    Session, erc,
-    no_connect::{Appearance, Attachment, Report},
-};
+use super::{Row, Rows};
+use pcbcraft_engine::{Session, erc};
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -395,104 +392,5 @@ impl ErcRunner {
 
 /// Build all dialog rows once for one published ERC report using indexed component lookups.
 fn build_rows(session: &Session, report: &erc::Report) -> Vec<Row> {
-    let mut rows = Vec::new();
-    if let Some(no_connect) = report.no_connect() {
-        extend_no_connect_rows(session, no_connect, &mut rows);
-    }
-    if let Some(pairing) = report.hierarchy_pairing() {
-        rows.extend(pairing.findings.iter().map(|finding| {
-            let label = format!("{} ({})", finding.name, finding.child.sheet.path);
-            Row {
-                target: None,
-                summary: format!("{label} · {}", rule_label(finding.rule)),
-                show_label: format!("Show {label}"),
-                position: Some(Navigation::from(&finding.appearance)),
-                removable: false,
-            }
-        }));
-    }
-    if let Some(check) = report.undriven_input() {
-        rows.extend(check.findings.iter().map(|finding| {
-            let label = &finding.net_name;
-            Row {
-                target: None,
-                summary: format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers),
-                show_label: format!("Show {label}"),
-                position: finding.receivers.iter().flat_map(|pin| &pin.appearances).next().map(Navigation::from),
-                removable: false,
-            }
-        }));
-    }
-    if let Some(check) = report.multiply_driven() {
-        rows.extend(check.findings.iter().map(|finding| {
-            let label = &finding.net_name;
-            Row {
-                target: None,
-                summary: format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str()),
-                show_label: format!("Show {label}"),
-                position: finding.drivers.iter().flat_map(|pin| &pin.appearances).next().map(Navigation::from),
-                removable: false,
-            }
-        }));
-    }
-    if let Some(footprint) = report.footprint() {
-        extend_footprint_rows(footprint, &mut rows);
-    }
-    rows
-}
-
-fn extend_no_connect_rows(session: &Session, report: &Report, rows: &mut Vec<Row>) {
-    let project = session.project();
-    let pin_row = |target: &pcbcraft_engine::no_connect::Target, appearances: &[Appearance], issue: Option<&'static str>| {
-        let name = project.and_then(|p| p.component_by_id(&target.part)).map_or(target.part.as_str(), |part| part.reference());
-        let label = format!("{name} pin {}", target.terminal);
-        let detail = issue.map_or("Intentionally unconnected", rule_label);
-        Row {
-            target: Some(Attachment::Pin(target.clone())),
-            summary: format!("{label} · {detail}"),
-            show_label: format!("Show {label}"),
-            position: appearances.first().map(Navigation::from),
-            removable: !matches!(issue, Some("unconnected_pin" | "dangling_wire")),
-        }
-    };
-    rows.extend(report.findings.iter().map(|finding| pin_row(&finding.target, &finding.appearances, Some(finding.rule))));
-    rows.extend(report.markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| pin_row(&marker.target, &marker.appearances, None)));
-    rows.extend(report.wire_findings.iter().map(|finding| {
-        let detail = rule_label(finding.rule);
-        Row {
-            target: Some(Attachment::WireEnd(finding.target.clone())),
-            summary: format!("wire end · {detail}"),
-            show_label: "Show wire end".into(),
-            position: Some(Navigation::from(&finding.appearance)),
-            removable: finding.rule != "dangling_wire",
-        }
-    }));
-    rows.extend(report.wire_markers.iter().filter(|marker| marker.issues.is_empty()).map(|marker| Row {
-        target: Some(Attachment::WireEnd(marker.target.clone())),
-        summary: "wire end · Intentionally unconnected".into(),
-        show_label: "Show wire end".into(),
-        position: Some(Navigation::from(&marker.appearance)),
-        removable: true,
-    }));
-}
-
-fn extend_footprint_rows(report: &erc::footprint::Report, rows: &mut Vec<Row>) {
-    rows.extend(report.findings.iter().map(|finding| {
-        let label = if finding.target.reference.is_empty() { finding.target.part.as_str() } else { finding.target.reference.as_str() };
-        let detail = match finding.rule {
-            "missing_footprint" => "No footprint assigned".into(),
-            "footprint_not_found" => match &finding.footprint {
-                Some(footprint) => format!("Footprint {} could not be resolved", footprint.display_name()),
-                None => "Footprint could not be resolved".into(),
-            },
-            _ => "Footprint issue".into(),
-        };
-        Row {
-            target: None,
-            summary: format!("{label} · {detail}"),
-            show_label: format!("Show {label}"),
-            position: finding.appearances.first().map(Navigation::from),
-            removable: false,
-        }
-    }));
+    Rows::new(session.project()).of(report)
 }

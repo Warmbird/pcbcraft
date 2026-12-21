@@ -190,8 +190,8 @@ impl Project {
 
     /// Report each unmarked free end separately on one sheet directly without cloning the project.
     /// Marking an end suppresses only that warning; actual pin connectivity and other ERC/DRC rules
-    /// remain authoritative.
-    pub(super) fn check_wire_no_connects_sheet(&self, sheet_index: usize, report: &mut Report) {
+    /// remain authoritative. Findings `screen` covers are left out.
+    pub(super) fn check_wire_no_connects_sheet(&self, sheet_index: usize, report: &mut Report, screen: &mut Screen) {
         let Some(sheet) = self.sheets.get(sheet_index) else { return };
         if sheet.junctions.is_empty() {
             return;
@@ -224,15 +224,16 @@ impl Project {
             .collect();
         let entries = sheet.bus_entries.iter().map(|entry| entry.wire_end()).map(|at| (at.x_nm, at.y_nm)).collect();
         for (&id, &at) in sheet.junctions.iter() {
-            check_wire_junction(sheet, sheet_target, &degree, &owners, &named, &entries, id, at, report);
+            check_wire_junction(self, sheet, sheet_target, &degree, &owners, &named, &entries, id, at, report, screen);
         }
     }
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
+    /// Findings `screen` covers are left out.
+    pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
         for sheet_index in 0..self.sheets.len() {
-            self.check_wire_no_connects_sheet(sheet_index, report);
+            self.check_wire_no_connects_sheet(sheet_index, report, screen);
         }
     }
 }
@@ -242,6 +243,7 @@ impl Project {
 /// runs emit identical records in ascending junction-ID order.
 #[allow(clippy::too_many_arguments)]
 fn check_wire_junction(
+    project: &Project,
     sheet: &crate::sheets::SchematicSheet,
     sheet_target: SheetTarget,
     degree: &BTreeMap<u64, usize>,
@@ -251,6 +253,7 @@ fn check_wire_junction(
     id: u64,
     at: Point,
     report: &mut Report,
+    screen: &mut Screen,
 ) {
     let marked = sheet.no_connect_ends.contains(&id);
     let free = degree.get(&id) == Some(&1) && !entries.contains(&(at.x_nm, at.y_nm));
@@ -269,16 +272,20 @@ fn check_wire_junction(
         }
     }
     if let Some(rule) = rule {
+        let key = format!("{rule}/{}", target.junction);
+        let circuit = || {
+            let graph = project.borrowed_electrical_connectivity();
+            let net = graph.net_index_for_endpoint(WireEndpoint::Junction(id));
+            net.map(|net| waivers::counted(graph.net_names(net), waivers::pins_on_net(project, graph, net))).unwrap_or_default()
+        };
+        let finding = WireFinding { key: key.clone(), rule, severity: if marked { "error" } else { "warning" }, target, appearance };
+        if screen.covers(&key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {
+            return;
+        }
         report.total_findings += 1;
         report.total_errors += usize::from(marked);
         if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
-            report.wire_findings.push(WireFinding {
-                key: format!("{rule}/{}", target.junction),
-                rule,
-                severity: if marked { "error" } else { "warning" },
-                target,
-                appearance,
-            });
+            report.wire_findings.push(finding);
         }
     }
 }
@@ -304,7 +311,7 @@ pub(super) struct WireEndsJob {
 }
 
 impl WireEndsJob {
-    pub(super) fn step(&mut self, project: &Project, budget: usize, completed: &mut usize, report: &mut Report) -> bool {
+    pub(super) fn step(&mut self, project: &Project, budget: usize, completed: &mut usize, report: &mut Report, screen: &mut Screen) -> bool {
         let mut remaining = budget.max(1);
         while remaining > 0 && self.sheet_index < project.sheets.len() {
             let sheet = &project.sheets[self.sheet_index];
@@ -415,7 +422,7 @@ impl WireEndsJob {
                     for (&id, &at) in range.take(remaining) {
                         self.last_junction = Some(id);
                         processed += 1;
-                        check_wire_junction(sheet, sheet_target, &self.degree, &self.owners, &self.named, &self.entries, id, at, report);
+                        check_wire_junction(project, sheet, sheet_target, &self.degree, &self.owners, &self.named, &self.entries, id, at, report, screen);
                     }
                     *completed += processed;
                     remaining -= processed;
