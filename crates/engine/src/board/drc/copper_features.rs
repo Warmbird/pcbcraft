@@ -18,7 +18,7 @@
 //! Kernel operations (including bounds, offsets and booleans) are not time-sliced internally;
 //! the quota bounds calls, not their running time. Both hosts poll the same continuation.
 
-use super::{Findings, Kind, Point, Violation, mm};
+use super::{Findings, Kind, Point, Violation, mm, waivers::Measure};
 use crate::board::{
     clearance::{BoardGeometry, ObjectKind},
     fill::Fill,
@@ -31,7 +31,8 @@ use crate::board::{
 };
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cmp::Ordering as CmpOrdering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     f64::consts::TAU,
     future::Future,
     pin::Pin,
@@ -55,6 +56,10 @@ const ATTRIBUTION_GAP_NM: f64 = 100.0;
 const SLIVER_SEARCH_STEPS: u8 = 10;
 /// Tolerance (in nanometres) for strict `< limit` comparisons to avoid round-off false positives.
 const WIDTH_TOL_NM: f64 = 0.5;
+/// Maximum distinct edge-normal directions tested by the exact slab-width pre-check.
+const ISOLATED_SLAB_DIRS: usize = 32;
+/// Maximum cell splits in [`isolated_below_limit`] so spatial search is strictly bounded.
+const ISOLATED_SEARCH_CAP: usize = 2048;
 
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
@@ -370,6 +375,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                             items,
                             clearance: None,
                             nets: Vec::new(),
+                            measure: Some(Measure::new(width, limit)),
                         },
                     )
                     .await;
@@ -395,6 +401,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                             items,
                             clearance: None,
                             nets: Vec::new(),
+                            measure: Some(Measure::new(width, limit)),
                         },
                     )
                     .await;
@@ -450,6 +457,7 @@ async fn inspect_island(island: &Regions, members: &[MemberRegion], conn: Option
                                 items,
                                 clearance: None,
                                 nets: Vec::new(),
+                                measure: Some(Measure::new(width, limit)),
                             },
                         )
                         .await;
@@ -612,6 +620,7 @@ async fn straight_necks(ctx: &StraightNeckContext<'_>, found: &mut Findings, mar
                     items,
                     clearance: None,
                     nets: Vec::new(),
+                    measure: Some(Measure::new(width, ctx.limit)),
                 },
             )
             .await;
@@ -957,15 +966,23 @@ async fn precedes(v: &Violation, index: usize, other: (Kind, i64, i64, &[String]
     (v.items.len(), index) <= (other.3.len(), other.4)
 }
 
-/// Stream the same JSON bytes as Fingerprint::add. Copper findings have no nets, so items
-/// is the last serialized field. Only the retained page gets duplicate keys, at report finish.
-async fn publish(found: &mut Findings, mut v: Violation) {
+/// Stream the same JSON bytes as Fingerprint::add, including any trailing fields such as
+/// `measure`, after applying board waivers. Only the retained page gets duplicate keys, at
+/// report finish.
+async fn publish(found: &mut Findings, v: Violation) {
     use sha2::{Digest, Sha256};
+    let Some(mut v) = found.waivers.take(v) else { return };
+    const ITEMS_EMPTY: &[u8] = b",\"items\":[]";
     let names = std::mem::take(&mut v.items);
     let empty = serde_json::to_vec(&v).unwrap_or_default();
     let mut hash = Sha256::new();
-    debug_assert!(empty.ends_with(b"\"items\":[]}"));
-    hash.update(empty.strip_suffix(b"]}").unwrap_or_default());
+    let split = empty.windows(ITEMS_EMPTY.len()).position(|window| window == ITEMS_EMPTY);
+    debug_assert!(split.is_some());
+    let (prefix, suffix) = match split {
+        Some(pos) => empty.split_at(pos + ITEMS_EMPTY.len() - 1),
+        None => (empty.as_slice(), &[][..]),
+    };
+    hash.update(prefix);
     v.items = names;
     for (i, name) in v.items.iter().enumerate() {
         yield_unit().await;
@@ -976,7 +993,7 @@ async fn publish(found: &mut Findings, mut v: Violation) {
         }
         hash.update(serde_json::to_vec(name).unwrap_or_default());
     }
-    hash.update(b"]}");
+    hash.update(suffix);
     found.fingerprint.add_digest(&hash.finalize());
     let index = found.total;
     found.total += 1;
@@ -1049,6 +1066,7 @@ fn publishing_many_items_streams_names_and_preserves_pages() {
                 message: "narrow".into(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: Some(Measure::new(100_000.0, 150_000)),
             };
             expected.push(v.clone());
             let mut task = std::pin::pin!(publish(&mut actual, v));
@@ -1402,7 +1420,31 @@ async fn classify_edge(edge: GeomEdge, opened: &Regions, opened_islands: &[Regio
 struct BoundaryPartition {
     contact_runs: usize,
     contact_endpoints: Vec<[f64; 2]>,
+    contact_midpoints: Vec<[f64; 2]>,
     free_walls: Vec<Vec<GeomEdge>>,
+}
+
+async fn run_midpoint(edges: &[GeomEdge]) -> Option<[f64; 2]> {
+    let mut total = 0.0;
+    for edge in edges {
+        yield_unit().await;
+        total += edge.length();
+    }
+    if total <= 0.0 {
+        return edges.first().map(GeomEdge::start);
+    }
+    let half = total * 0.5;
+    let mut acc = 0.0;
+    for edge in edges {
+        yield_unit().await;
+        let len = edge.length();
+        if acc + len >= half && len > 0.0 {
+            let t = ((half - acc) / len).clamp(0.0, 1.0);
+            return Some(edge.sample(t));
+        }
+        acc += len;
+    }
+    edges.last().map(GeomEdge::end)
 }
 
 async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[Regions]) -> BoundaryPartition {
@@ -1433,6 +1475,7 @@ async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_island
     }
     let mut contact_runs = 0;
     let mut contact_endpoints = Vec::new();
+    let mut contact_midpoints = Vec::new();
     let mut free_walls = Vec::new();
     for i in 0..runs.len() {
         yield_unit().await;
@@ -1443,6 +1486,9 @@ async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_island
                 if let (Some(first), Some(last)) = (run_edges.first(), run_edges.last()) {
                     contact_endpoints.push(first.start());
                     contact_endpoints.push(last.end());
+                    if let Some(mid) = run_midpoint(run_edges).await {
+                        contact_midpoints.push(mid);
+                    }
                 }
                 // Check if the next run is a DIFFERENT contact island with no free edge between.
                 let next_idx = (i + 1) % runs.len();
@@ -1477,7 +1523,7 @@ async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_island
     while runs.pop().is_some() {
         yield_unit().await;
     }
-    BoundaryPartition { contact_runs, contact_endpoints, free_walls }
+    BoundaryPartition { contact_runs, contact_endpoints, contact_midpoints, free_walls }
 }
 
 async fn release_boundaries(mut boundaries: Vec<Boundary>) {
@@ -1552,15 +1598,17 @@ async fn neck_width(
         let entry_b = part.contact_endpoints[1];
         let entry_width = dist(entry_a, entry_b);
         let entry_mid = [(entry_a[0] + entry_b[0]) * 0.5, (entry_a[1] + entry_b[1]) * 0.5];
+        let contact_mid = part.contact_midpoints.first().copied().unwrap_or(entry_mid);
         // Also check the narrowest cross-section along the free wall if the neck pinches further
-        // before reaching the pad/via.
+        // before reaching the pad/via. Prefer an in-candidate throat midpoint when it ties the
+        // entry width, and keep the marker on the contact boundary otherwise.
         let mut best_w = entry_width;
-        let mut best_pt = entry_mid;
+        let mut best_pt = contact_mid;
         if let Some(wall) = part.free_walls.first()
             && let Some((pinch_w, pinch_pt)) = narrowest_peninsula_throat(wall, entry_mid, opened, members, parent, candidate).await
-            && pinch_w < best_w
+            && pinch_w <= best_w + 0.05
         {
-            best_w = pinch_w;
+            best_w = best_w.min(pinch_w);
             best_pt = pinch_pt;
         }
         if best_w + WIDTH_TOL_NM < limit_nm as f64 {
@@ -1688,45 +1736,168 @@ async fn is_protruding_sliver(opened: &Regions, opened_islands: &[Regions], cand
     max_protrusion > limit_nm as f64
 }
 
+#[derive(Clone, Copy)]
+struct SearchCell {
+    upper: f64,
+    rect: [f64; 4],
+}
+
+impl PartialEq for SearchCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.upper.to_bits() == other.upper.to_bits()
+    }
+}
+
+impl Eq for SearchCell {}
+
+impl PartialOrd for SearchCell {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SearchCell {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.upper.total_cmp(&other.upper)
+    }
+}
+
+/// Exact directional slab-width pre-check: if a disk of diameter `limit_nm - WIDTH_TOL_NM`
+/// fits anywhere inside `island`, then the projection of `island` onto every unit direction
+/// must span at least that diameter. Testing up to `ISOLATED_SLAB_DIRS` distinct straight-edge
+/// normals resolves straight, rotated, and stadium-capped strips in a single bounded pass.
+async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
+    yield_unit().await;
+    let boundaries = island.boundaries().ok()?;
+    let mut edges = Vec::new();
+    let mut candidates: Vec<(f64, [f64; 2])> = Vec::new();
+    for boundary in &boundaries {
+        yield_unit().await;
+        for edge in GeomEdge::from_boundary_loop(&boundary.outer) {
+            yield_unit().await;
+            edges.push(edge);
+            if let GeomEdge::Line(a, b) = edge {
+                let d = sub(b, a);
+                let len = hypot(d);
+                if len > 1e-3 {
+                    candidates.push((len, [-d[1] / len, d[0] / len]));
+                }
+            }
+        }
+    }
+    release_boundaries(boundaries).await;
+    if edges.is_empty() || candidates.is_empty() {
+        return Some(false);
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut dirs: Vec<[f64; 2]> = Vec::new();
+    for &(_, n) in &candidates {
+        yield_unit().await;
+        if dirs.len() >= ISOLATED_SLAB_DIRS {
+            break;
+        }
+        if dirs.iter().all(|&prev| cross(prev, n).abs() > 1e-4) {
+            dirs.push(n);
+        }
+    }
+    let threshold = limit_nm as f64 - WIDTH_TOL_NM;
+    for n in dirs {
+        yield_unit().await;
+        let mut min_p = f64::INFINITY;
+        let mut max_p = f64::NEG_INFINITY;
+        let neg_n = [-n[0], -n[1]];
+        for &edge in &edges {
+            yield_unit().await;
+            match edge {
+                GeomEdge::Line(a, b) => {
+                    let pa = dot(a, n);
+                    let pb = dot(b, n);
+                    min_p = min_p.min(pa).min(pb);
+                    max_p = max_p.max(pa).max(pb);
+                }
+                GeomEdge::Arc { center, radius, start_angle, sweep, start, end } => {
+                    let ps = dot(start, n);
+                    let pe = dot(end, n);
+                    min_p = min_p.min(ps).min(pe);
+                    max_p = max_p.max(ps).max(pe);
+                    let pc = dot(center, n);
+                    if arc_accepts(n, start_angle, sweep) {
+                        max_p = max_p.max(pc + radius);
+                    }
+                    if arc_accepts(neg_n, start_angle, sweep) {
+                        min_p = min_p.min(pc - radius);
+                    }
+                }
+            }
+        }
+        if max_p - min_p < threshold {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// An eroded core can collapse to a point or split before the final integer offset.
 /// Check the whole island, not just the component containing the initial sample.
-/// Signed clearance is 1-Lipschitz, so the center clearance plus the half-diagonal
-/// bounds every possible disk radius in a cell. Split depth-first on the longer axis.
+/// First test exact directional slab widths along straight-edge normals (catching rotated
+/// strips immediately), then run a strictly bounded best-first branch-and-bound search
+/// (at most `ISOLATED_SEARCH_CAP` splits, using 1-Lipschitz clearance bounds).
 async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
+    if slab_below_limit(island, limit_nm).await? {
+        return Some(true);
+    }
     let required = (limit_nm as f64 - WIDTH_TOL_NM) * 0.5;
     yield_unit().await;
     let [x0, y0, x1, y1] = island.bounds_nm()?;
     // A qualifying disk must fit entirely inside the island's bounding box.
-    let mut cells = vec![[x0 + required, y0 + required, x1 - required, y1 - required]];
-    while let Some([left, bottom, right, top]) = cells.pop() {
-        yield_unit().await;
-        if left > right || bottom > top {
-            continue;
-        }
-        let center = [(left + right) * 0.5, (bottom + top) * 0.5];
-        let radius = -island.signed_point_margin_nm(center).ok().flatten()?;
+    let root = [x0 + required, y0 + required, x1 - required, y1 - required];
+    if root[0] > root[2] || root[1] > root[3] {
+        return Some(true);
+    }
+    let eval = |radius: f64, rect: [f64; 4]| {
+        let reach = (rect[2] - rect[0]).hypot(rect[3] - rect[1]) * 0.5;
+        (radius, reach, radius + reach)
+    };
+    yield_unit().await;
+    let root_center = [(root[0] + root[2]) * 0.5, (root[1] + root[3]) * 0.5];
+    let (radius, reach, upper) = eval(-island.signed_point_margin_nm(root_center).ok().flatten()?, root);
+    if upper < required {
+        return Some(true);
+    }
+    if radius >= required || reach <= 0.001 {
+        return Some(false);
+    }
+    let mut heap = BinaryHeap::new();
+    heap.push(SearchCell { upper, rect: root });
+    for _ in 0..ISOLATED_SEARCH_CAP {
+        let Some(SearchCell { rect: [left, bottom, right, top], .. }) = heap.pop() else {
+            return Some(true);
+        };
         let dx = right - left;
         let dy = top - bottom;
-        let reach = dx.hypot(dy) * 0.5;
-        if radius + reach < required {
-            continue;
-        }
-        // Do not report an unresolved tangency. Stop also at floating-point resolution.
-        if radius >= required || reach <= 0.001 {
-            return Some(false);
-        }
-        let [x, y] = center;
-        if dx >= dy && left < x && x < right {
-            cells.push([x, bottom, right, top]);
-            cells.push([left, bottom, x, top]);
+        let x = (left + right) * 0.5;
+        let y = (bottom + top) * 0.5;
+        let children = if dx >= dy && left < x && x < right {
+            [[left, bottom, x, top], [x, bottom, right, top]]
         } else if bottom < y && y < top {
-            cells.push([left, y, right, top]);
-            cells.push([left, bottom, right, y]);
+            [[left, bottom, right, y], [left, y, right, top]]
         } else {
             return Some(false);
+        };
+        for child in children {
+            yield_unit().await;
+            let center = [(child[0] + child[2]) * 0.5, (child[1] + child[3]) * 0.5];
+            let (radius, reach, upper) = eval(-island.signed_point_margin_nm(center).ok().flatten()?, child);
+            if upper < required {
+                continue;
+            }
+            if radius >= required || reach <= 0.001 {
+                return Some(false);
+            }
+            heap.push(SearchCell { upper, rect: child });
         }
     }
-    Some(true)
+    Some(heap.is_empty())
 }
 
 /// Search for a medial core, suspending before each kernel invocation.

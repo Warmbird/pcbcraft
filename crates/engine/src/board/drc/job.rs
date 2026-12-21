@@ -101,6 +101,10 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -126,7 +130,7 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(page),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
@@ -509,6 +513,7 @@ impl CheckJob {
                 }
             }
             15 => {
+                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
@@ -548,6 +553,7 @@ mod tests {
         // including the page fields.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
+            #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -707,6 +713,7 @@ mod tests {
                 items: Vec::new(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -736,6 +743,7 @@ mod tests {
                 items: Vec::new(),
                 clearance: None,
                 nets: Vec::new(),
+                measure: None,
             });
             assert!(findings.listed.len() <= bound);
         }

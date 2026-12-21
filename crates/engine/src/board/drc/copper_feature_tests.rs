@@ -1118,3 +1118,146 @@ fn primary_diff_with_detached_via_still_recovers_near_limit_bridge() {
         assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
     }
 }
+
+/// A single narrow neck joining a 0.400 mm circular pad/via to a 0.150 mm circular via
+/// (both uniform 0.100 mm and stepped 0.100 -> 0.120 mm tracks) must emit exactly one
+/// `connection_width` finding, with identical results in `check_design` and budget-1 `CheckJob`.
+#[test]
+fn curved_pad_to_limit_via_neck_reports_once() {
+    for stepped in [false, true] {
+        let (mut s, _) = board_with_net();
+        let top = copper_layers(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":5_800_000,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":7 * MM,"y_nm":5 * MM},"via_diameter_nm":150_000,"via_drill_nm":50_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        if stepped {
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":100_000,
+                    "points":[{"x_nm":5_800_000,"y_nm":5 * MM},{"x_nm":6_400_000,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":120_000,
+                    "points":[{"x_nm":6_400_000,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+        } else {
+            s.apply(
+                ADD_TRACKS,
+                &json!({
+                    "layer":top,
+                    "width_nm":100_000,
+                    "points":[{"x_nm":5_800_000,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+                    "expected_revision":s.revision()
+                }),
+            )
+            .unwrap();
+        }
+        let params = json!({"min_connection_width_nm":150_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "connection_width");
+        assert_eq!(found.len(), 1, "stepped={stepped}: expected 1 finding: {report:#}");
+        assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000}), "{found:?}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+/// A 10 mm long, 45-degree isolated copper strip at `limit - 1 nm` (99,999 nm) vs `limit`
+/// (100,000 nm) under `min_copper_sliver_nm = 100_000` must report exactly 1 vs 0 findings
+/// and complete in a bounded number of budget-1 `CheckJob` polls.
+#[test]
+fn near_limit_rotated_isolated_strip_stays_bounded_and_exact() {
+    for (width_nm, expected) in [(99_999_i64, 1_usize), (100_000_i64, 0_usize)] {
+        let (mut s, _) = board_with_net();
+        let top = copper_layers(&s)[0];
+        // ~10 mm diagonal track at 45 degrees (7.071 mm in x and y).
+        s.apply(
+            ADD_TRACKS,
+            &json!({
+                "layer":top,
+                "width_nm":width_nm,
+                "points":[{"x_nm":5 * MM,"y_nm":5 * MM},{"x_nm":12_071_068,"y_nm":12_071_068}],
+                "expected_revision":s.revision()
+            }),
+        )
+        .unwrap();
+        let params = json!({"min_copper_sliver_nm":100_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "copper_sliver");
+        assert_eq!(found.len(), expected, "width_nm={width_nm}: {report:#}");
+        if expected == 1 {
+            assert_eq!(found[0]["measure"], json!({"value":99_999,"limit":100_000}), "{found:?}");
+        }
+        let mut job = s.design_check_job(&params).unwrap();
+        let mut polls = 0_usize;
+        while !job.step(1) {
+            polls += 1;
+            assert!(polls < 20_000, "width_nm={width_nm}: isolated strip search exceeded poll bound");
+        }
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+/// Copper-feature findings carry `measure` and respect board waivers in both `check_design`
+/// and budget-1 `CheckJob`.
+#[test]
+fn copper_feature_findings_carry_measure_and_can_be_waived() {
+    let (mut s, _) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":5_800_000,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":7 * MM,"y_nm":5 * MM},"via_diameter_nm":400_000,"via_drill_nm":150_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer":top,
+            "width_nm":100_000,
+            "points":[{"x_nm":5_800_000,"y_nm":5 * MM},{"x_nm":7 * MM,"y_nm":5 * MM}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let params = json!({"board":board,"min_connection_width_nm":150_000});
+    let before = s.check_design(&params).unwrap();
+    let found = findings(&before, "connection_width");
+    assert_eq!(found.len(), 1, "{before:#}");
+    assert_eq!(found[0]["measure"], json!({"value":100_000,"limit":150_000}));
+    s.apply(
+        super::waivers::WAIVE_FINDING,
+        &json!({"board":board,"finding":found[0],"reason":"Reviewed neck","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let after = s.check_design(&params).unwrap();
+    assert!(findings(&after, "connection_width").is_empty(), "{after:#}");
+    assert_eq!(after["waived"].as_array().map(Vec::len), Some(1), "{after:#}");
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(1) {}
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), after);
+}
