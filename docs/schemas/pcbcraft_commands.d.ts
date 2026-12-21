@@ -2125,6 +2125,10 @@ export interface CommandSignatures {
     "mapping": Record<string, (string | Array<string>)>;
     "unconnected_pads"?: Array<string>;
   }): unknown;
+  "pcb.bind_castellations"(options: {
+    "board": string;
+    "expected_revision": number;
+  }): unknown;
   "pcb.board_mass"(options: {
     "board"?: string;
     "laminate_density_kg_m3"?: number;
@@ -2912,6 +2916,8 @@ export interface CommandSignatures {
     } | {
       "gerber_layers"?: unknown;
     })));
+    "drill_chart_offset_mm"?: number;
+    "drill_maps"?: boolean;
     "recipe"?: string;
     "variant"?: (null | string);
   }): unknown;
@@ -4936,6 +4942,11 @@ export interface CommandSignatures {
       "vertical": ("top" | "middle" | "bottom");
       "width_nm": number;
     };
+  }): unknown;
+  "pcb.set_drill_map_symbols"(options: {
+    "board": string;
+    "expected_revision": number;
+    "symbols": Record<string, string>;
   }): unknown;
   "pcb.set_footprint_reference_offset"(options: {
     "board"?: string;
