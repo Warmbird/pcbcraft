@@ -3555,10 +3555,11 @@ fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
         }),
     )
     .unwrap();
+    let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
     s.apply(
         ASSIGN_FOOTPRINT,
         &json!({
-            "component": symbols[1],
+            "component": components[1],
             "library": "original-padstack",
             "definition": "dual-face",
             "definition_revision": 1,
@@ -3569,7 +3570,7 @@ fn zone_only_via_and_pad_preview_apply_unfill_and_stale_or_failed_fill() {
     .unwrap();
     s.apply(
         PLACE_ASSIGNED_FOOTPRINT,
-        &json!({"component": symbols[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+        &json!({"component": components[1], "x_nm": 30_000_000, "y_nm": 10_000_000, "expected_revision": s.revision()}),
     )
     .unwrap();
     s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
