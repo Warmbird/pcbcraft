@@ -339,11 +339,10 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     .unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
-    // Place module at (0,0), R1 at (5mm, 15.7mm), and R2 at (2mm, 15.7mm) so R2 pad 1 overlaps only the detached top arm.
+    // Place module at (0,0) and R1 at (5mm, 15.7mm), add the outline and bind castellations so
+    // pad 10 is clipped, then place R2 at (2mm, 15.7mm) so R2 pad 1 overlaps only the detached top arm.
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":5_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
-        .unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
         .unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     s.apply(
@@ -357,6 +356,8 @@ fn castellated_detached_arm_pad_overlap_and_unroute_stay_isolated() {
     .unwrap();
     let board = view(&s).target.board;
     s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[2].1,"x_nm":2_000_000,"y_nm":15_700_000,"expected_revision":s.revision()}))
+        .unwrap();
 
     let layers = copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
