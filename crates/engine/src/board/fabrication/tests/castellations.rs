@@ -1297,6 +1297,8 @@ fn castellated_joined_profile_bindings_survive_unrelated_edits() {
     assert_eq!(bindings.len(), 10);
     assert!(bindings.values().all(|binding| binding.drawing() != outline), "the joined contour has its own identity");
     assert!(view(&s).fabrication_outputs().is_ok());
+    let edge_findings = |s: &Session| view(s).check_design(Rules::default()).counts.get(&Kind::EdgeClearance).copied();
+    let findings = edge_findings(&s);
 
     let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
     s.apply(
@@ -1308,6 +1310,7 @@ fn castellated_joined_profile_bindings_survive_unrelated_edits() {
     s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[r2],"expected_revision":s.revision()})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations, bindings);
     assert!(view(&s).fabrication_outputs().is_ok());
+    assert_eq!(edge_findings(&s), findings);
 
     s.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[module],"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.castellations.is_empty());
