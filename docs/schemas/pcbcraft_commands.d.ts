@@ -1828,6 +1828,53 @@ export interface CommandSignatures {
     };
     "board"?: string;
     "expected_revision": number;
+    "pad_stack"?: (({
+      "back_mask"?: ({
+        "diameter_nm"?: never;
+        "kind": "omitted";
+      } | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+      "copper"?: Array<{
+        "feature": ({
+          "diameter_nm"?: never;
+          "kind": "omitted";
+        } | {
+          "diameter_nm": number;
+          "kind": "circle";
+        });
+        "layer": ({
+          "index"?: never;
+          "side": "front";
+        } | {
+          "index"?: never;
+          "side": "back";
+        } | {
+          "index": number;
+          "side": "inner";
+        });
+      }>;
+      "front_mask"?: ({
+        "diameter_nm"?: never;
+        "kind": "omitted";
+      } | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+      "unconnected_lands"?: (("keep" | "remove") | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+    } & ({
+      "copper": unknown;
+    } | {
+      "unconnected_lands": unknown;
+    } | {
+      "front_mask": unknown;
+    } | {
+      "back_mask": unknown;
+    })) | null);
     "span"?: {
       "end": string;
       "start": string;
@@ -5169,6 +5216,64 @@ export interface CommandSignatures {
       "scope"?: never;
     });
     "vias": Array<string>;
+  }): unknown;
+  "pcb.set_via_pad_stack"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "pad_stack"?: (({
+      "back_mask"?: ({
+        "diameter_nm"?: never;
+        "kind": "omitted";
+      } | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+      "copper"?: Array<{
+        "feature": ({
+          "diameter_nm"?: never;
+          "kind": "omitted";
+        } | {
+          "diameter_nm": number;
+          "kind": "circle";
+        });
+        "layer": ({
+          "index"?: never;
+          "side": "front";
+        } | {
+          "index"?: never;
+          "side": "back";
+        } | {
+          "index": number;
+          "side": "inner";
+        });
+      }>;
+      "front_mask"?: ({
+        "diameter_nm"?: never;
+        "kind": "omitted";
+      } | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+      "unconnected_lands"?: (("keep" | "remove") | {
+        "diameter_nm": number;
+        "kind": "circle";
+      });
+    } & ({
+      "copper": unknown;
+    } | {
+      "unconnected_lands": unknown;
+    } | {
+      "front_mask": unknown;
+    } | {
+      "back_mask": unknown;
+    })) | null);
+    "pads"?: Array<{
+      "footprint": string;
+      "pad": string;
+    }>;
+    "unconnected_lands"?: ("keep" | "remove");
+    "vias"?: Array<string>;
   }): unknown;
   "pcb.set_via_protection"(options: {
     "board": string;
