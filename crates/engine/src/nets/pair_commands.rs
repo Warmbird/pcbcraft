@@ -499,7 +499,8 @@ impl Session {
             let value = if inspect {
                 inspect_fn(session)
             } else if let Some(pair) = &created {
-                json!({"revision":session.revision(),"pair":pair})
+                let inspected = pair.inspect_json().unwrap_or_else(|_| json!(pair));
+                json!({"revision":session.revision(),"pair":inspected})
             } else {
                 json!({"revision":session.revision()})
             };

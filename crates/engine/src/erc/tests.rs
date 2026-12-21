@@ -1200,8 +1200,8 @@ fn usb_p_wired_to_d_minus_reports_one_polarity_error_and_swapping_back_clears_it
     assert_eq!(finding.appearances.len(), 1);
     assert_eq!(finding.appearances[0].at, d_minus);
     assert_eq!(finding.message, "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1.");
-    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][5]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][7]["total_findings"], 1);
 
     // Swap USB_P back to D+ through the shared label-edit command: polarity error disappears.
     s.apply(
@@ -1271,7 +1271,7 @@ fn polarity_policies_and_independent_erc_waivers() {
         dp.polarity_findings[0].message,
         "Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1. The pair allows inversion."
     );
-    assert_eq!(ran["erc_report"]["rules"][5]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
+    assert_eq!(ran["erc_report"]["rules"][7]["result"]["differential_pair_check"]["polarity_findings"][0]["severity"], "information");
 
     // 4. Individual ERC waiver suppresses the finding independently of policy, and removing it restores it.
     set_policy(&mut s, "required");
@@ -1562,7 +1562,7 @@ fn differential_polarity_round_trips_through_project_save_and_authoring() {
     assert_eq!(draft["format"], "pcbcraft-library-item/21");
     draft["format"] = json!("pcbcraft-library-item/8");
     let error = authoring::Item::decode(draft.to_string().as_bytes()).unwrap_err();
-    assert!(error.contains("requires pcbcraft-library-item/21"), "{error}");
+    assert!(error.contains("require pcbcraft-library-item/21"), "{error}");
     let decoded = authoring::Item::decode(&encoded).unwrap();
     let mut native = decoded.export_native().unwrap();
     assert_eq!(native["format"], library::SYMBOL_FORMAT_V13);
@@ -1594,7 +1594,7 @@ fn differential_polarity_requires_new_symbol_format_without_upgrading_unmarked_e
     for version in 1..=12 {
         source["format"] = json!(format!("pcbcraft-symbol/{version}"));
         let error = library::parse_symbol(&source.to_string()).unwrap_err();
-        assert!(error.contains("requires pcbcraft-symbol/13"), "{error}");
+        assert!(error.contains("require pcbcraft-symbol/13"), "{error}");
     }
     source["format"] = json!(library::SYMBOL_FORMAT_V13);
     source["units"][0]["pins"].as_array_mut().unwrap().truncate(1);

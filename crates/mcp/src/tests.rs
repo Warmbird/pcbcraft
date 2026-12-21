@@ -770,7 +770,7 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(ran["status"], "current");
-    let dp_rule = &ran["erc_report"]["rules"][5];
+    let dp_rule = &ran["erc_report"]["rules"][7];
     assert_eq!(dp_rule["rule"], "differential_pair");
     assert_eq!(dp_rule["total_findings"], 1);
     let finding = &dp_rule["result"]["differential_pair_check"]["polarity_findings"][0];
@@ -790,7 +790,7 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     });
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update_req})).unwrap();
     let req = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
-    let req = &req["erc_report"]["rules"][5]["result"]["differential_pair_check"];
+    let req = &req["erc_report"]["rules"][7]["result"]["differential_pair_check"];
     assert_eq!(req["polarity_findings"][0]["severity"], "error");
     assert_eq!((req["total_findings"].clone(), req["total_errors"].clone()), (json!(1), json!(1)));
 
@@ -800,7 +800,7 @@ fn erc_differential_pair_polarity_swap_is_reported_through_mcp() {
     });
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":pcbcraft_engine::nets::UPDATE_PAIR,"params":update_inv})).unwrap();
     let info = crate::backend::call_session(&mut s, "engine.execute", &json!({"command":erc::RUN,"params":{},"inspect":false})).unwrap();
-    let info = &info["erc_report"]["rules"][5]["result"]["differential_pair_check"];
+    let info = &info["erc_report"]["rules"][7]["result"]["differential_pair_check"];
     assert_eq!(info["polarity_findings"][0]["severity"], "information");
     assert_eq!((info["total_findings"].clone(), info["total_errors"].clone()), (json!(1), json!(0)));
 

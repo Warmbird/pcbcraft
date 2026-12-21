@@ -48,7 +48,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
         if board {
             assert_eq!(stored["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
         }
-        assert_eq!(session.project().unwrap().inspect_net_registry().unwrap()["pairs"], json!([pair]));
+        assert_eq!(session.project().unwrap().inspect_net_registry().unwrap()["pairs"], json!([pair.inspect_json().unwrap()]));
         round_trip(&session);
         let packed = encode_packed(session.snapshot().unwrap()).unwrap();
         assert_eq!(encode_packed(decode_packed(&packed).unwrap().project).unwrap(), packed);

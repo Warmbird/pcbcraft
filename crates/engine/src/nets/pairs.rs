@@ -64,6 +64,14 @@ impl Pair {
     pub fn effective_polarity_policy(&self) -> PolarityPolicy {
         self.polarity_policy.unwrap_or(PolarityPolicy::Unspecified)
     }
+
+    /// Serialize the pair in the inspection shape, exposing the effective polarity policy
+    /// while keeping stored `polarity_policy` absent when unspecified.
+    pub fn inspect_json(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(self).map_err(|error| error.to_string())?;
+        value["effective_polarity_policy"] = serde_json::json!(self.effective_polarity_policy().as_str());
+        Ok(value)
+    }
 }
 
 /// How the electrical rules check treats a member wired to a pin of the opposite polarity.

@@ -16,11 +16,8 @@ fn symbol_arrays_keep_unique_terminals_and_integrated_leads() {
     let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     apply(&mut s, Action::Delete { objects: vec![3] });
     let mut pin = s.snapshot().objects[&1].clone();
-    let Primitive::Pin { appearance, partner_terminal_id, role, .. } = &mut pin else { panic!() };
-    let polarity = crate::schematic::DifferentialPolarity::Negative;
+    let Primitive::Pin { appearance, .. } = &mut pin else { panic!() };
     appearance.as_mut().unwrap().style = PinStyle::InvertedClock;
-    *partner_terminal_id = Some(if polarity == crate::schematic::DifferentialPolarity::Positive { "2" } else { "1" }.into());
-    *role = Some(polarity);
     apply(&mut s, Action::Replace { object: 1, primitive: pin });
     apply(&mut s, Action::Array { objects: vec![1], columns: 1, rows: 4, column_step: p(0, 0), row_step: p(0, 2_540_000), numbering: None });
     let ids: Vec<_> = s.snapshot().objects.iter().filter(|(_, v)| matches!(v, Primitive::Pin { .. })).map(|(id, _)| *id).collect();
@@ -39,7 +36,6 @@ fn symbol_arrays_keep_unique_terminals_and_integrated_leads() {
     let numbers: std::collections::BTreeSet<_> = definition.pins().iter().map(|p| p.number.as_str()).collect();
     assert_eq!(numbers.len(), 8);
     for pin in definition.pins() {
-        assert_eq!(pin.role, Some(polarity));
         let a = pin.appearance.as_ref().unwrap();
         assert_eq!(a.style, PinStyle::InvertedClock);
         assert_eq!(a.orientation, if pin.offset.x_nm < 0 { PinOrientation::Right } else { PinOrientation::Left });

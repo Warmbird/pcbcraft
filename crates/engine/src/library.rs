@@ -706,12 +706,6 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if !file.swap_groups.is_empty() {
         file.swap_groups.validate(&pins, &units)?;
     }
-    if !draft {
-        let issues = crate::schematic::diagnose_differential_terminals(&pins);
-        if let Some(first) = issues.first() {
-            return Err(first.message.clone());
-        }
-    }
     Ok(SymbolDefinition {
         format_version,
         behavior: file.behavior,

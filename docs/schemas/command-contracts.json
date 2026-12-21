@@ -3592,7 +3592,8 @@
               "unspecified",
               "required",
               "inversion_allowed"
-            ]
+            ],
+            "type": "string"
           },
           "positive": {
             "format": "uuid",
@@ -4956,7 +4957,8 @@
               "unspecified",
               "required",
               "inversion_allowed"
-            ]
+            ],
+            "type": "string"
           },
           "positive": {
             "format": "uuid",

@@ -1578,6 +1578,10 @@ impl Item {
         let mut value = self.native()?;
         if self.kind == Kind::Symbol {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
+            let parsed = library::parse_symbol(&value.to_string())?;
+            if let Some(first) = crate::schematic::diagnose_differential_terminals(parsed.pins()).first() {
+                return Err(first.message.clone());
+            }
         }
         Ok(value)
     }
@@ -2792,18 +2796,29 @@ mod tests {
         assert_eq!(s.snapshot().format, FORMAT);
         assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
 
-        let mut pin = s.snapshot().objects[&1].clone();
-        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin {
+        let mut pin1 = s.snapshot().objects[&1].clone();
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin1 {
             *partner_terminal_id = Some("2".into());
             *role = Some(DifferentialPolarity::Positive);
         }
-        s.execute(0, Action::Replace { object: 1, primitive: pin }).unwrap();
+        s.execute(0, Action::Replace { object: 1, primitive: pin1 }).unwrap();
         assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);
+        // Incomplete one-sided link saves as a draft, but publication requires the reciprocal link.
+        assert!(s.snapshot().encode().is_ok());
+        assert!(s.snapshot().export_native().unwrap_err().contains("does not link back"));
+
+        let mut pin2 = s.snapshot().objects[&3].clone();
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut pin2 {
+            *partner_terminal_id = Some("1".into());
+            *role = Some(DifferentialPolarity::Negative);
+        }
+        s.execute(1, Action::Replace { object: 3, primitive: pin2 }).unwrap();
         let exported = s.snapshot().export_native().unwrap();
         assert_eq!(exported["format"], library::SYMBOL_FORMAT_V13);
         assert_eq!(exported["terminals"][0]["partner_terminal_id"], "2");
         assert_eq!(exported["terminals"][0]["role"], "positive");
-        assert!(exported["terminals"][1].get("role").is_none());
+        assert_eq!(exported["terminals"][1]["partner_terminal_id"], "1");
+        assert_eq!(exported["terminals"][1]["role"], "negative");
 
         let encoded = s.snapshot().encode().unwrap();
         assert_eq!(Item::decode(&encoded).unwrap().format, DIFFERENTIAL_POLARITY_FORMAT);
@@ -2829,18 +2844,25 @@ mod tests {
         let error = Item::decode(&serde_json::to_vec(&null_polarity).unwrap()).unwrap_err();
         assert!(error.contains("invalid type: null"), "{error}");
 
-        // Clearing the only metadata keeps the draft format but writes the narrowest native format.
-        let mut cleared = s.snapshot().objects[&1].clone();
-        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut cleared {
+        // Clearing both pins keeps the draft format but writes the narrowest native format.
+        let mut cleared1 = s.snapshot().objects[&1].clone();
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut cleared1 {
             *partner_terminal_id = None;
             *role = None;
         }
-        s.execute(1, Action::Replace { object: 1, primitive: cleared }).unwrap();
+        let mut cleared2 = s.snapshot().objects[&3].clone();
+        if let Primitive::Pin { partner_terminal_id, role, .. } = &mut cleared2 {
+            *partner_terminal_id = None;
+            *role = None;
+        }
+        s.execute(2, Action::Replace { object: 1, primitive: cleared1 }).unwrap();
+        s.execute(3, Action::Replace { object: 3, primitive: cleared2 }).unwrap();
         assert_eq!(s.snapshot().format, DIFFERENTIAL_POLARITY_FORMAT);
         assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V8);
-        s.execute(2, Action::Undo).unwrap();
-
-        s.execute(3, Action::Undo).unwrap();
+        s.execute(4, Action::Undo).unwrap();
+        s.execute(5, Action::Undo).unwrap();
+        s.execute(6, Action::Undo).unwrap();
+        s.execute(7, Action::Undo).unwrap();
         assert_eq!(s.snapshot().format, FORMAT);
         assert_eq!(s.snapshot().export_native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
     }

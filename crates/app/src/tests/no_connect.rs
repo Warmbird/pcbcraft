@@ -1790,7 +1790,7 @@ fn erc_dialog_and_live_mcp_show_differential_pair_polarity_swap_and_navigate() {
     h.run();
     open_erc(&mut h);
     let revision = h.state().session.revision();
-    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Differential pairs"));
+    h.get_by_label(&format!("Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Voltage ratings · Differential pairs"));
     h.get_by_label("Differential pair USB · Warning");
     h.get_by_label("Differential pair USB polarity swapped: positive net USB_P connects to negative pin 2 (D-) of U1 (policy unspecified).");
 
