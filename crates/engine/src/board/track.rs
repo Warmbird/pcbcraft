@@ -483,6 +483,9 @@ pub(crate) struct Land {
     /// Centre and diameter of the plated round hole through this land.
     pub(super) round_drill: Option<(Point, i64)>,
     pub(super) castellated: bool,
+    /// Whether this retained piece connects to the pad's plated barrel (always true for
+    /// ordinary lands; false for a clipped castellated lobe severed by profiling).
+    pub(super) barrel_connected: bool,
     pub(super) contact: Option<(usize, super::view::AnalyticLand)>,
     pub(super) center: Point,
     shape: PadShape,
@@ -811,22 +814,46 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
         .collect()
 }
 
-/// Clip every physical group before accepting a binding. Any conversion or Boolean failure
-/// leaves the entire pad unresolved, with ordinary DRC and no fabrication exemption.
+/// Clip every physical group before accepting a binding. Any conversion, Boolean failure,
+/// empty clipped group, or layer group with no barrel-connected retained copper leaves the
+/// entire pad unresolved, with ordinary DRC and no fabrication exemption. Each retained
+/// planar component is tracked separately so detached lobes cannot connect through removed
+/// material.
 pub(super) fn clip_contact(pad: &super::view::PadView, stock: &super::view::AnalyticLand, edge: usize) -> Option<Box<super::view::Castellation>> {
+    let diameter = pad.drill_nm?;
+    let barrel = pcbcraft_geometry::planar::Regions::circle([pad.center.x_nm, pad.center.y_nm], diameter).ok()?;
+    let retained_barrel = barrel.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection).ok()?;
+    if retained_barrel.is_empty() {
+        return None;
+    }
+    let mut raw = pad.clone();
+    raw.contact = None;
     let mut groups = BTreeMap::new();
-    for land in split_lands("", pad.clone()) {
+    for land in split_lands("", raw) {
         land.validate_material().ok()?;
         let contour = land.plated_contour();
         let material = contour.resolved_regions().cloned().map_or_else(|| contour.planar_region(|point| [point.x_nm, point.y_nm], 0), Ok).ok()?;
         let clipped = material.boolean(&stock.regions, pcbcraft_geometry::planar::Operation::Intersection).ok()?;
-        groups.insert(land.group, super::view::AnalyticLand::new(clipped));
+        if clipped.is_empty() {
+            return None;
+        }
+        let mut pieces = Vec::new();
+        for island in clipped.islands() {
+            let gap = island.material_gap_nm(&retained_barrel).ok()??;
+            pieces.push(super::view::ContactPiece { material: super::view::AnalyticLand::new(island), barrel_connected: gap <= 0.0 });
+        }
+        if !pieces.iter().any(|piece| piece.barrel_connected) {
+            return None;
+        }
+        groups.insert(land.group, pieces);
     }
     (!groups.is_empty()).then(|| Box::new(super::view::Castellation { edge, groups }))
 }
 
 /// Keep one node for ordinary pads and one for each changed layer group. Keep the plated
-/// geometry alongside the clipped electrical material, including barrel-only groups.
+/// geometry alongside the clipped electrical material, including barrel-only groups. When a
+/// clipped castellated group splits into multiple retained pieces, emit each piece separately
+/// and keep pad net/barrel membership only on pieces connected to the plated barrel.
 pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
     let base = pad.default_copper_land();
     let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
@@ -843,11 +870,52 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| {
-        let contact = pad.contact.as_ref().and_then(|c| c.groups.get(&group).map(|material| (c.edge, material.clone())));
-        Land {
+    let make = move |key: (String, String),
+                     net: Option<String>,
+                     role_membership: Option<usize>,
+                     group: usize,
+                     land: super::view::PadLand,
+                     layers: Vec<Uuid>,
+                     round_drill: Option<(Point, i64)>| {
+        if let Some(c) = pad.contact.as_ref()
+            && let Some(pieces) = c.groups.get(&group)
+        {
+            let mut kept_drill = false;
+            return pieces
+                .iter()
+                .map(|piece| {
+                    let barrel = piece.barrel_connected;
+                    let drill = if barrel && !kept_drill {
+                        kept_drill = true;
+                        round_drill
+                    } else {
+                        None
+                    };
+                    Land {
+                        castellated: pad.castellated,
+                        barrel_connected: barrel,
+                        contact: Some((c.edge, piece.material.clone())),
+                        key: key.clone(),
+                        corners: land.corners,
+                        layers: layers.clone(),
+                        net: if barrel { net.clone() } else { None },
+                        role_membership: if barrel { role_membership } else { None },
+                        plated_slot,
+                        group,
+                        round_drill: drill,
+                        center: land.center,
+                        shape: land.shape.clone(),
+                        analytic: land.analytic.clone(),
+                        corner_radius_nm: land.corner_radius_nm,
+                        size_nm: land.size_nm,
+                    }
+                })
+                .collect::<Vec<_>>();
+        }
+        vec![Land {
             castellated: pad.castellated,
-            contact,
+            barrel_connected: true,
+            contact: None,
             key,
             corners: land.corners,
             layers,
@@ -861,21 +929,21 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
             analytic: land.analytic,
             corner_radius_nm: land.corner_radius_nm,
             size_nm: land.size_nm,
-        }
+        }]
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
-    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, membership, 0, land, layers, drill));
-    primary.into_iter().chain(entries.into_iter().enumerate().filter_map(move |(index, (layer, land))| {
-        let key = secondary_key.as_ref()?.clone();
+    let primary = base.filter(|_| !layers.is_empty()).into_iter().flat_map(move |land| make(key, net, membership, 0, land, layers, drill));
+    primary.chain(entries.into_iter().enumerate().flat_map(move |(index, (layer, land))| {
+        let Some(key) = secondary_key.as_ref() else { return Vec::new() };
         if let Some(land) = land {
-            return Some(make(key, secondary_net.clone(), membership, index + 1, land, vec![layer], drill));
+            return make(key.clone(), secondary_net.clone(), membership, index + 1, land, vec![layer], drill);
         }
-        let (_, diameter) = drill?;
+        let Some((_, diameter)) = drill else { return Vec::new() };
         let barrel =
             super::padstack::LandGeometry { width_nm: diameter, height_nm: diameter, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 }
                 .place(center, &|point| point);
-        Some(make(key, secondary_net.clone(), None, index + 1, barrel, vec![layer], None))
+        make(key.clone(), secondary_net.clone(), None, index + 1, barrel, vec![layer], None)
     }))
 }
 
@@ -921,13 +989,16 @@ pub(super) fn loses_contact(before: BoardView<'_>, after: BoardView<'_>, copper:
         .chain(before.vias().iter().map(|via| copper.contains(&via.id)))
         .collect();
     let siblings = |index: usize| {
-        let Some(land) = new_lands.get(index) else { return index..index + 1 };
+        let Some(land) = new_lands.get(index) else { return vec![index] };
+        if !land.barrel_connected {
+            return vec![index];
+        }
         let start = new_lands[..index].iter().rev().take_while(|peer| peer.key == land.key).count();
         let end = new_lands[index + 1..].iter().take_while(|peer| peer.key == land.key).count();
-        index - start..index + end + 1
+        (index - start..index + end + 1).filter(|&i| new_lands[i].barrel_connected).collect()
     };
     let lost = |i: usize, j: usize| {
-        (moved[i] || moved[j]) && old.routed_contact(i, j) && !siblings(i).any(|a| siblings(j).any(|b| new.routed_contact(a, b)))
+        (moved[i] || moved[j]) && old.routed_contact(i, j) && !siblings(i).into_iter().any(|a| siblings(j).into_iter().any(|b| new.routed_contact(a, b)))
     };
     for i in 0..moved.len() {
         if let Some(index) = &old.index {
@@ -1268,12 +1339,21 @@ impl IslandBuilder {
         Self::with_path(items.lands.len(), shapes, bounds, layers, pairwise).join_plated_lands(items.lands)
     }
 
-    /// The separate copper groups of one pad share one plated barrel. Keep their root
-    /// common before testing geometric contact against other copper.
+    /// The separate barrel-connected copper groups of one pad share one plated barrel. Keep
+    /// their root common before testing geometric contact against other copper; clipped
+    /// lobes severed from the barrel remain in their own islands.
     fn join_plated_lands(mut self, lands: &[Land]) -> Self {
-        for (index, pair) in lands.windows(2).enumerate() {
-            if pair[0].key == pair[1].key {
-                join(&mut self.parent, index, index + 1);
+        let mut active: Option<(&(String, String), usize)> = None;
+        for (index, land) in lands.iter().enumerate() {
+            if !land.barrel_connected {
+                continue;
+            }
+            if let Some((key, first)) = active
+                && *key == land.key
+            {
+                join(&mut self.parent, first, index);
+            } else {
+                active = Some((&land.key, index));
             }
         }
         self
@@ -1505,7 +1585,9 @@ impl IslandBuilder {
         for (island, nodes) in members.iter().enumerate() {
             for &node in nodes {
                 if let Some(land) = lands.get(node) {
-                    copper.pads.insert(land.key.clone(), island);
+                    if land.barrel_connected {
+                        copper.pads.insert(land.key.clone(), island);
+                    }
                 } else if let Some(track) = tracks.get(node - lands.len()) {
                     copper.tracks.insert(track.id, island);
                 } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {
@@ -1537,7 +1619,9 @@ impl IslandBuilder {
             }
             members[island].push(node);
             if let Some(land) = lands.get(node) {
-                copper.pads.insert(land.key.clone(), island);
+                if land.barrel_connected {
+                    copper.pads.insert(land.key.clone(), island);
+                }
             } else if let Some(track) = tracks.get(node - lands.len()) {
                 copper.tracks.insert(track.id, island);
             } else if let Some(via) = vias.get(node - lands.len() - tracks.len()) {

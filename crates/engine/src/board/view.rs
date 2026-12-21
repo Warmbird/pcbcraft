@@ -120,9 +120,15 @@ pub struct PadView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ContactPiece {
+    pub material: AnalyticLand,
+    pub barrel_connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Castellation {
     pub edge: usize,
-    pub groups: BTreeMap<usize, AnalyticLand>,
+    pub groups: BTreeMap<usize, Vec<ContactPiece>>,
 }
 
 /// The geometry of one copper land in board coordinates, independent of the hole and terminal.

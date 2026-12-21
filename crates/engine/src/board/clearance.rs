@@ -1225,6 +1225,14 @@ impl BoardGeometry {
                 intent.names.get(nets.first()?).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone()))
             })
             .collect();
+        let mut node_island = vec![0usize; intrinsic.len()];
+        for (island, nodes) in members.iter().enumerate() {
+            for &node in nodes {
+                if let Some(slot) = node_island.get_mut(node) {
+                    *slot = island;
+                }
+            }
+        }
         let members = merged;
         let ties = DirectPadTies::capture(view);
         let mut tie_clearance = TieClearance::default();
@@ -1265,13 +1273,16 @@ impl BoardGeometry {
             if node_nets[index].len() > 1 {
                 shorted_pads.insert(index);
             }
-            let island = copper.pads[&land.key];
+            let island = node_island[index];
             let at = Point { x_nm: land.corners.iter().map(|p| p.x_nm).sum::<i64>() / 4, y_nm: land.corners.iter().map(|p| p.y_nm).sum::<i64>() / 4 };
             let name = format!("{}:{}", land.key.0, land.key.1);
-            if let Some(member) = ties.owner(&land.key) {
+            if land.barrel_connected
+                && let Some(member) = ties.owner(&land.key)
+            {
                 tie_clearance.pads.insert(name.clone(), member);
             }
-            if !ties.bridges.is_empty()
+            if land.barrel_connected
+                && !ties.bridges.is_empty()
                 && let Some(net) = intrinsic[index]
             {
                 tie_clearance.resolved_pads.insert(name.clone(), net);

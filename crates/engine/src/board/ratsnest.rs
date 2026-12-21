@@ -270,7 +270,7 @@ impl BoardView<'_> {
         }
 
         let mut touched_nodes = Vec::new();
-        for land in super::track::lands(self) {
+        for land in super::track::lands(self).into_iter().filter(|land| land.barrel_connected) {
             let terminal_nodes = pad_nodes.get(&land.key);
             // Non-terminal lands (for example an unmapped pad touching a routed track) can
             // belong to the routed net's copper island without being MST endpoints themselves.
@@ -457,7 +457,7 @@ impl BoardView<'_> {
             // checks actual layers and contours; these boxes only select candidate nets.
             if ready.is_some() || !carried.is_empty() {
                 for land in super::track::lands(self) {
-                    if land.key.0 != footprint && near_moved(land.contour().bounds()) {
+                    if land.barrel_connected && land.key.0 != footprint && near_moved(land.contour().bounds()) {
                         if let Some(&raw) = copper.pads.get(&land.key) {
                             touched_raw.insert(raw);
                         }
@@ -627,7 +627,8 @@ impl BoardView<'_> {
             // none of the selected copper. Seed that island without adding terminals.
             if !carried_by_id.is_empty() {
                 for land in super::track::lands(self) {
-                    if land.key.0 != footprint
+                    if land.barrel_connected
+                        && land.key.0 != footprint
                         && near_moved(land.contour().bounds())
                         && let Some(&raw) = copper.pads.get(&land.key)
                     {

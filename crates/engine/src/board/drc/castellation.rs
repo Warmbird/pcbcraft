@@ -15,6 +15,20 @@ pub(crate) struct Binding {
     segment: usize,
 }
 
+impl Binding {
+    pub(in crate::board) const fn new(drawing: Uuid, segment: usize) -> Self {
+        Self { drawing, segment }
+    }
+
+    pub(in crate::board) const fn drawing(self) -> Uuid {
+        self.drawing
+    }
+
+    pub(in crate::board) const fn segment(self) -> usize {
+        self.segment
+    }
+}
+
 pub(crate) type Bindings = BTreeMap<String, Binding>;
 
 impl Outline {
@@ -94,13 +108,19 @@ impl Session {
         let target = project.resolve_board(params["board"].as_str())?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let outline = view.outline_edges();
+        let stock = outline.closed_material().ok().map(|(stock, _)| crate::board::view::AnalyticLand::new(stock));
         let mut bindings = Bindings::new();
         for placement in view.footprints() {
             for pad in placement.pads.iter().filter(|pad| pad.castellated) {
                 let key = format!("{}:{}", placement.id, pad.number);
-                let (binding, _) = outline
+                let (binding, edge) = outline
                     .candidate(pad)
                     .ok_or_else(|| CommandError::InvalidParams(format!("Unresolved castellated pad {key}: expected one straight exterior edge.")))?;
+                if stock.as_ref().is_none_or(|stock| super::super::track::clip_contact(pad, stock, edge).is_none()) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "Unresolved castellated pad {key}: no barrel-connected copper remains inside the board outline."
+                    )));
+                }
                 bindings.insert(key, binding);
             }
         }

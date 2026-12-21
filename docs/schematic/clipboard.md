@@ -362,17 +362,21 @@ curved drawings, text drawings select `pcbcraft-clipboard/13`, even alongside
 filled drawings; filled drawings without text keep `pcbcraft-clipboard/12`.
 When a copied symbol has swap groups, `pcbcraft-clipboard/17` takes precedence
 over `/12`, `/13`, `/14` and `/15` (and does not require a QR code or curved
-geometry). Combining circular copper arcs with pinned footprint holes (including
-plated slots) or device supply ranges is refused, including in `/15` and `/17`;
+geometry). Board fragments carrying explicit castellation edge bindings for
+copied placement/outline pairs use `pcbcraft-clipboard/18`, which takes
+precedence over `/17` and requires at least one copied binding; paste remaps
+both the placement and outline IDs, revalidates each transformed segment against
+the destination outline, and leaves unmatched edges unresolved. Combining circular copper arcs with pinned footprint holes (including
+plated slots) or device supply ranges is refused, including in `/15`, `/17` and `/18`;
 circular copper arcs combined with swap groups alone are accepted in `/17`, and
 curved drawings without copper arcs keep pinned holes and ratings in `/14`,
-`/15` or `/17`. Paste transforms curved-drawing arc centers with the paste
+`/15`, `/17` or `/18`. Paste transforms curved-drawing arc centers with the paste
 position and rotation. Engine and MCP paste rotate copper arcs in exact integer
 quarter turns. PCB Layout can display and route around copper arcs. Canvas
 picking and pasting remain unavailable on copper-arc boards. Native decoding
 rejects a saved board containing both copper arcs and teardrops. Schematic
 formats are unchanged by board drawings or arcs. Older readers refuse `/14`,
-`/15` and `/17`.
+`/15`, `/17` and `/18`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

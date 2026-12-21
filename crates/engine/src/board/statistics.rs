@@ -419,7 +419,9 @@ impl BoardView<'_> {
                 // A layer whose land was removed keeps only the barrel, which has no ring.
                 let removed: Vec<_> =
                     pad.stack.iter().flat_map(|stack| &stack.copper).filter(|(_, land)| land.is_none()).map(|(layer, _)| *layer).collect();
-                for land in super::track::split_lands(&footprint.id, pad).filter(|land| !land.layers.iter().all(|layer| removed.contains(layer))) {
+                for land in super::track::split_lands(&footprint.id, pad)
+                    .filter(|land| land.barrel_connected && !land.layers.iter().all(|layer| removed.contains(layer)))
+                {
                     let contour = land.contour();
                     let ring = match (slot, drill) {
                         (Some(slot), _) => slot.annular_ring_nm(&contour),

@@ -35,6 +35,8 @@ const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 /// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
 const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
 const SWAP_GROUP_FORMAT: &str = "pcbcraft-clipboard/17";
+/// Carries explicit castellation edge bindings for copied placement/outline pairs.
+const CASTELLATION_FORMAT: &str = "pcbcraft-clipboard/18";
 
 /// Select the board format for ratings and hole definitions when no copied symbol has swap groups.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -233,6 +235,8 @@ struct Envelope {
     vias: Vec<Via>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     arcs: Vec<ArcTrack>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    castellations: super::drc::castellation::Bindings,
 }
 
 /// Immutable, validated clipboard data. No source session, catalog, view or filesystem is retained.
@@ -249,6 +253,7 @@ pub struct BoardFragment {
     tracks: Vec<Track>,
     vias: Vec<Via>,
     arcs: Vec<ArcTrack>,
+    castellations: super::drc::castellation::Bindings,
 }
 
 /// Non-persisted engine result for authored relations omitted from native board clipboard data.
@@ -539,6 +544,25 @@ impl BoardFragment {
             .or_else(|| vias.first().map(|v| v.at))
             .or_else(|| arcs.first().map(|a| a.start))
             .ok_or_else(|| invalid("nothing to copy"))?;
+        let copied_footprints: BTreeSet<_> = footprints.iter().map(|f| f.id).collect();
+        let copied_outlines: BTreeMap<_, _> = drawings
+            .iter()
+            .filter(|d| d.closed && layers.iter().any(|l| l.id == d.layer && l.purpose == LayerPurpose::Outline))
+            .map(|d| (d.id, d.points.len()))
+            .collect();
+        let castellations: super::drc::castellation::Bindings = project
+            .board
+            .castellations
+            .iter()
+            .filter(|(key, binding)| {
+                key.split_once(':').is_some_and(|(fp, pad)| {
+                    !pad.is_empty()
+                        && crate::schematic::wiring::parse_id(fp, "footprint-")
+                            .is_some_and(|id| fp == format!("footprint-{id}") && copied_footprints.contains(&id))
+                }) && copied_outlines.get(&binding.drawing()).is_some_and(|&len| binding.segment() < len)
+            })
+            .map(|(key, &binding)| (key.clone(), binding))
+            .collect();
         let result = Self {
             source_project: project.id(),
             source_board: target.board,
@@ -551,6 +575,7 @@ impl BoardFragment {
             tracks,
             vias,
             arcs,
+            castellations,
         };
         Self::from_text(&result.to_text()?)
     }
@@ -580,11 +605,14 @@ impl BoardFragment {
         let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
         let code_format = envelope.format == CODE_DRAWING_FORMAT;
         let grouped_format = envelope.format == SWAP_GROUP_FORMAT;
-        // All three carry arcs, text and fills without requiring them.
-        let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format;
+        let castellation_format = envelope.format == CASTELLATION_FORMAT;
+        let has_castellations = !envelope.castellations.is_empty();
+        // All four carry arcs, text and fills without requiring them.
+        let arc_format = envelope.format == ARC_FORMAT || code_format || grouped_format || castellation_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (!grouped_format && code != code_format)
+        if (has_castellations != castellation_format)
+            || (!grouped_format && !castellation_format && code != code_format)
             || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
             || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
@@ -599,6 +627,7 @@ impl BoardFragment {
                     | RATED_CIRCUIT_FORMAT
                     | RATED_SLOT_FORMAT
                     | SWAP_GROUP_FORMAT
+                    | CASTELLATION_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -614,6 +643,7 @@ impl BoardFragment {
             || envelope.tracks.len() > super::track::MAX_TRACKS
             || envelope.vias.len() > super::track::MAX_VIAS
             || envelope.arcs.len() > super::arc::MAX_ARCS
+            || envelope.castellations.len() > 16_384
         {
             return Err(invalid("board clipboard resource limit exceeded"));
         }
@@ -645,7 +675,7 @@ impl BoardFragment {
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
         let has_swap = circuits.iter().any(|circuit| circuit.fragment.has_swap_groups());
-        if grouped_format != has_swap {
+        if !castellation_format && grouped_format != has_swap {
             return Err(invalid("board clipboard swap-group format must match its copied circuits"));
         }
         let pinned_format = circuit_format(&circuits);
@@ -653,7 +683,7 @@ impl BoardFragment {
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if !grouped_format && !code_format && arc_format != curved {
+        if !castellation_format && !grouped_format && !code_format && arc_format != curved {
             return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
@@ -755,6 +785,28 @@ impl BoardFragment {
         {
             return Err(invalid("empty board fragment or unused source layers"));
         }
+        if !envelope.castellations.is_empty() {
+            let outline_drawings: BTreeMap<_, _> = envelope
+                .drawings
+                .iter()
+                .filter(|d| d.closed && layers.get(&d.layer).is_some_and(|l| l.purpose == LayerPurpose::Outline))
+                .map(|d| (d.id, d.points.len()))
+                .collect();
+            for (key, binding) in &envelope.castellations {
+                let Some((fp, pad)) = key.split_once(':') else {
+                    return Err(invalid("invalid copied castellation binding key"));
+                };
+                let Some(fp_id) = crate::schematic::wiring::parse_id(fp, "footprint-").filter(|id| fp == format!("footprint-{id}")) else {
+                    return Err(invalid("invalid copied castellation binding footprint"));
+                };
+                if pad.is_empty()
+                    || !numeric.contains(&fp_id)
+                    || outline_drawings.get(&binding.drawing()).is_none_or(|&len| binding.segment() >= len)
+                {
+                    return Err(invalid("copied castellation binding must reference a copied footprint and closed outline segment"));
+                }
+            }
+        }
         Ok(Self {
             source_project: envelope.source_project,
             source_board: envelope.source_board,
@@ -767,6 +819,7 @@ impl BoardFragment {
             tracks: envelope.tracks,
             vias: envelope.vias,
             arcs: envelope.arcs,
+            castellations: envelope.castellations,
         })
     }
 
@@ -786,7 +839,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
+            format: if !self.castellations.is_empty() {
+                CASTELLATION_FORMAT
+            } else if self.circuits.iter().any(|circuit| circuit.fragment.has_swap_groups()) {
                 SWAP_GROUP_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
                 CODE_DRAWING_FORMAT
@@ -818,6 +873,7 @@ impl BoardFragment {
             tracks: self.tracks.clone(),
             vias: self.vias.clone(),
             arcs: self.arcs.clone(),
+            castellations: self.castellations.clone(),
         })
         .map_err(invalid)?;
         if text.len() > crate::clipboard::MAX_BYTES {
@@ -998,9 +1054,11 @@ impl BoardFragment {
             return Err(invalid("geometry-only paste does not have schematic destinations"));
         }
         let mut selected = BoardSelection::default();
+        let mut footprint_ids = BTreeMap::new();
         for source in &self.footprints {
             let mut copy = source.clone();
             copy.id = crate::clipboard::allocate(&mut cursor)?;
+            footprint_ids.insert(source.id, copy.id);
             copy.component = components[&source.component];
             copy.test_points.clear();
             let point = crate::clipboard::transformed(Point { x_nm: source.x_nm, y_nm: source.y_nm }, self.anchor, at, options.items.quarter_turns)?;
@@ -1010,6 +1068,7 @@ impl BoardFragment {
             selected.footprints.insert(format!("footprint-{}", copy.id));
             Arc::make_mut(&mut next.board).append(copy).map_err(invalid)?;
         }
+        let mut drawing_ids = BTreeMap::new();
         if !self.drawings.is_empty() {
             let view = next.board_view(target).ok_or_else(|| invalid("destination board unavailable"))?;
             let mut data = next.board.drawings.clone().unwrap_or_else(|| Drawings {
@@ -1030,6 +1089,7 @@ impl BoardFragment {
                 }
                 let mut copy = source.clone();
                 copy.id = crate::fresh_id()?;
+                drawing_ids.insert(source.id, copy.id);
                 copy.layer = layer;
                 transform_drawing(&mut copy, self.anchor, at, options.items.quarter_turns)?;
                 selected.drawings.insert(copy.id);
@@ -1039,6 +1099,37 @@ impl BoardFragment {
             let board = Arc::make_mut(&mut next.board);
             board.outline = None;
             board.drawings = Some(data);
+        }
+        if !self.castellations.is_empty() {
+            let view = next.board_view(target).ok_or_else(|| invalid("destination board unavailable"))?;
+            let outline = view.outline_edges();
+            if let Ok((stock, _)) = outline.closed_material() {
+                let stock = super::view::AnalyticLand::new(stock);
+                let mut remapped = super::drc::castellation::Bindings::new();
+                for (key, binding) in &self.castellations {
+                    let Some((fp, pad)) = key.split_once(':') else { continue };
+                    let Some(source_id) = crate::schematic::wiring::parse_id(fp, "footprint-") else { continue };
+                    let (Some(&new_fp), Some(&new_drawing)) = (footprint_ids.get(&source_id), drawing_ids.get(&binding.drawing())) else {
+                        continue;
+                    };
+                    remapped.insert(format!("footprint-{new_fp}:{pad}"), super::drc::castellation::Binding::new(new_drawing, binding.segment()));
+                }
+                let mut validated = super::drc::castellation::Bindings::new();
+                for footprint in view.footprints().filter(|f| selected.footprints.contains(&f.id)) {
+                    for pad in footprint.pads.iter().filter(|pad| pad.castellated) {
+                        let key = format!("{}:{}", footprint.id, pad.number);
+                        if let Some(&binding) = remapped.get(&key)
+                            && let Some(edge) = outline.bound_edge(&remapped, &key, pad)
+                            && super::track::clip_contact(pad, &stock, edge).is_some()
+                        {
+                            validated.insert(key, binding);
+                        }
+                    }
+                }
+                if !validated.is_empty() {
+                    Arc::make_mut(&mut next.board).castellations.extend(validated);
+                }
+            }
         }
         for source in &self.tracks {
             let mut copy = source.clone();
@@ -1188,7 +1279,7 @@ impl Session {
                 }
                 transaction.apply(crate::DELETE_TRACKS, &args)?;
             }
-            for drawing in selection.drawings {
+            for &drawing in &selection.drawings {
                 transaction
                     .apply(crate::DELETE_DRAWING, &json!({"board":target.board,"drawing":drawing,"expected_revision":transaction.revision()}))?;
             }
@@ -1202,6 +1293,15 @@ impl Session {
         } else {
             project.clone()
         };
+        if !next.board.castellations.is_empty() && (!selection.footprints.is_empty() || !selection.drawings.is_empty()) {
+            let mut castellations = next.board.castellations.clone();
+            castellations.retain(|key, binding| {
+                key.split_once(':').is_none_or(|(fp, _)| !selection.footprints.contains(fp)) && !selection.drawings.contains(&binding.drawing())
+            });
+            if castellations != next.board.castellations {
+                Arc::make_mut(&mut next.board).castellations = castellations;
+            }
+        }
         if !remaining_arcs.is_empty() || !next.board.arcs.is_empty() {
             Arc::make_mut(&mut next.board).arcs = remaining_arcs;
         }

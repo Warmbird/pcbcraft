@@ -176,3 +176,244 @@ fn castellated_clearance_is_local_and_electrical_contact_ends_at_the_profile() {
     let params = json!({"board":view(&s).target.board,"expected_revision":s.revision()});
     assert!(s.apply(BIND_CASTELLATIONS, &params).is_err());
 }
+
+#[test]
+fn castellated_compound_split_keeps_detached_arm_disconnected() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive};
+    let u_shape = CompoundPad {
+        anchor: Anchor::Circle,
+        primitives: vec![
+            Primitive::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: -1_500_000, y_nm: 0 }, stroke_nm: 300_000 },
+            Primitive::Line {
+                start: Point { x_nm: -1_500_000, y_nm: 0 },
+                end: Point { x_nm: -1_500_000, y_nm: 3_000_000 },
+                stroke_nm: 300_000,
+            },
+            Primitive::Line {
+                start: Point { x_nm: -1_500_000, y_nm: 3_000_000 },
+                end: Point { x_nm: 1_500_000, y_nm: 3_000_000 },
+                stroke_nm: 300_000,
+            },
+        ],
+    };
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "10" {
+            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let lands = track::lands(view(&s));
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let pad10_key = (fp_id, "10".to_owned());
+    let pad10_lands: Vec<_> = lands.iter().filter(|land| land.key == pad10_key).collect();
+    assert_eq!(pad10_lands.len(), 2, "clipped U-shaped compound land splits into drilled and detached arms");
+    assert_eq!(pad10_lands.iter().filter(|land| land.barrel_connected).count(), 1);
+    let layer = pad10_lands[0].layers[0];
+    let probe = |id: u128, x_nm: i64, y_nm: i64| track::Track {
+        id: Uuid::from_u128(id),
+        locked: false,
+        layer,
+        width_nm: 150_000,
+        start: Point { x_nm, y_nm },
+        end: Point { x_nm, y_nm: y_nm + 100_000 },
+    };
+    let drilled_arm = probe(1, 500_000, 12_700_000);
+    let detached_arm_a = probe(2, 500_000, 15_700_000);
+    let detached_arm_b = probe(3, 1_200_000, 15_700_000);
+    let discarded_bridge = probe(4, -1_500_000, 14_200_000);
+    let tracks = [drilled_arm.clone(), detached_arm_a.clone(), detached_arm_b.clone(), discarded_bridge.clone()];
+    let (islands, _) = track::islands(&lands, &tracks, &[]);
+    let pad_island = islands.pads[&pad10_key];
+    assert_eq!(islands.tracks[&drilled_arm.id], pad_island);
+    assert_ne!(islands.tracks[&detached_arm_a.id], pad_island);
+    assert_ne!(islands.tracks[&detached_arm_a.id], islands.tracks[&drilled_arm.id]);
+    assert_eq!(islands.tracks[&detached_arm_a.id], islands.tracks[&detached_arm_b.id]);
+    assert_ne!(islands.tracks[&discarded_bridge.id], pad_island);
+    assert_ne!(islands.tracks[&discarded_bridge.id], islands.tracks[&detached_arm_a.id]);
+    check_in_steps(&s);
+    assert!(view(&s).fabrication_outputs().is_ok());
+
+    // A layer group clipped entirely outside the board has no barrel-connected copper and cannot bind.
+    let detached_override = module_with_pads(true, |pad| {
+        if pad.number == "1" {
+            let geometry = LandGeometry { width_nm: 600_000, height_nm: 600_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+            let land = OffsetLand { geometry, offset: Point { x_nm: -2_000_000, y_nm: 0 } };
+            let copper = vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Shape { land } }];
+            pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
+        }
+    });
+    let mut s_empty = place_castellated_board(&detached_override, 0);
+    let board = view(&s_empty).target.board;
+    assert!(s_empty.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s_empty.revision()})).is_err());
+    assert!(view(&s_empty).fabrication_outputs().is_err());
+}
+
+#[test]
+fn castellated_rotated_oval_land_keeps_copper_pad_function() {
+    let item = module_with_pads(true, |pad| {
+        if pad.number == "10" {
+            pad.center.y_nm = 15_000_000;
+            pad.shape = PadShape::Oval;
+            pad.width_nm = 1_800_000;
+            pad.height_nm = 1_200_000;
+            pad.rotation = 45;
+        }
+    });
+    let mut s = place_castellated_board(&item, 0);
+    let board = view(&s).target.board;
+    s.apply(BIND_CASTELLATIONS, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let report = view(&s).check_design(Default::default());
+    assert!(!report.counts.contains_key(&Kind::EdgeClearance), "{report:?}");
+    let output = view(&s).fabrication_with_options(FabricationOptions { drill_maps: true, ..Default::default() }).unwrap();
+    let files = &output.files;
+    let oval_center = Point { x_nm: 0, y_nm: -15_000_000 };
+    for copper_layer in [TOP[0], BOTTOM[0]] {
+        let read = read_gerber(files, copper_layer);
+        assert!(read.strokes.is_empty(), "{} must not fall back to untagged strokes", copper_layer.0);
+        let &(_, code) = read
+            .rounded_flashes
+            .iter()
+            .find(|(point, _)| *point == oval_center)
+            .expect("rotated oval castellated pad must flash as a function-bearing macro");
+        let macro_ap = &read.rounded[&code];
+        assert_eq!(macro_ap.function, Some("CastellatedPad"), "{}", copper_layer.0);
+        assert_eq!(macro_ap.strips.len(), 1);
+        assert_eq!(macro_ap.circles.len(), 2);
+        assert!(read.flashes.iter().all(|(_, ap)| ap.function == Some("CastellatedPad")));
+    }
+    let drills = read_gerber(files, ("-PTH.gbr", "Plated,1,2,PTH", "Positive"));
+    assert!(drills.flashes.iter().any(|(point, ap)| *point == oval_center && ap.function == Some("CastellatedDrill")));
+    let top_mask = read_gerber(files, TOP[1]);
+    let bot_mask = read_gerber(files, BOTTOM[1]);
+    assert_eq!(top_mask.strokes.len(), 1);
+    assert_eq!(top_mask.strokes[0].2.function, Some("Material"));
+    assert_eq!(bot_mask.strokes.len(), 1);
+    assert_eq!(bot_mask.strokes[0].2.function, Some("Material"));
+}
+
+#[test]
+fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresolved() {
+    use crate::board::clipboard::{BoardFragment, COPY, CUT, PASTE};
+
+    let mut s = bound();
+    let sheet_id = s.project().unwrap().sheet_target().id();
+    let fp_id = view(&s).footprints().next().unwrap().id;
+    let outline_id = view(&s).authored_outline()[0].id;
+    let targets = |x_nm: i64| json!({ sheet_id.to_string(): { "sheet": sheet_id, "at": { "x_nm": x_nm, "y_nm": 0 } } });
+
+    // Copying both placement and outline carries format /18 with explicit bindings.
+    let copied = s
+        .execute(COPY, &json!({"items":{"footprints":[fp_id],"drawings":[outline_id]},"expected_revision":s.revision()}))
+        .unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+    let mut env: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(env["format"], "pcbcraft-clipboard/18");
+    assert_eq!(env["castellations"].as_object().unwrap().len(), 10);
+    for bad_format in ["pcbcraft-clipboard/1", "pcbcraft-clipboard/17"] {
+        let mut disguised = env.clone();
+        disguised["format"] = json!(bad_format);
+        assert!(BoardFragment::from_text(&disguised.to_string()).is_err(), "{bad_format}");
+    }
+    env.as_object_mut().unwrap().remove("castellations");
+    assert!(BoardFragment::from_text(&env.to_string()).is_err());
+
+    // Pasting the pair to a disjoint location (rotated 90°) remaps both IDs and passes export.
+    s.apply(
+        PASTE,
+        &json!({
+            "text": text,
+            "x_nm": 60_000_000,
+            "y_nm": 0,
+            "rotation": 90,
+            "schematic_targets": targets(60_000_000),
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 20);
+    let report = view(&s).check_design(Default::default());
+    assert!(!report.counts.contains_key(&Kind::EdgeClearance), "{report:?}");
+    assert!(!report.counts.contains_key(&Kind::OutsideBoard), "{report:?}");
+    let after_paste = view(&s).fabrication_outputs().unwrap();
+    assert_eq!(read_gerber(&after_paste.files, TOP[0]).flashes.len(), 20);
+    assert_eq!(read_gerber(&after_paste.files, ("-PTH.gbr", "Plated,1,2,PTH", "Positive")).flashes.len(), 20);
+
+    // Undo, redo, and save/reopen preserve deterministic bytes and export parity.
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 10);
+    assert_eq!(view(&s).footprints().count(), 1);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board.castellations.len(), 20);
+    assert_eq!(view(&s).fabrication_outputs().unwrap().files, after_paste.files);
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(view(&reopened).fabrication_outputs().unwrap().files, after_paste.files);
+
+    // Copying placement alone omits bindings so the pasted copy stays unresolved and blocks export.
+    let mut solo = bound();
+    let solo_copy = solo
+        .execute(COPY, &json!({"items":{"footprints":[fp_id]},"expected_revision":solo.revision()}))
+        .unwrap();
+    let solo_text = solo_copy["clipboard"].as_str().unwrap();
+    let solo_env: Value = serde_json::from_str(solo_text).unwrap();
+    assert_ne!(solo_env["format"], "pcbcraft-clipboard/18");
+    assert!(solo_env.get("castellations").is_none());
+    solo.apply(
+        PASTE,
+        &json!({
+            "text": solo_text,
+            "x_nm": 40_000_000,
+            "y_nm": 0,
+            "schematic_targets": targets(40_000_000),
+            "expected_revision": solo.revision()
+        }),
+    )
+    .unwrap();
+    assert_eq!(solo.project().unwrap().board.castellations.len(), 10);
+    let solo_report = view(&solo).check_design(Default::default());
+    assert_eq!(solo_report.violations.iter().filter(|v| v.message.contains("Unresolved castellated pad")).count(), 10);
+    assert!(view(&solo).fabrication_outputs().is_err());
+
+    // Pasting a paired copy onto an overlapping outline leaves unmatched edges unresolved.
+    let mut overlap = bound();
+    overlap
+        .apply(
+            PASTE,
+            &json!({
+                "text": text,
+                "x_nm": 5_000_000,
+                "y_nm": 0,
+                "schematic_targets": targets(5_000_000),
+                "expected_revision": overlap.revision()
+            }),
+        )
+        .unwrap();
+    assert_eq!(overlap.project().unwrap().board.castellations.len(), 10);
+    assert!(view(&overlap).fabrication_outputs().is_err());
+
+    // Cutting both objects prunes stale bindings and reusing them on paste restores valid bindings.
+    let mut moved = bound();
+    let cut = moved
+        .execute(CUT, &json!({"items":{"footprints":[fp_id],"drawings":[outline_id]},"expected_revision":moved.revision()}))
+        .unwrap();
+    assert!(moved.project().unwrap().board.castellations.is_empty());
+    moved
+        .apply(
+            PASTE,
+            &json!({
+                "text": cut["clipboard"],
+                "reuse_components": true,
+                "x_nm": 30_000_000,
+                "y_nm": 5_000_000,
+                "rotation": 180,
+                "expected_revision": moved.revision()
+            }),
+        )
+        .unwrap();
+    assert_eq!(moved.project().unwrap().board.castellations.len(), 10);
+    assert!(view(&moved).fabrication_outputs().is_ok());
+}

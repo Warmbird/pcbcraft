@@ -109,6 +109,9 @@ pub(super) fn measure(
     let pad_intent: Vec<_> = lands
         .iter()
         .map(|land| {
+            if !land.barrel_connected {
+                return None;
+            }
             let pad = Pad::parse(&land.key.0, &land.key.1)?;
             if let Some((net, _)) = board.local_nets.pad(pad) {
                 return Some((Membership::BoardLocal(net), None));

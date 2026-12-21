@@ -1261,7 +1261,7 @@ impl IslandContext<'_> {
             if local_pi > 0 && local_pi.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
             }
-            if let Some(land) = lands.get(li) {
+            if let Some(land) = lands.get(li).filter(|land| land.barrel_connected) {
                 if let Some(&first_port) = pad_key_port.get(&land.key) {
                     post_graph.uf.union(first_port, local_pi);
                     old_graph.uf.union(first_port, local_pi);

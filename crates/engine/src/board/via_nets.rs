@@ -505,6 +505,9 @@ pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::
         .lands
         .iter()
         .map(|land| {
+            if !land.barrel_connected {
+                return None;
+            }
             let pad = super::Pad::parse(&land.key.0, &land.key.1)?;
             if let Some((member, _)) = local.pad(pad) {
                 return Some(member);

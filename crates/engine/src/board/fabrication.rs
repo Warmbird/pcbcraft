@@ -587,9 +587,18 @@ impl Gerber {
                     y_nm: pad.center.y_nm + (sign * half * uy).round() as i64,
                 };
                 if half > 0. {
-                    // The circular draw aperture describes the swept tool, not the copper pad.
-                    let stroke_function = (function == ApertureFunction::Material).then_some(function);
-                    self.stroke(&[end(-1.), end(1.)], short, stroke_function);
+                    if function == ApertureFunction::CastellatedPad {
+                        let mut ends = [end(-1.), end(1.)].map(|p| (p.x_nm - pad.center.x_nm, pad.center.y_nm - p.y_nm));
+                        if ends[0] > ends[1] {
+                            ends.swap(0, 1);
+                        }
+                        let core = if ends[0] == ends[1] { RoundedCore::Dot(ends[0]) } else { RoundedCore::Line(ends) };
+                        self.flash(pad.center, Aperture::Rounded { diameter: short.max(1), core, fill: RoundedFill::StripsOnly }, function);
+                    } else {
+                        // The circular draw aperture describes the swept tool, not the copper pad.
+                        let stroke_function = (function == ApertureFunction::Material).then_some(function);
+                        self.stroke(&[end(-1.), end(1.)], short, stroke_function);
+                    }
                 } else {
                     self.stroke(&[pad.center], short, Some(function));
                 }
