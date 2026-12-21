@@ -696,3 +696,131 @@ fn fence_route_schema_enforces_non_nil_uuids_and_mode_exclusivity() {
     }
     let _ = BTreeMap::<String, Value>::new();
 }
+
+/// Tracks that receive their net solely through a copper zone pour resolve identically on cold
+/// and warm fill caches: fencing a GND-pour-connected track with GND is always refused, while
+/// fencing a pour-connected signal or differential-pair track with GND succeeds identically.
+#[test]
+fn zone_pour_connected_tracks_resolve_identically_on_cold_and_warm_caches() {
+    // 1. Track inside a GND pour (touching no pad or via): fencing with GND must be refused on
+    //    both cold and warm fill caches.
+    let mut gnd_fx = fence_fixture(2);
+    reference_plane(&mut gnd_fx);
+    let gnd_pour_track = add_track(&mut gnd_fx.session, gnd_fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+    assert!(view(&gnd_fx.session).filled_zones().is_none(), "fill cache should start cold after track edit");
+    let cold_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_pour_track], "dry_run": true})).unwrap_err();
+    assert!(
+        matches!(&cold_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
+        "expected same-net refusal on cold cache, got {cold_err:?}"
+    );
+    view(&gnd_fx.session).fill_for_check().unwrap();
+    assert!(view(&gnd_fx.session).filled_zones().is_some(), "fill cache should now be warm");
+    let warm_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_pour_track]})).unwrap_err();
+    assert!(
+        matches!(&warm_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
+        "expected same-net refusal on warm cache, got {warm_err:?}"
+    );
+    assert!(view(&gnd_fx.session).vias().is_empty());
+
+    // 2. Signal & differential-pair track connected to SIG_P solely through a top-layer SIG_P
+    //    copper zone pour, fenced with GND over a bottom-layer GND reference plane: cold and
+    //    warm fill caches must produce identical previews and apply cleanly.
+    let mut sig_fx = fence_fixture(2);
+    let pair_id = Uuid::from_u128(0x00da_00f1);
+    sig_fx
+        .session
+        .apply(
+            CREATE_PAIR,
+            &json!({
+                "pair": pair_id,
+                "name": "DIFF_POUR",
+                "positive": sig_fx.sig_p_net,
+                "negative": sig_fx.sig_n_net,
+                "expected_revision": sig_fx.session.revision(),
+            }),
+        )
+        .unwrap();
+    // Bottom-layer GND reference plane connected to GND via an explicit via at (-6 mm, 0).
+    add_net_via(&mut sig_fx.session, pt(-6_000_000, 0), &sig_fx.gnd_target);
+    sig_fx
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": sig_fx.copper[1],
+                "target": sig_fx.gnd_target,
+                "points": rect_mm(-8, -6, 18, 23),
+                "options": ZoneOptions::default(),
+                "expected_revision": sig_fx.session.revision(),
+            }),
+        )
+        .unwrap();
+    // Top-layer SIG_P pour covering SIG_P pads at (2..6 mm, 20 mm) down to y = 10 mm.
+    sig_fx
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "layer": sig_fx.copper[0],
+                "target": sig_fx.sig_p_target,
+                "points": rect_mm(0, 10, 8, 23),
+                "options": ZoneOptions::default(),
+                "expected_revision": sig_fx.session.revision(),
+            }),
+        )
+        .unwrap();
+    // SIG_P track starts inside the SIG_P pour at (2 mm, 12 mm), touching no pad or via.
+    add_track(&mut sig_fx.session, sig_fx.copper[0], pt(2_000_000, 12_000_000), pt(2_000_000, 0));
+    let pos_leg = add_track(&mut sig_fx.session, sig_fx.copper[0], pt(2_000_000, 0), pt(8_000_000, 0));
+    // SIG_N partner track at y = -1 mm fed from a SIG_N via at (0, -1 mm), clear of the SIG_P feed.
+    add_net_via(&mut sig_fx.session, pt(0, -1_000_000), &sig_fx.sig_n_target);
+    add_track(&mut sig_fx.session, sig_fx.copper[0], pt(0, -1_000_000), pt(2_000_000, -1_000_000));
+    let neg_leg = add_track(&mut sig_fx.session, sig_fx.copper[0], pt(2_000_000, -1_000_000), pt(8_000_000, -1_000_000));
+
+    assert!(view(&sig_fx.session).filled_zones().is_none(), "fill cache should start cold before fencing");
+    let cold_track = fence(&mut sig_fx.session, json!({"target": sig_fx.gnd_target, "tracks": [pos_leg], "dry_run": true})).unwrap();
+    assert!(cold_track["fence"]["placed"].as_u64().unwrap() > 0);
+    let cold_pair = fence(
+        &mut sig_fx.session,
+        json!({
+            "target": sig_fx.gnd_target,
+            "pair": pair_id,
+            "positive_tracks": [pos_leg],
+            "negative_tracks": [neg_leg],
+            "dry_run": true,
+        }),
+    )
+    .unwrap();
+    assert!(cold_pair["fence"]["placed"].as_u64().unwrap() > 0);
+
+    // Warm the fill cache and verify identical preview results and clean apply.
+    let baseline = findings(&sig_fx.session);
+    assert!(view(&sig_fx.session).filled_zones().is_some(), "fill cache should be warm after baseline check");
+    let warm_track = fence(&mut sig_fx.session, json!({"target": sig_fx.gnd_target, "tracks": [pos_leg], "dry_run": true})).unwrap();
+    assert_eq!(warm_track, cold_track);
+    let warm_pair = fence(
+        &mut sig_fx.session,
+        json!({
+            "target": sig_fx.gnd_target,
+            "pair": pair_id,
+            "positive_tracks": [pos_leg],
+            "negative_tracks": [neg_leg],
+            "dry_run": true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(warm_pair, cold_pair);
+
+    let applied = fence(
+        &mut sig_fx.session,
+        json!({
+            "target": sig_fx.gnd_target,
+            "pair": pair_id,
+            "positive_tracks": [pos_leg],
+            "negative_tracks": [neg_leg],
+        }),
+    )
+    .unwrap();
+    assert_eq!(applied["fence"]["placed"], cold_pair["fence"]["placed"]);
+    assert_eq!(findings(&sig_fx.session), baseline);
+}

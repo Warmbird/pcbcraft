@@ -170,9 +170,70 @@ pub(super) async fn prepare(
     if !working_arc.board.zones.is_empty() && !view.zone_fill_enabled() {
         return Err(CommandError::Unavailable("Pour copper before placing a via fence on a board with zones".into()));
     }
+    view.require_no_teardrops().map_err(CommandError::Unavailable)?;
 
-    // Resolve routed copper net identities once (handles both straight tracks and circular arcs).
-    let presentation = view.copper_presentation(false).map_err(CommandError::Unavailable)?;
+    // Validate cheap structural inputs before obtaining the baseline zone fill.
+    enum ResolvedMode<'a> {
+        Track { tracks: &'a [Uuid], legs: Vec<Leg> },
+        Pair {
+            positive: Uuid,
+            negative: Uuid,
+            positive_tracks: &'a [Uuid],
+            negative_tracks: &'a [Uuid],
+            positive_legs: Vec<Leg>,
+            negative_legs: Vec<Leg>,
+        },
+    }
+    let resolved = match &mode {
+        Mode::Track { tracks } => {
+            let legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, tracks)?;
+            ResolvedMode::Track { tracks, legs }
+        }
+        Mode::Pair { pair: pair_id, positive_tracks, negative_tracks } => {
+            let pairs = working_arc.differential_pairs();
+            let pair = pairs
+                .binary_search_by_key(pair_id, |entry| entry.id)
+                .ok()
+                .map(|index| &pairs[index])
+                .ok_or_else(|| CommandError::NotFound(format!("unknown differential pair {pair_id}")))?;
+            if !matches!(pair.state, PairState::Active {}) {
+                return Err(CommandError::InvalidParams("differential pair is not active; resolve it before fencing".into()));
+            }
+            if pair.positive == shield_address.net || pair.negative == shield_address.net {
+                return Err(CommandError::InvalidParams("fence vias must use a shielding net different from the differential pair".into()));
+            }
+            let positive_legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, positive_tracks)?;
+            let negative_legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, negative_tracks)?;
+            ResolvedMode::Pair { positive: pair.positive, negative: pair.negative, positive_tracks, negative_tracks, positive_legs, negative_legs }
+        }
+    };
+
+    // Obtain baseline fill if the board has zones (zoneless boards skip planar fill altogether).
+    let (baseline_fill, baseline_problems) = if working_arc.board.zones.is_empty() {
+        (None, Vec::new())
+    } else {
+        match view.filled_zones() {
+            Some(Ok(fill)) => {
+                let problems = diagnostics_for_fill_incremental(view, &fill, &canceled)
+                    .await
+                    .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
+                (Some(fill), problems)
+            }
+            Some(Err(msg)) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable: {msg}"))),
+            None => {
+                let (fill, problems) = compute_fill_and_diagnostics(&working_arc, target, values, &canceled, browser.as_ref()).await?;
+                if fill.is_none() {
+                    let detail = problems.first().map(|p| p.message.as_str()).unwrap_or("zone fill is unavailable");
+                    return Err(CommandError::Unavailable(format!("cannot verify stitching vias: {detail}")));
+                }
+                (fill, problems)
+            }
+        }
+    };
+
+    // Resolve routed copper net identities once against the baseline fill (handles straight tracks,
+    // circular arcs, and tracks connected through copper zone pours identically on cold/warm caches).
+    let presentation = view.copper_presentation_with_fill(false, baseline_fill.as_deref()).map_err(CommandError::Unavailable)?;
     let net_ids = persistent_net_ids(&working_arc, presentation.accepted_intent.as_ref());
     let shield_member = match &presentation.accepted_intent {
         Some(intent) => intent.ids.get(&shield_address.net).copied(),
@@ -184,9 +245,8 @@ pub(super) async fn prepare(
     };
 
     let offset = offset_nm as f64;
-    let sites = match &mode {
-        Mode::Track { tracks } => {
-            let legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, tracks)?;
+    let sites = match resolved {
+        ResolvedMode::Track { tracks, legs } => {
             let mut common_member: Option<Option<usize>> = None;
             for &id in tracks {
                 if let Some(gap) = presentation.net_gaps.get(&id) {
@@ -211,30 +271,16 @@ pub(super) async fn prepare(
             };
             sample_rows(&row_specs, pitch_nm)?
         }
-        Mode::Pair { pair: pair_id, positive_tracks, negative_tracks } => {
-            let pairs = working_arc.differential_pairs();
-            let pair = pairs
-                .binary_search_by_key(pair_id, |entry| entry.id)
-                .ok()
-                .map(|index| &pairs[index])
-                .ok_or_else(|| CommandError::NotFound(format!("unknown differential pair {pair_id}")))?;
-            if !matches!(pair.state, PairState::Active {}) {
-                return Err(CommandError::InvalidParams("differential pair is not active; resolve it before fencing".into()));
-            }
-            if pair.positive == shield_address.net || pair.negative == shield_address.net {
-                return Err(CommandError::InvalidParams("fence vias must use a shielding net different from the differential pair".into()));
-            }
-            let positive_legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, positive_tracks)?;
-            let negative_legs = resolve_chain(&working_arc.board.tracks, &working_arc.board.arcs, negative_tracks)?;
+        ResolvedMode::Pair { positive, negative, positive_tracks, negative_tracks, positive_legs, negative_legs } => {
             for &id in positive_tracks {
-                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(pair.positive) {
+                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(positive) {
                     return Err(CommandError::InvalidParams(format!(
                         "track or arc {id} in positive_tracks does not resolve to the differential pair's positive net"
                     )));
                 }
             }
             for &id in negative_tracks {
-                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(pair.negative) {
+                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(negative) {
                     return Err(CommandError::InvalidParams(format!(
                         "track or arc {id} in negative_tracks does not resolve to the differential pair's negative net"
                     )));
@@ -290,29 +336,6 @@ pub(super) async fn prepare(
             test_points: Default::default(),
         });
     }
-
-    // Obtain baseline fill if the board has zones (zoneless boards skip planar fill altogether).
-    let (baseline_fill, baseline_problems) = if working_arc.board.zones.is_empty() {
-        (None, Vec::new())
-    } else {
-        match view.filled_zones() {
-            Some(Ok(fill)) => {
-                let problems = diagnostics_for_fill_incremental(view, &fill, &canceled)
-                    .await
-                    .map_err(|msg| CommandError::Unavailable(format!("cannot verify stitching vias: {msg}")))?;
-                (Some(fill), problems)
-            }
-            Some(Err(msg)) => return Err(CommandError::Unavailable(format!("cannot verify stitching vias: zone fill is unavailable: {msg}"))),
-            None => {
-                let (fill, problems) = compute_fill_and_diagnostics(&working_arc, target, values, &canceled, browser.as_ref()).await?;
-                if fill.is_none() {
-                    let detail = problems.first().map(|p| p.message.as_str()).unwrap_or("zone fill is unavailable");
-                    return Err(CommandError::Unavailable(format!("cannot verify stitching vias: {detail}")));
-                }
-                (fill, problems)
-            }
-        }
-    };
 
     let (mut next, placed, skipped) =
         verify_vias(&working_arc, target, &effective, baseline_fill, baseline_problems, candidates, &canceled, browser.as_ref()).await?;
