@@ -106,6 +106,7 @@ fn layer_selectors_select_the_layer_vocabulary_above_earlier_formats() {
         let text = encode(catalog).unwrap();
         let record: Record = serde_json::from_str(&text).unwrap();
         assert_eq!(record.format, catalog.format());
+        assert_eq!(record.content_format(), Some(catalog.format()));
         assert_eq!(record.sets.is_some(), matches!(catalog.format(), SET_FORMAT | LAYER_FORMAT), "{text}");
         assert_eq!(&decode(record).unwrap(), catalog);
         text

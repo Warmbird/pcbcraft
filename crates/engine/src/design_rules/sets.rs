@@ -39,6 +39,9 @@ fn validate_set(name: &str, values: &Rules) -> Result<(), String> {
     if values.is_empty() {
         return Err("A rule set needs at least one dimension.".into());
     }
+    for &kind in values.keys() {
+        validate_kind(kind)?;
+    }
     validate_rules(values)
 }
 
@@ -62,6 +65,11 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// Replace the rule list in an import candidate without discarding its named sets.
+    pub(crate) fn replace_rules(&mut self, rules: Vec<Arc<Rule>>) {
+        self.rules = rules;
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.rules.is_empty() && self.sets.is_empty()
     }
@@ -70,10 +78,7 @@ impl Catalog {
     /// selector needs [`LAYER_FORMAT`]; otherwise a set, a set reference or a class-pair cell
     /// needs [`SET_FORMAT`]; otherwise the rules decide.
     pub(super) fn format(&self) -> &'static str {
-        match content_format(&self.rules) {
-            FORMAT | NET_FORMAT if !self.sets.is_empty() => SET_FORMAT,
-            format => format,
-        }
+        catalog_format(&self.rules, !self.sets.is_empty())
     }
 
     pub(super) fn source(&self, rule: &Rule) -> Option<&Arc<RuleSet>> {
@@ -154,28 +159,25 @@ impl Project {
     }
 
     /// Choose once per unordered pair, even if both objects belong to both classes.
-    /// Board selectors outrank project cells before priority and stable identity.
+    /// Board selectors outrank project cells, then priority wins; equal-priority ties tighten to
+    /// the largest clearance, and lowest rule identity breaks ties only among equal clearances.
     pub(crate) fn matrix_cells(&self, left: &[Uuid], right: &[Uuid], board: Option<Uuid>) -> Result<Vec<Cell>, CommandError> {
         let mut cells = BTreeMap::new();
-        let rank = |rule: &Rule| (rule.scope.boards.is_some(), rule.priority, Reverse(rule.id));
+        let rank = |rule: &Rule, value_nm: i64| (rule.scope.boards.is_some(), rule.priority, value_nm, Reverse(rule.id));
         for rule in self.design_rules() {
             let Some(pair @ [a, b]) = rule.scope.class_pair else { continue };
             if rule.scope.boards.as_ref().is_some_and(|ids| board.is_none_or(|id| !ids.contains(&id))) {
                 continue;
             }
             if (left.contains(&a) && right.contains(&b)) || (left.contains(&b) && right.contains(&a)) {
-                let current = cells.entry(pair).or_insert(rule);
-                if rank(rule) > rank(current) {
-                    *current = rule;
+                let (value_nm, source) = self.design_rules.dimension(rule)?;
+                let candidate = (rule, value_nm, source);
+                let current = cells.entry(pair).or_insert(candidate);
+                if rank(rule, value_nm) > rank(current.0, current.1) {
+                    *current = candidate;
                 }
             }
         }
-        cells
-            .into_values()
-            .map(|rule| {
-                let (value_nm, source) = self.design_rules.dimension(rule)?;
-                Ok(Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned() })
-            })
-            .collect()
+        Ok(cells.into_values().map(|(rule, value_nm, source)| Cell { rule: Arc::clone(rule), value_nm, rule_set: source.cloned() }).collect())
     }
 }

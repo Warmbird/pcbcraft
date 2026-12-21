@@ -10,7 +10,7 @@ Copy and Cut leave design rules in the source project. Schematic fragments,
 board circuits and reusable blocks do not carry them. A project created from
 a template keeps its rules, with board selectors pointing to the copied boards.
 
-Use `rules.inspect` to find the winning rule for one dimension on one board
+Use `rules.inspect` to resolve one dimension on one board
 object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
@@ -48,7 +48,7 @@ reference coverage. Use the owner's inspection command for actual records.
 | `id` | Stable UUID. It never changes when the rule or the objects it names are edited. |
 | `revision` | 1 when created; increased by each update that changes a field. |
 | `name` | Display name, 1–200 characters. Names need not be unique; the UUID identifies the rule. |
-| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
+| `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. The plated drill and slot limits of the net-class list are not rule kinds; set them as [board rules](board-rules.md) or net-class overrides. |
 | `scope` | The objects the rule applies to (below). |
 | `value_nm` or `rule_set` | Exactly one: an inline integer nanometre value in the kind's range, or the UUID of a named set supplying this kind. |
 | `priority` | An integer from 0 to 4,294,967,295. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
@@ -79,7 +79,7 @@ Mixed-role copper matches both plane and signal. Membership follows stack edits;
 remove or retarget a referencing rule before deleting its layer or user group.
 Class-pair cells do not accept layer selectors.
 
-## Finding the winner
+## Resolving a dimension
 
 ```json
 {"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
@@ -95,14 +95,33 @@ The most specific term determines the level, regardless of list length or
 additional terms. Supply `layer` to resolve on a layer of this board; omit it
 to consider only rules without layer selectors. Within each level, an exact
 layer beats a matching group, which beats an unrestricted rule. Ties (including
-overlapping groups) go to the highest priority, then the lowest rule UUID. The result contains `revision`, the complete `winner` rule and its
-`level`. With no match, `winner` and `level` are both null.
+overlapping groups) go to the highest priority. For each kind, combine the
+rules tied at that level, layer specificity and priority:
+
+- Take the largest minimum (including clearance and edge clearance). For
+  example, 0.20 mm and 0.30 mm clearances together require 0.30 mm.
+- Take the smallest maximum for via diameter and drill.
+- Preferences must agree. A preference cannot relax a hard bound.
+
+The result contains `revision`, the requested `level` and the complete `winner`
+rule. Only when several rules supply the same effective value does the lowest
+UUID choose which one to display. `contributors` lists the top-ranked inputs
+(`kind`, `id`, `revision`, `value_nm`), grouped by kind and ordered by UUID
+within each kind. It includes related inputs for reported conflicts.
+
+Check `conflicts` for incompatible requirements involving this dimension.
+Each entry names the `properties` and gives a `message`. For example, a via
+minimum above its maximum leaves both unresolved. Conflicting preferences
+are unresolved too, but a preference outside a hard limit leaves the hard
+limit in force. An unresolved dimension has a null `winner` and retains its
+`level`. With no match, both are null and both lists are empty.
 
 ## Named sets and class-pair cells
 
 Create a set once, then reuse its UUID from `rules.inspect` in place of
 `value_nm` on any number of rules. A set has a name and a nonempty `values`
-map using the same dimensions, ranges and consistency checks as a net class.
+map of the eleven rule kinds above, with net-class ranges and consistency checks.
+Plated drill and slot limits cannot be stored in a named set.
 It has no scope and never applies by itself. For example:
 
 ```json
@@ -127,9 +146,11 @@ both checks enabled. These cells do not participate in unary lookup.
   "priority":0,"enabled":{"live":true,"full":true}}}}
 ```
 
-For each matching pair, a board-specific cell beats a project cell; ties
-use highest priority, then lowest rule UUID. To override one pair, create a
-cell for that pair with `boards` and an inline `value_nm` or another set.
+For each matching pair, a board-specific cell beats a project cell, and higher
+priority wins next; equal-priority ties tighten to the strictest (largest)
+clearance, with lowest rule UUID breaking ties only among equal clearances. To
+override one pair, create a cell for that pair with `boards` and an inline
+`value_nm` or another set.
 `net_classes.resolve` with two class sets reports the selected `cells`,
 including each authored rule, effective value and any source set. The
 strictest selected value, existing `clearance_to` minima and both objects'
@@ -165,6 +186,12 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 ```
 
 To turn off live checking only, update the rule with `"enabled":{"live":false,"full":true}`.
+
+### Reusing rules on another project
+
+`rules.export_set` packages inline unary rules with board rules and net classes for
+`rules.import_set`. The portable formats cannot represent layer selectors, named sets
+or class-pair cells, so export refuses projects containing any of them. See [Rule sets](../formats/rule-sets.md).
 
 ### Removing a class that a rule names
 
