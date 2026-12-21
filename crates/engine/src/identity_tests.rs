@@ -1372,10 +1372,12 @@ fn comment_add_accepts_symbol_uuids_and_deprecated_handles() {
         .unwrap_err();
     assert!(matches!(missing, CommandError::NotFound(_)), "{missing:?}");
 
-    let serialized = project.editor_command_params(
-        crate::review_comments::ADD,
-        &json!({"sheet":root,"object":{"pin":{"symbol":symbol_handle,"terminal":"1"}},"text":"Pin","author":"Ada","expected_revision":0}),
-    );
+    let serialized = project
+        .editor_command_params(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"pin":{"symbol":symbol_handle,"terminal":"1"}},"text":"Pin","author":"Ada","expected_revision":0}),
+        )
+        .into_owned();
     assert_eq!(serialized["object"]["pin"]["symbol"], symbol_uuid);
 }
 
@@ -1451,10 +1453,12 @@ fn variant_population_and_overrides_accept_component_uuid_keys_and_refuse_collis
         assert!(matches!(collision, CommandError::InvalidParams(_)), "{command}: {collision:?}");
     }
 
-    let serialized = project.editor_command_params(
-        SET_VARIANT_POPULATION,
-        &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(false))]),"expected_revision":0}),
-    );
+    let serialized = project
+        .editor_command_params(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(false))]),"expected_revision":0}),
+        )
+        .into_owned();
     assert_eq!(serialized["population"][&component_uuid], false);
     assert!(serialized["population"].get(&component_handle).is_none());
 }
