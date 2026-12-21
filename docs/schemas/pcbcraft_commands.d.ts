@@ -2236,6 +2236,7 @@ export interface CommandSignatures {
     "min_mask_sliver_nm"?: number;
     "min_non_plated_drill_nm"?: number;
     "min_non_plated_slot_width_nm"?: number;
+    "min_plane_web_nm"?: number;
     "min_plated_drill_nm"?: number;
     "min_plated_slot_width_nm"?: number;
     "min_track_width_nm"?: number;
@@ -5080,6 +5081,9 @@ export interface CommandSignatures {
       "layers": ("same" | "neighboring");
       "length_nm": number;
     }>;
+    "planes"?: {
+      "min_plane_web_nm"?: number;
+    };
     "rules": (null | {
       "clearance_nm": number;
       "edge_clearance_nm": number;
@@ -5508,7 +5512,7 @@ export interface CommandSignatures {
         "y_nm": number;
       };
       "items": Array<string>;
-      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area" | "jumper_nets");
+      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area" | "plane_perforation" | "jumper_nets");
       "measure"?: {
         "crosses"?: boolean;
         "gap_limit"?: number;
@@ -5700,7 +5704,7 @@ export interface CommandSignatures {
     "apply_looser_limits"?: boolean;
     "board"?: string;
     "document": OpenRecord<{
-      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3" | "pcbcraft-rule-set/4");
       "name": unknown;
       "source_board": unknown;
     }>;
@@ -5720,7 +5724,7 @@ export interface CommandSignatures {
     "apply_looser_limits"?: boolean;
     "board"?: string;
     "document": OpenRecord<{
-      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3" | "pcbcraft-rule-set/4");
       "name": unknown;
       "source_board": unknown;
     }>;
