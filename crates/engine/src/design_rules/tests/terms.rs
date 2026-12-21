@@ -37,10 +37,7 @@ fn kind_and_region_terms_round_trip_and_select_format_5() {
     let listed = inspect(&mut s);
     let saved = listed.as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap();
     assert_eq!(saved["scope"]["object_kinds"], json!(["track", "via", "zone"]));
-    assert_eq!(
-        saved["scope"]["regions"],
-        json!([rect(0, 0, 1_000_000, 1_000_000), rect(5_000_000, 0, 10_000_000, 2_000_000)])
-    );
+    assert_eq!(saved["scope"]["regions"], json!([rect(0, 0, 1_000_000, 1_000_000), rect(5_000_000, 0, 10_000_000, 2_000_000)]));
     assert_eq!(reopen(&s), rules(&s));
 
     let rev = s.revision();
@@ -187,24 +184,8 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
 
     // Precedence is unchanged: a higher-level kind-scoped rule is skipped when object_kind is omitted,
     // and at the same level/layer_rank/priority, minimum bounds tighten instead of letting UUID pick a looser value.
-    let tighter = create(
-        &mut s,
-        definition(
-            "Same-rank tighter kind rule",
-            "clearance_nm",
-            json!({"boards":[board],"object_kinds":["via"]}),
-            500_000,
-        ),
-    );
-    let looser = create(
-        &mut s,
-        definition(
-            "Same-rank looser kind rule",
-            "clearance_nm",
-            json!({"boards":[board],"object_kinds":["via"]}),
-            120_000,
-        ),
-    );
+    let tighter = create(&mut s, definition("Same-rank tighter kind rule", "clearance_nm", json!({"boards":[board],"object_kinds":["via"]}), 500_000));
+    let looser = create(&mut s, definition("Same-rank looser kind rule", "clearance_nm", json!({"boards":[board],"object_kinds":["via"]}), 120_000));
     let tied_via = resolve(&mut s, None, Some("via"), None);
     assert_eq!(tied_via["winner"]["id"], json!(tighter));
     assert_eq!(tied_via["winner"]["value_nm"], json!(500_000));
@@ -219,19 +200,8 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
     assert_eq!(fallback["winner"]["id"], json!(project_plain));
 
     // Equal-ranked conflicting preferences produce an explicit conflict without UUID picking a winner.
-    create(
-        &mut s,
-        definition("Pref A", "preferred_track_width_nm", json!({"boards":[board],"object_kinds":["track"]}), 200_000),
-    );
-    create(
-        &mut s,
-        definition(
-            "Pref B",
-            "preferred_track_width_nm",
-            json!({"boards":[board],"regions":[rect(0, 0, 1_000_000, 1_000_000)]}),
-            300_000,
-        ),
-    );
+    create(&mut s, definition("Pref A", "preferred_track_width_nm", json!({"boards":[board],"object_kinds":["track"]}), 200_000));
+    create(&mut s, definition("Pref B", "preferred_track_width_nm", json!({"boards":[board],"regions":[rect(0, 0, 1_000_000, 1_000_000)]}), 300_000));
     let conflict = s
         .execute(
             INSPECT,
@@ -306,7 +276,7 @@ fn invalid_kind_and_region_scopes_and_queries_are_refused_before_lookup() {
 }
 
 #[test]
-fn region_rules_survive_new_from_template_and_remap_board() {
+fn region_rules_survive_new_from_template_and_remap_legacy_board() {
     let mut s = board_fixture();
     let board = board_id(&s);
     let scope = json!({
@@ -317,10 +287,32 @@ fn region_rules_survive_new_from_template_and_remap_board() {
     create(&mut s, definition("Region rule", "clearance_nm", scope, 300_000));
     let template = s.snapshot().unwrap();
     let copy = crate::persistence::start_from_template(&template, "Copy", &crate::parameters::Parameters::new()).unwrap();
-    let copied_board = copy.board_target().unwrap().board;
-    assert_ne!(copied_board, board);
-    let mut expected = owned(&template);
-    expected[0].scope.boards = Some(vec![copied_board]);
+    assert_ne!(copy.id(), template.id());
+    assert_eq!(copy.board_target().unwrap().board, board);
     let reopened = decode_documents(&encode_documents(copy).unwrap()).unwrap();
-    assert_eq!(owned(&reopened), expected);
+    assert_eq!(owned(&reopened), owned(&template));
+
+    // A legacy board derives its ID from the project ID, so template copy remaps boards while keeping regions.
+    let mut historical = Project::clone(&crate::persistence::diagnostic_snapshot(board_fixture().snapshot().unwrap()));
+    historical.layout = None;
+    historical.numeric_id_high_water = None;
+    Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
+    let historical_docs = crate::persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
+    let mut legacy = Session::default();
+    legacy.open_snapshot(decode_documents(&historical_docs).unwrap());
+    let legacy_board = board_id(&legacy);
+    let legacy_scope = json!({
+        "boards":[legacy_board],
+        "object_kinds":["track","via"],
+        "regions":[rect(100_000, 200_000, 900_000, 800_000)]
+    });
+    create(&mut legacy, definition("Legacy region rule", "clearance_nm", legacy_scope, 300_000));
+    let adopted = legacy.snapshot().unwrap();
+    let legacy_copy = crate::persistence::start_from_template(&adopted, "Copy", &crate::parameters::Parameters::new()).unwrap();
+    let copied_board = legacy_copy.board_target().unwrap().board;
+    assert_ne!(copied_board, legacy_board);
+    let mut expected = owned(&adopted);
+    expected[0].scope.boards = Some(vec![copied_board]);
+    let legacy_reopened = decode_documents(&encode_documents(legacy_copy).unwrap()).unwrap();
+    assert_eq!(owned(&legacy_reopened), expected);
 }
