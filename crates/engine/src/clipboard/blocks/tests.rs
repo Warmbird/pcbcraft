@@ -3329,17 +3329,20 @@ fn group_bus_and_nested_vector_group_bus_block_capture_and_place() {
     }
 
     let project = source.project().unwrap();
-    let bus_names: BTreeSet<&str> = project.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
-    assert_eq!(bus_names, BTreeSet::from(["USB{DP DM}", "USB~1_{DP DM}", "G{ABCDEFGH[0..1] X}", "G~1_{ABCDEFGH[0..1] X}"]));
+    let copied_root = project.sheets().find(|sheet| sheet.name.starts_with("Main") && sheet.target != root).unwrap().target;
+    let copied_root_view = project.for_sheet(copied_root).unwrap();
+    let bus_names: BTreeSet<&str> =
+        copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
+    assert_eq!(bus_names, BTreeSet::from(["USB~1_{DP DM}", "G~1_{ABCDEFGH[0..1] X}"]));
     for name in &bus_names {
         assert!(net_labels::bus::parse(name).is_ok(), "{name}");
     }
-    let locals: BTreeSet<&str> = project.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
-    for expected_local in ["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X"] {
-        assert!(locals.contains(expected_local), "missing {expected_local} in {locals:?}");
-    }
-    let copied_child = project.sheets().find(|sheet| sheet.name != "Main" && sheet.name != "Sub").unwrap().target;
+    let locals: BTreeSet<&str> =
+        copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
+    assert_eq!(locals, BTreeSet::from(["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X"]));
+    let copied_child = project.sheets().find(|sheet| sheet.name.starts_with("Sub") && sheet.target != child).unwrap().target;
     let copied_child_view = project.for_sheet(copied_child).unwrap();
+    assert!(copied_child_view.hierarchical_labels().iter().any(|l| l.bus && l.name == "SPI{SCK MOSI}"));
     let child_locals: BTreeSet<&str> = copied_child_view.net_labels().iter().map(|l| l.name.as_str()).collect();
     assert_eq!(child_locals, BTreeSet::from(["SCK", "MOSI"]));
 
