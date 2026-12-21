@@ -2556,6 +2556,16 @@ export interface CommandSignatures {
           "thickness_nm"?: number;
           "thickness_tolerance_nm"?: number;
         })>;
+        "via_types"?: Array<{
+          "diameter_nm": number;
+          "drill_nm": number;
+          "end": string;
+          "id": string;
+          "kind": ("through" | "blind" | "buried");
+          "name": string;
+          "requirements"?: string;
+          "start": string;
+        }>;
       };
     };
     "silkscreen"?: {
@@ -3187,6 +3197,16 @@ export interface CommandSignatures {
           "thickness_nm"?: number;
           "thickness_tolerance_nm"?: number;
         })>;
+        "via_types"?: Array<{
+          "diameter_nm": number;
+          "drill_nm": number;
+          "end": string;
+          "id": string;
+          "kind": ("through" | "blind" | "buried");
+          "name": string;
+          "requirements"?: string;
+          "start": string;
+        }>;
       };
     };
     "silkscreen"?: {
@@ -3704,6 +3724,16 @@ export interface CommandSignatures {
           "thickness_nm"?: number;
           "thickness_tolerance_nm"?: number;
         })>;
+        "via_types"?: Array<{
+          "diameter_nm": number;
+          "drill_nm": number;
+          "end": string;
+          "id": string;
+          "kind": ("through" | "blind" | "buried");
+          "name": string;
+          "requirements"?: string;
+          "start": string;
+        }>;
       };
     };
     "silkscreen"?: {
@@ -4878,6 +4908,16 @@ export interface CommandSignatures {
           "thickness_nm"?: number;
           "thickness_tolerance_nm"?: number;
         })>;
+        "via_types"?: Array<{
+          "diameter_nm": number;
+          "drill_nm": number;
+          "end": string;
+          "id": string;
+          "kind": ("through" | "blind" | "buried");
+          "name": string;
+          "requirements"?: string;
+          "start": string;
+        }>;
       };
     };
     "silkscreen"?: {
@@ -5206,6 +5246,42 @@ export interface CommandSignatures {
     "clear": true;
     "group"?: never;
   }))): unknown;
+  "pcb.set_via_types"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "enforce"?: boolean;
+    "expected_revision": number;
+    "import_profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
+    "profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
+    "via_types"?: Array<{
+      "diameter_nm": number;
+      "drill_nm": number;
+      "end": string;
+      "id": string;
+      "kind": ("through" | "blind" | "buried");
+      "name": string;
+      "requirements"?: string;
+      "start": string;
+    }>;
+  }): unknown;
   "pcb.set_zone"(options: {
     "board"?: string;
     "expected_revision": number;
