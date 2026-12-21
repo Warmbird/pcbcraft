@@ -1166,7 +1166,7 @@ fn keeping_outer_path_of_nested_loops_coalesces_and_applies_atomically() {
         assert!(rows[0]["exclusion"].is_null(), "{preview}");
         assert_eq!(ids(&rows[0]["tracks"]), &middle | &outer, "{preview}");
         assert_eq!(ids(&rows[0]["retained"]["tracks"]), lower, "{preview}");
-        assert_length(&rows[0], 36 * MM);
+        assert_length(&rows[0], 32 * MM);
 
         params["selected"] = json!([rows[0]["selection"]]);
         let applied = s.execute(REMOVE_LOOPS, &params).unwrap();

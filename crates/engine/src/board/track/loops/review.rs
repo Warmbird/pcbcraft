@@ -244,6 +244,10 @@ async fn coalesce_dependent_loops_async(loops: &mut Vec<RemovedLoop>) {
         let mut iter = members.into_iter();
         let Some(first_idx) = iter.next() else { continue };
         let Some(mut acc) = old.get_mut(first_idx).and_then(Option::take) else { continue };
+        if iter.len() == 0 {
+            loops.push(acc);
+            continue;
+        }
         let mut group_absorbed: BTreeSet<usize> = acc.absorbed_verts.iter().copied().collect();
         let mut raw_ends = std::mem::take(&mut acc.end_pairs);
         for idx in iter {
@@ -262,14 +266,19 @@ async fn coalesce_dependent_loops_async(loops: &mut Vec<RemovedLoop>) {
             extend_vec_async(&mut acc.absorbed_verts, other.absorbed_verts).await;
             raw_ends.extend(other.end_pairs);
         }
-        let mut surviving_ends = BTreeSet::new();
+        let mut surviving_verts = BTreeSet::new();
         for (u, v) in raw_ends {
-            if !group_absorbed.contains(&u) && !group_absorbed.contains(&v) {
-                let pair = if u <= v { (u, v) } else { (v, u) };
-                surviving_ends.insert(pair);
+            if !group_absorbed.contains(&u) {
+                surviving_verts.insert(u);
+            }
+            if !group_absorbed.contains(&v) {
+                surviving_verts.insert(v);
             }
         }
-        acc.end_pairs = surviving_ends.into_iter().collect();
+        let mut verts_iter = surviving_verts.into_iter();
+        if let Some(anchor) = verts_iter.next() {
+            acc.end_pairs = verts_iter.map(|v| (anchor, v)).collect();
+        }
         loops.push(acc);
     }
 }
