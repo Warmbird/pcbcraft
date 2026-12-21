@@ -94,7 +94,7 @@ fn zone_browser_selects_one_multilayer_outline() {
     run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":zone,"layers":layers}));
     let before = h.state().session.snapshot().unwrap();
     let board = before.board_view(target).unwrap();
-    let name = crate::board_net_choice::net_choices(&board.inspect_zone_nets().unwrap())
+    let name = crate::board_net_choice::net_choices(&board.inspect_zone_nets().unwrap(), |anchor| board.parse_net_anchor(anchor).ok())
         .into_iter()
         .find(|item| item.id == Some(board.zones()[0].net))
         .unwrap()

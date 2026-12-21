@@ -774,7 +774,7 @@ impl Tree<'_> {
                 .inspect_zone_nets()
                 .ok()
                 .into_iter()
-                .flat_map(|rows| crate::board_net_choice::net_choices(&rows))
+                .flat_map(|rows| crate::board_net_choice::net_choices(&rows, |anchor| view.parse_net_anchor(anchor).ok()))
                 .filter_map(|choice| Some((choice.id?, choice.label)))
                 .collect();
             let layers = crate::board_panels::ordered_layers(view);
