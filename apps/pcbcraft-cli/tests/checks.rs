@@ -153,6 +153,51 @@ fn warnings_fail_only_when_asked() {
     assert!(summary.ends_with("DRC: not run; the project has no board\n"), "{summary}");
     assert_eq!(run(dir.path(), &["check", "board.pc", "--fail-on", "warning"]).status.code(), Some(3));
     assert_eq!(run(dir.path(), &["check", "board.pc", "--drc"]).status.code(), Some(1));
+
+    // A waived finding no longer counts; the summary says that there is one.
+    let pin = session.execute(erc::RUN, &json!({})).unwrap()["erc_report"]["rules"][0]["result"]["no_connect_check"]["findings"][0]["key"].take();
+    let waiver = json!({"finding": {"key": pin}, "reason": "Spare part", "expected_revision": session.revision()});
+    session.apply(erc::waivers::WAIVE, &waiver).unwrap();
+    save(&session, dir.path());
+    let summary = run(dir.path(), &["check", "board.pc"]).stdout;
+    assert!(text(&summary).starts_with("ERC: 0 errors, 1 warning\n"), "{}", text(&summary));
+    assert!(text(&summary).contains("\n  note: 1 finding waived\n"), "{}", text(&summary));
+}
+
+/// Label name conflicts (`case_only_names` and `local_global_same_name`) appear in the ERC text
+/// summary as listed warnings rather than being miscounted as unlisted findings.
+#[test]
+fn erc_lists_label_name_conflicts_in_summary_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": "Second", "expected_revision": session.revision()})).unwrap();
+    let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    for (sheet, name, style, x_nm) in
+        [(sheets[0], "CLK", "local", 0), (sheets[0], "clk", "local", 10 * MM), (sheets[0], "EN", "local", 20 * MM), (sheets[1], "EN", "global", 0)]
+    {
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"sheet": sheet.id(), "name": name, "style": style, "x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+    }
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stdout);
+    assert!(summary.starts_with("ERC: 0 errors, 2 warnings\n"), "{summary}");
+    assert!(summary.contains("  warning: case only names · CLK, clk, sheet "), "{summary}");
+    assert!(summary.contains("  warning: local global same name · EN, sheet "), "{summary}");
+    assert!(!summary.contains("not listed in detail, even with --json"), "{summary}");
+
+    let json_run = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning", "--json", "-"]);
+    assert_eq!(json_run.status.code(), Some(3), "{}", text(&json_run.stderr));
+    let report: Value = serde_json::from_slice(&json_run.stdout).unwrap();
+    assert_eq!((&report["errors"], &report["warnings"]), (&json!(0), &json!(2)));
+    assert_eq!(text(&json_run.stderr), summary);
 }
 
 /// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,

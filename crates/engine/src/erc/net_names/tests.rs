@@ -153,13 +153,24 @@ fn the_erc_run_reports_the_rule_and_leaves_the_resolved_name_alone() {
     let rule_ids: Vec<_> = rules.iter().map(|rule| rule["rule"].as_str().unwrap()).collect();
     assert_eq!(
         rule_ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "no_connect_pin_connected", "net_names", "label_names"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "no_connect_pin_connected",
+            "net_names",
+            "label_names"
+        ]
     );
-    assert_eq!(rules[6]["title"], erc::NET_NAMES.title);
-    assert_eq!(rules[6]["total_findings"], 1);
-    assert_eq!(rules[6]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
-    assert_eq!(rules[6]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
-    assert_eq!(rules[6]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
+    assert_eq!(rules[8]["title"], erc::NET_NAMES.title);
+    assert_eq!(rules[8]["total_findings"], 1);
+    assert_eq!(rules[8]["result"]["net_names"], serde_json::to_value(s.project().unwrap().check_net_names()).unwrap());
+    assert_eq!(rules[8]["result"]["net_names"]["findings"][0]["names"][1]["placements"][0]["source"], "local");
+    assert_eq!(rules[8]["result"]["net_names"]["findings"][0]["names"][0]["placements"][0]["source"], "global");
     let (report, _) = s.erc_report().unwrap();
     assert_eq!(report.net_names().unwrap().total_findings, 1);
     assert_eq!(names(&s), before);
@@ -203,6 +214,50 @@ fn hierarchical_ports_join_authored_names_without_adding_a_name() {
     assert_eq!(finding.rule, MULTIPLE_NAMES);
     let placements = finding.names.iter().map(|name| (name.name.as_str(), name.placements[0].sheet)).collect::<Vec<_>>();
     assert_eq!(placements, [("CHILD_SIG", child), ("PARENT_SIG", sheet)]);
+}
+
+/// Coincident child ports touch a through-wire but not one another or a bare output by position.
+#[test]
+fn child_ports_contact_the_middle_of_a_route_only_when_present() {
+    let bare = coincident_ports(false);
+    assert_eq!(bare.net_names().unwrap().total_findings, 0);
+    assert_eq!(bare.pin_conflict().unwrap().total_findings, 0);
+    let report = coincident_ports(true);
+    let names = report.net_names().unwrap();
+    assert_eq!(names.total_findings, 1);
+    assert_eq!(names.findings[0].names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+}
+
+fn coincident_ports(through_wire: bool) -> erc::Report {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    let at = if through_wire {
+        // Draw first so the wire command cannot split the route at an existing pin.
+        let (left, _) = label(&mut s, child, "A", "local", point(-10 * G, 0));
+        let (right, _) = label(&mut s, child, "A", "local", point(10 * G, 0));
+        wire(&mut s, child, &left, &right);
+        point(0, 0)
+    } else {
+        apply(&mut s, PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"op-amp","x_nm":0,"y_nm":0}));
+        let view = s.project().unwrap().for_sheet(child).unwrap();
+        let output = view.symbols()[0].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap();
+        view.terminal_position(output).unwrap()
+    };
+    for name in ["P", "Q"] {
+        apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":"input","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    for (i, name) in ["B", "C"].into_iter().enumerate() {
+        let project = s.project().unwrap();
+        let pin = project.sheet_pins(&project.subsheets[0]).nth(i).unwrap();
+        let endpoint = json!({"sheet_pin":format!("label-{}", pin.label.id)});
+        let position = point(pin.at.x_nm - 10 * G, pin.at.y_nm);
+        let (local, _) = label(&mut s, parent, name, "local", position);
+        wire(&mut s, parent, &endpoint, &local);
+    }
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().wires().len(), usize::from(through_wire));
+    assert_batched_parity(&s, 1)
 }
 
 /// A power symbol's Value is an authored name: GND joined to a label AGND is reported, and
@@ -251,7 +306,7 @@ fn equal_conflicts_on_two_sheets_have_distinct_keys() {
     let report = s.project().unwrap().check_net_names();
     assert_eq!(report.total_findings, 2);
     let ran = s.execute(RUN, &json!({})).unwrap();
-    let wire_findings = ran["erc_report"]["rules"][6]["result"]["net_names"]["findings"].as_array().unwrap();
+    let wire_findings = ran["erc_report"]["rules"][8]["result"]["net_names"]["findings"].as_array().unwrap();
     let keys = wire_findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys, ["multiple_net_names/Root%3A%3AI2C_DATA", "multiple_net_names/Second%3A%3AI2C_DATA"], "qualified keys escape separators");
     for finding in &report.findings {
