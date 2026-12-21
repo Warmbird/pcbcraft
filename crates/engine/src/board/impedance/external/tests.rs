@@ -1,5 +1,5 @@
 //! Tests for external impedance result import, validation, stackup staleness, band comparison,
-//! native board format 97 persistence, and Undo/Redo.
+//! native board format 101 persistence, and Undo/Redo.
 
 use super::*;
 use crate::{
@@ -526,7 +526,7 @@ fn band_comparison_distinguishes_qualified_unqualified_and_stale_imports() {
     assert!(stale_band["external_impedance"]["results"][0]["band"]["reason"].as_str().unwrap().contains("stale"));
 }
 
-/// Native format 97 opt-in persistence, round-trip of current and stale records, header gates,
+/// Native format 101 opt-in persistence, round-trip of current and stale records, header gates,
 /// coexistence with format 88 solder mask rules, and Undo/Redo symmetry.
 #[test]
 fn persists_under_board_format_101_with_undo_redo_and_strict_header_gates() {

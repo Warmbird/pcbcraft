@@ -2996,6 +2996,31 @@ export interface CommandSignatures {
     "tolerance_nm"?: number;
     "units"?: ("mm" | "cm" | "m" | "in" | "mil" | "ft" | "um" | "pt" | "px");
   }): unknown;
+  "pcb.import_external_impedance"(options: {
+    "board"?: string;
+    "delay_fs_per_mm"?: number;
+    "dry_run"?: boolean;
+    "effective_dk_millionths"?: number;
+    "expected_revision": number;
+    "gap_nm"?: number;
+    "impedance_milliohm": number;
+    "layer": string;
+    "mode": ("single_ended" | "differential");
+    "name": string;
+    "provenance": {
+      "date": string;
+      "method": string;
+      "notes"?: string;
+      "source": string;
+      "source_id": string;
+      "source_revision": string;
+    };
+    "reference_layers"?: Array<string>;
+    "replace_id"?: string;
+    "stack_revision": string;
+    "uncertainty_milliohm"?: number;
+    "width_nm": number;
+  }): unknown;
   "pcb.initialize_board_setup"(options: {
     "board"?: string;
     "copper_layers": number;
@@ -3199,6 +3224,15 @@ export interface CommandSignatures {
   "pcb.initialize_update_baseline"(options: {
     "board"?: string;
     "expected_revision": number;
+  }): unknown;
+  "pcb.inspect_external_impedance"(options: {
+    "board"?: string;
+    "error_bound_millionths"?: number;
+    "id"?: string;
+    "target"?: {
+      "max_milliohm": number;
+      "min_milliohm": number;
+    };
   }): unknown;
   "pcb.inspect_layer_groups"(options: {
     "board"?: string;
@@ -4277,6 +4311,12 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.relations"(options: {
     "board"?: string;
+  }): unknown;
+  "pcb.remove_external_impedance"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "id": string;
   }): unknown;
   "pcb.remove_stitch_group"(options: {
     "board": string;
