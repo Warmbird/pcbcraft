@@ -459,3 +459,169 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
     assert_eq!(full_heights[3]["outcome"], "missing");
     assert_eq!(full_heights[4]["outcome"], "unsupported");
 }
+
+/// A placement with one short packaged imported STEP body and one taller linked imported STEP body
+/// must not falsely report `within_limit` or `approximate_clear` after reopen when the linked STEP
+/// is unavailable; both height and pair outcomes must report `missing`.
+#[test]
+fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_after_reopen() {
+    use crate::board::{
+        component_clearance::CHECK_COMPONENT_CLEARANCE,
+        footprint_assets::{Asset, BodyModel, MediaType, Storage},
+    };
+    if !pcbcraft_geometry::HAS_STEP_KERNEL {
+        return;
+    }
+    let short_step: Arc<[u8]> = Arc::from(
+        pcbcraft_geometry::write_step("short", &[pcbcraft_geometry::Body::cuboid("short", [0, 0, 0], [1_000_000, 1_000_000, 1_000_000]).unwrap()])
+            .unwrap(),
+    );
+    let tall_step: Arc<[u8]> = Arc::from(
+        pcbcraft_geometry::write_step("tall", &[pcbcraft_geometry::Body::cuboid("tall", [0, 0, 0], [1_000_000, 1_000_000, 5_000_000]).unwrap()])
+            .unwrap(),
+    );
+    let short_sha = sha256(&short_step);
+    let tall_sha = sha256(&tall_step);
+    let short_path = format!("models/assets/{short_sha}.step");
+    let tall_path = format!("models/assets/{tall_sha}.step");
+
+    let parts = [Part { id: "imported-a", model: Json::Null }, Part { id: "bound-b", model: bound("short-cube") }];
+    let mut session = board(&parts, &[("short-cube", &short_step, "allowed")], library(&[short_step.as_ref()]), Arc::default());
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+
+    // Attach one packaged short body, one linked tall body, and one hidden unavailable body to R1.
+    let mut candidate = session.project().unwrap().clone();
+    Arc::make_mut(&mut candidate.asset_payloads).insert(short_path.clone(), Arc::clone(&short_step));
+    Arc::make_mut(&mut candidate.linked_steps).insert(tall_sha.clone(), Arc::clone(&tall_step));
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_def.assets = vec![
+        Asset { id: "short-pkg".into(), sha256: short_sha, media_type: MediaType::Step, storage: Storage::Packaged, path: short_path },
+        Asset { id: "tall-link".into(), sha256: tall_sha, media_type: MediaType::Step, storage: Storage::LibraryRelative, path: tall_path },
+    ];
+    fp_def.imported_body_models = vec![
+        BodyModel {
+            asset: Some("short-pkg".into()),
+            source_path: Some("parts/short.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+        BodyModel {
+            asset: Some("tall-link".into()),
+            source_path: Some("parts/tall.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+        BodyModel {
+            asset: None,
+            source_path: Some("parts/hidden.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(false),
+        },
+    ];
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+
+    let params = json!({"min_clearance_nm": 500_000, "max_height_nm": 2_000_000});
+
+    // While linked_steps carries the tall linked body, R1 exceeds the 2 mm height limit and clears R2.
+    let before_reopen = session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
+    let before_cc = &before_reopen["component_clearance"];
+    assert_eq!(before_cc["findings"][0]["outcome"], "approximate_clear", "{before_cc}");
+    assert_eq!(before_cc["height_checks"][0]["outcome"], "exceeds_limit", "{before_cc}");
+    assert_eq!(before_cc["height_checks"][0]["height_nm"], 5_000_000, "{before_cc}");
+    assert_eq!(before_cc["height_checks"][1]["outcome"], "within_limit", "{before_cc}");
+
+    // Save and reopen: packaged asset persists, linked STEP is unavailable in the reopened session.
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+
+    let after_reopen = session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
+    let after_cc = &after_reopen["component_clearance"];
+    assert_eq!(after_cc["checked_pairs"], 1, "{after_cc}");
+    assert_eq!(after_cc["findings"][0]["outcome"], "missing", "{after_cc}");
+    assert_eq!(after_cc["counts"]["missing"], 1, "{after_cc}");
+    assert!(after_cc["counts"].get("approximate_clear").is_none(), "{after_cc}");
+    assert!(after_cc["counts"].get("verified_clear").is_none(), "{after_cc}");
+    assert_eq!(after_cc["height_checks"][0]["outcome"], "missing", "{after_cc}");
+    assert_eq!(after_cc["height_checks"][1]["outcome"], "within_limit", "{after_cc}");
+}
+
+/// A board with a single bound STEP placement colliding with a STEP enclosure reports both
+/// board-vs-enclosure and component-vs-enclosure findings (`checked_pairs == 2`) through the
+/// read-only reference evaluation path.
+#[test]
+fn single_bound_step_placement_colliding_with_enclosure_reports_reference_violation() {
+    use crate::board::component_clearance::{
+        ComponentClearanceRule, ComponentGeometry, ComponentScope, PairOutcome, PairOutcomeKind, ReferenceIdentity, ReferenceSubjectIdentity,
+        VerticalMode,
+    };
+    if !pcbcraft_geometry::HAS_STEP_KERNEL {
+        return;
+    }
+    let tall_step =
+        pcbcraft_geometry::write_step("u1", &[pcbcraft_geometry::Body::cuboid("u1", [0, 0, 0], [1_000_000, 1_000_000, 2_000_000]).unwrap()])
+            .unwrap();
+    let enclosure_step = pcbcraft_geometry::write_step(
+        "enclosure",
+        &[pcbcraft_geometry::Body::cuboid("enclosure", [-2_000_000, -2_000_000, 1_500_000], [6_000_000, 6_000_000, 1_000_000]).unwrap()],
+    )
+    .unwrap();
+    let enclosure_bodies = pcbcraft_geometry::read_step(&enclosure_step).unwrap().placed_bodies().unwrap();
+    let board_body = vec![pcbcraft_geometry::Body::cuboid("board", [-2_000_000, -2_000_000, -1_600_000], [6_000_000, 6_000_000, 1_600_000]).unwrap()];
+
+    let parts = [Part { id: "u1-tall", model: bound("u1-model") }];
+    let mut session = board(&parts, &[("u1-model", &tall_step, "allowed")], library(&[tall_step.as_slice()]), Arc::default());
+    apply(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    let rule = ComponentClearanceRule {
+        min_clearance_nm: 500_000,
+        vertical: VerticalMode::Finite { vertical_gap_nm: 1_000_000 },
+        max_height_nm: Some(1_500_000),
+        first: ComponentScope::default(),
+        second: None,
+    };
+    let reference = ReferenceIdentity { id: "enclosure-step-1".into(), name: Some("Enclosure Lid".into()) };
+
+    let report = session
+        .check_reference_clearance(
+            None,
+            rule,
+            reference.clone(),
+            ComponentGeometry::Bodies(&enclosure_bodies),
+            ComponentGeometry::Bodies(&board_body),
+        )
+        .unwrap();
+    let repeat = session
+        .check_reference_clearance(
+            None,
+            rule,
+            reference.clone(),
+            ComponentGeometry::Bodies(&enclosure_bodies),
+            ComponentGeometry::Bodies(&board_body),
+        )
+        .unwrap();
+    assert_eq!(report, repeat, "reference clearance report must repeat deterministically");
+    assert_eq!(report.checked_pairs, 2);
+    assert_eq!(report.counts.get(&PairOutcomeKind::VerifiedClear), None);
+    assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateClear), Some(&1));
+    assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateViolation), Some(&1));
+    assert!(matches!(report.findings[0].subject, ReferenceSubjectIdentity::Board { .. }));
+    assert_eq!(report.findings[0].reference, reference);
+    assert!(matches!(report.findings[0].outcome, PairOutcome::ApproximateClear { vertical_gap_nm: 1_500_000, .. }));
+    assert!(matches!(&report.findings[1].subject, ReferenceSubjectIdentity::Component(c) if c.footprint == fp_id));
+    assert!(matches!(report.findings[1].outcome, PairOutcome::ApproximateViolation { distance_nm: 0, .. }));
+}

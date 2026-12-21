@@ -279,19 +279,49 @@ pub(crate) fn select_footprint_model<'a>(
     }
 }
 
-/// Select all visible imported STEP bodies whose verified payload is carried by `project`,
-/// without parsing or reading STEP bytes.
-fn select_imported_bodies<'a>(project: &'a Project, fp_def: &'a crate::board::definition::FootprintDefinition) -> Vec<SelectedImportedBody<'a>> {
+/// Why a visible imported 3D body on a footprint cannot supply verified STEP geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImportedBodyFault {
+    Missing(String),
+    Unsupported(String),
+}
+
+/// Inspect every visible imported body model on `fp_def`, separating resolved STEP bodies
+/// from unresolved (missing or unsupported) visible bodies. Unlike renderer filtering, no
+/// visible body is silently dropped.
+pub(crate) fn inspect_imported_bodies<'a>(
+    project: &'a Project,
+    fp_def: &'a crate::board::definition::FootprintDefinition,
+) -> (Vec<SelectedImportedBody<'a>>, Vec<ImportedBodyFault>) {
     let mut selected = Vec::new();
+    let mut faults = Vec::new();
     for body in &fp_def.imported_body_models {
         if body.visible == Some(false) || body.opacity_ppm == Some(0) {
             continue;
         }
-        let Some(asset) = fp_def.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else {
+        let Some(asset_id) = body.asset.as_deref() else {
+            let label = body.source_path.as_deref().unwrap_or("unnamed body");
+            faults.push(ImportedBodyFault::Missing(format!("imported 3D body '{label}' has no bound asset")));
             continue;
         };
+        let Some(asset) = fp_def.assets.iter().find(|a| a.id == asset_id) else {
+            faults.push(ImportedBodyFault::Missing(format!("imported 3D body references missing asset '{asset_id}'")));
+            continue;
+        };
+        if asset.media_type != MediaType::Step {
+            faults.push(ImportedBodyFault::Unsupported(format!("imported 3D body '{}' uses unsupported non-STEP geometry", asset.id)));
+            continue;
+        }
         let embedded = asset.storage == Storage::Packaged;
-        let Some(bytes) = (if embedded { project.asset_payloads.get(&asset.path) } else { project.linked_steps.get(&asset.sha256) }) else {
+        let bytes = if embedded { project.asset_payloads.get(&asset.path) } else { project.linked_steps.get(&asset.sha256) };
+        let Some(bytes) = bytes else {
+            if embedded && project.rejected_model_assets.contains(&asset.path) {
+                faults.push(ImportedBodyFault::Unsupported(format!("imported packaged STEP asset '{}' failed verification", asset.path)));
+            } else if embedded {
+                faults.push(ImportedBodyFault::Missing(format!("imported packaged STEP asset '{}' is unavailable", asset.path)));
+            } else {
+                faults.push(ImportedBodyFault::Missing(format!("linked imported STEP asset '{}' is unavailable", asset.path)));
+            }
             continue;
         };
         let record = Arc::new(imported_record(asset, bytes.len() as u64));
@@ -299,7 +329,13 @@ fn select_imported_bodies<'a>(project: &'a Project, fp_def: &'a crate::board::de
         let alignment = (body.offset.is_some() || rotation_mdeg.is_some()).then_some(Alignment { offset: body.offset, rotation_mdeg });
         selected.push(SelectedImportedBody { body, record, embedded, bytes, alignment });
     }
-    selected
+    (selected, faults)
+}
+
+/// Select all visible imported STEP bodies whose verified payload is carried by `project`,
+/// without parsing or reading STEP bytes.
+fn select_imported_bodies<'a>(project: &'a Project, fp_def: &'a crate::board::definition::FootprintDefinition) -> Vec<SelectedImportedBody<'a>> {
+    inspect_imported_bodies(project, fp_def).0
 }
 
 /// One resolved 3D model body on a placed footprint (either the single native/linked model or
