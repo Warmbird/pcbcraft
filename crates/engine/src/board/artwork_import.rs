@@ -644,8 +644,7 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                     points.pop();
                 }
             }
-            let collapsed_contour =
-                points.len() < 2 || (closed && (points.len() < 3 || (shape.atomic_entity.is_some() && twice_area(&points) == 0)));
+            let collapsed_contour = points.len() < 2 || (closed && (points.len() < 3 || (shape.atomic_entity.is_some() && twice_area(&points) == 0)));
             if collapsed_contour {
                 if shape.atomic_entity.is_some() {
                     collapsed = true;
