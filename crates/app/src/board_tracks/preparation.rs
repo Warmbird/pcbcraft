@@ -450,6 +450,7 @@ impl PcbApp {
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
+        tracks.preparation.cancel_via_type_preview();
         let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
         if let Err(error) = tracks.preparation.request(edit, self.views.active.board.active_layer.clone(), sizes, true) {
             self.message = Some(error.into());

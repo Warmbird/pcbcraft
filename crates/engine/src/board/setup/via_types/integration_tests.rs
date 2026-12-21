@@ -1184,9 +1184,12 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
 
 #[test]
 fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_area() {
-    use crate::board::{
-        footprint_rule_area::{Restriction, RuleArea},
-        padstack::CopperSelector,
+    use crate::{
+        Point,
+        board::{
+            footprint_rule_area::{Restriction, RuleArea},
+            padstack::CopperSelector,
+        },
     };
     use std::sync::Arc;
 

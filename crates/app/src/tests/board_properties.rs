@@ -464,7 +464,7 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
     h.run();
 
     let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
-        let requests_before = h.state().views.active.board.tracks.preparation.requests;
+        let requests_before = h.state().views.active.board.tracks.copper_requests();
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
         h.run();
         // Dropdown label includes span endpoints and sizes.
@@ -480,7 +480,7 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
             }
         }
         assert!(
-            h.state().views.active.board.tracks.preparation.requests > requests_before,
+            h.state().views.active.board.tracks.copper_requests() > requests_before,
             "via type preview must run through budgeted copper preparation, not synchronously"
         );
         assert!(
@@ -491,7 +491,7 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
 
     // 0. While budgeted preparation is in flight, preview shows Preparing state and Cancel aborts the job.
     let rev_before = h.state().session.revision();
-    h.state_mut().views.active.board.tracks.preparation.paused = true;
+    h.state_mut().views.active.board.tracks.pause_publication(true);
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
     h.run();
     h.get_by_label_contains("Blind 1:2").click();
@@ -501,12 +501,12 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
         h.state().views.active.board.tracks.via_type_preview.as_ref().is_some_and(|p| p.report.is_none()),
         "paused preview worker must keep preview in loading state"
     );
-    assert!(h.state().views.active.board.tracks.preparation.is_via_type_preview());
+    assert!(h.state().views.active.board.tracks.via_type_preview_active());
     click(&mut h, "Cancel via type");
     h.run();
     assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
-    assert!(!h.state().views.active.board.tracks.preparation.is_via_type_preview());
-    h.state_mut().views.active.board.tracks.preparation.paused = false;
+    assert!(!h.state().views.active.board.tracks.via_type_preview_active());
+    h.state_mut().views.active.board.tracks.pause_publication(false);
 
     // 1. Selecting a type previews without mutating the board, and Cancel discards it cleanly.
     open_and_pick(&mut h);
