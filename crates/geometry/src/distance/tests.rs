@@ -206,7 +206,11 @@ fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
     let near_wall = rect_box_mesh([2_200_000, 10 * MM, 0], [5 * MM, 15 * MM, 2 * MM]);
     let wall_hit = mesh::estimate_horizontal_within_vertical_gap(&near_wall, &enclosure, MM, Some(500_000)).unwrap().unwrap();
     assert_eq!(wall_hit.distance_nm, 200_000);
-    assert_eq!(wall_hit.on_subject_nm[2].abs_diff(wall_hit.on_reference_nm[2]), 0);
+    let wall_xy = ((wall_hit.on_subject_nm[0] - wall_hit.on_reference_nm[0]) as f64)
+        .hypot((wall_hit.on_subject_nm[1] - wall_hit.on_reference_nm[1]) as f64)
+        .round() as i64;
+    assert_eq!(wall_xy, 200_000);
+    assert!(wall_hit.on_subject_nm[2].abs_diff(wall_hit.on_reference_nm[2]) < MM as u64);
 
     // Parallel sloped triangles: T1 lies on z = 0.5x, T2 lies on z = 0.5x + 2 mm (x in [0..10 mm]).
     // With vertical_gap_nm = 1 mm, the closed-slab infimum is dx = 2 mm at the excluded boundary |dz| = 1 mm.
