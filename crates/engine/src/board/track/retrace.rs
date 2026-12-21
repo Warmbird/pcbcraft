@@ -907,14 +907,20 @@ async fn prepare(
         protect_locked(snapshot, &next)?;
         let next = Arc::new(next);
         if super::straighten::has_active_zones(snapshot, target) {
+            use super::straighten::ZoneConnectivity;
             let mut before = None;
-            if !super::straighten::zones_still_join(snapshot, target, &next, &mut before, canceled, host, "Retracing was canceled.").await? {
-                let message = if params["dry_run"] == true {
-                    "Retracing would disconnect copper joined by a filled zone."
-                } else {
-                    "Reviewed set would disconnect copper joined by a filled zone."
-                };
-                return Err(CommandError::InvalidParams(message.into()));
+            let connectivity =
+                super::straighten::zones_preserve_connectivity(snapshot, target, &next, &mut before, canceled, host, "Retracing was canceled.")
+                    .await?;
+            let subject = if params["dry_run"] == true { "Retracing" } else { "Reviewed set" };
+            let message = match connectivity {
+                ZoneConnectivity::Unchanged => None,
+                ZoneConnectivity::Split => Some(format!("{subject} would disconnect copper joined by a filled zone.")),
+                ZoneConnectivity::Joined => Some(format!("{subject} would connect previously separate copper through a filled zone.")),
+                ZoneConnectivity::Changed => Some(format!("{subject} would change copper connectivity through a filled zone.")),
+            };
+            if let Some(message) = message {
+                return Err(CommandError::InvalidParams(message));
             }
         }
         Some(Arc::unwrap_or_clone(next))

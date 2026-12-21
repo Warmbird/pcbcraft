@@ -24,7 +24,7 @@
 use super::{
     host_fill::HostFill,
     merge::{Obstacles, report_fits, selected_ids},
-    straighten::{has_active_zones, zones_still_join},
+    straighten::{ZoneConnectivity, has_active_zones, zones_preserve_connectivity},
     *,
 };
 use crate::board::{
@@ -1358,8 +1358,16 @@ async fn prepare(
     }
     if changed && has_active_zones(&source.snapshot, target) {
         let mut before_fill = None;
-        if !zones_still_join(&source.snapshot, target, &current, &mut before_fill, &canceled, &host, "Glossing was canceled.").await? {
-            return Err(CommandError::InvalidParams("Glossing would disconnect copper joined by a filled zone.".into()));
+        let connectivity =
+            zones_preserve_connectivity(&source.snapshot, target, &current, &mut before_fill, &canceled, &host, "Glossing was canceled.").await?;
+        let message = match connectivity {
+            ZoneConnectivity::Unchanged => None,
+            ZoneConnectivity::Split => Some("Glossing would disconnect copper joined by a filled zone."),
+            ZoneConnectivity::Joined => Some("Glossing would connect previously separate copper through a filled zone."),
+            ZoneConnectivity::Changed => Some("Glossing would change copper connectivity through a filled zone."),
+        };
+        if let Some(message) = message {
+            return Err(CommandError::InvalidParams(message.into()));
         }
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});

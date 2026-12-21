@@ -802,6 +802,56 @@ pub(super) fn has_active_zones(project: &Project, target: BoardTarget) -> bool {
     project.board_view(target).is_some_and(|view| view.zones().iter().any(|zone| project.zone_net_state(zone.net) == "active"))
 }
 
+/// How refilling zones around a candidate edit changes combined pad and via connectivity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZoneConnectivity {
+    /// Combined pad and via island groups are identical in both directions.
+    Unchanged,
+    /// At least one previously connected pad/via group was split, without joining separate groups.
+    Split,
+    /// At least two previously separate pad/via groups were joined, without splitting any group.
+    Joined,
+    /// Connectivity changed in both directions, or a fill could not be computed.
+    Changed,
+}
+
+/// Compare the combined pad and via connectivity partitions of `before` and `after` in both
+/// directions, independent of raw island numbers.
+pub(super) fn compare_pad_via_groups(before: &Copper, after: &Copper) -> ZoneConnectivity {
+    match (still_joined(before, after), still_joined(after, before)) {
+        (true, true) => ZoneConnectivity::Unchanged,
+        (false, true) => ZoneConnectivity::Split,
+        (true, false) => ZoneConnectivity::Joined,
+        (false, false) => ZoneConnectivity::Changed,
+    }
+}
+
+async fn fill_before_and_after(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    next: &Arc<Project>,
+    before: &mut Option<Arc<Fill>>,
+    canceled: &AtomicBool,
+    host: &HostFill,
+    canceled_message: &str,
+) -> Result<Option<Arc<Fill>>, CommandError> {
+    let fill = async |board: &Arc<Project>| match host.request(board).await {
+        Some(fill) => fill.ok(),
+        None => crate::board::fill::compute_cancellable(board.board_view(target)?, Some(canceled), &mut |_| {}).ok(),
+    };
+    if before.is_none() {
+        *before = match project.board_view(target).and_then(BoardView::filled_zones) {
+            Some(Ok(current)) => Some(current),
+            _ => fill(project).await,
+        };
+    }
+    let after = if before.is_some() { fill(next).await } else { None };
+    if canceled.load(Ordering::Acquire) {
+        return Err(CommandError::Unavailable(canceled_message.into()));
+    }
+    Ok(after)
+}
+
 /// Whether the zones, filled around the copper of `next`, join everything they join now. A board
 /// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
 /// fill for the next call. `host` calculates the fills in the browser.
@@ -817,21 +867,30 @@ pub(super) async fn zones_still_join(
     host: &HostFill,
     canceled_message: &str,
 ) -> Result<bool, CommandError> {
-    let fill = async |board: &Arc<Project>| match host.request(board).await {
-        Some(fill) => fill.ok(),
-        None => crate::board::fill::compute_cancellable(board.board_view(target)?, Some(canceled), &mut |_| {}).ok(),
-    };
-    if before.is_none() {
-        *before = match project.board_view(target).and_then(BoardView::filled_zones) {
-            Some(Ok(current)) => Some(current),
-            _ => fill(project).await,
-        };
-    }
-    let after = if before.is_some() { fill(next).await } else { None };
-    if canceled.load(Ordering::Acquire) {
-        return Err(CommandError::Unavailable(canceled_message.into()));
-    }
+    let after = fill_before_and_after(project, target, next, before, canceled, host, canceled_message).await?;
     Ok(before.as_ref().zip(after.as_ref()).is_some_and(|(before, after)| still_joined(&before.copper, &after.copper)))
+}
+
+/// Whether refilling zones around `next` preserves the exact combined pad and via connectivity
+/// groups of `project` in both directions on the same two fills. A board whose zones cannot be
+/// filled reports [`ZoneConnectivity::Changed`].
+///
+/// # Errors
+/// `Unavailable` when the job is canceled, which the fill samples while it runs.
+pub(super) async fn zones_preserve_connectivity(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    next: &Arc<Project>,
+    before: &mut Option<Arc<Fill>>,
+    canceled: &AtomicBool,
+    host: &HostFill,
+    canceled_message: &str,
+) -> Result<ZoneConnectivity, CommandError> {
+    let after = fill_before_and_after(project, target, next, before, canceled, host, canceled_message).await?;
+    Ok(before
+        .as_ref()
+        .zip(after.as_ref())
+        .map_or(ZoneConnectivity::Changed, |(before, after)| compare_pad_via_groups(&before.copper, &after.copper)))
 }
 
 /// Plan the straightening of the addressed tracks on one board snapshot and, unless nothing

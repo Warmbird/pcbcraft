@@ -1197,3 +1197,117 @@ fn gloss_does_not_bridge_separate_same_net_island_on_shortcut_path() {
     assert_ne!(copper_after.vias[&via_c], copper_after.vias[&via_a], "separate same-net island on the shortcut line must not be bridged");
     assert_clearance_and_short_clean(&mut s);
 }
+
+/// Regression (F1): `pcb.gloss_tracks` refuses a shortcut that lifts a foreign U-detour out of a
+/// filled zone when refilling the zone would join two previously separate same-net vias (in both
+/// preview and apply, and via the browser worker fill bridge); once an alternate path already
+/// connects those vias, preview and apply succeed and Undo restores the detour.
+#[test]
+fn gloss_refuses_shortcut_that_joins_separate_zone_islands_until_alternate_path_exists() {
+    let mut s = tests::routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (_, _, target) = crate::board::power::tests::command::drop_command::net_pads(&s);
+    let [front, back] = tests::copper_layers(&s)[..] else { panic!("two copper layers") };
+    let mut vias = Vec::new();
+    for x in [0, 20] {
+        let before: Vec<_> = tests::view(&s).vias().iter().map(|via| via.id).collect();
+        let via = json!({"at": at(x * MM, 40 * MM), "via_diameter_nm": 600_000, "via_drill_nm": 300_000, "expected_revision": s.revision()});
+        s.apply(crate::ADD_VIA, &via).unwrap();
+        vias.extend(tests::view(&s).vias().iter().filter(|via| !before.contains(&via.id)).map(|via| via.id));
+    }
+    s.apply(crate::SET_VIA_NET, &json!({"vias": vias, "target": target, "expected_revision": s.revision()})).unwrap();
+    let outline = [at(-2 * MM, 39 * MM), at(22 * MM, 39 * MM), at(22 * MM, 41 * MM), at(-2 * MM, 41 * MM)];
+    s.apply(crate::board::zones::ADD_ZONE, &json!({"layer": front, "target": target, "points": outline, "expected_revision": s.revision()})).unwrap();
+
+    let before_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(8 * MM, 43 * MM), at(8 * MM, 37 * MM), at(12 * MM, 37 * MM), at(12 * MM, 43 * MM)]);
+    let detour: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_tracks.contains(id)).collect();
+    assert_eq!(detour.len(), 3);
+
+    let joined = |project: &crate::Project| {
+        let fill = crate::board::fill::compute(project.board_view(project.board_target().unwrap()).unwrap()).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+
+    let before = s.snapshot().unwrap();
+    assert!(!joined(&before), "vias must start in separate filled-zone islands");
+    let mut shortcut = (*before).clone();
+    {
+        let board = std::sync::Arc::make_mut(&mut shortcut.board);
+        let first = detour[0];
+        board.tracks.retain(|t| !detour.contains(&t.id) || t.id == first);
+        let pos = board.tracks.binary_search_by_key(&first, |t| t.id).unwrap();
+        board.tracks[pos].start = at(8 * MM, 43 * MM);
+        board.tracks[pos].end = at(12 * MM, 43 * MM);
+    }
+    assert!(joined(&shortcut), "shortcutting out of the zone neck must join the two vias");
+
+    let history = (s.revision(), s.undo.len());
+    for dry_run in [true, false] {
+        let params = json!({
+            "board": board(&s),
+            "tracks": detour,
+            "scope": "selected",
+            "strength": "strong",
+            "dry_run": dry_run,
+            "expected_revision": s.revision(),
+        });
+        assert!(
+            matches!(
+                s.execute(GLOSS_TRACKS, &params),
+                Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
+            ),
+            "expected filled-zone join refusal for dry_run={dry_run}"
+        );
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(history, (s.revision(), s.undo.len()));
+    }
+
+    // Browser worker fill bridge runs the same join check without blocking the UI thread.
+    let preview_params = json!({
+        "board": board(&s),
+        "tracks": detour,
+        "scope": "selected",
+        "strength": "strong",
+        "dry_run": true,
+        "expected_revision": s.revision(),
+    });
+    let mut job = s.prepare_copper_edit(GLOSS_TRACKS, &preview_params).unwrap();
+    assert!(job.browser_fill_request().is_none());
+    let mut worker_fills = 0usize;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            worker_fills += 1;
+            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
+        }
+    }
+    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
+    assert!(matches!(
+        job.take_result(),
+        Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
+    ));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Once an alternate back-copper path already connects the two vias, glossing preserves connectivity.
+    add(&mut s, back, DEFAULT_WIDTH_NM, &[at(0, 40 * MM), at(20 * MM, 40 * MM)]);
+    assert!(joined(&s.snapshot().unwrap()));
+    let rev_before = s.revision();
+    let undo_before = s.undo.len();
+    let preview = gloss(&mut s, &detour, "strong", true);
+    assert_eq!(preview["changed"], true, "{preview}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before, undo_before));
+
+    let applied = gloss(&mut s, &detour, "strong", false);
+    assert_eq!(applied["changed"], true, "{applied}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
+    assert!(tests::view(&s).tracks().iter().any(|t| {
+        let ends = [t.start, t.end];
+        ends == [at(8 * MM, 43 * MM), at(12 * MM, 43 * MM)] || ends == [at(12 * MM, 43 * MM), at(8 * MM, 43 * MM)]
+    }));
+    assert!(joined(&s.snapshot().unwrap()));
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(tests::view(&s).tracks().iter().filter(|t| detour.contains(&t.id)).count(), 3);
+    assert!(joined(&s.snapshot().unwrap()));
+}

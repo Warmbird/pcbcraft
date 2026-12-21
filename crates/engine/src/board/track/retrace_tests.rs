@@ -1286,3 +1286,150 @@ fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
     assert_eq!(track(&s, widen).width_nm, 700_000);
     assert!(joined(&s));
 }
+
+/// Narrowing a foreign track that currently cuts a narrow zone neck is refused in preview,
+/// reviewed apply, and the browser worker fill bridge when refill would join two previously
+/// separate same-net vias; once an alternate path already connects those vias, narrowing
+/// preserves connectivity and succeeds in one Undo step.
+#[test]
+fn retrace_refuses_narrowing_that_joins_separate_zone_islands() {
+    let (mut s, b, front, back, vias) = zone_bridge_fixture(200_000);
+    let ids = add(&mut s, b, front, 800_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)]);
+    let joined = |project: &crate::Project| {
+        let fill = crate::board::fill::compute(project.board_view(project.board_target().unwrap()).unwrap()).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+
+    let before = s.snapshot().unwrap();
+    assert!(!joined(&before), "vias must start in separate filled-zone islands");
+    let mut narrowed = (*before).clone();
+    let pos = narrowed.board.tracks.binary_search_by_key(&ids[0], |t| t.id).unwrap();
+    Arc::make_mut(&mut narrowed.board).tracks[pos].width_nm = 200_000;
+    assert!(joined(&narrowed), "narrowing to 0.2 mm must join the two vias through the zone neck");
+
+    let history = (s.revision(), s.undo.len());
+    for largest_fit in [false, true] {
+        let preview = json!({
+            "board": b,
+            "tracks": ids,
+            "match_preferred": true,
+            "largest_fit": largest_fit,
+            "dry_run": true,
+            "expected_revision": s.revision(),
+        });
+        assert!(
+            matches!(
+                s.execute(RETRACE_TRACKS, &preview),
+                Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
+            ),
+            "expected filled-zone join refusal for largest_fit={largest_fit}"
+        );
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(history, (s.revision(), s.undo.len()));
+    }
+
+    let change = json!({"revision": s.revision(), "old_width_nm": 800_000, "requested_width_nm": 200_000, "new_width_nm": 200_000});
+    let apply = json!({
+        "board": b,
+        "tracks": ids,
+        "match_preferred": true,
+        "dry_run": false,
+        "expected_revision": s.revision(),
+        "reviewed": {(ids[0].to_string()): change},
+    });
+    assert!(
+        matches!(
+            s.execute(RETRACE_TRACKS, &apply),
+            Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
+        ),
+        "reviewed apply must refuse a narrowing that joins separate filled-zone islands"
+    );
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Browser worker fill bridge runs the same join check without blocking the UI thread.
+    let preview = json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": true, "expected_revision": s.revision()});
+    let mut job = s.prepare_copper_edit(RETRACE_TRACKS, &preview).unwrap();
+    assert!(job.browser_fill_request().is_none());
+    let mut worker_fills = 0usize;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            worker_fills += 1;
+            job.accept_browser_fill(&crate::board::fill::worker::execute(&request)).unwrap();
+        }
+    }
+    assert!(worker_fills >= 2, "expected before/after worker fills, got {worker_fills}");
+    assert!(matches!(
+        job.take_result(),
+        Err(CommandError::InvalidParams(message)) if message.contains("filled zone") && message.contains("connect") && !message.contains("disconnect")
+    ));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    // Once an alternate back-copper path already connects the two vias, narrowing preserves connectivity.
+    add(&mut s, b, back, 200_000, &[(0, 40_000_000), (20_000_000, 40_000_000)]);
+    assert!(joined(&s.snapshot().unwrap()));
+    let rev_before = s.revision();
+    let undo_before = s.undo.len();
+    let preview = json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": true, "expected_revision": rev_before});
+    let shown = s.execute(RETRACE_TRACKS, &preview).unwrap()["retrace_tracks"].clone();
+    assert_eq!(shown["changed"], true, "{shown}");
+    assert_eq!(shown["segments"][0]["new_width_nm"], 200_000, "{shown}");
+    assert_eq!((s.revision(), s.undo.len()), (rev_before, undo_before));
+
+    let apply = json!({"board": b, "tracks": ids, "match_preferred": true, "dry_run": false, "reviewed": shown["changes"], "expected_revision": rev_before});
+    let applied = s.execute(RETRACE_TRACKS, &apply).unwrap()["retrace_tracks"].clone();
+    assert_eq!(applied, shown);
+    assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
+    assert_eq!(track(&s, ids[0]).width_nm, 200_000);
+    assert!(joined(&s.snapshot().unwrap()));
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(track(&s, ids[0]).width_nm, 800_000);
+    assert!(joined(&s.snapshot().unwrap()));
+}
+
+/// Bidirectional partition comparison compares combined pad and via groups independent of raw
+/// island numbers and distinguishes unchanged, split, joined, and mixed changes.
+#[test]
+fn compare_pad_via_groups_checks_combined_partitions_in_both_directions() {
+    use super::straighten::{ZoneConnectivity, compare_pad_via_groups};
+    use crate::board::track::Copper;
+    use std::collections::BTreeMap;
+
+    let pad_a = ("U1".to_string(), "1".to_string());
+    let pad_b = ("U1".to_string(), "2".to_string());
+    let via_a = Uuid::from_u128(1);
+    let via_b = Uuid::from_u128(2);
+
+    let base = Copper {
+        pads: BTreeMap::from([(pad_a.clone(), 0), (pad_b.clone(), 1)]),
+        vias: BTreeMap::from([(via_a, 0), (via_b, 1)]),
+        ..Copper::default()
+    };
+    let renumbered = Copper {
+        pads: BTreeMap::from([(pad_a.clone(), 7), (pad_b.clone(), 3)]),
+        vias: BTreeMap::from([(via_a, 7), (via_b, 3)]),
+        ..Copper::default()
+    };
+    let split = Copper {
+        pads: BTreeMap::from([(pad_a.clone(), 0), (pad_b.clone(), 1)]),
+        vias: BTreeMap::from([(via_a, 2), (via_b, 1)]),
+        ..Copper::default()
+    };
+    let joined = Copper {
+        pads: BTreeMap::from([(pad_a.clone(), 5), (pad_b.clone(), 5)]),
+        vias: BTreeMap::from([(via_a, 5), (via_b, 5)]),
+        ..Copper::default()
+    };
+    let mixed = Copper {
+        pads: BTreeMap::from([(pad_a, 0), (pad_b, 2)]),
+        vias: BTreeMap::from([(via_a, 2), (via_b, 1)]),
+        ..Copper::default()
+    };
+
+    assert_eq!(compare_pad_via_groups(&base, &renumbered), ZoneConnectivity::Unchanged);
+    assert_eq!(compare_pad_via_groups(&base, &split), ZoneConnectivity::Split);
+    assert_eq!(compare_pad_via_groups(&base, &joined), ZoneConnectivity::Joined);
+    assert_eq!(compare_pad_via_groups(&base, &mixed), ZoneConnectivity::Changed);
+}
