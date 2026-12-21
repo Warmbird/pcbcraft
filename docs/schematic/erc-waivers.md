@@ -81,7 +81,7 @@ decision about open pins, markers and wire ends must ignore waivers. It does not
 hierarchy, driver, pin conflict or voltage rating rules. For a count of every rule that ignores waivers, use
 `schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
 
-In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
+In the ERC report, live MCP clients can use these targets, where `KEY` is the finding's key. For a
 bus finding, `@` and the sheet's UUID follow the key.
 
 | Target | Control |

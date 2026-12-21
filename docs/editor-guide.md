@@ -516,8 +516,14 @@ parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red
 
 **Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
-type-changed marker targets. Use **Show** to navigate to a target. Error ink
-identifies conflicting intent. A marker suppresses only its own unconnected-pin
+type-changed marker targets. The report is a window beside the schematic: drag its
+header to move it and its edges to resize it, and keep panning, zooming and editing
+while it is open. **Errors**, **Warnings** and the other groups show exact counts and
+fold away; empty groups are left out. Click a finding or its **Show** button to open
+its sheet, select its part or wire and center it. The current row stays highlighted and
+names the net, component, pin and sheet where they apply; its places are ringed on the
+canvas. The report keeps its scroll position and folded groups between findings, and
+closing it leaves the schematic at the last one. Error ink identifies conflicting intent. A marker suppresses only its own unconnected-pin
 or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
@@ -525,17 +531,19 @@ an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision. With **Live ERC** on (default, in
 **Preferences → Schematic → Live ERC** and the **Analyze → Electrical** menu), edits, Undo and
 Redo trigger an incremental background check that updates canvas finding markers on the displayed
-sheet and refreshes an open **Analyze → ERC** dialog automatically; while an edit is being checked,
-older markers and rows stay hidden so stale findings never appear as current. Turning **Live ERC**
-off stops automatic checks and hides canvas markers when the dialog is closed, without changing
-manual **Analyze → ERC** or `schematic.run_erc` runs: in manual mode, after a project edit, Undo or
-Redo, the dialog hides its rows and says the schematic changed until you choose **Run again**.
+sheet and refreshes an open report automatically. Connecting two outputs marks both, for
+example, and Undo removes the marks. After an edit the markers disappear and the report says the
+schematic changed; its rows stay readable but dimmed, with navigation and actions disabled, until
+results for the new revision replace them. Turning **Live ERC** off stops automatic checks and hides
+canvas markers when the report is closed, without changing manual **Analyze → ERC** or
+`schematic.run_erc` runs: in manual mode, choose **Run again** in the report after an edit, Undo or Redo.
 On desktop, checks run on a snapshot off the input path instead of waiting for
-all rules to finish. While a check runs, the dialog shows the revision it is checking and
+all rules to finish. While a check runs, the report shows the revision it is checking and
 disables **Run again** and row actions. Escape or **Close** cancels the run and
-keeps the dialog open (suppressing automatic restarts on that revision until the next edit); press
-it again to close. In manual mode, if you edit while it runs, the
-dialog says the schematic changed and keeps no result from that run.
+keeps the report open (suppressing automatic restarts on that revision until the next edit); press
+it again to close. Escape acts on the report when you last worked in it, and on the
+canvas otherwise. In manual mode, if you edit while it runs, the
+report says the schematic changed and keeps no result from that run.
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
@@ -545,8 +553,8 @@ against the declared net voltages. Parts it cannot compare are listed as not che
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
-or hierarchical label. For a component pin it also selects the symbol. The row summarizes
-the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
+or hierarchical label. For a component pin it also selects the symbol. The row gives
+the severity, conflicting types, net, endpoint count and reason in full.
 The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).

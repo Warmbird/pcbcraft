@@ -240,11 +240,13 @@ or a conflicting driver. The `pin_conflict` rule also reports each conflicting t
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
-The dialog runs these checks as a background snapshot job that Escape or **Close**
-cancels and an edit discards. Independent parent sheet-pin mismatch checks, missing power drivers,
+The report is a movable, resizable window that stays open while the schematic is inspected and
+edited, with Errors, Warnings and other groups that fold away. It runs these checks as a background
+snapshot job that Escape or **Close** cancels and an edit discards; results of an older revision stay
+readable without navigation until a rerun. Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage and GUI grid editing
 remain follow-up work (#47). **Live ERC** runs checks automatically after edits by default,
-updates the dialog, and marks current no-connect findings on the displayed sheet. Toggle it
+updates the report, and marks the places of current findings on the displayed sheet. Toggle it
 in **Preferences → Schematic** or the **Analyze → Electrical** menu.
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)

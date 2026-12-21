@@ -123,16 +123,16 @@ projects without markers omit the field and keep the current project format.
 The intent check returns source revision, stable rule/address keys and navigable
 terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
-missing targets and incompatible electrical types. The **Analyze → ERC** dialog runs
+missing targets and incompatible electrical types. The **Analyze → ERC** report window runs
 the shared rule registry as a background snapshot job, shows the session's ERC
 report (the same one MCP reads), cancels on Escape or **Close**, discards an
-overtaken run on edit, and hides its rows once the schematic changes until it is
+overtaken run on edit, and disables its rows once the schematic changes until it is
 rerun. In the browser the editor prepares the snapshot in batches and runs the rules
-in a dedicated worker. Closing the dialog terminates that worker even mid-rule.
-If the worker cannot start, the dialog reports the failure instead of checking on the UI thread.
+in a dedicated worker. Closing the report terminates that worker even mid-rule.
+If the worker cannot start, the report shows the failure instead of checking on the UI thread.
 It does not claim the complete type-conflict or
-power-driver checks tracked by #47. By default **Live ERC** refreshes the dialog after edits
-and draws diamonds for current no-connect findings on the displayed sheet. Native jobs reuse
+power-driver checks tracked by #47. By default **Live ERC** refreshes the report after edits
+and draws diamonds at the places of current findings on the displayed sheet. Native jobs reuse
 incremental no-connect results where safe; browser workers run a full check. Turning it off in
 **Preferences → Schematic** or **Analyze → Electrical** preserves manual checks.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;

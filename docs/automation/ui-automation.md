@@ -283,13 +283,16 @@ Update PCB report actions include the current report identity. Report group
 headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
 Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
 `REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
-The Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
+The Electrical rules check report opens from `toolbar:Electrical:ERC` on the
 Analyze tab and exposes `erc_report:run_again`, `erc_report:close`, and
 revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
 and `erc_report:report:REVISION:row:INDEX:remove`. While a background ERC run
 is in flight, `erc_report:run_again` and the row actions are disabled, and the
 first `erc_report:close` cancels the run before a second click closes the
-dialog. Output Setup
+report. Its group headings use `erc_report:group:errors`, `:warnings`,
+`:markers`, `:not_checked`, `:waived` and `:stale_waivers`. Selecting a row
+leaves the report open, and the report does not block other commands. Row
+actions of an outdated report are not published. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
