@@ -582,7 +582,7 @@ fn multi_unit_shared_terminal_counts_once_and_preserves_appearances() {
     assert_eq!(session.execute(REPORT, &json!({})).unwrap(), result);
     let frame = json!({"result": result});
     let limit = serde_json::to_vec(&frame).unwrap().len();
-    let mut shared = run(session.project().unwrap(), session.revision());
+    let mut shared = run(session.project().unwrap(), session.libraries(), session.revision());
     crate::erc::budget::fit(&mut shared, limit);
     assert_eq!(json!({"result": crate::erc::budget::current(&shared)}), frame);
     crate::erc::budget::fit(&mut shared, limit - 1);
@@ -698,7 +698,7 @@ fn report_truncates_at_max_findings_with_exact_totals() {
         }
     }
 
-    let erc_report = run(session.project().unwrap(), session.revision());
+    let erc_report = run(session.project().unwrap(), session.libraries(), session.revision());
     let pin_report = erc_report.pin_conflict().unwrap();
     assert_eq!(pin_report.nets_checked, NET_COUNT);
     assert_eq!(pin_report.cell_checks, NET_COUNT * 55);
@@ -741,7 +741,7 @@ fn large_conflicting_net_keeps_exact_counts_with_bounded_members() {
         wire_endpoints(&mut session, sheet, WireEndpoint::Terminal(pair[0]), WireEndpoint::Terminal(pair[1]));
     }
 
-    let report = run(session.project().unwrap(), session.revision());
+    let report = run(session.project().unwrap(), session.libraries(), session.revision());
     let pin_report = report.pin_conflict().unwrap();
     assert_eq!(pin_report.nets_checked, 1);
     assert_eq!(pin_report.cell_checks, 1);

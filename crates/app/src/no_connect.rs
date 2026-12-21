@@ -3,7 +3,7 @@ mod runner;
 pub(crate) use runner::{ErcRunner, PollOutcome};
 
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_waivers, schematic_canvas::Camera};
-use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
+use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
     Project,
