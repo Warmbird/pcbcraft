@@ -1397,8 +1397,7 @@ fn shared_original_propagates_exclusion_and_allows_joint_apply() {
 
         let revision = s.revision();
         let partial_keep = [left_alt_1, left_alt_2, right_alt_1, right_alt_2];
-        let preview =
-            s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": partial_keep})).unwrap();
+        let preview = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": revision, "keep_tracks": partial_keep})).unwrap();
         let rows = loops(&preview["loop_removal"]);
         assert_eq!(rows.len(), 3, "{preview}");
         let left_row = rows.iter().find(|r| ids(&r["tracks"]).contains(&left_leg)).expect("left row");
