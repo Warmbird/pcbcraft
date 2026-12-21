@@ -694,7 +694,7 @@ mod incremental {
                 }
                 #[cfg(target_arch = "wasm32")]
                 if let Some(payload) = request.job.browser_continues() {
-                    match super::browser_worker::start(&payload) {
+                    match super::browser_worker::start(&payload, false) {
                         Ok(id) => self.worker = Some(id),
                         Err(error) => self.failure = Some(error),
                     }
