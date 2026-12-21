@@ -1125,7 +1125,7 @@ fn colliding_reference_numbers_reuse_lower_slots_at_max_reference_number() {
         edited(&base, move |session| {
             apply(session, crate::PLACE_RESISTOR, json!({"sheet":root,"x_nm":x,"y_nm":0}));
             let sym = session.project().unwrap().symbols().last().unwrap().id();
-            rename(session, &sym, name);
+            apply(session, SET_SYMBOL_FIELDS, json!({"sheet":root,"symbol":sym,"reference":name,"value":"10k"}));
         })
     };
     let merged = merge(&base, &add("R50", 0), &add("R60", 12_700_000), None).unwrap();
