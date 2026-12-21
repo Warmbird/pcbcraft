@@ -103,7 +103,7 @@ impl ConnectivityJob {
                         self.needs_named_graph = true;
                     }
                     if self.symbol_index < sheet.symbols.len() {
-                        let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                        let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                         for symbol in &sheet.symbols[self.symbol_index..end] {
                             if symbol.definition.units.len() > 1 || symbol.definition.power_terminal().is_some() {
                                 self.needs_named_graph = true;
@@ -131,7 +131,7 @@ impl ConnectivityJob {
                         continue;
                     }
                     if self.wire_index < sheet.wires.len() {
-                        let end = (self.wire_index + remaining).min(sheet.wires.len());
+                        let end = self.wire_index.saturating_add(remaining).min(sheet.wires.len());
                         for wire in &sheet.wires[self.wire_index..end] {
                             let [from, to] = wire.endpoints();
                             add_edge(&mut self.adjacency, from, to);
@@ -159,7 +159,7 @@ impl ConnectivityJob {
                     match self.named_subphase {
                         0 => {
                             if self.symbol_index < sheet.symbols.len() {
-                                let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                                let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                                 for symbol in &sheet.symbols[self.symbol_index..end] {
                                     let terminals = symbol.terminals();
                                     let pins = symbol.pins();
@@ -186,7 +186,7 @@ impl ConnectivityJob {
                         }
                         1 => {
                             if self.net_label_index < sheet.net_labels.len() {
-                                let end = (self.net_label_index + remaining).min(sheet.net_labels.len());
+                                let end = self.net_label_index.saturating_add(remaining).min(sheet.net_labels.len());
                                 for label in &sheet.net_labels[self.net_label_index..end] {
                                     if label.style.contact() {
                                         let endpoint = WireEndpoint::NetLabel(label.id);
@@ -205,7 +205,7 @@ impl ConnectivityJob {
                         }
                         2 => {
                             if self.hier_label_index < sheet.labels.len() {
-                                let end = (self.hier_label_index + remaining).min(sheet.labels.len());
+                                let end = self.hier_label_index.saturating_add(remaining).min(sheet.labels.len());
                                 for label in &sheet.labels[self.hier_label_index..end] {
                                     let endpoint = WireEndpoint::Label(label.id);
                                     self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(endpoint);
@@ -224,7 +224,7 @@ impl ConnectivityJob {
                         }
                         3 => {
                             if self.subsheet_index < sheet.subsheets.len() {
-                                let end = (self.subsheet_index + remaining).min(sheet.subsheets.len());
+                                let end = self.subsheet_index.saturating_add(remaining).min(sheet.subsheets.len());
                                 for block in &sheet.subsheets[self.subsheet_index..end] {
                                     for pin in project.sheet_pins(block) {
                                         let endpoint = WireEndpoint::SheetPin(pin.label.id);
@@ -243,7 +243,7 @@ impl ConnectivityJob {
                         }
                         4 => {
                             if self.wire_index < sheet.wires.len() {
-                                let end = (self.wire_index + remaining).min(sheet.wires.len());
+                                let end = self.wire_index.saturating_add(remaining).min(sheet.wires.len());
                                 for wire in &sheet.wires[self.wire_index..end] {
                                     let pos = |endpoint: WireEndpoint| match endpoint {
                                         WireEndpoint::Junction(id) => sheet.junctions.get(&id).copied(),
@@ -283,7 +283,7 @@ impl ConnectivityJob {
                                 if let Some(ends) = self.contacts.get(&(at.x_nm, at.y_nm))
                                     && self.marker_contact_index < ends.len()
                                 {
-                                    let end = (self.marker_contact_index + remaining).min(ends.len());
+                                    let end = self.marker_contact_index.saturating_add(remaining).min(ends.len());
                                     for &other in &ends[self.marker_contact_index..end] {
                                         if other != endpoint {
                                             add_edge(&mut self.adjacency, endpoint, other);
@@ -296,7 +296,7 @@ impl ConnectivityJob {
                                     continue;
                                 }
                                 if self.marker_route_index < self.routes.len() {
-                                    let end = (self.marker_route_index + remaining).min(self.routes.len());
+                                    let end = self.marker_route_index.saturating_add(remaining).min(self.routes.len());
                                     for (target, path) in &self.routes[self.marker_route_index..end] {
                                         if crate::wire::path_contains_point(path, at) {
                                             add_edge(&mut self.adjacency, endpoint, *target);

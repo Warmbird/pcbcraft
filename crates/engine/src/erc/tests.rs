@@ -1049,3 +1049,47 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     assert_eq!(check.findings.len(), 256);
     assert!(check.wire_findings.is_empty());
 }
+
+/// Switching a resumable [`RunJob`] from budget `1` to `usize::MAX` mid-slice does not overflow
+/// range ends in either the no-connect or footprint stages and matches synchronous [`run`].
+#[test]
+fn run_job_handles_usize_max_budget_after_partial_slice() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    for slot in 0..2 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":slot * 25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let sheet_id = s.project().unwrap().sheets().next().unwrap().target.id();
+    let pin = s.project().unwrap().symbols()[0].terminals()[0];
+    s.apply(
+        DRAW_WIRE,
+        &json!({"sheet":sheet_id,"from":pin.inspect(),"to":{"x_nm":-25_400_000,"y_nm":0},"bends":[],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let expected = serde_json::to_vec(&run(s.project().unwrap(), s.libraries(), s.revision())).unwrap();
+
+    // Switch from budget 1 to usize::MAX mid-slice during the no-connect stage.
+    let mut job = s.erc_run_job().unwrap();
+    assert!(!job.step(1));
+    let mut steps = 0;
+    while !job.step(usize::MAX) {
+        steps += 1;
+        assert!(steps < 64, "RunJob must finish in bounded steps");
+    }
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), expected);
+
+    // Advance to the footprint stage, step once into the two-symbol slice, then finish with usize::MAX.
+    let mut job = s.erc_run_job().unwrap();
+    let mut steps = 0;
+    while job.progress().stage != FOOTPRINT.title {
+        assert!(!job.step(usize::MAX));
+        steps += 1;
+        assert!(steps < 64, "RunJob must reach the footprint stage");
+    }
+    assert!(!job.step(1));
+    while !job.step(usize::MAX) {
+        steps += 1;
+        assert!(steps < 64, "RunJob must finish in bounded steps");
+    }
+    assert_eq!(serde_json::to_vec(&job.take_report().unwrap()).unwrap(), expected);
+}

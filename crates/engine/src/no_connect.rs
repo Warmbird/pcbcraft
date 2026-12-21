@@ -448,7 +448,7 @@ impl CheckJob {
                 while remaining > 0 && self.sheet_index < self.project.sheets.len() {
                     let sheet = &self.project.sheets[self.sheet_index];
                     if self.symbol_index < sheet.symbols.len() {
-                        let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                        let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                         for (offset, symbol) in sheet.symbols[self.symbol_index..end].iter().enumerate() {
                             self.locations.insert(symbol.ordinal, (self.sheet_index, self.symbol_index + offset));
                         }
@@ -459,7 +459,7 @@ impl CheckJob {
                         continue;
                     }
                     if self.wire_index < sheet.wires.len() {
-                        let end = (self.wire_index + remaining).min(sheet.wires.len());
+                        let end = self.wire_index.saturating_add(remaining).min(sheet.wires.len());
                         for wire in &sheet.wires[self.wire_index..end] {
                             for terminal in wire.terminals() {
                                 if let Some(net) = graph.net_index_for(terminal) {

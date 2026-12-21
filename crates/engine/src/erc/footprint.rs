@@ -265,7 +265,7 @@ impl CheckJob {
                 while remaining > 0 && self.sheet_index < self.project.sheets.len() {
                     let symbols = &self.project.sheets[self.sheet_index].symbols;
                     if self.symbol_index < symbols.len() {
-                        let end = (self.symbol_index + remaining).min(symbols.len());
+                        let end = self.symbol_index.saturating_add(remaining).min(symbols.len());
                         for (offset, symbol) in symbols[self.symbol_index..end].iter().enumerate() {
                             self.appearances_by_component.entry(symbol.component).or_default().push((self.sheet_index, self.symbol_index + offset));
                         }

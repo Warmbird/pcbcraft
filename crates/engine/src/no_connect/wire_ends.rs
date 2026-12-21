@@ -318,7 +318,7 @@ impl WireEndsJob {
             match self.subphase {
                 0 => {
                     if self.wire_index < sheet.wires.len() {
-                        let end = (self.wire_index + remaining).min(sheet.wires.len());
+                        let end = self.wire_index.saturating_add(remaining).min(sheet.wires.len());
                         for wire in &sheet.wires[self.wire_index..end] {
                             for endpoint in wire.endpoints() {
                                 if let WireEndpoint::Junction(id) = endpoint {
@@ -337,7 +337,7 @@ impl WireEndsJob {
                 }
                 1 => {
                     if self.net_label_index < sheet.net_labels.len() {
-                        let end = (self.net_label_index + remaining).min(sheet.net_labels.len());
+                        let end = self.net_label_index.saturating_add(remaining).min(sheet.net_labels.len());
                         for label in &sheet.net_labels[self.net_label_index..end] {
                             if label.style.contact() {
                                 self.named.insert((label.at.x_nm, label.at.y_nm));
@@ -353,7 +353,7 @@ impl WireEndsJob {
                 }
                 2 => {
                     if self.symbol_index < sheet.symbols.len() {
-                        let end = (self.symbol_index + remaining).min(sheet.symbols.len());
+                        let end = self.symbol_index.saturating_add(remaining).min(sheet.symbols.len());
                         for symbol in &sheet.symbols[self.symbol_index..end] {
                             if let Some(number) = symbol.definition.power_terminal()
                                 && let Some(index) = symbol.unit_definition().pin_index(number)
@@ -373,7 +373,7 @@ impl WireEndsJob {
                 }
                 3 => {
                     if self.label_index < sheet.labels.len() {
-                        let end = (self.label_index + remaining).min(sheet.labels.len());
+                        let end = self.label_index.saturating_add(remaining).min(sheet.labels.len());
                         for label in &sheet.labels[self.label_index..end] {
                             self.named.insert((label.at.x_nm, label.at.y_nm));
                         }
@@ -387,7 +387,7 @@ impl WireEndsJob {
                 }
                 4 => {
                     if self.subsheet_index < sheet.subsheets.len() {
-                        let end = (self.subsheet_index + remaining).min(sheet.subsheets.len());
+                        let end = self.subsheet_index.saturating_add(remaining).min(sheet.subsheets.len());
                         for block in &sheet.subsheets[self.subsheet_index..end] {
                             for pin in project.sheet_pins(block) {
                                 self.named.insert((pin.at.x_nm, pin.at.y_nm));
