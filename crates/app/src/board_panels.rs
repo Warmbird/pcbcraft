@@ -322,7 +322,7 @@ impl PcbApp {
         };
         let revision = self.session.revision();
         if state.tracks.via_type_preview.as_ref().is_some_and(|p| !p.matches(target.target.board, revision, &state.tracks.selected)) {
-            state.tracks.via_type_preview = None;
+            state.tracks.cancel_via_type_preview();
         }
         if target.vias().iter().any(|v| state.tracks.selected.contains(&v.id)) {
             state.tracks.refresh_net_choices(target, revision);
@@ -722,7 +722,7 @@ impl PcbApp {
             self.begin_via_net_choice(source, crate::board_net_choice::Destination::Vias { ids, selection });
         }
         if via_type_cancel {
-            self.views.active.board.tracks.via_type_preview = None;
+            self.views.active.board.tracks.cancel_via_type_preview();
             self.repaint_editors(ui.ctx());
         }
         if let Some((vias, via_type_id, target_label)) = via_type_preview_pick {
@@ -735,7 +735,14 @@ impl PcbApp {
                 "dry_run": true,
                 "expected_revision": revision,
             });
-            let report = self.session.execute(pcbcraft_engine::APPLY_VIA_TYPE, &params).map_err(|e| e.to_string());
+            let report = if let Some(input) = input {
+                match self.prepare_via_type_preview(crate::board_drawing::Command::new(input, pcbcraft_engine::APPLY_VIA_TYPE, params)) {
+                    Ok(()) => None,
+                    Err(error) => Some(Err(error.to_owned())),
+                }
+            } else {
+                Some(Err("Board input is unavailable".to_owned()))
+            };
             self.views.active.board.tracks.via_type_preview =
                 Some(properties::ViaTypePreview { board, revision, selection, vias, via_type_id, target_label, report });
             self.repaint_editors(ui.ctx());

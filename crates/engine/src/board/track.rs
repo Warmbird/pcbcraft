@@ -2917,9 +2917,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         }
         let mut affected_vias = Vec::new();
         let mut any_changed = false;
-        let mut mutated_ids = BTreeSet::new();
+        let mut geometry_mutated_ids = BTreeSet::new();
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
             let before_json = super::setup::via_types::via_geometry_json(via);
+            let before_span = via.span.clone();
+            let before_diameter = via.diameter_nm;
+            let before_drill = via.drill_nm;
             match &resolved_target {
                 Some((via_type, resolved)) => {
                     via.via_type_id = Some(via_type.id);
@@ -2933,9 +2936,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             }
             let after_json = super::setup::via_types::via_geometry_json(via);
             let via_changed = before_json != after_json;
+            let geometry_changed = before_span != via.span || before_diameter != via.diameter_nm || before_drill != via.drill_nm;
             if via_changed {
                 any_changed = true;
-                mutated_ids.insert(via.id);
+            }
+            if geometry_changed {
+                geometry_mutated_ids.insert(via.id);
             }
             affected_vias.push(json!({
                 "via_id": via.id,
@@ -2974,7 +2980,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 created: None,
             });
         }
-        added.extend(mutated_ids);
+        added.extend(geometry_mutated_ids);
     } else {
         let gone_tracks = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         let gone_vias = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;

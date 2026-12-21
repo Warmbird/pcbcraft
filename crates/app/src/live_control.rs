@@ -1344,10 +1344,14 @@ impl PcbApp {
             && self.session.project().is_some_and(|project| project.board_target().is_none())
     }
 
-    /// Bulk arrays with the default response need via inspection from the worker's contacts.
+    /// Bulk arrays with the default response need via inspection from the worker's contacts,
+    /// unless a fabrication `profile` is present (whose `review` report takes precedence, matching
+    /// headless `Session::execute`).
     fn inspect_via_array(command: &str, request: &Request) -> bool {
+        let params = request.body().get("params");
         command == pcbcraft_engine::ADD_VIA_ARRAY
-            && request.body().get("params").and_then(|params| params.get("inspect")).and_then(Value::as_bool) != Some(false)
+            && params.and_then(|p| p.get("inspect")).and_then(Value::as_bool) != Some(false)
+            && params.and_then(|p| p.get("params")).and_then(|p| p.get("profile")).is_none()
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
@@ -3605,6 +3609,82 @@ mod copper_tests {
         assert_eq!(*response, app.session.inspect());
         assert_eq!(take_synchronous_contact_builds(), 1, "ordinary inspection proves the synchronous traversal oracle is active");
         assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Live-control `pcb.add_via_array` with a fabrication `profile` returns `review` without
+    /// requiring `"inspect": false`, matching headless `Session::execute` parity.
+    #[test]
+    fn live_via_array_with_profile_returns_review_without_inspect_false() {
+        let (mut app, ctx, _) = fixture();
+        let revision = app.session.revision();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let profile = json!({
+            "format": "pcbcraft-fabrication-profile/1",
+            "id": uuid::Uuid::from_u128(0xB010),
+            "revision": 1,
+            "name": "Live control via array test process",
+            "version_date": "2026-12-20",
+            "provenance": {"document": "Live control test"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {
+                "via_capabilities": {
+                    "through": {"supported": true, "min_finished_hole_nm": 350_000, "min_land_diameter_nm": 600_000}
+                }
+            }
+        });
+        let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"params":{
+            "board":board,"origin":{"x_nm":0,"y_nm":0},"step":{"x_nm":1_000_000,"y_nm":0},"count":3,
+            "via_diameter_nm":400_000,"via_drill_nm":200_000,
+            "profile":profile,"enforce":false,"expected_revision":revision}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        for _ in 0..200 {
+            if !app.remote_copper.queue.busy() {
+                break;
+            }
+            app.poll_remote_copper(&ctx);
+        }
+        let result = reply.try_recv().unwrap();
+        let response = &result["result"];
+        assert_eq!(response["revision"], revision + 1, "{result}");
+        assert!(
+            !response["review"]["conflicts"].as_array().unwrap().is_empty(),
+            "compare-mode profile conflicts must be preserved in live MCP reply: {result}"
+        );
+        assert_eq!(app.session.project().unwrap().boards().next().unwrap().vias().len(), 3);
+
+        // Unspecified capability profile reports unverified without `"inspect": false`.
+        let rev2 = app.session.revision();
+        let blank_profile = json!({
+            "format": "pcbcraft-fabrication-profile/1",
+            "id": uuid::Uuid::from_u128(0xB011),
+            "revision": 1,
+            "name": "Blank live control test process",
+            "version_date": "2026-12-20",
+            "provenance": {"document": "Live control blank test"},
+            "units": {"length": "nm", "ratio": "1"},
+            "constraints": {}
+        });
+        let body2 = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ADD_VIA_ARRAY,"params":{
+            "board":board,"origin":{"x_nm":0,"y_nm":2_000_000},"step":{"x_nm":1_000_000,"y_nm":0},"count":2,
+            "via_diameter_nm":500_000,"via_drill_nm":250_000,
+            "profile":blank_profile,"expected_revision":rev2}}});
+        let (r2, reply2, _) = request(&app, body2);
+        app.start_remote_copper(&ctx, r2, false);
+        for _ in 0..200 {
+            if !app.remote_copper.queue.busy() {
+                break;
+            }
+            app.poll_remote_copper(&ctx);
+        }
+        let result2 = reply2.try_recv().unwrap();
+        let response2 = &result2["result"];
+        assert_eq!(response2["revision"], rev2 + 1, "{result2}");
+        assert!(
+            !response2["review"]["unverified"].as_array().unwrap().is_empty(),
+            "unspecified-capability profile unverified notices must be preserved in live MCP reply: {result2}"
+        );
     }
 
     /// Deferred admission shares headless validation, after live lease/queue/host checks.
