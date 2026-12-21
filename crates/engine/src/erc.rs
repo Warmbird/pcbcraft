@@ -90,7 +90,7 @@ impl Rule {
             Kind::PinConflict => RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen)),
             Kind::VoltageRating => RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen)),
             Kind::ReferenceDesignators => RuleResult::ReferenceDesignators(references::check(project, revision, screen, batch).await),
-            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, batch).await),
+            Kind::MultiUnitConsistency => RuleResult::MultiUnitConsistency(multi_unit::check(project, revision, screen, batch).await),
         }
     }
 }

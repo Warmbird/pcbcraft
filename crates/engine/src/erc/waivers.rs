@@ -88,6 +88,7 @@ pub enum Finding {
     PinConflict(super::pin_conflict::Finding),
     VoltageRating(super::voltage_rating::Finding),
     ReferenceDesignators(super::references::Finding),
+    MultiUnitConsistency(super::multi_unit::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

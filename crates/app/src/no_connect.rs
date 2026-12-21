@@ -330,6 +330,40 @@ fn report_label(ui: &mut Ui, label: String) {
     ui.add(egui::Label::new(&label).truncate().show_tooltip_when_elided(false)).on_hover_text(label);
 }
 
+/// Format the short button label and summary line for one multi-unit consistency finding.
+fn multi_unit_summary(finding: &erc::multi_unit::Finding) -> (String, String) {
+    let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
+    let label = match finding.terminal.as_deref() {
+        Some(pin) => format!("{name} pin {pin}"),
+        None => name.to_owned(),
+    };
+    let detail = match finding.rule {
+        erc::multi_unit::UNIT_PART_MISMATCH => format!("{name} ({})", finding.part_labels.join(" vs ")),
+        erc::multi_unit::UNIT_VALUE_MISMATCH => {
+            let values =
+                finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
+            if finding.units.is_empty() {
+                format!("{name} ({values})")
+            } else {
+                format!("{name} units {} ({values})", finding.units.join("/"))
+            }
+        }
+        erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => {
+            if finding.units.is_empty() {
+                format!("{name} ({})", finding.footprints.join(" vs "))
+            } else {
+                format!("{name} units {} ({})", finding.units.join("/"), finding.footprints.join(" vs "))
+            }
+        }
+        erc::multi_unit::SHARED_PIN_NET_CONFLICT => {
+            let pin = finding.terminal.as_deref().unwrap_or("?");
+            format!("{name} pin {pin} ({})", finding.nets.join(", "))
+        }
+        _ => name.to_owned(),
+    };
+    (label, format!("{detail} · {}", rule_label(finding.rule)))
+}
+
 /// Render one visible multi-unit consistency row. Multi-unit findings never remove markers.
 fn show_multi_unit_row(
     ui: &mut Ui,
@@ -338,38 +372,22 @@ fn show_multi_unit_row(
     can_show: bool,
     revision: u64,
     index: usize,
-) -> Option<Navigation> {
+) -> Option<RowAction> {
     match row {
         MultiUnitRow::Finding(finding) => {
-            let name = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
-            let detail = match finding.rule {
-                erc::multi_unit::UNIT_PART_MISMATCH => format!("{name} ({})", finding.part_labels.join(" vs ")),
-                erc::multi_unit::UNIT_VALUE_MISMATCH => {
-                    let values =
-                        finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
-                    if finding.units.is_empty() {
-                        format!("{name} ({values})")
-                    } else {
-                        format!("{name} units {} ({values})", finding.units.join("/"))
-                    }
+            let (_, summary) = multi_unit_summary(finding);
+            report_label(ui, summary.clone());
+            let mut action = None;
+            ui.horizontal(|ui| {
+                if finding.appearances.is_empty() {
+                    ui.label(shell::dim("No placed appearances"));
                 }
-                erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => {
-                    if finding.units.is_empty() {
-                        format!("{name} ({})", finding.footprints.join(" vs "))
-                    } else {
-                        format!("{name} units {} ({})", finding.units.join("/"), finding.footprints.join(" vs "))
-                    }
+                let id = FindingId { key: finding.key.clone(), sheet: None };
+                if controls::named_button(ui, can_show, "Waive…", waiver_target("waive", &id)).clicked() {
+                    action = Some(RowAction::Waive(id, summary));
                 }
-                erc::multi_unit::SHARED_PIN_NET_CONFLICT => {
-                    let pin = finding.terminal.as_deref().unwrap_or("?");
-                    format!("{name} pin {pin} ({})", finding.nets.join(", "))
-                }
-                _ => name.to_owned(),
-            };
-            report_label(ui, format!("{detail} · {}", rule_label(finding.rule)));
-            if finding.appearances.is_empty() {
-                ui.label(shell::dim("No placed appearances"));
-            }
+            });
+            return action;
         }
         MultiUnitRow::Appearance(at) => {
             let sheet = sheet_name(at.sheet).unwrap_or_else(|| at.sheet.id().to_string());
@@ -377,7 +395,7 @@ fn show_multi_unit_row(
             report_label(ui, location.clone());
             let handle = format!("erc_report:report:{revision}:row:{index}:show");
             if controls::named_button(ui, can_show, format!("Show {}", at.symbol), handle).on_hover_text(location).clicked() {
-                return Some(Navigation::from(at));
+                return Some(RowAction::Navigate(Navigation::from(at)));
             }
         }
         MultiUnitRow::Part(part) => report_label(ui, format!("Part: {part}")),
@@ -778,6 +796,10 @@ fn show_waived_row(ui: &mut Ui, project: Option<&Project>, waived: &Waived, acti
             let summary = format!("{name} · {}", rule_label(finding.rule));
             (reference.to_owned(), summary, finding.appearances.first().map(Navigation::from))
         }
+        Finding::MultiUnitConsistency(finding) => {
+            let (label, summary) = multi_unit_summary(finding);
+            (label, summary, finding.appearances.first().map(Navigation::from))
+        }
     };
     report_label(ui, format!("Waived · {summary}"));
     let mut action = None;
@@ -1092,7 +1114,7 @@ impl PcbApp {
                                 ui.set_min_height(row_height);
                                 show_multi_unit_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
-                            record(action.inner.map(RowAction::Navigate));
+                            record(action.inner);
                         }
                         continue;
                     }

@@ -1870,3 +1870,167 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     assert_eq!(check.findings.len(), 256);
     assert!(check.wire_findings.is_empty());
 }
+
+/// Multi-unit consistency findings honor the ERC waiver contract: reported keys are accepted by
+/// `waive_erc_finding`, excluded on rerun, and staled (`changed` or `not_found`) when the
+/// underlying mismatch or conflicting net changes.
+#[test]
+fn multi_unit_consistency_waivers_accept_rerun_and_stale_on_relevant_change() {
+    use crate::{PLACE_UNIT, net_labels};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-mu-waive","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let part_id = s.project().unwrap().components().next().unwrap().id();
+    s.apply(PLACE_UNIT, &json!({"component":part_id,"unit":"b","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let (pin_a, pin_b) = {
+        let project = s.project().unwrap();
+        let symbols = project.symbols();
+        let a = symbols[0].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        let b = symbols[1].terminals().into_iter().find(|t| t.number() == "3").unwrap();
+        (project.terminal_position(a).unwrap(), project.terminal_position(b).unwrap())
+    };
+    s.apply(net_labels::ADD, &json!({"name":"VCC","style":"global","x_nm":pin_a.x_nm,"y_nm":pin_a.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(net_labels::ADD, &json!({"name":"GND","style":"global","x_nm":pin_b.x_nm,"y_nm":pin_b.y_nm,"expected_revision":s.revision()})).unwrap();
+
+    // Add a second claimant with a different symbol and value sharing U1, unconnected to pin 3.
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let other_ordinal = s.project().unwrap().symbols()[2].component;
+    let other_id = s.project().unwrap().symbols()[2].component_id();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    {
+        let other = Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap();
+        other.reference = "U1".to_owned();
+        other.value = "10k".to_owned();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let mu = before.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 3);
+    let part_finding = mu.findings.iter().find(|f| f.rule == multi_unit::UNIT_PART_MISMATCH).unwrap().clone();
+    let value_finding = mu.findings.iter().find(|f| f.rule == multi_unit::UNIT_VALUE_MISMATCH).unwrap().clone();
+    let pin_finding = mu.findings.iter().find(|f| f.rule == multi_unit::SHARED_PIN_NET_CONFLICT).unwrap().clone();
+    // Uninvolved resistor must not appear in the shared-pin conflict parts or key.
+    assert_eq!(pin_finding.parts, [part_id.as_str()]);
+    assert_eq!(pin_finding.key, format!("{}/{part_id}/3", multi_unit::SHARED_PIN_NET_CONFLICT));
+    assert!(!pin_finding.key.contains(&other_id));
+
+    for (key, reason) in [
+        (&part_finding.key, "Mixed symbol accepted"),
+        (&value_finding.key, "Value difference accepted"),
+        (&pin_finding.key, "Split rail accepted"),
+    ] {
+        s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":reason,"expected_revision":s.revision()})).unwrap();
+    }
+
+    let after = run(s.project().unwrap(), s.revision());
+    let after_mu = after.multi_unit_consistency().unwrap();
+    assert_eq!(after_mu.total_findings, 0);
+    assert!(after_mu.findings.is_empty());
+    assert!(after.stale_waivers.is_empty());
+    assert_eq!(after.waived.len(), 3);
+    assert!(after.waived.iter().any(|w| matches!(&w.finding, waivers::Finding::MultiUnitConsistency(f) if f.key == pin_finding.key)));
+
+    // Relevant change to the shared-pin conflict (rename GND -> VSS) stales only the pin waiver as Changed.
+    let gnd_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "GND").unwrap().clone();
+    s.apply(
+        net_labels::SET,
+        &json!({
+            "id": gnd_label.object_id(),
+            "name": "VSS",
+            "style": "global",
+            "x_nm": gnd_label.at.x_nm,
+            "y_nm": gnd_label.at.y_nm,
+            "rotation": gnd_label.rotation,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let after_pin_change = run(s.project().unwrap(), s.revision());
+    let mu_after_pin = after_pin_change.multi_unit_consistency().unwrap();
+    assert_eq!(mu_after_pin.total_findings, 1);
+    assert_eq!(mu_after_pin.findings[0].key, pin_finding.key);
+    assert_eq!(after_pin_change.waived.len(), 2);
+    assert_eq!(after_pin_change.stale_waivers.len(), 1);
+    assert_eq!(after_pin_change.stale_waivers[0].waiver.finding.key, pin_finding.key);
+    assert_eq!(after_pin_change.stale_waivers[0].status, waivers::Stale::Changed);
+
+    // Relevant change to the value mismatch (10k -> 22k) stales the value waiver as Changed.
+    let mut project = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap().value = "22k".to_owned();
+    s.open_snapshot(Arc::new(project));
+    let after_val_change = run(s.project().unwrap(), s.revision());
+    let val_stale = after_val_change.stale_waivers.iter().find(|w| w.waiver.finding.key == value_finding.key).unwrap();
+    assert_eq!(val_stale.status, waivers::Stale::Changed);
+
+    // Resolving the value mismatch (aligning both values) turns the value waiver into NotFound.
+    let expected_val = s.project().unwrap().components().next().unwrap().value().to_owned();
+    let mut project = (*s.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.components).get_mut(&other_ordinal).unwrap().value = expected_val;
+    s.open_snapshot(Arc::new(project));
+    let after_val_fixed = run(s.project().unwrap(), s.revision());
+    let val_stale = after_val_fixed.stale_waivers.iter().find(|w| w.waiver.finding.key == value_finding.key).unwrap();
+    assert_eq!(val_stale.status, waivers::Stale::NotFound);
+}
+
+/// Multi-unit finding keys with many claimants fall back to a bounded fingerprint key that
+/// satisfies waiver validation and is accepted by `waive_erc_finding`.
+#[test]
+fn multi_unit_consistency_long_keys_stay_within_waiver_bounds() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"erc-mu-long-key","documents":{
+            "library.json":include_str!("../../../../examples/native-parts/library.json"),
+            "symbols/dual-amplifier.json":include_str!("../../../../examples/native-parts/symbols/dual-amplifier.json"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("parts-demo", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+
+    s.apply(
+        PLACE_SYMBOL,
+        &json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    for i in 1..24i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 12_700_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let mut project = (*s.snapshot().unwrap()).clone();
+    for component in Arc::make_mut(&mut project.components).values_mut() {
+        component.reference = "U1".to_owned();
+    }
+    s.open_snapshot(Arc::new(project));
+
+    let before = run(s.project().unwrap(), s.revision());
+    let mu = before.multi_unit_consistency().unwrap();
+    assert_eq!(mu.total_findings, 2);
+    for finding in &mu.findings {
+        assert!(finding.key.starts_with(&format!("{}/#", finding.rule)), "unexpected key {}", finding.key);
+        assert!(finding.key.len() <= waivers::MAX_KEY_LEN);
+        assert!(waivers::valid_finding(&json!({"key":finding.key})));
+        s.apply(waivers::WAIVE, &json!({"finding":{"key":finding.key},"reason":"Bounded long key accepted","expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let after = run(s.project().unwrap(), s.revision());
+    assert_eq!(after.multi_unit_consistency().unwrap().total_findings, 0);
+    assert_eq!(after.waived.len(), 2);
+}

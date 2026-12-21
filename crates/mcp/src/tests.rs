@@ -7882,11 +7882,19 @@ fn erc_multi_unit_consistency_rule_is_shared_with_mcp() {
     s.open_snapshot(decode_documents(&documents).unwrap());
     let ran = call(&mut s, erc::RUN);
     let findings = &ran["erc_report"]["rules"][8]["result"]["multi_unit_consistency"]["findings"];
+    assert_eq!(findings.as_array().unwrap().len(), 2);
     let mismatch = &findings[0];
     assert_eq!(mismatch["rule"], erc::multi_unit::UNIT_PART_MISMATCH);
     assert_eq!(mismatch["severity"], "error");
     assert_eq!(mismatch["parts"], json!([part_id, other_id]));
     assert_eq!(mismatch["appearances"][2]["part"], other_id);
     assert_eq!(mismatch["part_labels"].as_array().unwrap().len(), 2);
+    let pin_conflict = &findings[1];
+    assert_eq!(pin_conflict["rule"], erc::multi_unit::SHARED_PIN_NET_CONFLICT);
+    assert_eq!(pin_conflict["terminal"], "3");
+    assert_eq!(pin_conflict["parts"], json!([part_id]));
+    assert_eq!(pin_conflict["key"], format!("{}/{part_id}/3", erc::multi_unit::SHARED_PIN_NET_CONFLICT));
+    assert!(!pin_conflict["key"].as_str().unwrap().contains(&other_id));
+    assert!(pin_conflict["appearances"].as_array().unwrap().iter().all(|appearance| appearance["part"] == part_id));
     assert_eq!(ran["erc_report"], serde_json::to_value(erc::run(s.project().unwrap(), s.revision())).unwrap());
 }
