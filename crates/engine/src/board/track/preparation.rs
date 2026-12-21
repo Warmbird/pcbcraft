@@ -1431,7 +1431,6 @@ impl CopperEditJob {
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
-                | crate::STITCH_ZONES
         ) {
             return Err(CommandError::Unavailable(crate::board::arc::UNSUPPORTED.into()));
         }
