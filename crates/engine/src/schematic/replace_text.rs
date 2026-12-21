@@ -342,9 +342,12 @@ impl Project {
                 })?;
             }
             for label in sheet.labels.iter() {
-                add(Kind::HierarchicalLabels, Address::new(format!("label-{}", label.id)), None, &label.name, &|name| match name_refusal(&name) {
-                    Some(refusal) => Err((name, refusal)),
-                    None => Ok(name),
+                add(Kind::HierarchicalLabels, Address::new(format!("label-{}", label.id)), None, &label.name, &|name| {
+                    let bus = || label.bus.then(|| net_labels::bus::parse(&name).err()).flatten();
+                    match name_refusal(&name).or_else(bus) {
+                        Some(refusal) => Err((name, refusal)),
+                        None => Ok(name),
+                    }
                 })?;
             }
             for note in sheet.texts.iter() {
@@ -583,6 +586,7 @@ impl Session {
         }
         if refused.is_none() && !matches.is_empty() {
             let prepared = self.prepare_change(project.with_replacements(&matches.iter().collect::<Vec<_>>())?)?;
+            prepared.snapshot.validate_hierarchy().map_err(CommandError::InvalidParams)?;
             crate::persistence::encode_documents(prepared.snapshot.clone()).map_err(CommandError::InvalidParams)?;
             if !dry_run {
                 self.publish(prepared);

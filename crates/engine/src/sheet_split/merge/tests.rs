@@ -1998,3 +1998,29 @@ fn merge_refuses_moved_notes_reaching_sheet_parameters_through_project_values() 
     assert_eq!(moved.text, label.text);
     assert_eq!(merged.resolve_text(Some(main), &moved.text).text, "Label Titled");
 }
+
+/// A bus hierarchical label on the parent sheet is not a scalar net contact and must not cause a
+/// false `local_label_conflicts` refusal when merging a child sheet that has a literal local label
+/// with the same text.
+#[test]
+fn merge_ignores_parent_bus_hierarchical_label_in_local_namespace() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    let parent = add_child(&mut s, root, "Parent");
+    let child = add_child(&mut s, parent, "Child");
+
+    apply(&mut s, ADD_LABEL, json!({"sheet":parent.id(),"name":"USB{DP DM}","direction":"input","bus":true,"x_nm":0,"y_nm":0}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":child.id(),"name":"USB{DP DM}","style":"local","x_nm":20 * GRID_NM,"y_nm":0}));
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    assert_eq!(preview["local_label_conflicts"], json!([]), "{preview}");
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap().for_sheet(parent).unwrap();
+    assert!(merged.hierarchical_labels().iter().any(|l| l.bus && l.name == "USB{DP DM}"));
+    assert!(merged.net_labels().iter().any(|l| l.style == net_labels::Style::Local && l.name == "USB{DP DM}"));
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+}

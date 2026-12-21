@@ -318,7 +318,9 @@ impl Project {
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
         // Even a zero-length wire contacts a port at its end. Unlike ordinary labels,
         // that port need not have been connected to the bare pin before this command.
-        if let Some(port) = self.hierarchical_labels().iter().find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id))) {
+        if let Some(port) =
+            self.hierarchical_labels().iter().filter(|port| !port.bus).find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id)))
+        {
             return Err(CommandError::Unavailable(format!("Connecting these pins would also connect hierarchical label {}.", port.name)));
         }
         if a == b {
@@ -466,10 +468,10 @@ impl Project {
                 continue;
             }
             // Healing can simplify a followed route after its fixed bends were prepared.
-            if let Some(port) = self.hierarchical_labels().iter().find(|port| {
+            if let Some(port) = self.hierarchical_labels().iter().filter(|port| !port.bus).find(|port| {
                 path_contains_point(&old, port.at)
                     && !path_contains_point(&path, port.at)
-                    && before.hierarchical_labels().iter().any(|prior| prior.id == port.id && prior.at == port.at)
+                    && before.hierarchical_labels().iter().any(|prior| prior.id == port.id && !prior.bus && prior.at == port.at)
             }) {
                 return Err(CommandError::InvalidParams(format!("Moving these pins would disconnect hierarchical label {}.", port.name)));
             }
@@ -1525,5 +1527,30 @@ mod tests {
             assert!(nets.iter().any(|net| net.contains(&right)), "the far pin attaches, auto_heal={auto_heal}: {nets:?}");
             assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted, auto_heal={auto_heal}: {nets:?}");
         }
+    }
+
+    /// A bus hierarchical label makes no electrical wire contact, so it must neither block
+    /// pin-to-pin routing at its anchor nor refuse moving a wired symbol whose wire passes
+    /// through that anchor.
+    #[test]
+    fn bus_hierarchical_label_does_not_block_pin_route_or_followed_move() {
+        let mut session = connector_and_resistor();
+        let at = session.project().unwrap().symbols()[1].pins()[0];
+        session
+            .apply(
+                crate::hierarchy::ADD_LABEL,
+                &json!({"name":"USB{DP DM}","direction":"input","bus":true,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        connect(&mut session, ("symbol-2", "1"), ("symbol-3", "1")).unwrap();
+        session
+            .apply(
+                crate::MOVE_SYMBOL,
+                &json!({"symbol":"symbol-3","x_nm":16 * GRID_NM,"y_nm":10 * GRID_NM,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let project = session.project().unwrap();
+        assert_eq!(project.hierarchical_labels()[0].name, "USB{DP DM}");
+        assert!(project.hierarchical_labels()[0].bus);
     }
 }

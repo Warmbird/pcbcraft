@@ -3287,3 +3287,64 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
         assert_eq!(component.part.as_ref().unwrap().resolved.footprints["0603"], expected);
     }
 }
+
+/// Capturing and placing a reusable block with plain group buses, nested-vector group buses,
+/// and a child bus hierarchical label isolates group prefixes and local members without panicking
+/// or treating bus ports as scalar contacts.
+#[test]
+fn group_bus_and_nested_vector_group_bus_block_capture_and_place() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"GroupBusBlock"})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"USB{DP DM}","style":"bus","x_nm":0,"y_nm":0}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G{ABCDEFGH[0..1] X}","style":"bus","x_nm":0,"y_nm":8*GRID_NM}));
+
+    let local_names = ["USB.DP", "USB.DM", "G.ABCDEFGH0", "G.ABCDEFGH1", "G.X"];
+    for (idx, name) in local_names.iter().enumerate() {
+        let x = (idx as i64 + 1) * 16 * GRID_NM;
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+        let pin = source.project().unwrap().symbols().last().unwrap().terminals()[0];
+        apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
+        let lbl = source.project().unwrap().net_labels().last().unwrap().id;
+        connect(&mut source, root, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
+    }
+
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Sub","x_nm":0,"y_nm":24*GRID_NM}));
+    let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SPI{SCK MOSI}","direction":"input","bus":true,"x_nm":0,"y_nm":0}));
+    for (idx, name) in ["SCK", "MOSI"].iter().enumerate() {
+        let x = (idx as i64 + 1) * 16 * GRID_NM;
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+        let pin = source.project().unwrap().for_sheet(child).unwrap().symbols().last().unwrap().terminals()[0];
+        apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
+        let lbl = source.project().unwrap().for_sheet(child).unwrap().net_labels().last().unwrap().id;
+        connect(&mut source, child, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
+    }
+
+    let text = saved_block(&mut source, root);
+    for dry_run in [true, false] {
+        let args = json!({"sheet":root.id(),"text":text,"x_nm":0,"y_nm":80*GRID_NM,"expected_revision":source.revision(),"dry_run":dry_run});
+        source.execute(INSERT, &args).unwrap();
+    }
+
+    let project = source.project().unwrap();
+    let bus_names: BTreeSet<&str> =
+        project.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
+    assert_eq!(bus_names, BTreeSet::from(["USB{DP DM}", "USB~1_{DP DM}", "G{ABCDEFGH[0..1] X}", "G~1_{ABCDEFGH[0..1] X}"]));
+    for name in &bus_names {
+        assert!(net_labels::bus::parse(name).is_ok(), "{name}");
+    }
+    let locals: BTreeSet<&str> =
+        project.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
+    for expected_local in ["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X"] {
+        assert!(locals.contains(expected_local), "missing {expected_local} in {locals:?}");
+    }
+    let copied_child = project.sheets().find(|sheet| sheet.name != "Main" && sheet.name != "Sub").unwrap().target;
+    let copied_child_view = project.for_sheet(copied_child).unwrap();
+    let child_locals: BTreeSet<&str> = copied_child_view.net_labels().iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(child_locals, BTreeSet::from(["SCK", "MOSI"]));
+
+    let docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+}

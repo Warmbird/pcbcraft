@@ -288,3 +288,34 @@ fn the_preview_refuses_texts_the_command_does_not_take() {
     }
     assert_eq!(project.text_matches(&search("CLK", &long[1..])).unwrap().len(), 1);
 }
+
+/// Replacing text on a bus hierarchical label must enforce bus grammar in both dry-run and apply
+/// so live state and saved documents remain valid, while valid bus renames succeed and round-trip.
+#[test]
+fn bus_hierarchical_label_replace_text_validates_bus_grammar() {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    done(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+    done(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"input","bus":true,"x_nm":0,"y_nm":0}));
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    for bad in ["USB", "USB{DP DP}"] {
+        let preview = done(&mut s, REPLACE_TEXT, json!({"find":"USB{DP DM}","replace":bad,"dry_run":true}));
+        let changes = preview["text_replacement"]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 1, "{bad}: {preview}");
+        assert!(changes[0]["refusal"].as_str().is_some(), "{bad}: {preview}");
+        assert!(matches!(run(&mut s, REPLACE_TEXT, json!({"find":"USB{DP DM}","replace":bad})), Err(CommandError::InvalidParams(_))));
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+
+    let renamed = done(&mut s, REPLACE_TEXT, json!({"find":"USB","replace":"HSUSB"}));
+    assert_eq!(renamed["text_replacement"]["changes"][0]["new"], "HSUSB{DP DM}");
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].name, "HSUSB{DP DM}");
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.for_sheet(child).unwrap().hierarchical_labels()[0].name, "HSUSB{DP DM}");
+}

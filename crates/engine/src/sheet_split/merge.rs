@@ -236,7 +236,7 @@ fn merge_name_participants(sheet: &Project, keep_ports: bool, graph: &Connectivi
         ids.push(id);
         nets.insert(graph.overview_net_index(end));
     };
-    for label in sheet.hierarchical_labels().iter().filter(|_| keep_ports) {
+    for label in sheet.hierarchical_labels().iter().filter(|label| keep_ports && !label.bus) {
         add(&label.name, format!("label-{}", label.id), WireEndpoint::Label(label.id));
     }
     for label in sheet.net_labels().iter().filter(|label| label.style.contact()) {

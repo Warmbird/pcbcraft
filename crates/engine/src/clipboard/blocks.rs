@@ -398,7 +398,16 @@ fn reserved_electrical_names(context: &Project) -> HashSet<String> {
         }
         for label in view.hierarchical_labels() {
             reserved.insert(label.name.clone());
-            reserved.insert(view.resolved_net_name(&label.name).into_owned());
+            if label.bus {
+                if let Ok(parsed) = crate::net_labels::bus::parse(&label.name) {
+                    for member in parsed.members {
+                        reserved.insert(member.local);
+                        reserved.insert(member.qualified);
+                    }
+                }
+            } else {
+                reserved.insert(view.resolved_net_name(&label.name).into_owned());
+            }
         }
         for (_, value, _) in view.power_terminals() {
             reserved.insert(value.to_owned());
@@ -423,7 +432,15 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
         .iter()
         .filter(|label| label.style.global())
         .map(|label| view.resolved_net_name(&label.name).into_owned())
-        .chain(view.hierarchical_labels().get(old_labels..).unwrap_or_default().iter().map(|label| view.resolved_net_name(&label.name).into_owned()))
+        .chain(view.hierarchical_labels().get(old_labels..).unwrap_or_default().iter().flat_map(|label| {
+            if label.bus {
+                crate::net_labels::bus::parse(&label.name)
+                    .map(|parsed| parsed.members.into_iter().map(|member| member.local).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            } else {
+                vec![view.resolved_net_name(&label.name).into_owned()]
+            }
+        }))
         .chain(view.symbols().get(old_symbols..).unwrap_or_default().iter().filter_map(|symbol| {
             let number = symbol.definition.power_terminal()?;
             symbol.unit_definition().pin_index(number)?;
@@ -512,7 +529,7 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
             .iter()
             .filter(|label| label.style.contact())
             .map(|label| label.name.as_str())
-            .chain(view.hierarchical_labels().iter().map(|label| label.name.as_str()))
+            .chain(view.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| label.name.as_str()))
             .chain(view.power_terminals().map(|(_, value, _)| value));
         if names.any(|name| view.resolved_net_name_on_page(name, Some(flat)) != view.resolved_net_name_on_page(name, Some(wrapped))) {
             return Err(invalid("wrapping this mixed bus would change an existing electrical name; use a literal net name"));
@@ -526,7 +543,7 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
         let (flat, number) =
             if sheet.sheet_id == child { (&parent, page(destination.sheet_target().id())? + 1) } else { (&view, page(sheet.sheet_id)?) };
         let before = |name: &str| flat.resolved_net_name_on_page(name, Some((number, order.len() - 1))).into_owned();
-        for name in view.hierarchical_labels().iter().map(|label| label.name.as_str()).chain(view.power_terminals().map(|(_, value, _)| value)) {
+        for name in view.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| label.name.as_str()).chain(view.power_terminals().map(|(_, value, _)| value)) {
             if before(name) != view.resolved_net_name(name) {
                 return Err(error());
             }
@@ -632,16 +649,21 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
         };
         let mut anchors = copied_sheet_anchors(&context, &view, original);
         let mut renamed: HashMap<String, String> = HashMap::new();
-        let mut bus_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut bus_groups: BTreeMap<(bool, String), Vec<usize>> = BTreeMap::new();
         for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
             if label.style == crate::net_labels::Style::Bus
-                && let Some((prefix, _)) = label.name.split_once('[')
+                && let Ok(parsed) = crate::net_labels::bus::parse(&label.name)
             {
-                bus_groups.entry(prefix.to_owned()).or_default().push(old_net_labels + offset);
+                let key = match (parsed.group, parsed.vector_prefix) {
+                    (Some(group), _) => (true, group),
+                    (None, Some(prefix)) => (false, prefix),
+                    (None, None) => continue,
+                };
+                bus_groups.entry(key).or_default().push(old_net_labels + offset);
             }
         }
         let labels = Arc::make_mut(&mut sheet.net_labels);
-        for (prefix, indices) in bus_groups {
+        for ((_, prefix), indices) in bus_groups {
             let (expanded, mut parents, anchored_roots) = partition_bus_group(labels, &indices, &anchors);
             let mut local_indices = Vec::new();
             let mut local_members = BTreeSet::new();
@@ -670,7 +692,7 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
                 *counter += 1;
                 let bus_names: Vec<String> = local_indices.iter().map(|&i| format!("{candidate}{}", &labels[i].name[prefix.len()..])).collect();
                 let member_names: Vec<String> = local_members.iter().map(|member| format!("{candidate}{}", &member[prefix.len()..])).collect();
-                let available = bus_names.iter().all(|name| !reserved.contains(name))
+                let available = bus_names.iter().all(|name| crate::net_labels::bus::parse(name).is_ok() && !reserved.contains(name))
                     && member_names.iter().all(|name| {
                         !reserved.contains(name)
                             && match view.resolved_net_name(name) {
@@ -866,7 +888,7 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
         for label in copy.net_labels().iter().filter(|label| label.style.contact()) {
             marker(&label.name, label.style.global())?;
         }
-        for port in copy.hierarchical_labels() {
+        for port in copy.hierarchical_labels().iter().filter(|port| !port.bus) {
             marker(&port.name, false)?;
         }
         for (_, value, _) in copy.power_terminals() {
@@ -908,7 +930,7 @@ impl HostContacts {
             }
         }
         let locals = destination.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Local);
-        for name in locals.map(|label| &label.name).chain(destination.hierarchical_labels().iter().map(|port| &port.name)) {
+        for name in locals.map(|label| &label.name).chain(destination.hierarchical_labels().iter().filter(|port| !port.bus).map(|port| &port.name)) {
             names.parent.insert(destination.resolved_net_name(name).into_owned());
         }
         names
@@ -1025,7 +1047,7 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
             }
         }
         // The remapper and isolation never rewrite ports or power values.
-        for port in before.hierarchical_labels() {
+        for port in before.hierarchical_labels().iter().filter(|port| !port.bus) {
             marker(&port.name, &port.name, false)?;
         }
         for (_, value, _) in before.power_terminals() {
