@@ -3,12 +3,15 @@
 use super::Baseline;
 use crate::{
     CommandError, Project,
-    design_rules::{self, Enabled, Rule, Scope},
+    design_rules::{self, Enabled, Mode, RULE_KINDS, Rule, Scope},
     directives::{Directive, Entry},
     nets::{ClassBinding, Pair},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Native and command views share the same messages and exact candidate identities.
@@ -34,6 +37,7 @@ impl DirectiveReview {
         }
         let mut targets = Vec::new();
         let mut requested = BTreeMap::new();
+        let mut affected_nets = BTreeSet::new();
         for directive in project.schematic_directives() {
             let id = directive.id;
             for net in directive.targets() {
@@ -53,9 +57,13 @@ impl DirectiveReview {
             for entry in &directive.entries {
                 match entry {
                     Entry::Rule { property, value_nm, priority } => {
+                        affected_nets.insert(directive.net);
                         self.rule(next, proposed.board, directive, *property, *value_nm, *priority)?;
                     }
-                    Entry::Class { class } => self.membership(next, directive.net, *class),
+                    Entry::Class { class } => {
+                        affected_nets.insert(directive.net);
+                        self.membership(next, directive.net, *class);
+                    }
                     Entry::Pair { negative, name, gap_nm } => {
                         self.pair(next, directive.net, *negative, name, *gap_nm)?;
                         self.electrical(&mut requested, &mut electrical, "pair", entry);
@@ -90,7 +98,57 @@ impl DirectiveReview {
         if let Err(reason) = design_rules::validate(next, next.design_rules()) {
             self.conflicts.push(reason);
         }
+        self.check_staged_rules(next, proposed.board, &affected_nets);
+        self.check_pair_references(next);
         Ok(())
+    }
+
+    /// Resolve final staged rules for every affected net across live and full modes so
+    /// incompatible dimensions (such as min > max) block full Apply before mutation.
+    fn check_staged_rules(&mut self, next: &Project, board: Uuid, affected_nets: &BTreeSet<Uuid>) {
+        let mut seen = BTreeSet::new();
+        for &net in affected_nets {
+            for mode in [Mode::Live, Mode::Full] {
+                for kind in RULE_KINDS {
+                    match next.resolve_design_rule(board, Some(net), kind, mode) {
+                        Ok(resolution) => {
+                            for conflict in resolution.conflicts {
+                                if seen.insert((net, conflict.properties.clone(), conflict.message)) {
+                                    let dims: Vec<_> = conflict.properties.iter().map(|p| p.as_str()).collect();
+                                    self.conflicts.push(format!("{net}: {} ({})", conflict.message, dims.join(", ")));
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let message = format!("{net}: {error}");
+                            if !self.conflicts.contains(&message) {
+                                self.conflicts.push(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reject any staged reference that names a member of the same final staged differential pair,
+    /// regardless of directive or entry order.
+    fn check_pair_references(&mut self, next: &Project) {
+        for target in next.board.electrical_targets.iter() {
+            for entry in &target.entries {
+                if let Entry::Reference { net } = entry
+                    && let Some(pair) = next.differential_pairs().iter().find(|pair| {
+                        let members = [pair.positive, pair.negative];
+                        members.contains(&target.net) && members.contains(net)
+                    })
+                {
+                    self.conflicts.push(format!(
+                        "Directive {}: net {} cannot use pair {} member {net} as its reference.",
+                        target.id, target.net, pair.id
+                    ));
+                }
+            }
+        }
     }
 
     /// Keep one electrical target per net and kind; a differing repeat is a conflict.

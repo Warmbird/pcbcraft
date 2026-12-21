@@ -167,6 +167,97 @@ fn directive_transfer_keeps_clipboard_and_board_deletion_available() {
     assert_eq!(after.differential_pairs(), transferred.differential_pairs());
 }
 
+#[test]
+fn directive_transfer_blocks_contradictory_via_limits_on_empty_board() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net = &request["directives"][0]["net"];
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(61),"net":net,"entries":[
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":800_000,"priority":1},
+            {"kind":"rule","property":"max_via_diameter_nm","value_nm":600_000,"priority":1}
+        ]}]}),
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_arc = s.snapshot().unwrap();
+    let rev = s.revision();
+    let blocked = plan(&mut s);
+    assert_eq!(blocked["can_apply"], false, "{blocked}");
+    let conflicts = blocked["directives"]["conflicts"].to_string();
+    assert!(conflicts.contains("Minimum exceeds maximum."), "{conflicts}");
+    assert!(conflicts.contains("min_via_diameter_nm") && conflicts.contains("max_via_diameter_nm"), "{conflicts}");
+    assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(s.project().unwrap().design_rules().is_empty());
+
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[{"id":Uuid::from_u128(61),"net":net,"entries":[
+            {"kind":"rule","property":"min_via_diameter_nm","value_nm":600_000,"priority":1},
+            {"kind":"rule","property":"max_via_diameter_nm","value_nm":800_000,"priority":1}
+        ]}]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    assert_eq!(s.project().unwrap().design_rules().len(), 2);
+}
+
+#[test]
+fn directive_transfer_blocks_pair_member_as_reference_across_directives() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let p_net = &request["directives"][0]["net"];
+    let n_net = &request["directives"][0]["entries"][2]["negative"];
+    let third_net = &request["directives"][0]["entries"][3]["net"];
+    let pair_entry = json!({"kind":"pair","negative":n_net,"name":"Link","gap_nm":150_000});
+
+    for directives in [
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[&pair_entry]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[{"kind":"reference","net":n_net}]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[{"kind":"reference","net":n_net}]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[&pair_entry]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[&pair_entry]},
+            {"id":Uuid::from_u128(72),"net":n_net,"entries":[{"kind":"reference","net":p_net}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let before = s.snapshot().unwrap();
+        let rev = s.revision();
+        let blocked = plan(&mut s);
+        assert_eq!(blocked["can_apply"], false, "{blocked}");
+        assert!(blocked["directives"]["conflicts"].to_string().contains("reference"), "{blocked}");
+        assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert!(s.project().unwrap().differential_pairs().is_empty());
+    }
+
+    edit(
+        &mut s,
+        crate::directives::SET,
+        json!({"project":project,"directives":[
+            {"id":Uuid::from_u128(71),"net":p_net,"entries":[{"kind":"reference","net":third_net}]},
+            {"id":Uuid::from_u128(72),"net":p_net,"entries":[&pair_entry]}
+        ]}),
+    );
+    let valid = plan(&mut s);
+    assert_eq!(valid["can_apply"], true, "{valid}");
+    edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+    assert_eq!(s.project().unwrap().differential_pairs().len(), 1);
+    assert_eq!(s.project().unwrap().board.electrical_targets.len(), 2);
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]
