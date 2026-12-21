@@ -173,12 +173,9 @@ fn erc_lists_label_name_conflicts_in_summary_and_json() {
     session.apply("project.new", &json!({"create_board": false})).unwrap();
     session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name": "Second", "expected_revision": session.revision()})).unwrap();
     let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
-    for (sheet, name, style, x_nm) in [
-        (sheets[0], "CLK", "local", 0),
-        (sheets[0], "clk", "local", 10 * MM),
-        (sheets[0], "EN", "local", 20 * MM),
-        (sheets[1], "EN", "global", 0),
-    ] {
+    for (sheet, name, style, x_nm) in
+        [(sheets[0], "CLK", "local", 0), (sheets[0], "clk", "local", 10 * MM), (sheets[0], "EN", "local", 20 * MM), (sheets[1], "EN", "global", 0)]
+    {
         session
             .apply(
                 pcbcraft_engine::net_labels::ADD,
