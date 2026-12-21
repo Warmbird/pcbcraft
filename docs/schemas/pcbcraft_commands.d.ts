@@ -2929,6 +2929,11 @@ export interface CommandSignatures {
   "pcb.export_specctra_dsn"(options: {
     "board"?: string;
   }): unknown;
+  "pcb.export_stackup_ipc2581"(options: {
+    "board"?: string;
+    "expected_revision"?: number;
+    "timestamp": string;
+  }): unknown;
   "pcb.export_test_points"(options: {
     "allow_under_part"?: boolean;
     "board": string;
@@ -4164,6 +4169,13 @@ export interface CommandSignatures {
       "pick": (0 | 1);
       "relation": string;
     }>;
+  }): unknown;
+  "pcb.preview_stackup_ipc2581"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "resolve_existing_footprints"?: boolean;
+    "stackup"?: string;
+    "xml": string;
   }): unknown;
   "pcb.preview_update"(options: {
     "board"?: string;
