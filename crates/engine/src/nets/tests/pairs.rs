@@ -14,7 +14,7 @@ fn paired(board: bool) -> (Session, Pair, String) {
     let positive = id_for(&session, &json!({"net_label":labels[0].object_id()}));
     let negative = id_for(&session, &json!({"net_label":labels[1].object_id()}));
     let label = labels[0].object_id();
-    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "Signal".into(), state: PairState::Active {}, inversion: None };
+    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "Signal".into(), state: PairState::Active {}, polarity_policy: None };
     let mut project = project.clone();
     Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
     session.change(project).unwrap();
@@ -435,7 +435,7 @@ fn pair_resource_edges_are_bounded_and_history_shares_records() {
                     negative: Uuid::from_u128(2 * index as u128 + 2),
                     name: "界".repeat(MAX_PAIR_NAME_CHARS),
                     state: PairState::NeedsReview { reason: "界".repeat(MAX_PAIR_NAME_CHARS) },
-                    inversion: None,
+                    polarity_policy: None,
                 })
             })
             .collect(),
@@ -581,7 +581,7 @@ fn pair_bytes_cross_the_registry_budget_without_publishing_edits() {
                     negative: members[1],
                     name: "界".repeat(MAX_PAIR_NAME_CHARS),
                     state: PairState::NeedsReview { reason: "界".repeat(MAX_PAIR_NAME_CHARS) },
-                    inversion: None,
+                    polarity_policy: None,
                 })
             })
             .collect(),
@@ -634,7 +634,7 @@ fn pair_only_candidates_reject_atomically_with_an_empty_registry() {
         negative: Uuid::from_u128(9002),
         name: "Missing members".into(),
         state: PairState::default(),
-        inversion: None,
+        polarity_policy: None,
     })]);
     let mut unopened = Session::default();
     for target in [&mut session, &mut unopened] {

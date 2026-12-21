@@ -336,6 +336,8 @@ fn diff_handles_legacy_appearance_and_shared_multi_unit_pins() {
             alternates: Vec::new(),
             at: Point { x_nm: -2_540_000, y_nm: 0 },
             appearance: None,
+            partner_terminal_id: None,
+            role: None,
         },
     );
     item.other_units.insert(
@@ -349,6 +351,8 @@ fn diff_handles_legacy_appearance_and_shared_multi_unit_pins() {
                 alternates: Vec::new(),
                 at: Point { x_nm: -2_540_000, y_nm: 0 },
                 appearance: None,
+                partner_terminal_id: None,
+                role: None,
             },
         )]),
     );
@@ -379,6 +383,8 @@ fn shared_pin_side_is_compared_in_the_surviving_unit_in_either_order() {
         alternates: Vec::new(),
         at: Point { x_nm: 0, y_nm: 0 },
         appearance: Some(PinAppearance { orientation: side.lead_orientation(), ..PinAppearance::default() }),
+        partner_terminal_id: None,
+        role: None,
     };
     item.unit = "a".into();
     item.objects = BTreeMap::from([(10, pin(PinSide::Left))]);

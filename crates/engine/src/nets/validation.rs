@@ -787,7 +787,7 @@ mod tests {
             negative: second_id,
             name: "DIFF_0".into(),
             state: PairState::Active {},
-            inversion: None,
+            polarity_policy: None,
         })]);
 
         let error = project.net_registry.validate(&project).unwrap_err();

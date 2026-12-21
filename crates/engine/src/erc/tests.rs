@@ -498,7 +498,7 @@ fn usb_pair_fixture() -> (Session, Pair, String, String) {
     let neg_label = labels[1].object_id();
     let positive = net_id_named(project, "USB_P");
     let negative = net_id_named(project, "USB_N");
-    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "USB".into(), state: PairState::Active {}, inversion: None };
+    let pair = Pair { id: Uuid::from_u128(9000), positive, negative, name: "USB".into(), state: PairState::Active {}, polarity_policy: None };
     let mut next = project.clone();
     Arc::make_mut(&mut next.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
     s.change(next).unwrap();
@@ -681,7 +681,7 @@ fn differential_pair_erc_is_deterministic_and_bounded_at_max_findings() {
             negative,
             name: format!("PAIR_{index:03}"),
             state: PairState::Active {},
-            inversion: None,
+            polarity_policy: None,
         }));
     }
     records.sort_by_key(|r| r.id);
@@ -730,7 +730,7 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
                 negative,
                 name: format!("CAP_{index:03}"),
                 state: PairState::Active {},
-                inversion: None,
+                polarity_policy: None,
             }));
         }
         if extra_one_missing {
@@ -748,7 +748,7 @@ fn differential_pair_erc_exact_cap_256_untruncated_and_257_truncated() {
                 negative: missing_neg,
                 name: "CAP_EXTRA".into(),
                 state: PairState::Active {},
-                inversion: None,
+                polarity_policy: None,
             }));
         }
         records.sort_by_key(|r| r.id);
@@ -890,7 +890,7 @@ fn differential_pair_erc_large_interfaces_and_full_registry_avoid_nested_scans()
             negative,
             name: format!("FULL_{index:04}"),
             state: PairState::Active {},
-            inversion: None,
+            polarity_policy: None,
         }));
     }
     records.sort_by_key(|r| r.id);

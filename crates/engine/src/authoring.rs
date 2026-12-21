@@ -2313,6 +2313,8 @@ fn generate_units(item: &mut Item, pins: &[pin_table::PlannedPin], cursor: &mut 
                 alternates: Vec::new(),
                 at: pin.at,
                 appearance: Some(pin.appearance),
+                partner_terminal_id: None,
+                role: None,
             })
             .chain(std::iter::once(Primitive::Rectangle { min: unit.body_min, max: unit.body_max }));
         for primitive in primitives {

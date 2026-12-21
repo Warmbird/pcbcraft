@@ -489,7 +489,7 @@ fn large_pair_draft_respects_the_poll_budget() {
                     positive: Uuid::from_u128((2 * index + 1) as u128),
                     negative: Uuid::from_u128((2 * index + 2) as u128),
                     state: PairState::default(),
-                    inversion: None,
+                    polarity_policy: None,
                 })
             })
             .collect(),

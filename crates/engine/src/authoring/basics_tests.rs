@@ -19,8 +19,8 @@ fn symbol_arrays_keep_unique_terminals_and_integrated_leads() {
     let Primitive::Pin { appearance, partner_terminal_id, role, .. } = &mut pin else { panic!() };
     let polarity = crate::schematic::DifferentialPolarity::Negative;
     appearance.as_mut().unwrap().style = PinStyle::InvertedClock;
-    *partner_terminal_id = Some(if polarity == DifferentialPolarity::Positive { "2" } else { "1" }.into());
-        *role = Some(polarity);
+    *partner_terminal_id = Some(if polarity == crate::schematic::DifferentialPolarity::Positive { "2" } else { "1" }.into());
+    *role = Some(polarity);
     apply(&mut s, Action::Replace { object: 1, primitive: pin });
     apply(&mut s, Action::Array { objects: vec![1], columns: 1, rows: 4, column_step: p(0, 0), row_step: p(0, 2_540_000), numbering: None });
     let ids: Vec<_> = s.snapshot().objects.iter().filter(|(_, v)| matches!(v, Primitive::Pin { .. })).map(|(id, _)| *id).collect();

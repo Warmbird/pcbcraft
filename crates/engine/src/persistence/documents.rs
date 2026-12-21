@@ -777,9 +777,6 @@ struct ProjectDocument {
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
-    /// Project/80: true when the project owns the `comments` folder, otherwise omitted.
-    #[serde(default, deserialize_with = "present")]
-    comments: Option<bool>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
 }

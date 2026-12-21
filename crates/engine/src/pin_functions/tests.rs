@@ -507,7 +507,7 @@ fn pin_function_storage_preserves_differential_pairs() {
             negative: ids[1],
             name: "Signal".into(),
             state: PairState::Active {},
-            inversion: None,
+            polarity_policy: None,
         };
         Arc::make_mut(&mut project.net_registry).pairs = Arc::new(vec![Arc::new(pair.clone())]);
         session.change(project).unwrap();
