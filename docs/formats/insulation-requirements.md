@@ -54,12 +54,16 @@ below-limit findings.
   `layer` (omitted measures front and back), and optional `limits`: a list of
   `{class_a, class_b, required_creepage_nm}` for declared pairs, such as the
   pair's derived creepage distance (the caller supplies it; the derivation is
-  not exposed as a command yet, and nothing is saved). Copper is the class's pads, tracks,
-  arcs, vias and current pour islands on that face; the path runs straight
-  when it stays on the board and otherwise bends around concave corners of the
-  closed Board Outline. Each pair reports per face a `state` (`measured`,
-  `no_copper`, or `no_surface_path` when the copper sits on separate board
-  pieces), `distance_nm` (whole nanometres, rounded down) and `route` (`direct` or `around_board_edge`). A face
+  not exposed as a command yet, and nothing is saved). Copper is the class's
+  pads, tracks, arcs, vias and current pour islands on that face; copper lines
+  and circular arcs are measured directly from exact geometry
+  (`copper_tolerance_nm: 0`), while Board Outline arcs are approximated within
+  `outline_tolerance_nm`. The path runs straight when it stays on the board and
+  otherwise bends around concave corners of the closed Board Outline. Each pair
+  reports per face a `state` (`measured`, `no_copper`, or `no_surface_path`
+  when the copper sits on separate board pieces), `distance_nm` (whole
+  nanometres, rounded down after absorbing sub-picometre floating-point noise
+  at integer boundaries) and `route` (`direct` or `around_board_edge`). A face
   whose distance is below the pair's supplied limit adds one `findings` entry,
   for example "MAINS ↔ SELV on F.Cu: surface path 3 mm of 4 mm required
   creepage". This is a distance finding, not a compliance verdict

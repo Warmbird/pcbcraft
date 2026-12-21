@@ -23,7 +23,7 @@ const MM: f64 = 1_000_000.0;
 
 /// A horizontal track capsule between two x positions in millimetres at height `y` mm.
 fn track(x0: f64, x1: f64, y: f64, width_mm: f64) -> Atom {
-    Atom { a: (x0 * MM, y * MM), b: (x1 * MM, y * MM), radius: width_mm * MM / 2.0 }
+    Atom::segment((x0 * MM, y * MM), (x1 * MM, y * MM), width_mm * MM / 2.0)
 }
 
 /// A closed straight-edged surface from corners in millimetres.
@@ -74,8 +74,8 @@ fn concave_board_edge_forces_a_detour_around_its_corners() {
 fn detour_chains_several_reflex_corners() {
     // A U-shaped board: the groups sit at the far ends of the two arms.
     let board = surface(&[(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (20.0, 20.0), (20.0, 0.0), (30.0, 0.0), (30.0, 30.0), (0.0, 30.0)]);
-    let left = [Atom { a: (5.0 * MM, 2.0 * MM), b: (5.0 * MM, 2.0 * MM), radius: 0.0 }];
-    let right = [Atom { a: (25.0 * MM, 2.0 * MM), b: (25.0 * MM, 2.0 * MM), radius: 0.0 }];
+    let left = [Atom::segment((5.0 * MM, 2.0 * MM), (5.0 * MM, 2.0 * MM), 0.0)];
+    let right = [Atom::segment((25.0 * MM, 2.0 * MM), (25.0 * MM, 2.0 * MM), 0.0)];
     let measured = measure(&board, &left, &right, &mut budget()).unwrap().unwrap();
     assert_eq!(measured.route, Route::AroundBoardEdge);
     let expected = 2.0 * (5.0 * MM).hypot(18.0 * MM) + 10.0 * MM;
@@ -101,12 +101,12 @@ fn step_budget_refuses_instead_of_truncating() {
     assert!(matches!(error, CommandError::CapExceeded(_)), "{error:?}");
 }
 
-/// The first visible pair of a full sort of every capsule pair: the order the direct stage keeps.
+/// The first visible pair of a full sort of every atom pair: the order the direct stage keeps.
 fn direct_by_full_sort(board: &Surface, group_a: &[Atom], group_b: &[Atom]) -> Option<f64> {
     let mut all = Vec::new();
     for first in group_a {
         for second in group_b {
-            let (distance, from, to) = closest_points(first.a, first.b, second.a, second.b);
+            let (distance, from, to) = closest_shapes(first.shape, second.shape);
             all.push((distance - first.radius - second.radius, from, to));
         }
     }
@@ -119,7 +119,7 @@ fn direct_by_full_sort(board: &Surface, group_a: &[Atom], group_b: &[Atom]) -> O
 #[test]
 fn direct_stage_streams_pairs_in_bounded_batches() {
     let board = notched(12.0);
-    let point = |x: f64, y: f64| Atom { a: (x * MM, y * MM), b: (x * MM, y * MM), radius: 0.0 };
+    let point = |x: f64, y: f64| Atom::segment((x * MM, y * MM), (x * MM, y * MM), 0.0);
     let mut left: Vec<Atom> = (0..100).map(|i| point(10.0, 0.1 + 0.1 * f64::from(i))).collect();
     let right: Vec<Atom> = (0..100).map(|i| point(13.0, 0.1 + 0.1 * f64::from(i))).collect();
     assert!(left.len() * right.len() > 2 * DIRECT_BATCH);
@@ -143,7 +143,7 @@ fn direct_stage_streams_pairs_in_bounded_batches() {
 #[test]
 fn oversized_groups_are_refused_before_pairing() {
     let board = surface(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)]);
-    let many: Vec<Atom> = (0..15_000).map(|i| Atom { a: (f64::from(i), 0.0), b: (f64::from(i), 0.0), radius: 0.0 }).collect();
+    let many: Vec<Atom> = (0..15_000).map(|i| Atom::segment((f64::from(i), 0.0), (f64::from(i), 0.0), 0.0)).collect();
     assert!((many.len() as u64).pow(2) > STEP_BUDGET);
     let error = measure(&board, &many, &many, &mut budget()).unwrap_err();
     assert!(matches!(error, CommandError::CapExceeded(_)), "{error:?}");
@@ -152,11 +152,13 @@ fn oversized_groups_are_refused_before_pairing() {
     assert!(matches!(error, CommandError::CapExceeded(_)), "every capsule pair is charged: {error:?}");
 }
 
-/// Reported distances round down, so a path a fraction of a nanometre under the requirement
-/// still reads below it.
+/// Reported distances absorb floating-point roundoff within `CONTACT_TOLERANCE_NM` at integer
+/// nanometre boundaries and round down otherwise, so genuine shortfalls still read below the limit.
 #[test]
 fn reported_distances_round_down() {
     assert_eq!(reported_nm(3_999_999.6), 3_999_999);
+    assert_eq!(reported_nm(3_999_999.9999), 3_999_999);
+    assert_eq!(reported_nm(3_999_999.9999995), 4_000_000);
     assert_eq!(reported_nm(3_000_000.0), 3_000_000);
     assert_eq!(reported_nm(0.0), 0);
 }
@@ -169,9 +171,10 @@ fn millimetres_are_exact_and_trimmed() {
     assert_eq!(millimetres(5_339_381), "5.339381 mm");
 }
 
-/// Curved copper is covered by its chord capsules, with the full half width to spare.
+/// Circular copper is kept as an exact arc primitive and measured without chord shortfall,
+/// both directly and around a concave board edge.
 #[test]
-fn circular_copper_chords_cover_the_arc() {
+fn circular_copper_arc_is_measured_exactly() {
     let arc = ArcGeometry::from_stroke(
         Point { x_nm: 0, y_nm: 0 },
         Point { x_nm: 5_000_000, y_nm: 0 },
@@ -182,13 +185,39 @@ fn circular_copper_chords_cover_the_arc() {
     .unwrap();
     let mut atoms = Vec::new();
     contour_atoms(&Contour::from_arc(arc), &mut atoms).unwrap();
-    assert!(atoms.len() > 1);
+    assert_eq!(atoms.len(), 1);
     for step in 0..=90 {
         let angle = f64::from(step).to_radians();
         let on_arc = (5_000_000.0 * angle.cos(), 5_000_000.0 * angle.sin());
-        let gap = atoms.iter().map(|atom| point_segment_distance(on_arc, atom.a, atom.b) - atom.radius).fold(f64::INFINITY, f64::min);
-        assert!(gap <= -125_000.0, "the centreline at {step} degrees is covered with its half width: {gap}");
+        let gap = norm(sub(on_arc, atoms[0].nearest_point(on_arc))) - atoms[0].radius;
+        assert!((gap + 125_000.0).abs() <= 1e-6, "exact arc at {step} degrees: {gap}");
     }
+
+    // Direct gap from a straight track to the middle of a circular arc is exact.
+    let board = surface(&[(-2.0, -2.0), (20.0, -2.0), (20.0, 20.0), (-2.0, 20.0)]);
+    let arc_b = ArcGeometry::from_stroke(
+        Point { x_nm: 14_250_000, y_nm: 5_000_000 },
+        Point { x_nm: 14_250_000, y_nm: 10_000_000 },
+        Point { x_nm: 14_250_000, y_nm: 0 },
+        Direction::Clockwise,
+        250_000,
+    )
+    .unwrap();
+    let mut arc_atoms = Vec::new();
+    contour_atoms(&Contour::from_arc(arc_b), &mut arc_atoms).unwrap();
+    let probe = [track(1.0, 5.0, 5.0, 0.25)];
+    let direct_measured = measure(&board, &probe, &arc_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(direct_measured.route, Route::Direct);
+    assert_eq!(reported_nm(direct_measured.distance_nm), 4_000_000);
+
+    // Concave notch forces a detour around the reflex corners using exact arc-to-corner legs.
+    let detour_board = surface(&[(0.0, 0.0), (7.0, 0.0), (7.0, 8.0), (8.0, 8.0), (8.0, 0.0), (20.0, 0.0), (20.0, 15.0), (0.0, 15.0)]);
+    let detour = measure(&detour_board, &probe, &arc_atoms, &mut budget()).unwrap().unwrap();
+    assert_eq!(detour.route, Route::AroundBoardEdge);
+    let left_leg = (2.0 * MM).hypot(3.0 * MM) - 125_000.0;
+    let right_leg = (6_250_000f64).hypot(3_000_000.0) - 5_000_000.0 - 125_000.0;
+    let expected = left_leg + MM + right_leg;
+    assert!((detour.distance_nm - expected).abs() <= 1e-3, "{detour:?} vs {expected}");
 }
 
 /// Every authored fixture edit uses the ordinary revision-checked command boundary.
@@ -476,7 +505,7 @@ fn crossing_track_and_expansion_are_clipped_to_board_surface() {
     let clipped_inside = clip_to_surface(&board, &mut board_region, &inside, &mut budget()).unwrap();
     let measured = measure_clipped(&board, &clipped_edge, &clipped_inside, &mut budget()).unwrap().unwrap();
     assert_eq!(measured.route, Route::Direct);
-    assert!(measured.distance_nm <= 850_000.0 && 850_000.0 - measured.distance_nm <= COPPER_TOLERANCE_NM + 2.0, "{measured:?}");
+    assert!((measured.distance_nm - 850_000.0).abs() <= 2.0, "{measured:?}");
 }
 
 /// Copper extending outside the board cannot supply a shortcut or false contact.
@@ -492,7 +521,7 @@ fn off_board_portions_cannot_supply_a_shortcut() {
     let clipped_b = clip_to_surface(&board, &mut board_region, &pad_b, &mut budget()).unwrap();
     let measured = measure_clipped(&board, &clipped_a, &clipped_b, &mut budget()).unwrap().unwrap();
     assert_eq!(measured.route, Route::Direct);
-    assert!((measured.distance_nm - 30_000.0).abs() <= 200.0, "{measured:?}");
+    assert!((measured.distance_nm - 30_000.0).abs() <= 2.0, "{measured:?}");
 
     // A track protruding from the left arm into a notch is clipped at x = 11 mm so the off-board
     // stub cannot shorten the detour around the notch corners.
@@ -637,4 +666,171 @@ fn command_nested_pads_report_zero_and_finding() {
     let findings = report["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 1, "{report}");
     assert!(findings[0]["message"].as_str().unwrap().contains("surface path 0 mm of 1 mm required creepage"), "{report}");
+}
+
+/// Command-level regression: a pour of one class cleared by 4 mm `clearance_to` round the other
+/// class's round-ended track gives no finding at a 4 mm limit and one finding at a limit just
+/// above the true gap.
+#[test]
+fn command_pour_cleared_to_limit_gives_no_false_finding() {
+    use crate::board::{fill::REFILL_ZONES, zones::ADD_ZONE};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = basic_components("resistor-0402").unwrap();
+    let x_nm = [0, 4_000_000, 30_000_000, 34_000_000];
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":x_nm[index],"y_nm":2_000_000}));
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    apply(&mut session, net_classes::UPDATE, json!({"class":selv,"name":"SELV","rules":{},"clearance_to":{(mains.to_string()):4_000_000}}));
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+
+    let front = copper_layers(&session)[0];
+    let mains_pad = pad(&session, 0, "1");
+    route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, 10_000_000), at(10_000_000, 10_000_000)]).unwrap();
+
+    let project = session.project().unwrap();
+    let selv_component = *project.components.keys().nth(2).unwrap();
+    let selv_anchor = Anchor {
+        kind: AnchorKind::Terminal,
+        project: project.id,
+        scope: project.net_scope(),
+        occurrence: Uuid::nil(),
+        object: selv_component,
+        terminal: "1".into(),
+    };
+    let zone_points = vec![at(-5_000_000, -5_000_000), at(38_000_000, -5_000_000), at(38_000_000, 18_000_000), at(-5_000_000, 18_000_000)];
+    apply(&mut session, ADD_ZONE, json!({"layer":front,"points":zone_points,"target":ClassTarget::Derived{anchor:selv_anchor}}));
+
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[at(-10_000_000, -10_000_000), at(45_000_000, -10_000_000), at(45_000_000, 22_000_000), at(-10_000_000, 22_000_000)]}),
+    );
+    session.execute(REFILL_ZONES, &json!({})).unwrap();
+
+    let at_limit = measure_command(
+        &mut session,
+        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]}),
+    )
+    .unwrap();
+    assert_eq!(at_limit["copper_tolerance_nm"], 0.0);
+    let face = &at_limit["pairs"][0]["faces"][0];
+    assert_eq!(face["state"], "measured", "{at_limit}");
+    let distance = face["distance_nm"].as_i64().unwrap();
+    assert!(distance >= 4_000_000 && distance <= 4_000_100, "expected ~4 mm pour clearance, got {distance}: {at_limit}");
+    assert_eq!(face["below_required_creepage"], false, "{at_limit}");
+    assert!(at_limit["findings"].as_array().unwrap().is_empty(), "{at_limit}");
+
+    let above_gap = measure_command(
+        &mut session,
+        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":distance + 1}]}),
+    )
+    .unwrap();
+    assert_eq!(above_gap["pairs"][0]["faces"][0]["below_required_creepage"], true, "{above_gap}");
+    assert_eq!(above_gap["findings"].as_array().unwrap().len(), 1, "{above_gap}");
+}
+
+/// Command-level regression: an arc track placed exactly at its 4 mm creepage limit gives no
+/// finding at 4 mm and one finding at 4,000,001 nm.
+#[test]
+fn command_arc_track_at_exact_limit_gives_no_false_finding() {
+    use crate::board::arc::{ArcTrack, SET_ARCS};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..4 {
+        apply(&mut session, PLACE_RESISTOR, json!({"x_nm":index * 10_000_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = basic_components("resistor-0402").unwrap();
+    let x_nm = [0, 4_000_000, 30_000_000, 34_000_000];
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        apply(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":format!("component-{component}"),"x_nm":x_nm[index],"y_nm":2_000_000}));
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from].0,"terminal":"1"},"to":{"symbol":symbols[to].0,"terminal":"1"}}));
+    }
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let mains = class(&mut session, "Mains");
+    let selv = class(&mut session, "SELV");
+    assign(&mut session, 0, "1", &[mains]);
+    assign(&mut session, 2, "1", &[selv]);
+    apply(&mut session, SET_REQUIREMENT, json!({"class_a":mains,"class_b":selv,"requirement":{"insulation":"basic"}}));
+
+    let front = copper_layers(&session)[0];
+    let mains_pad = pad(&session, 0, "1");
+    let selv_pad = pad(&session, 2, "1");
+    // Mains track ends at (10, 10) mm, half-width 0.125 mm.
+    route(&mut session, front, &[mains_pad, at(mains_pad.x_nm, 10_000_000), at(10_000_000, 10_000_000)]).unwrap();
+    // SELV track connects R3 pad 1 to the start of the semicircle arc at (19.25, 15) mm.
+    route(&mut session, front, &[selv_pad, at(selv_pad.x_nm, 15_000_000), at(19_250_000, 15_000_000)]).unwrap();
+    // Semicircle arc centred at (19.25, 10) mm, radius 5 mm, width 0.25 mm: its midpoint at
+    // (14.25, 10) mm is 4.25 mm centre-to-centre from (10, 10) mm -> exact 4.000000 mm gap.
+    let board = view(&session).target.board;
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xA4C1),
+        layer: front,
+        width_nm: crate::board::track::DEFAULT_WIDTH_NM,
+        center: at(19_250_000, 10_000_000),
+        start: at(19_250_000, 15_000_000),
+        end: at(19_250_000, 5_000_000),
+        direction: Direction::Clockwise,
+    };
+    apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
+
+    let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[at(-10_000_000, -10_000_000), at(45_000_000, -10_000_000), at(45_000_000, 22_000_000), at(-10_000_000, 22_000_000)]}),
+    );
+
+    let at_limit = measure_command(
+        &mut session,
+        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_000}]}),
+    )
+    .unwrap();
+    let face = &at_limit["pairs"][0]["faces"][0];
+    assert_eq!(face["state"], "measured", "{at_limit}");
+    assert_eq!(face["distance_nm"], 4_000_000, "{at_limit}");
+    assert_eq!(face["below_required_creepage"], false, "{at_limit}");
+    assert!(at_limit["findings"].as_array().unwrap().is_empty(), "{at_limit}");
+
+    let above_limit = measure_command(
+        &mut session,
+        json!({"layer":front,"limits":[{"class_a":mains,"class_b":selv,"required_creepage_nm":4_000_001}]}),
+    )
+    .unwrap();
+    assert_eq!(above_limit["pairs"][0]["faces"][0]["below_required_creepage"], true, "{above_limit}");
+    assert_eq!(above_limit["findings"].as_array().unwrap().len(), 1, "{above_limit}");
 }

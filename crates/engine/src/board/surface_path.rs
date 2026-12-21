@@ -1,31 +1,35 @@
 //! Shortest surface path on one board face between the copper of two declared net-class groups.
 //!
 //! The path runs over the surface of one outer copper face inside the closed Board Outline.
-//! Copper of either group is reduced to capsules: a core segment and a round expansion. Straight
-//! edges keep their exact radius; circular copper and curved region edges become chords whose
-//! radius grows by the chord's sagitta (plus 1 nm), so every capsule covers the copper it stands
-//! for. A board-outline arc becomes a chord polyline whose sagitta is at most
-//! [`OUTLINE_TOLERANCE_NM`]. Points within that tolerance of the outline count as on the board.
+//! Copper of either group is represented by exact primitives: a core line segment or circular
+//! arc and its round expansion. Straight edges, circular arc tracks, and curved region/pour
+//! boundaries keep their exact line/arc geometry without chord approximation. A board-outline
+//! arc becomes a chord polyline whose sagitta is at most [`OUTLINE_TOLERANCE_NM`]. Points within
+//! that tolerance of the outline count as on the board.
 //!
 //! In a simple polygon a shortest path bends only at reflex corners of the outline, so the
 //! distance is the smaller of a direct straight segment between the two groups and a
-//! visibility-graph route through reflex corners. The direct case takes, per pair of capsules,
-//! their closest pair of core points when the segment between them stays on the board. A
+//! visibility-graph route through reflex corners. The direct case takes, per pair of atoms,
+//! their exact closest pair of core points when the segment between them stays on the board. A
 //! shortest straight path that grazes a reflex corner is found by the corner route instead.
-//! Expansion radii are subtracted at both ends and the result never goes below zero, and the
-//! reported whole nanometres are rounded down, so the reported distance never exceeds the true
-//! surface path over the modelled copper.
+//! Expansion radii are subtracted at both ends and the result never goes below zero. Reported
+//! whole nanometres absorb floating-point roundoff within [`CONTACT_TOLERANCE_NM`] at integer
+//! boundaries and round down otherwise, so exact boundary distances do not lose 1 nm to
+//! millimetre conversion noise while sub-nanometre shortfalls still read below the limit.
 //!
 //! Only outer closed contours bound the surface. Cut-outs, slots and non-plated holes are not
 //! obstacles yet, so the reported distance can be shorter than the true surface path; it is a
 //! distance finding against a caller-supplied creepage distance, not a compliance verdict.
 //! Outline nesting, surface clipping checks, filled-copper containment, visibility tests,
-//! capsule pair distances, sorting and the corner search share one [`STEP_BUDGET`]. The direct
+//! atom pair distances, sorting and the corner search share one [`STEP_BUDGET`]. The direct
 //! search retains at most `2 * DIRECT_BATCH` (8,192) candidate pairs at a time and returns
 //! `cap_exceeded` if the budget runs out.
 
 use super::{
-    arc::{Direction, geometry::ArcGeometry},
+    arc::{
+        Direction,
+        geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
+    },
     class_rules::NetRules,
     clearance::BoardGeometry,
     drc::ContourEdge,
@@ -42,33 +46,102 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
     sync::Arc,
 };
 use uuid::Uuid;
 
 /// Largest sagitta of a chord standing for a Board Outline arc, in nanometres.
 pub const OUTLINE_TOLERANCE_NM: f64 = 100.0;
-/// Largest sagitta of a chord standing for curved copper, in nanometres; the chord's capsule
-/// radius grows by its actual sagitta so the capsule still covers the copper.
-pub const COPPER_TOLERANCE_NM: f64 = 100.0;
+/// Chord approximation tolerance for curved copper, in nanometres (`0.0`: copper lines and
+/// circular arcs are measured directly from exact geometry).
+pub const COPPER_TOLERANCE_NM: f64 = 0.0;
 /// Upper bound on elementary geometric steps (edge tests, distance evaluations) per request.
 pub const STEP_BUDGET: u64 = 200_000_000;
-/// Most capsule pairs the direct stage keeps and tests per pass; it holds at most twice this many.
+/// Most atom pairs the direct stage keeps and tests per pass; it holds at most twice this many.
 pub(crate) const DIRECT_BATCH: usize = 4096;
 /// Largest accepted required creepage distance, in nanometres (1 m).
 pub const MAX_REQUIRED_CREEPAGE_NM: i64 = 1_000_000_000;
 
 /// How the measurement treats the board, stated in every report.
-pub const COVERAGE: &str = "Shortest path along one outer copper face inside the outer Board Outline. Cut-outs, slots and non-plated holes are not obstacles yet, so a measured distance can be shorter than the true surface path. Curved copper and outline arcs are approximated conservatively.";
+pub const COVERAGE: &str = "Shortest path along one outer copper face inside the outer Board Outline. Cut-outs, slots and non-plated holes are not obstacles yet, so a measured distance can be shorter than the true surface path. Copper lines and circular arcs are measured directly from exact geometry; Board Outline arcs are approximated conservatively.";
 
 type Xy = (f64, f64);
 
-/// One copper capsule: a core segment and its round expansion, in board nanometres.
+/// One exact circular arc core in board nanometres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ArcCore {
+    pub(crate) center: Xy,
+    pub(crate) arc_radius: f64,
+    pub(crate) start_angle: f64,
+    /// Signed angular span in radians (`> 0` clockwise in X-right/Y-down board coordinates,
+    /// `< 0` counter-clockwise; matches `Edge::Arc::sweep_rad` and `atan2(y - cy, x - cx)`).
+    pub(crate) sweep: f64,
+    pub(crate) start: Xy,
+    pub(crate) end: Xy,
+}
+
+impl ArcCore {
+    fn accepts(self, radial: Xy) -> bool {
+        let angle = radial.1.atan2(radial.0);
+        let delta = ((angle - self.start_angle) * self.sweep.signum()).rem_euclid(TAU);
+        let rounding = 32.0 * f64::EPSILON;
+        delta <= self.sweep.abs() + rounding || TAU - delta <= rounding
+    }
+
+    fn nearest(self, p: Xy) -> Xy {
+        let radial = sub(p, self.center);
+        let dist = norm(radial);
+        let d_start = norm(sub(p, self.start));
+        let d_end = norm(sub(p, self.end));
+        if dist > 0.0 && self.accepts(radial) {
+            let on_arc = (self.center.0 + radial.0 * (self.arc_radius / dist), self.center.1 + radial.1 * (self.arc_radius / dist));
+            let d_arc = norm(sub(p, on_arc));
+            if d_arc <= d_start && d_arc <= d_end {
+                return on_arc;
+            }
+        }
+        if d_start <= d_end { self.start } else { self.end }
+    }
+}
+
+/// Core geometry of one copper atom before round expansion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AtomShape {
+    Segment { a: Xy, b: Xy },
+    Arc(ArcCore),
+}
+
+/// One copper primitive: an exact segment or circular arc core and its round expansion, in board
+/// nanometres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Atom {
-    pub(crate) a: Xy,
-    pub(crate) b: Xy,
+    pub(crate) shape: AtomShape,
     pub(crate) radius: f64,
+}
+
+impl Atom {
+    pub(crate) fn segment(a: Xy, b: Xy, radius: f64) -> Self {
+        Self { shape: AtomShape::Segment { a, b }, radius }
+    }
+
+    pub(crate) fn arc(core: ArcCore, radius: f64) -> Self {
+        Self { shape: AtomShape::Arc(core), radius }
+    }
+
+    fn sample_point(self) -> Xy {
+        match self.shape {
+            AtomShape::Segment { a, .. } => a,
+            AtomShape::Arc(arc) => arc.start,
+        }
+    }
+
+    fn nearest_point(self, p: Xy) -> Xy {
+        match self.shape {
+            AtomShape::Segment { a, b } => nearest_on_segment(p, a, b),
+            AtomShape::Arc(arc) => arc.nearest(p),
+        }
+    }
 }
 
 /// A request's validated pair and optional derived creepage distance.
@@ -229,6 +302,129 @@ fn closest_points(p1: Xy, q1: Xy, p2: Xy, q2: Xy) -> (f64, Xy, Xy) {
     (norm(sub(c1, c2)), c1, c2)
 }
 
+/// Exact closest pair of points between the closed segment `ab` and the closed circular arc `arc`.
+fn closest_segment_arc(a: Xy, b: Xy, arc: ArcCore) -> (f64, Xy, Xy) {
+    let mut best = (f64::INFINITY, a, arc.start);
+    let mut consider = |p: Xy, q: Xy| {
+        let d = norm(sub(p, q));
+        if d < best.0 {
+            best = (d, p, q);
+        }
+    };
+    consider(a, arc.nearest(a));
+    consider(b, arc.nearest(b));
+    consider(nearest_on_segment(arc.start, a, b), arc.start);
+    consider(nearest_on_segment(arc.end, a, b), arc.end);
+
+    let along = sub(b, a);
+    let length = norm(along);
+    if length > 0.0 {
+        let unit = (along.0 / length, along.1 / length);
+        let normal = (-unit.1, unit.0);
+        let offset = sub(arc.center, a);
+        let foot_t = dot(offset, unit);
+        let side = cross(unit, offset);
+        let h = side.abs();
+
+        if h <= arc.arc_radius + CONTACT_TOLERANCE_NM {
+            let half_chord = ((arc.arc_radius - h).max(0.0) * (arc.arc_radius + h)).sqrt();
+            for dt in [-half_chord, half_chord] {
+                let t = foot_t + dt;
+                if (-CONTACT_TOLERANCE_NM..=length + CONTACT_TOLERANCE_NM).contains(&t) {
+                    let t_clamped = t.clamp(0.0, length);
+                    let on_seg = (a.0 + unit.0 * t_clamped, a.1 + unit.1 * t_clamped);
+                    let radial = sub(on_seg, arc.center);
+                    let r_len = norm(radial);
+                    if r_len > 0.0 && arc.accepts(radial) {
+                        let on_arc = (arc.center.0 + radial.0 * (arc.arc_radius / r_len), arc.center.1 + radial.1 * (arc.arc_radius / r_len));
+                        consider(on_seg, on_arc);
+                    }
+                }
+            }
+        }
+
+        if (0.0..=length).contains(&foot_t) {
+            let foot = (a.0 + unit.0 * foot_t, a.1 + unit.1 * foot_t);
+            for sign in [-1.0, 1.0] {
+                let radial = (normal.0 * sign, normal.1 * sign);
+                if arc.accepts(radial) {
+                    let on_arc = (arc.center.0 + radial.0 * arc.arc_radius, arc.center.1 + radial.1 * arc.arc_radius);
+                    consider(foot, on_arc);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Exact closest pair of points between two closed circular arcs `a` and `b`.
+fn closest_arc_arc(a: ArcCore, b: ArcCore) -> (f64, Xy, Xy) {
+    let mut best = (f64::INFINITY, a.start, b.start);
+    let mut consider = |p: Xy, q: Xy| {
+        let d = norm(sub(p, q));
+        if d < best.0 {
+            best = (d, p, q);
+        }
+    };
+    consider(a.start, b.nearest(a.start));
+    consider(a.end, b.nearest(a.end));
+    consider(a.nearest(b.start), b.start);
+    consider(a.nearest(b.end), b.end);
+
+    let offset = sub(b.center, a.center);
+    let center_gap = norm(offset);
+    if center_gap > 0.0 {
+        let unit = (offset.0 / center_gap, offset.1 / center_gap);
+        let perp = (-unit.1, unit.0);
+
+        let sum = a.arc_radius + b.arc_radius;
+        let diff = (a.arc_radius - b.arc_radius).abs();
+        if (diff - CONTACT_TOLERANCE_NM..=sum + CONTACT_TOLERANCE_NM).contains(&center_gap) {
+            let along = ((center_gap + (a.arc_radius - b.arc_radius) * sum / center_gap) * 0.5).clamp(-a.arc_radius, a.arc_radius);
+            let height = ((a.arc_radius - along.abs()).max(0.0) * (a.arc_radius + along.abs())).sqrt();
+            for sign in [-1.0, 1.0] {
+                let from_a = (unit.0 * along + perp.0 * (height * sign), unit.1 * along + perp.1 * (height * sign));
+                let from_b = sub(from_a, offset);
+                let d_b = norm(from_b);
+                if norm(from_a) > 0.0 && d_b > 0.0 && a.accepts(from_a) && b.accepts(from_b) {
+                    let on_a = (a.center.0 + from_a.0, a.center.1 + from_a.1);
+                    let on_b = (b.center.0 + from_b.0 * (b.arc_radius / d_b), b.center.1 + from_b.1 * (b.arc_radius / d_b));
+                    consider(on_a, on_b);
+                }
+            }
+        }
+
+        for sign_a in [-1.0, 1.0] {
+            let dir_a = (unit.0 * sign_a, unit.1 * sign_a);
+            if !a.accepts(dir_a) {
+                continue;
+            }
+            let on_a = (a.center.0 + dir_a.0 * a.arc_radius, a.center.1 + dir_a.1 * a.arc_radius);
+            for sign_b in [-1.0, 1.0] {
+                let dir_b = (unit.0 * sign_b, unit.1 * sign_b);
+                if b.accepts(dir_b) {
+                    let on_b = (b.center.0 + dir_b.0 * b.arc_radius, b.center.1 + dir_b.1 * b.arc_radius);
+                    consider(on_a, on_b);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Exact closest pair of points between two atom core shapes.
+fn closest_shapes(first: AtomShape, second: AtomShape) -> (f64, Xy, Xy) {
+    match (first, second) {
+        (AtomShape::Segment { a: p1, b: q1 }, AtomShape::Segment { a: p2, b: q2 }) => closest_points(p1, q1, p2, q2),
+        (AtomShape::Segment { a, b }, AtomShape::Arc(arc)) => closest_segment_arc(a, b, arc),
+        (AtomShape::Arc(arc), AtomShape::Segment { a, b }) => {
+            let (d, p_seg, p_arc) = closest_segment_arc(a, b, arc);
+            (d, p_arc, p_seg)
+        }
+        (AtomShape::Arc(a), AtomShape::Arc(b)) => closest_arc_arc(a, b),
+    }
+}
+
 /// Distance from `p` to the closed segment `ab`.
 fn point_segment_distance(p: Xy, a: Xy, b: Xy) -> f64 {
     norm(sub(p, nearest_on_segment(p, a, b)))
@@ -287,25 +483,35 @@ impl Surface {
             .map_err(|error| CommandError::Unavailable(format!("Board outline could not be resolved for clipping: {error}")))
     }
 
-    /// Whether the closed capsule `atom` lies strictly inside `self` with at least
+    /// Whether the closed copper primitive `atom` lies strictly inside `self` with at least
     /// [`ON_OUTLINE_NM`] clearance from every outline edge.
     fn encloses_atom(&self, atom: Atom, budget: &mut Budget) -> Result<bool, CommandError> {
         let margin = atom.radius + ON_OUTLINE_NM;
         let [left, top, right, bottom] = self.bounds;
-        if atom.a.0.min(atom.b.0) < left + margin
-            || atom.a.0.max(atom.b.0) > right - margin
-            || atom.a.1.min(atom.b.1) < top + margin
-            || atom.a.1.max(atom.b.1) > bottom - margin
-        {
+        let (min_x, min_y, max_x, max_y) = match atom.shape {
+            AtomShape::Segment { a, b } => (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)),
+            AtomShape::Arc(arc) => (
+                arc.center.0 - arc.arc_radius,
+                arc.center.1 - arc.arc_radius,
+                arc.center.0 + arc.arc_radius,
+                arc.center.1 + arc.arc_radius,
+            ),
+        };
+        if min_x < left + margin || max_x > right - margin || min_y < top + margin || max_y > bottom - margin {
             return Ok(false);
         }
         budget.spend(self.points.len() as u64)?;
+        let sample = atom.sample_point();
         let mut inside = false;
         for (e0, e1) in self.edges() {
-            if closest_points(atom.a, atom.b, e0, e1).0 <= margin {
+            let distance = match atom.shape {
+                AtomShape::Segment { a, b } => closest_points(a, b, e0, e1).0,
+                AtomShape::Arc(arc) => closest_segment_arc(e0, e1, arc).0,
+            };
+            if distance <= margin {
                 return Ok(false);
             }
-            if (e0.1 > atom.a.1) != (e1.1 > atom.a.1) && atom.a.0 < e0.0 + (atom.a.1 - e0.1) * (e1.0 - e0.0) / (e1.1 - e0.1) {
+            if (e0.1 > sample.1) != (e1.1 > sample.1) && sample.0 < e0.0 + (sample.1 - e0.1) * (e1.0 - e0.0) / (e1.1 - e0.1) {
                 inside = !inside;
             }
         }
@@ -398,14 +604,14 @@ pub(crate) struct Measured {
     pub(crate) route: Route,
 }
 
-/// Distances from a capsule set to `target`, ascending, with the nearest core point.
+/// Exact distances from an atom set to `target`, ascending, with the nearest core point.
 fn ordered_legs(atoms: &[Atom], target: Xy, budget: &mut Budget) -> Result<Vec<(f64, Xy)>, CommandError> {
     budget.spend(atoms.len() as u64)?;
     budget.spend_sort(atoms.len())?;
     let mut legs: Vec<_> = atoms
         .iter()
         .map(|atom| {
-            let at = nearest_on_segment(target, atom.a, atom.b);
+            let at = atom.nearest_point(target);
             (norm(sub(target, at)) - atom.radius, at)
         })
         .collect();
@@ -459,7 +665,7 @@ fn direct(surface: &Surface, group_a: &[Atom], group_b: &[Atom], budget: &mut Bu
         let mut cut: Option<Candidate> = None;
         for (first, atom_a) in group_a.iter().enumerate() {
             for (second, atom_b) in group_b.iter().enumerate() {
-                let (distance, from, to) = closest_points(atom_a.a, atom_a.b, atom_b.a, atom_b.b);
+                let (distance, from, to) = closest_shapes(atom_a.shape, atom_b.shape);
                 let candidate = Candidate { gap: distance - atom_a.radius - atom_b.radius, first, second, from, to };
                 if after.is_some_and(|after| candidate.order(&after).is_le()) || cut.is_some_and(|cut| candidate.order(&cut).is_ge()) {
                     continue;
@@ -738,14 +944,14 @@ fn overlaps_filled(group_a: &ClippedGroup, group_b: &ClippedGroup, budget: &mut 
     budget.spend(checks)?;
     for atom in &group_a.atoms {
         for shape in &group_b.filled {
-            if shape.contains(atom.a, budget)? {
+            if shape.contains(atom.sample_point(), budget)? {
                 return Ok(true);
             }
         }
     }
     for atom in &group_b.atoms {
         for shape in &group_a.filled {
-            if shape.contains(atom.a, budget)? {
+            if shape.contains(atom.sample_point(), budget)? {
                 return Ok(true);
             }
         }
@@ -822,21 +1028,7 @@ pub(crate) fn measure(surface: &Surface, group_a: &[Atom], group_b: &[Atom], bud
     Ok(if result < bound { Some(Measured { distance_nm: result.max(0.0), route: Route::AroundBoardEdge }) } else { best })
 }
 
-/// Chord capsules covering a circular stroke of `half_width` from `points`, where every chord
-/// has the sagitta `sagitta`.
-fn chords(points: &[Xy], half_width: f64, sagitta: f64, out: &mut Vec<Atom>) {
-    let radius = half_width + sagitta + 1.0;
-    out.extend(points.windows(2).map(|pair| Atom { a: pair[0], b: pair[1], radius }));
-}
-
-/// Pieces and sagitta for approximating a sweep of `sweep` radians on radius `radius`.
-fn pieces(radius: f64, sweep: f64, tolerance: f64) -> (usize, f64) {
-    let step = if radius > tolerance { 2.0 * (1.0 - tolerance / radius).acos() } else { std::f64::consts::PI / 2.0 };
-    let pieces = (sweep.abs() / step.max(1e-6)).ceil().clamp(1.0, 4096.0) as usize;
-    (pieces, radius * (1.0 - (sweep.abs() / (2.0 * pieces as f64)).cos()))
-}
-
-/// Capsules covering resolved planar material: every boundary edge, with zero expansion.
+/// Exact line and circular-arc boundary atoms of resolved planar material, with zero expansion.
 fn region_atoms(regions: &Regions, out: &mut Vec<Atom>) -> Result<(), CommandError> {
     let boundaries = regions.boundaries().map_err(|error| CommandError::Unavailable(format!("Copper outline could not be read: {error}")))?;
     for boundary in &boundaries {
@@ -846,18 +1038,25 @@ fn region_atoms(regions: &Regions, out: &mut Vec<Atom>) -> Result<(), CommandErr
                     Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => (start_nm[0], start_nm[1]),
                 };
                 match *edge {
-                    Edge::Line { start_nm } => out.push(Atom { a: (start_nm[0], start_nm[1]), b: next, radius: 0.0 }),
+                    Edge::Line { start_nm } => out.push(Atom::segment((start_nm[0], start_nm[1]), next, 0.0)),
                     Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
-                        let (count, sagitta) = pieces(radius_nm, sweep_rad, COPPER_TOLERANCE_NM);
-                        let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
-                        let mut points: Vec<Xy> = (0..count)
-                            .map(|i| {
-                                let angle = start + sweep_rad * i as f64 / count as f64;
-                                (center_nm[0] + radius_nm * angle.cos(), center_nm[1] + radius_nm * angle.sin())
-                            })
-                            .collect();
-                        points.push(next);
-                        chords(&points, 0.0, sagitta, out);
+                        let start = (start_nm[0], start_nm[1]);
+                        if radius_nm > 0.0 && sweep_rad != 0.0 {
+                            let start_angle = (start.1 - center_nm[1]).atan2(start.0 - center_nm[0]);
+                            out.push(Atom::arc(
+                                ArcCore {
+                                    center: (center_nm[0], center_nm[1]),
+                                    arc_radius: radius_nm,
+                                    start_angle,
+                                    sweep: sweep_rad,
+                                    start,
+                                    end: next,
+                                },
+                                0.0,
+                            ));
+                        } else {
+                            out.push(Atom::segment(start, next, 0.0));
+                        }
                     }
                 }
             }
@@ -866,22 +1065,30 @@ fn region_atoms(regions: &Regions, out: &mut Vec<Atom>) -> Result<(), CommandErr
     Ok(())
 }
 
-/// Capsules covering one copper contour.
+/// Exact atoms covering one copper contour.
 pub(crate) fn contour_atoms(contour: &Contour, out: &mut Vec<Atom>) -> Result<(), CommandError> {
     if let Some(arc) = contour.arc_geometry() {
-        let (count, sagitta) = pieces(arc.radius(), arc.sweep(), COPPER_TOLERANCE_NM);
-        let points: Vec<Xy> = arc.sample_segments(count).into_iter().map(xy).collect();
-        // Sample points are rounded to whole nanometres; the extra nanometre covers that.
-        chords(&points, arc.half_width(), sagitta + 1.0, out);
+        let signed_sweep = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+        out.push(Atom::arc(
+            ArcCore {
+                center: arc.center(),
+                arc_radius: arc.radius(),
+                start_angle: arc.start_angle(),
+                sweep: signed_sweep,
+                start: xy(arc.start_point()),
+                end: arc.circular_end(),
+            },
+            arc.half_width(),
+        ));
         if arc.has_off_circle_end() {
-            out.push(Atom { a: arc.circular_end(), b: xy(arc.end_point()), radius: arc.half_width() + 1.0 });
+            out.push(Atom::segment(arc.circular_end(), xy(arc.end_point()), arc.half_width()));
         }
         return Ok(());
     }
     if let Some(regions) = contour.resolved_regions() {
         return region_atoms(regions, out);
     }
-    out.extend(contour.edges().map(|(a, b)| Atom { a: xy(a), b: xy(b), radius: contour.radius }));
+    out.extend(contour.edges().map(|(a, b)| Atom::segment(xy(a), xy(b), contour.radius)));
     Ok(())
 }
 
@@ -955,10 +1162,13 @@ impl FaceCopper {
     }
 }
 
-/// A measured distance in whole nanometres, rounded down: the report never exceeds the measured
-/// path, and a distance just under a requirement still gives its finding.
+/// A measured distance in whole nanometres, rounded down after absorbing floating-point noise
+/// within [`CONTACT_TOLERANCE_NM`] at integer nanometre boundaries (region boundaries pass
+/// through millimetres). A genuine sub-nanometre shortfall still rounds down and gives its finding.
 fn reported_nm(distance_nm: f64) -> i64 {
-    distance_nm.floor() as i64
+    let clamped = distance_nm.max(0.0);
+    let ceil = clamped.ceil();
+    if ceil - clamped <= CONTACT_TOLERANCE_NM { ceil as i64 } else { clamped.floor() as i64 }
 }
 
 /// Format a whole number of nanometres as millimetres without trailing zeros.
