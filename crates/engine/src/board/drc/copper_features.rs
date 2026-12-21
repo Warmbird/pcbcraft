@@ -1431,7 +1431,7 @@ async fn run_midpoint(edges: &[GeomEdge]) -> Option<[f64; 2]> {
         total += edge.length();
     }
     if total <= 0.0 {
-        return edges.first().map(GeomEdge::start);
+        return edges.first().copied().map(GeomEdge::start);
     }
     let half = total * 0.5;
     let mut acc = 0.0;
@@ -1444,7 +1444,7 @@ async fn run_midpoint(edges: &[GeomEdge]) -> Option<[f64; 2]> {
         }
         acc += len;
     }
-    edges.last().map(GeomEdge::end)
+    edges.last().copied().map(GeomEdge::end)
 }
 
 async fn partition_boundary(boundary: &Boundary, opened: &Regions, opened_islands: &[Regions]) -> BoundaryPartition {
