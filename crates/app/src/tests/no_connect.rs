@@ -2376,6 +2376,55 @@ fn erc_dialog_reruns_with_the_selected_lone_label_severity() {
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }
 
+/// Rerunning ERC after submitting a waiver or saving Voltage Ratings keeps the lone global label
+/// severity that the ERC dialog ran with instead of resetting it to Ignore.
+#[test]
+fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
+    use pcbcraft_engine::{erc::Severity, net_labels};
+    let mut h = marked_editor();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let rev = h.state().session.revision();
+    h.state_mut().run(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":10_160_000,"expected_revision":rev}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    open_erc(&mut h);
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.severities.lone_global_label, Severity::Ignore);
+    assert!(h.query_by_label("name SPARE · Warning: Global label used only once").is_none());
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
+    h.run();
+    click(&mut h, "Warning");
+    click(&mut h, "Run again");
+    finish_erc(&mut h);
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, Severity::Warning);
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+
+    let key = raised.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    finish_erc(&mut h);
+    let after_waive = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_waive.severities.lone_global_label, Severity::Warning);
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+
+    click(&mut h, "Voltage ratings…");
+    click(&mut h, "OK");
+    finish_erc(&mut h);
+    let after_ratings = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_ratings.severities.lone_global_label, Severity::Warning);
+    assert!(after_ratings.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+}
+
 /// A run whose only finding a waiver accepts says how many findings were waived instead of
 /// claiming that nothing was found.
 #[test]

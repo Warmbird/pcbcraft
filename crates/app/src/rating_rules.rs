@@ -5,7 +5,10 @@
 use crate::{Dialog, PcbApp, editor_view::ViewInput, no_connect::Inspection};
 use egui::Ui;
 use pcbcraft_chrome::{automation, controls, properties, shell};
-use pcbcraft_engine::erc::voltage_rating::{Category, Rule, SET};
+use pcbcraft_engine::erc::{
+    Severity,
+    voltage_rating::{Category, Rule, SET},
+};
 use serde_json::{Value, json};
 
 /// Shown once the project changed under the form.
@@ -109,7 +112,8 @@ impl PcbApp {
         {
             match self.run_project_command(SET, &json!({"rules":rules,"expected_revision":edit.revision}), None) {
                 None => {
-                    self.run_erc_from(edit.source);
+                    let severity = self.session.erc_report().map_or(Severity::Ignore, |(report, _)| report.severities.lone_global_label);
+                    self.run_erc_from(edit.source, severity);
                     return;
                 }
                 Some(error) => {

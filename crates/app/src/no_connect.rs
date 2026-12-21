@@ -1017,11 +1017,11 @@ impl PcbApp {
     /// project data, history or revision; once published, MCP's `schematic.erc_report` reads it.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_from(source);
+        self.run_erc_from(source, erc::Severity::Ignore);
     }
 
-    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
-        if self.start_erc_run(erc::Severity::Ignore) {
+    pub(super) fn run_erc_from(&mut self, source: ViewInput, severity: erc::Severity) {
+        if self.start_erc_run(severity) {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
     }
