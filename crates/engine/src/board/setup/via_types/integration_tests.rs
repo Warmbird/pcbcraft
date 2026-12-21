@@ -256,8 +256,8 @@ fn type_edits_never_mutate_placed_vias_and_removal_requires_explicit_detach() {
     let aff = preview["affected_vias"].as_array().unwrap();
     assert_eq!(aff.len(), 1);
     assert_eq!(aff[0]["via_id"], json!(via_id));
+    assert_eq!(aff[0]["change"], "type_edited");
     assert_eq!(aff[0]["detached"], false);
-    assert_eq!(aff[0]["matches_type_after"], false);
     assert_eq!(aff[0]["before"], aff[0]["after"]);
     assert_eq!(aff[0]["before"]["diameter_nm"], 500_000);
     assert_eq!(aff[0]["type_after"]["diameter_nm"], 620_000);
@@ -284,7 +284,11 @@ fn type_edits_never_mutate_placed_vias_and_removal_requires_explicit_detach() {
     let detach_preview = set_types(&mut s, json!({"via_types": without_blind, "detach_in_use": true, "dry_run": true})).unwrap();
     assert_eq!(detach_preview["allowed"], true);
     assert_eq!(detach_preview["affected_vias"][0]["detached"], true);
-    assert_eq!(detach_preview["affected_vias"][0]["before"], detach_preview["affected_vias"][0]["after"]);
+    assert_eq!(detach_preview["affected_vias"][0]["before"]["via_type_id"], json!(blind_id));
+    assert_eq!(detach_preview["affected_vias"][0]["after"]["via_type_id"], json!(null));
+    assert_eq!(detach_preview["affected_vias"][0]["before"]["span"], detach_preview["affected_vias"][0]["after"]["span"]);
+    assert_eq!(detach_preview["affected_vias"][0]["before"]["diameter_nm"], detach_preview["affected_vias"][0]["after"]["diameter_nm"]);
+    assert_eq!(detach_preview["affected_vias"][0]["before"]["drill_nm"], detach_preview["affected_vias"][0]["after"]["drill_nm"]);
     assert_eq!(s.revision(), rev);
     assert!(s.execute(SET_VIA_TYPES, &json!({"via_types": without_blind, "detach_in_use": true, "expected_revision": rev.saturating_sub(1)})).is_err());
 
@@ -329,8 +333,9 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
         .unwrap();
     assert_eq!(s.revision(), rev);
     assert_eq!(preview["allowed"], true);
-    assert_eq!(preview["affected_vias"][0]["before"]["kind"], "through");
-    assert_eq!(preview["affected_vias"][0]["after"]["kind"], "blind");
+    assert_eq!(preview["affected_vias"][0]["before"]["span"], json!(null));
+    assert_eq!(preview["affected_vias"][0]["after"]["span"], json!({"start": ids[0], "end": ids[1]}));
+    assert_eq!(preview["affected_vias"][0]["after"]["via_type_id"], json!(blind_id));
     assert_eq!(preview["affected_vias"][0]["after"]["diameter_nm"], 500_000);
     assert_eq!(preview["affected_vias"][0]["after"]["drill_nm"], 200_000);
 
@@ -379,19 +384,23 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     let r1_p1 = pads.iter().find(|(_, p)| p.number == "1").unwrap().1.center;
     let r1_p2 = pads.iter().find(|(_, p)| p.number == "2").unwrap().1.center;
     let cross = json!({"x_nm": 10_000_000, "y_nm": 6_000_000});
+    // Route Net A UP from R1.1 so it clears R1.2 before heading down to `cross`.
     s.apply(
         ADD_TRACKS,
-        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p1, cross], "expected_revision": s.revision()}),
+        &json!({
+            "layer": ids[0],
+            "width_nm": 200_000,
+            "points": [r1_p1, {"x_nm": r1_p1.x_nm, "y_nm": 13_000_000}, {"x_nm": 10_000_000, "y_nm": 13_000_000}, cross],
+            "expected_revision": s.revision()
+        }),
     )
     .unwrap();
-    // Net B track on L4 passing straight through `cross`.
-    let l4_via_net_b = s
-        .execute(ADD_VIA, &json!({"at": {"x_nm": r1_p2.x_nm, "y_nm": r1_p2.y_nm - 2_000_000}, "expected_revision": s.revision()}))
-        .unwrap();
-    let _ = l4_via_net_b;
+    // Net B track on L4 passing straight through `cross` (drop via below R1.2 so it clears R1.1).
+    let b_drop = json!({"x_nm": r1_p2.x_nm, "y_nm": 6_000_000});
+    s.apply(ADD_VIA, &json!({"at": b_drop, "expected_revision": s.revision()})).unwrap();
     s.apply(
         ADD_TRACKS,
-        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, {"x_nm": r1_p2.x_nm, "y_nm": r1_p2.y_nm - 2_000_000}], "expected_revision": s.revision()}),
+        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, b_drop], "expected_revision": s.revision()}),
     )
     .unwrap();
     s.apply(
@@ -399,7 +408,7 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
         &json!({
             "layer": ids[3],
             "width_nm": 200_000,
-            "points": [{"x_nm": r1_p2.x_nm, "y_nm": r1_p2.y_nm - 2_000_000}, cross, {"x_nm": 14_000_000, "y_nm": 6_000_000}],
+            "points": [b_drop, cross, {"x_nm": 14_000_000, "y_nm": 6_000_000}],
             "expected_revision": s.revision()
         }),
     )
@@ -652,9 +661,10 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
 
     let mut two_layer_setup = json!(s.project().unwrap().board_setup().unwrap());
     two_layer_setup["layers"].as_array_mut().unwrap().retain(|l| l["id"] != json!(ids[1]) && l["id"] != json!(ids[2]));
-    two_layer_setup["stackup"]["copper"].as_array_mut().unwrap().retain(|c| c["layer"] != json!(ids[1]) && c["layer"] != json!(ids[2]));
-    two_layer_setup["stackup"]["dielectrics"].as_array_mut().unwrap().truncate(1);
-    two_layer_setup["stackup"]["via_types"] = json!([]);
+    let strata = two_layer_setup["stackup"]["strata"].as_array_mut().unwrap();
+    // 4-layer strata = [c0, d0, c1, d1, c2, d2, c3] -> remove c1, d1, c2, d2 leaving [c0, d0, c3].
+    strata.drain(2..6);
+    two_layer_setup["stackup"].as_object_mut().unwrap().remove("via_types");
     let rev = s.revision();
     let err = s
         .execute(SET_BOARD_SETUP, &json!({"setup": two_layer_setup, "resolve_existing_footprints": true, "expected_revision": rev}))
@@ -679,11 +689,16 @@ fn stackup_layer_removal_names_placed_vias_and_intermediate_changes_revalidate()
     let v6_id: Uuid = serde_json::from_value(v6_r["via_id"].clone()).unwrap();
     assert_eq!(view(&s6).resolved_via_construction(&view(&s6).vias()[0]).unwrap().layers, vec![ids6[0], ids6[1], ids6[2], ids6[3]]);
 
+    // Before removing intermediate layers, span is 1:4 -> restricted_profile (1:2 only) fails BlindSpans!
+    let cap_before = s6.execute(CHECK_CAPABILITY, &json!({"profile": restricted_profile()})).unwrap();
+    assert_eq!(cap_before["capability_check"]["passed"], json!(false), "1:4 span should fail restricted_profile before layer removal: {cap_before}");
+
     // Remove intermediate inner layers ids6[1] and ids6[2], leaving [ids6[0], ids6[3], ids6[4], ids6[5]].
     let mut reduced_setup = json!(s6.project().unwrap().board_setup().unwrap());
     reduced_setup["layers"].as_array_mut().unwrap().retain(|l| l["id"] != json!(ids6[1]) && l["id"] != json!(ids6[2]));
-    reduced_setup["stackup"]["copper"].as_array_mut().unwrap().retain(|c| c["layer"] != json!(ids6[1]) && c["layer"] != json!(ids6[2]));
-    reduced_setup["stackup"]["dielectrics"].as_array_mut().unwrap().truncate(3);
+    // 6-layer strata = [c0, d0, c1, d1, c2, d2, c3, d3, c4, d4, c5] -> remove c1, d1, c2, d2.
+    reduced_setup["stackup"]["strata"].as_array_mut().unwrap().drain(2..6);
+    reduced_setup["stackup"].as_object_mut().unwrap().remove("via_types");
     s6.execute(SET_BOARD_SETUP, &json!({"setup": reduced_setup, "resolve_existing_footprints": true, "expected_revision": s6.revision()})).unwrap();
 
     // Surviving via still keeps endpoint IDs ids6[0]..ids6[3], which are now copper indices 1..2!
@@ -737,7 +752,7 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
     let clip_text = typed_clip["clipboard"].as_str().unwrap().to_owned();
     assert!(clip_text.contains("pcbcraft-clipboard/18"));
     let count_before = view(&s).vias().len();
-    s.execute(PASTE, &json!({"text": clip_text, "x_nm": 2_000_000, "y_nm": 8_000_000, "rotation_mdeg": 0, "expected_revision": s.revision()})).unwrap();
+    s.execute(PASTE, &json!({"text": clip_text, "x_nm": 2_000_000, "y_nm": 8_000_000, "rotation": 0, "expected_revision": s.revision()})).unwrap();
     assert_eq!(view(&s).vias().len(), count_before + 1);
     let pasted_same = view(&s).vias().last().unwrap();
     assert_eq!(pasted_same.via_type_id, Some(thru_id));
@@ -745,7 +760,7 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
 
     // Pasting onto a different board that does NOT define thru_id detaches via_type_id while preserving geometry!
     let mut other = board_with_layers(4);
-    other.execute(PASTE, &json!({"text": clip_text, "x_nm": 4_000_000, "y_nm": 4_000_000, "rotation_mdeg": 0, "expected_revision": other.revision()})).unwrap();
+    other.execute(PASTE, &json!({"text": clip_text, "x_nm": 4_000_000, "y_nm": 4_000_000, "rotation": 0, "expected_revision": other.revision()})).unwrap();
     let pasted_other = view(&other).vias().last().unwrap();
     assert_eq!(pasted_other.via_type_id, None);
     assert_eq!((pasted_other.diameter_nm, pasted_other.drill_nm), (600_000, 300_000));
@@ -768,8 +783,17 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
 
     let via_pt = crate::board::Point { x_nm: 10_000_000, y_nm: 10_000_000 };
 
-    // Route Net A from R1.1 on L1 to via_pt, and place a blind 1:2 via from the named Blind 1:2 type.
-    s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p1, via_pt], "expected_revision": s.revision()})).unwrap();
+    // Route Net A from R1.1 UP to y=13mm (clearing R1.2) then across on L1 to via_pt, and place a blind 1:2 via from the named Blind 1:2 type.
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": ids[0],
+            "width_nm": 200_000,
+            "points": [r1_p1, {"x_nm": r1_p1.x_nm, "y_nm": 13_000_000}, {"x_nm": via_pt.x_nm, "y_nm": 13_000_000}, via_pt],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
     let v_reply = s
         .execute(ADD_VIA, &json!({"at": via_pt, "via_type_id": blind_id, "expected_revision": s.revision()}))
         .unwrap();
@@ -782,10 +806,19 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     )
     .unwrap();
 
-    // Route Net A from R2.1 down via a through via at (16mm, 14mm) onto L3 straight through via_pt!
+    // Route Net A from R2.1 UP to y=14mm (clearing R2.2) then via a through via at (16mm, 14mm) onto L3 straight through via_pt!
     // Because the blind 1:2 via does NOT reach L3, Net A MUST remain unrouted in the ratsnest!
     let r2_drop = crate::board::Point { x_nm: 16_000_000, y_nm: 14_000_000 };
-    s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r2_p1, r2_drop], "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": ids[0],
+            "width_nm": 200_000,
+            "points": [r2_p1, {"x_nm": r2_p1.x_nm, "y_nm": 14_000_000}, r2_drop],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
     s.apply(ADD_VIA, &json!({"at": r2_drop, "expected_revision": s.revision()})).unwrap();
     s.apply(
         ADD_TRACKS,
@@ -793,18 +826,26 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     )
     .unwrap();
 
-    // Route Net B from R1.2 through a through via at (4mm, 6mm) onto L4 straight through via_pt to R2.2!
+    // Route Net B from R1.2 DOWN to y=6mm (clearing R1.1) through a through via at (4mm, 6mm) onto L4 straight through via_pt to R2.2!
     // Because the blind 1:2 via does NOT reach L4, this MUST NOT short or violate clearance in DRC!
     let b_drop1 = crate::board::Point { x_nm: 4_000_000, y_nm: 6_000_000 };
     let b_drop2 = crate::board::Point { x_nm: 16_000_000, y_nm: 6_000_000 };
-    s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, b_drop1], "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, {"x_nm": r1_p2.x_nm, "y_nm": 6_000_000}, b_drop1], "expected_revision": s.revision()}),
+    )
+    .unwrap();
     let b_drop1_id = s
         .execute(ADD_VIA, &json!({"at": b_drop1, "expected_revision": s.revision()}))
         .unwrap()["via_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r2_p2, b_drop2], "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r2_p2, {"x_nm": r2_p2.x_nm, "y_nm": 6_000_000}, b_drop2], "expected_revision": s.revision()}),
+    )
+    .unwrap();
     s.apply(ADD_VIA, &json!({"at": b_drop2, "expected_revision": s.revision()})).unwrap();
     s.apply(
         ADD_TRACKS,
