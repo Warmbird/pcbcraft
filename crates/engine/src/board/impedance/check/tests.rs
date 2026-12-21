@@ -716,11 +716,8 @@ fn worker_upload_streams_oversized_records_within_step_budget() {
         let sheets = Arc::make_mut(&mut project.sheets);
         let wires = Arc::make_mut(&mut sheets[0].wires);
         assert!(!wires.is_empty(), "fixture must carry at least one schematic wire");
-        wires[0].bends = Some(
-            (0..crate::wire::MAX_BENDS)
-                .map(|i| Point { x_nm: (i as i64) * 1_000_000, y_nm: ((i % 2) as i64) * 1_000_000 })
-                .collect(),
-        );
+        wires[0].bends =
+            Some((0..crate::wire::MAX_BENDS).map(|i| Point { x_nm: (i as i64) * 1_000_000, y_nm: ((i % 2) as i64) * 1_000_000 }).collect());
         for sheet in sheets.iter_mut() {
             sheet.connectivity = Arc::default();
         }
