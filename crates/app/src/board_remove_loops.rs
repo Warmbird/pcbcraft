@@ -193,7 +193,8 @@ impl Edit {
                 }
             }
             for &id in &row.retained.arcs {
-                if board.arc_tracks().binary_search_by_key(&id, |a| a.id).ok().is_some_and(|i| !hidden.contains(&board.arc_tracks()[i].layer.to_string())) {
+                let arcs = board.arc_tracks();
+                if arcs.binary_search_by_key(&id, |a| a.id).ok().is_some_and(|i| !hidden.contains(&arcs[i].layer.to_string())) {
                     retained_copper.insert(id);
                 }
             }
@@ -203,7 +204,8 @@ impl Edit {
                 }
             }
             for &id in &row.arcs {
-                if board.arc_tracks().binary_search_by_key(&id, |a| a.id).ok().is_some_and(|i| !hidden.contains(&board.arc_tracks()[i].layer.to_string())) {
+                let arcs = board.arc_tracks();
+                if arcs.binary_search_by_key(&id, |a| a.id).ok().is_some_and(|i| !hidden.contains(&arcs[i].layer.to_string())) {
                     removed_copper.insert(id);
                 }
             }
@@ -507,7 +509,8 @@ impl PcbApp {
             if !canvas_copper.is_empty() || !edit.keep_tracks.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     if !canvas_copper.is_empty()
-                        && controls::named_button(ui, current && !busy, "Use canvas selection as keep_tracks", format!("{scope}:use_selection")).clicked()
+                        && controls::named_button(ui, current && !busy, "Use canvas selection as keep_tracks", format!("{scope}:use_selection"))
+                            .clicked()
                     {
                         action = Some(Action::UseCanvasSelection);
                     }

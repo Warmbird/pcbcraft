@@ -302,9 +302,7 @@ impl PcbApp {
         if matches!(entry.id.as_str(), EXPORT_FABRICATION | EXPORT_ASSEMBLY) {
             return self.save_searched_archive(ctx, &entry.id, &params);
         }
-        if entry.id == pcbcraft_engine::REMOVE_LOOPS
-            && (params.get("selected").is_none() || params.get("dry_run") == Some(&json!(true)))
-        {
+        if entry.id == pcbcraft_engine::REMOVE_LOOPS && (params.get("selected").is_none() || params.get("dry_run") == Some(&json!(true))) {
             return self.begin_remove_loops_from_command(ctx, params);
         }
         let request = json!({"method": "engine.execute", "params": {"command": entry.id, "params": params}});
