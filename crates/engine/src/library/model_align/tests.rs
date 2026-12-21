@@ -2122,3 +2122,117 @@ fn linked_default_and_unpinned_preview_align_under_embed_default() {
     // The linked default resolves in inspection; only the full check may call it `bound`.
     assert_eq!(binding_of(&session, &fp_linked)["binding"], "resolved");
 }
+
+/// Review 11b F1 regression: STEP models requiring fitted edge trims (such as `slanted_pin.step`)
+/// are accepted by `read_step_preview` during import, `model_states`, and 3D views; `model.align_auto`
+/// and `model.align_face` must use the same preview reader so they succeed whenever the STEP kernel
+/// is available (and return `Unavailable` when the kernel is absent).
+#[test]
+fn fitted_step_model_aligns_with_align_auto_and_align_face() {
+    const SLANTED_PIN: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step-fitted/slanted_pin.step");
+    let sha = format!("{:x}", Sha256::digest(SLANTED_PIN));
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut bound_part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    bound_part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    bound_part["id"] = json!("resistor-slanted-pin");
+    bound_part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "slanted-pin", "revision": 1}
+    });
+    docs.insert("parts/resistor-slanted-pin.json".into(), bound_part.to_string());
+    docs.insert(
+        "models/slanted-pin.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "slanted-pin",
+            "revision": 1,
+            "name": "Slanted Pin Fitted STEP",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": SLANTED_PIN.len()}
+        })
+        .to_string(),
+    );
+
+    let expected_sha = sha.clone();
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(move |record| {
+        if record.geometry.sha256 == expected_sha { Ok(SLANTED_PIN.to_vec()) } else { Err("unexpected model digest".into()) }
+    });
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor-slanted-pin".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor-slanted-pin",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session
+        .project()
+        .unwrap()
+        .components
+        .values()
+        .find(|c| c.part.as_ref().is_some_and(|p| p.resolved.definition.id == "resistor-slanted-pin"))
+        .unwrap()
+        .id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints().last().unwrap().id);
+
+    let rev = session.revision();
+    let auto_res = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "expected_revision": rev}));
+    let face_min_z_res = session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": "model_min_z", "dry_run": true}));
+    let face_pick_res = session.execute(ALIGN_FACE, &json!({"footprint": fp_id, "face": {"pick": [1.0, 0.0, 1.0]}, "dry_run": true}));
+
+    if pcbcraft_geometry::HAS_STEP_KERNEL {
+        let strict = pcbcraft_geometry::read_step(SLANTED_PIN).unwrap();
+        assert!(!strict.refused.is_empty(), "fixture must require fitted edge trims under strict read_step");
+
+        let auto_reply = auto_res.expect("model.align_auto must accept fitted STEP model");
+        assert_eq!(auto_reply["applied"], true);
+        assert_eq!(auto_reply["seated_z_nm"], 0);
+        assert_eq!(auto_reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], auto_reply["alignment"]);
+
+        let face_min_z = face_min_z_res.expect("model.align_face model_min_z must accept fitted STEP model");
+        assert_eq!(face_min_z["applied"], false);
+        assert_eq!(face_min_z["seated_z_nm"], 0);
+
+        let face_pick = face_pick_res.expect("model.align_face oblique pick must accept fitted STEP model");
+        assert_eq!(face_pick["applied"], false);
+        assert_eq!(face_pick["seated_z_nm"], 0);
+    } else {
+        assert_eq!(auto_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
+        assert_eq!(face_min_z_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
+        assert_eq!(face_pick_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
+    }
+}
