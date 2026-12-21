@@ -379,7 +379,7 @@ pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
 /// that reads formats up to 94 reports the board as newer instead of refusing an unknown option.
 pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 /// Reference-only dimensions with optional zone widths, island limits, multi-layer zones,
-/// matching groups and solder mask entries. Formats 83–95 or 97–102 still take precedence for their own
+/// matching groups and solder mask entries. Formats 83–95 or 97–103 still take precedence for their own
 /// features, including slanted witnesses, readable text and hatched zones. Driving rows use their
 /// existing formats.
 pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/96";
@@ -395,7 +395,7 @@ pub(crate) const JUMPER_WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/100";
 /// Keep reading reference dimensions under the headers written before format 96.
 pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 /// Format 95 vocabulary with every record optional (hatched zones included) plus the `waivers`
-/// list of accepted design check findings. Written for waivers unless format 98, 99, 100, 101 or 102 applies, and requires
+/// list of accepted design check findings. Written for waivers unless format 98, 99, 100, 101, 102 or 103 applies, and requires
 /// one, so a release that reads formats up to 96 reports the board as newer instead of refusing an
 /// unknown field.
 pub(crate) const WAIVER_BOARD_FORMAT: &str = "pcbcraft-board/97";
@@ -3718,10 +3718,10 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::Value, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     let value = crate::library::parse_symbol_json(bytes).or_else(|error| {
-        refuse_newer_tag(path, bytes, crate::library::SWAP_GROUP_FORMAT)?;
+        refuse_newer_tag(path, bytes, crate::library::SYMBOL_FORMAT_V13)?;
         Err(format!("{path}: {error}"))
     })?;
-    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SWAP_GROUP_FORMAT)?;
+    refuse_newer_format(path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V13)?;
     Ok(value)
 }
 
@@ -6296,8 +6296,8 @@ fn has_hole_limit_waiver(waivers: &[crate::board::drc::waivers::Waiver]) -> bool
     waivers.iter().any(|w| matches!(w.kind, Kind::PlatedDrill | Kind::PlatedSlotWidth | Kind::NonPlatedDrill | Kind::NonPlatedSlotWidth))
 }
 
-/// Select the native writer's generation from the board's features. Impedance profiles with class
-/// bindings need format 102, and unbound impedance profiles need format 101. Otherwise a jumper waiver needs format 100. Otherwise a blind or buried via needs
+/// Select the native writer's generation from the board's features. Stale impedance profiles need
+/// format 103, bound impedance profiles need format 102, and unbound impedance profiles need format 101. Otherwise a jumper waiver needs format 100. Otherwise a blind or buried via needs
 /// format 99. Otherwise a non-default drill or slot limit needs format 98, as does a waiver for one. Otherwise waivers need 97 and hatching needs 95.
 /// Otherwise readable text needs format 94. Otherwise a matching-group pair
 /// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
