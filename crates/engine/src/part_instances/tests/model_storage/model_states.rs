@@ -480,8 +480,8 @@ fn imported_placement_with_packaged_and_unavailable_linked_body_reports_missing_
         pcbcraft_geometry::write_step("tall", &[pcbcraft_geometry::Body::cuboid("tall", [0, 0, 0], [1_000_000, 1_000_000, 5_000_000]).unwrap()])
             .unwrap(),
     );
-    let short_sha = sha256(&short_step);
-    let tall_sha = sha256(&tall_step);
+    let short_sha = format!("{:x}", Sha256::digest(&short_step));
+    let tall_sha = format!("{:x}", Sha256::digest(&tall_step));
     let short_path = format!("models/assets/{short_sha}.step");
     let tall_path = format!("models/assets/{tall_sha}.step");
 

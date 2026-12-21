@@ -899,10 +899,9 @@ fn select_reference_components(project: &Project, board: BoardView<'_>, rule: Co
 }
 
 fn build_reference_report<'a>(
-    board: BoardView<'_>,
+    board: BoardTarget,
     rule: ComponentClearanceRule,
-    reference: ReferenceIdentity,
-    reference_geometry: ComponentGeometry<'a>,
+    (reference, reference_geometry): (ReferenceIdentity, ComponentGeometry<'a>),
     board_geometry: ComponentGeometry<'a>,
     components: &[ComponentIdentity],
     geometries: &[ComponentGeometry<'a>],
@@ -915,7 +914,7 @@ fn build_reference_report<'a>(
     if let Some(outcome) = evaluate_labeled_pair("board", board_geometry, &reference.id, reference_geometry, rule, false, false) {
         *counts.entry(outcome.kind()).or_default() += 1;
         findings.push(ReferenceClearanceFinding {
-            subject: ReferenceSubjectIdentity::Board { board: board.target },
+            subject: ReferenceSubjectIdentity::Board { board },
             reference: reference.clone(),
             outcome,
         });
@@ -945,7 +944,7 @@ fn build_reference_report<'a>(
     });
 
     ReferenceReport {
-        board: board.target,
+        board,
         reference,
         min_clearance_nm: rule.min_clearance_nm,
         vertical: rule.vertical,
@@ -993,7 +992,7 @@ impl BoardView<'_> {
         let components = select_reference_components(project, board, rule)?;
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
         let geometries: Vec<ComponentGeometry<'a>> = components.iter().map(|c| component_geometry(board.target, &c.footprint)).collect();
-        Ok(build_reference_report(board, rule, reference, reference_geometry, board_geometry, &components, &geometries, declared_thickness_nm))
+        Ok(build_reference_report(board.target, rule, (reference, reference_geometry), board_geometry, &components, &geometries, declared_thickness_nm))
     }
 }
 
@@ -1128,11 +1127,7 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
     }
 }
 
-fn resolve_captured_geometries(
-    captured: &[CapturedGeometry],
-    catalog: &Catalog,
-    canceled: Option<&AtomicBool>,
-) -> Option<Vec<OwnedGeometry>> {
+fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog, canceled: Option<&AtomicBool>) -> Option<Vec<OwnedGeometry>> {
     if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return None;
     }
@@ -1346,7 +1341,7 @@ impl Session {
         let resolved = resolve_captured_geometries(&captured, self.libraries(), None)
             .ok_or_else(|| CommandError::Unavailable("Component clearance check canceled.".into()))?;
         let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
-        Ok(build_reference_report(view, rule, reference, reference_geometry, board_geometry, &components, &refs, declared_thickness_nm))
+        Ok(build_reference_report(view.target, rule, (reference, reference_geometry), board_geometry, &components, &refs, declared_thickness_nm))
     }
 }
 
