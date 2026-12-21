@@ -818,9 +818,7 @@ fn wire_record_actual_members(record: &Value) -> usize {
         | "SheetWireBends" => payload.as_array().map_or(1, Vec::len),
         "FootprintMappingChunk" => payload["pads"].as_array().map_or(1, Vec::len),
         "FootprintDefPadStack" => payload.as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
-        "FootprintPadOverrideStack" => {
-            payload["chunk"].as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len)
-        }
+        "FootprintPadOverrideStack" => payload["chunk"].as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
         _ => 1,
     }
 }
