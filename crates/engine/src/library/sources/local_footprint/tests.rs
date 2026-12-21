@@ -928,3 +928,33 @@ fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_teardrop() {
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
 }
+
+#[test]
+fn local_footprint_commands_accept_component_uuids_and_refuse_wrong_kind_or_unknown() {
+    let (mut session, first, _) = configured_connector_board();
+    let project = session.snapshot().unwrap();
+    let ordinal = part_instance_key(&first).unwrap();
+    let component_uuid = project.object_uuid(crate::identity::Kind::PartInstance, ordinal).unwrap().to_string();
+    let symbol_uuid = project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0042).to_string();
+    let draft = forked_widened_footprint(&session, &first, 350_000);
+    let rev = session.revision();
+
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let wrong_kind = session.execute(command, &json!({"part_instance":symbol_uuid,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{command}: {wrong_kind:?}");
+        let missing = session.execute(command, &json!({"part_instance":missing_uuid,"item":draft,"expected_revision":rev})).unwrap_err();
+        assert!(matches!(missing, CommandError::NotFound(_)), "{command}: {missing:?}");
+    }
+
+    let preview_handle = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":first,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(preview_handle["part_instance"], first);
+    let preview_uuid = session.execute(PREVIEW_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(preview_uuid["part_instance"], first);
+    assert_eq!(preview_uuid["applied"], false);
+
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &json!({"part_instance":component_uuid,"item":draft,"expected_revision":rev})).unwrap();
+    assert_eq!(applied["part_instance"], first);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 1);
+}

@@ -318,4 +318,36 @@ mod tests {
         assert_eq!(session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap(), cleared);
         assert_eq!(log.0.lock().unwrap().len(), expected.len() + 1);
     }
+
+    /// Executing `comment.add` and `decoupling.edit` with permanent UUIDs reports the
+    /// caller's original UUID parameters to the edit observer.
+    #[test]
+    fn decoupling_and_comment_uuid_requests_keep_their_received_parameters() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Observed Execute UUIDs"})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let project = session.snapshot().unwrap();
+        let symbol_uuid = project.object_uuid(crate::identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+        let part_uuid = project.object_uuid(crate::identity::Kind::PartInstance, project.symbols()[0].component).unwrap().to_string();
+        let cap_uuid = project.object_uuid(crate::identity::Kind::PartInstance, project.symbols()[1].component).unwrap().to_string();
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+
+        let comment_params = json!({
+            "object": {"symbol": symbol_uuid},
+            "text": "Verify value",
+            "author": "Ada",
+            "expected_revision": session.revision(),
+        });
+        session.execute(crate::review_comments::ADD, &comment_params).unwrap();
+
+        let decoupling_params = json!({
+            "ties": [{"capacitor": cap_uuid, "part": part_uuid, "pins": ["1"]}],
+            "expected_revision": session.revision(),
+        });
+        session.execute(crate::decoupling::EDIT, &decoupling_params).unwrap();
+
+        assert_eq!(*log.1.lock().unwrap(), [comment_params, decoupling_params]);
+    }
 }

@@ -346,23 +346,36 @@ impl Object {
         }
     }
 
-    /// The command schema: one object kind with its ID.
-    pub(crate) fn schema() -> Value {
+    fn schema_with_symbol(symbol: impl Fn() -> Value) -> Value {
         let text = || json!({"type":"string","minLength":1,"maxLength":64});
         let single = |name: &str, value: Value| json!({"type":"object","properties":{name:value},"required":[name],"additionalProperties":false});
-        let pair = |first: &str, second: &str| json!({"type":"object","properties":{first:text(),second:text()},"required":[first,second],"additionalProperties":false});
+        let pair = |first: &str, first_schema: Value, second: &str| {
+            json!({"type":"object","properties":{first:first_schema,second:text()},"required":[first,second],"additionalProperties":false})
+        };
         let uuid = || json!({"type":"string","format":"uuid"});
         json!({"oneOf":[
-            single("symbol", text()),
-            single("pin", pair("symbol", "terminal")),
+            single("symbol", symbol()),
+            single("pin", pair("symbol", symbol(), "terminal")),
             single("net", uuid()),
             single("footprint", text()),
-            single("pad", pair("footprint", "pad")),
+            single("pad", pair("footprint", text(), "pad")),
             single("track", uuid()),
             single("arc", uuid()),
             single("via", uuid()),
             single("zone", uuid()),
         ]})
+    }
+
+    /// The internal command schema: exposes the symbol handle pattern so UUID resolution and
+    /// editor serialization locate `object.symbol` and `object.pin.symbol`.
+    pub(crate) fn schema() -> Value {
+        Self::schema_with_symbol(|| json!({"type":"string","pattern":"^symbol-[1-9][0-9]*$"}))
+    }
+
+    /// The published command schema: wraps the historical bounded-string shape in `anyOf` with
+    /// the permanent UUID spelling so API compatibility keeps every previously accepted string arm.
+    pub(crate) fn published_schema() -> Value {
+        Self::schema_with_symbol(|| crate::identity::address_schema(json!({"type":"string","minLength":1,"maxLength":64})))
     }
 }
 

@@ -2632,17 +2632,22 @@ fn xy_schema(axis: ParamKind) -> Value {
 
 /// Publish both legacy and permanent addresses for positions that address schematic objects.
 fn offer_object_uuids(schema: &mut Value) -> bool {
+    offer_object_uuids_at(schema, false)
+}
+
+fn offer_object_uuids_at(schema: &mut Value, property_name: bool) -> bool {
     match schema {
         Value::Object(object) => {
-            let handle = object.get("type").and_then(Value::as_str) == Some("string")
+            let string_typed = object.get("type").and_then(Value::as_str) == Some("string") || (property_name && !object.contains_key("type"));
+            let handle = string_typed
                 && object.get("pattern").and_then(Value::as_str).is_some_and(|pattern| !identity::handle_kinds(pattern).is_empty());
             if handle && object.get("deprecated").is_none() {
                 *schema = identity::address_schema(schema.take());
                 return true;
             }
-            object.values_mut().fold(false, |found, value| offer_object_uuids(value) | found)
+            object.iter_mut().fold(false, |found, (key, value)| offer_object_uuids_at(value, key == "propertyNames") | found)
         }
-        Value::Array(items) => items.iter_mut().fold(false, |found, item| offer_object_uuids(item) | found),
+        Value::Array(items) => items.iter_mut().fold(false, |found, item| offer_object_uuids_at(item, false) | found),
         _ => false,
     }
 }
@@ -2710,6 +2715,9 @@ impl Command {
                 let description = if matches!(p.kind, ParamKind::PartId) {
                     schema = identity::address_schema(json!({"type":"string"}));
                     p.summary.to_owned()
+                } else if matches!(p.kind, ParamKind::CommentObject) {
+                    schema = review_comments::Object::published_schema();
+                    format!("{}. Prefer permanent UUIDs from inspection; display handles are deprecated.", p.summary.trim_end_matches('.'))
                 } else if offer_object_uuids(&mut schema) {
                     format!("{}. Prefer permanent UUIDs from inspection; display handles are deprecated.", p.summary.trim_end_matches('.'))
                 } else {
@@ -10367,7 +10375,7 @@ impl Session {
             let before = self.revision();
             let result = self.comment_command(id, params)?;
             if self.revision() != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(result);
         }
@@ -10680,7 +10688,7 @@ impl Session {
             let before = self.revision;
             let report = self.edit_decoupling(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }

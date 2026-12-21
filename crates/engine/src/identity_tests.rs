@@ -1270,7 +1270,7 @@ fn published_uuid_spelling_corpus_matches_runtime() {
 /// one that holds no schema, so no handle can sit where the walk does not look.
 #[test]
 fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
-    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "items", "anyOf", "oneOf", "allOf"];
+    const FOLLOWED: &[&str] = &["properties", "additionalProperties", "propertyNames", "items", "anyOf", "oneOf", "allOf"];
     const NO_SCHEMA: &[&str] = &[
         "type",
         "description",
@@ -1297,9 +1297,9 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         "maxProperties",
     ];
     // Keywords whose contents cannot place a value: `not` only excludes values,
-    // `dependentRequired` lists parameter names, `propertyNames` constrains map keys,
-    // and `if`/`then`/`else` express cross-field predicates on declared properties.
-    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "propertyNames", "if", "then", "else"];
+    // `dependentRequired` lists parameter names, and `if`/`then`/`else` express
+    // cross-field predicates on declared properties.
+    const NO_HANDLE: &[&str] = &["not", "dependentRequired", "if", "then", "else"];
     /// Collect the keywords of `schema` and of every schema nested in it.
     fn keywords(schema: &Value, into: &mut BTreeSet<String>) {
         let Value::Object(object) = schema else { return };
@@ -1332,4 +1332,129 @@ fn the_handle_walk_follows_every_schema_keyword_the_catalogue_uses() {
         .collect();
     assert!(unknown.is_empty(), "keywords the handle walk does not know: {unknown:?}");
     assert!(FOLLOWED.iter().filter(|key| used.contains(**key)).count() >= 4, "{used:?}");
+}
+
+#[test]
+fn comment_add_accepts_symbol_uuids_and_deprecated_handles() {
+    let mut session = fixture();
+    let project = session.snapshot().unwrap();
+    let root = project.sheet_target().id();
+    let symbol = project.symbols()[0].ordinal;
+    let symbol_handle = format!("symbol-{symbol}");
+    let symbol_uuid = project.object_uuid(identity::Kind::Symbol, symbol).unwrap().to_string();
+    let component_uuid = project.object_uuid(identity::Kind::PartInstance, project.symbols()[0].component).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0099).to_string();
+
+    let by_symbol_uuid =
+        json!({"sheet":root,"object":{"symbol":symbol_uuid},"text":"Symbol UUID","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_symbol_uuid).is_ok());
+
+    let by_pin_uuid = json!({"sheet":root,"object":{"pin":{"symbol":symbol_uuid,"terminal":"1"}},"text":"Pin UUID","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_pin_uuid).is_ok());
+
+    let by_handle =
+        json!({"sheet":root,"object":{"symbol":symbol_handle},"text":"Legacy handle","author":"Ada","expected_revision":session.revision()});
+    assert!(session.execute(crate::review_comments::ADD, &by_handle).is_ok());
+
+    let wrong_kind = session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"symbol":component_uuid},"text":"Wrong kind","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap_err();
+    assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{wrong_kind:?}");
+
+    let missing = session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"sheet":root,"object":{"pin":{"symbol":missing_uuid,"terminal":"1"}},"text":"Missing","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap_err();
+    assert!(matches!(missing, CommandError::NotFound(_)), "{missing:?}");
+
+    let serialized = project.editor_command_params(
+        crate::review_comments::ADD,
+        &json!({"sheet":root,"object":{"pin":{"symbol":symbol_handle,"terminal":"1"}},"text":"Pin","author":"Ada","expected_revision":0}),
+    );
+    assert_eq!(serialized["object"]["pin"]["symbol"], symbol_uuid);
+}
+
+#[test]
+fn variant_population_and_overrides_accept_component_uuid_keys_and_refuse_collisions() {
+    use crate::board::assembly::variants::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION};
+    let mut session = fixture();
+    let variant = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Proto","expected_revision":session.revision()})).unwrap();
+    let project = session.snapshot().unwrap();
+    let component = project.symbols()[0].component;
+    let component_handle = format!("component-{component}");
+    let component_uuid = project.object_uuid(identity::Kind::PartInstance, component).unwrap().to_string();
+    let symbol_uuid = project.object_uuid(identity::Kind::Symbol, project.symbols()[0].ordinal).unwrap().to_string();
+    let missing_uuid = uuid::Uuid::from_u128(0xdead_beef_cafe_babe_0000_0000_0000_0077).to_string();
+    let map = |entries: Vec<(String, Value)>| Value::Object(entries.into_iter().collect());
+
+    // UUID key succeeds for both population and overrides.
+    session
+        .execute(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_uuid.clone(), json!(false))]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .execute(
+            SET_VARIANT_OVERRIDES,
+            &json!({"variant":variant,"overrides":map(vec![(component_uuid.clone(), json!({"value":"4.7k"}))]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // Deprecated component-N handle key still succeeds, and stale deleted-component keys stay clearable.
+    session
+        .execute(
+            SET_VARIANT_POPULATION,
+            &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(true)), ("component-9999".into(), Value::Null)]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .execute(
+            SET_VARIANT_OVERRIDES,
+            &json!({"variant":variant,"overrides":map(vec![(component_handle.clone(), Value::Null), ("component-9999".into(), Value::Null)]),"expected_revision":session.revision()}),
+        )
+        .unwrap();
+
+    // Unknown, wrong-kind, and duplicate handle+UUID keys are refused.
+    for (command, field, payload) in [
+        (SET_VARIANT_POPULATION, "population", json!(false)),
+        (SET_VARIANT_OVERRIDES, "overrides", json!({"value":"10k"})),
+    ] {
+        let missing_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(missing_uuid.clone(), payload.clone())])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let missing = session.execute(command, &missing_body).unwrap_err();
+        assert!(matches!(missing, CommandError::NotFound(_)), "{command}: {missing:?}");
+
+        let wrong_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(symbol_uuid.clone(), payload.clone())])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let wrong_kind = session.execute(command, &wrong_body).unwrap_err();
+        assert!(matches!(wrong_kind, CommandError::InvalidParams(_)), "{command}: {wrong_kind:?}");
+
+        let collision_body = map(vec![
+            ("variant".into(), json!(variant)),
+            (field.into(), map(vec![(component_handle.clone(), payload.clone()), (component_uuid.clone(), payload)])),
+            ("expected_revision".into(), json!(session.revision())),
+        ]);
+        let collision = session.execute(command, &collision_body).unwrap_err();
+        assert!(matches!(collision, CommandError::InvalidParams(_)), "{command}: {collision:?}");
+    }
+
+    let serialized = project.editor_command_params(
+        SET_VARIANT_POPULATION,
+        &json!({"variant":variant,"population":map(vec![(component_handle.clone(), json!(false))]),"expected_revision":0}),
+    );
+    assert_eq!(serialized["population"][&component_uuid], false);
+    assert!(serialized["population"].get(&component_handle).is_none());
 }

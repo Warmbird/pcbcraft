@@ -145,8 +145,9 @@ unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component` (the
 `component-N` display handle, not its permanent UUID), its `reference` before
-the edit, `field` (`reference`, `value`, a field ID or `footprint`) and `old`
-and `new`, null when absent. `dry_run: true` validates the
+the edit, `field` (`reference`, `value`, `pcbcraft:tolerance` with percent
+text, a field ID, `alternates` or `footprint`) and `old` and `new`, null when
+absent (`alternates` lists are `[]` when empty). `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before

@@ -420,7 +420,10 @@ no part instance to apply to. Edit the linked copy's physical geometry while
 keeping the exact pad identities, then choose **Apply to part instance** in the
 Footprint Editor's Library menu or Library ribbon tab (or run
 `app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
-/ `library.apply_local_footprint` in headless or live MCP).
+/ `library.apply_local_footprint` in headless or live MCP; both accept the part
+instance's permanent UUID as `part_instance` alongside deprecated `component-N`
+handles, and report the `component-N` display handle in the reply's
+`part_instance` field).
 
 **Edit copy** records the exact source library, footprint ID and revision in the
 `forked_footprint` field of the draft. Preview and Apply reject that draft if the
@@ -476,8 +479,9 @@ Previews are read-only and also run in read-only headless sessions.
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
 for the chosen `instances` (a nonempty list of distinct part instance UUIDs from
 `library.available_revisions`). Use the `expected_revision` from project
-inspection. The result lists the exact old and new pins, candidate digest and
-changed text per instance without making an edit. In both preview and apply
+inspection. The result lists the exact old and new pins, candidate digest,
+changed text and whether the drawing changed (`drawing_changed`) per instance
+without making an edit. In both preview and apply
 results, `changes[].part_instance` is a display handle (`component-N`), not a
 permanent UUID. Pass the returned `preview` fingerprint with the same parameters to
 `library.apply_adoption`. It refuses a different change set and otherwise makes

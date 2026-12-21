@@ -611,7 +611,12 @@ pub(crate) const COMMANDS: [Command; 27] = [
         title: "Preview Project-only footprint variant",
         summary: "Preview a Project-only footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
         params: &[
-            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param {
+                name: "part_instance",
+                summary: "Part instance UUID from library.available_revisions or project inspection",
+                required: true,
+                kind: ParamKind::PartId,
+            },
             Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             Param {
                 name: "expected_revision",
@@ -626,7 +631,12 @@ pub(crate) const COMMANDS: [Command; 27] = [
         title: "Apply Project-only footprint variant",
         summary: "Apply a Project-only footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
         params: &[
-            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param {
+                name: "part_instance",
+                summary: "Part instance UUID from library.available_revisions or project inspection",
+                required: true,
+                kind: ParamKind::PartId,
+            },
             Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             crate::EXPECTED_REVISION,
         ],
