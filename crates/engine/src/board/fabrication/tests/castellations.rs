@@ -448,7 +448,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         },
         nets::{CREATE_PAIR, ClassTarget, PROMOTE, State, new_pair_id},
     };
-    let item = castellated_module_item(true);
+    let item = module_with_pads(true, |pad| pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000);
     let definition = item.footprint().unwrap();
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -496,7 +496,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
         crate::ADD_DRAWING,
         &json!({
             "layer":outline_layer,"closed":true,
-            "points":[{"x_nm":200_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":200_000,"y_nm":20_000_000}],
+            "points":[{"x_nm":200_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":0},{"x_nm":20_000_000,"y_nm":22_000_000},{"x_nm":200_000,"y_nm":22_000_000}],
             "expected_revision":s.revision()
         }),
     )
@@ -550,7 +550,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
 
     let start_pos = json!({"footprint":fp_id,"pad":"1"});
     let start_neg = json!({"footprint":fp_id,"pad":"2"});
-    let centerline = [Point { x_nm: 3_000_000, y_nm: 1_905_000 }, Point { x_nm: 10_000_000, y_nm: 1_905_000 }];
+    let centerline = [Point { x_nm: 3_000_000, y_nm: 2_850_000 }, Point { x_nm: 10_000_000, y_nm: 2_850_000 }];
 
     // Under default 300 um edge clearance, routing resolves the on-board contact and enforces ordinary track edge clearance.
     let bundle_err = s
@@ -569,7 +569,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
             ROUTE_PAIR,
             &json!({
                 "pair":pair,"layer":front,"centerline":centerline,"width_nm":150_000,"gap_nm":200_000,
-                "start_positive":{"footprint":fp_id,"pad":"1","at":{"x_nm":0,"y_nm":1_270_000}},
+                "start_positive":{"footprint":fp_id,"pad":"1","at":{"x_nm":0,"y_nm":1_900_000}},
                 "start_negative":start_neg,"expected_revision":s.revision()
             }),
         )
