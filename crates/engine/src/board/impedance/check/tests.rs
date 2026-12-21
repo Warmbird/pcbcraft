@@ -791,10 +791,7 @@ fn worker_upload_streams_oversized_records_within_step_budget() {
     let job = s.prepare_impedance_width_check(&params).unwrap();
     let (steps, first_fragment_step, max_units, max_pads, max_bytes, actual) = run_worker_upload(&job);
     assert_eq!(first_fragment_step, Some(1));
-    assert!(
-        steps >= crate::board::user_artwork::MAX_ARTWORK / 32,
-        "512 artwork entries must stream across at least 16 steps, got {steps}"
-    );
+    assert!(steps >= crate::board::user_artwork::MAX_ARTWORK / 32, "512 artwork entries must stream across at least 16 steps, got {steps}");
     assert!(max_units <= 32, "max-artwork upload must stay within 32 units/step, got {max_units}");
     assert!(max_pads <= 32);
     assert!(max_bytes <= 64 * 1024);

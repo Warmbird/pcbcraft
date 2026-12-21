@@ -461,11 +461,7 @@ impl Upload {
                 if let Some(profile) = self.project.board.impedance_profiles.get(self.index) {
                     if self.subphase == 0 {
                         let empty = profile.layers.is_empty();
-                        let record = WireRecord::ProfileHeader {
-                            id: profile.id,
-                            name: profile.name.clone(),
-                            target: profile.target.clone(),
-                        };
+                        let record = WireRecord::ProfileHeader { id: profile.id, name: profile.name.clone(), target: profile.target.clone() };
                         self.push_record(&record)?;
                         if empty {
                             self.index += 1;
@@ -606,7 +602,8 @@ impl Upload {
                                 return Ok((1, 0));
                             }
                             let (stripped, has_more) = strip_pad_stack(pad);
-                            let record = WireRecord::FootprintPadOverride(Box::new(WirePadOverride { pad_number: pad_number.clone(), pad: stripped }));
+                            let record =
+                                WireRecord::FootprintPadOverride(Box::new(WirePadOverride { pad_number: pad_number.clone(), pad: stripped }));
                             self.push_record(&record)?;
                             if has_more {
                                 self.override_pad_stream = Some(PadStream { stage: 1, offset: 0 });
