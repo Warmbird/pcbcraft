@@ -6,7 +6,7 @@ use crate::board::{
     local_nets::{LocalNets, Row},
     track, zones,
 };
-use pcbcraft_geometry::planar::Operation;
+use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use std::sync::Arc;
 
 pub(super) fn plan(
@@ -145,11 +145,43 @@ fn conflicts(before: BoardView<'_>, after: BoardView<'_>, zones: &[Uuid], at: Po
                     missing = missing.boolean(&island.region, Operation::Difference).map_err(|e| invalid(e.to_string()))?;
                 }
             }
-            if let Some([x, y, _, _]) = missing.bounds_nm() {
-                let at = Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+            if let Some(at) = clip_witness(&missing) {
                 conflicts.push(json!({"at":at,"message":"Copper clearance or board boundary would clip the filled artwork"}));
             }
         }
     }
     Ok(conflicts)
+}
+
+/// Pick a real point on a clipped island (preferring an interior point, falling back to an exact
+/// boundary vertex) rather than an aggregate bounding-box corner that may sit in intact copper.
+fn clip_witness(missing: &Regions) -> Option<Point> {
+    if missing.is_empty() {
+        return None;
+    }
+    let to_point = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+    for island in missing.islands() {
+        let mesh = island.display_mesh(5_000).ok();
+        if let Some(mesh) = &mesh {
+            for &[a, b, c] in &mesh.triangles {
+                let (va, vb, vc) = (mesh.vertices_nm[a as usize], mesh.vertices_nm[b as usize], mesh.vertices_nm[c as usize]);
+                let candidate = to_point([(va[0] + vb[0] + vc[0]) / 3., (va[1] + vb[1] + vc[1]) / 3.]);
+                if island.contains([candidate.x_nm, candidate.y_nm]).ok().flatten() == Some(true) {
+                    return Some(candidate);
+                }
+            }
+        }
+        if let Ok(boundaries) = island.boundaries()
+            && let Some(edge) = boundaries.first().and_then(|boundary| boundary.outer.first())
+        {
+            let start = match *edge {
+                Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+            };
+            return Some(to_point(start));
+        }
+        if let Some(&vertex) = mesh.as_ref().and_then(|mesh| mesh.vertices_nm.first()) {
+            return Some(to_point(vertex));
+        }
+    }
+    missing.bounds_nm().map(|[x, y, _, _]| to_point([x, y]))
 }

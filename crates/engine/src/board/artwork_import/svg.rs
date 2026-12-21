@@ -363,7 +363,7 @@ impl Walk<'_> {
         let source = self.location(node);
         let contours =
             traced.into_iter().map(|(points, closed)| Contour { points, closed, source: source.clone(), edge_entities: Vec::new() }).collect();
-        self.parsed.shapes.push(Shape { contours, fill_rule: rule });
+        self.parsed.shapes.push(Shape { contours, fill_rule: rule, atomic_entity: None });
         Ok(())
     }
 }

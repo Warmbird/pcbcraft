@@ -259,6 +259,8 @@ pub(crate) struct Contour {
 pub(crate) struct Shape {
     contours: Vec<Contour>,
     fill_rule: FillRule,
+    /// Single source entity whose loops must all survive placement together (DXF HATCH).
+    atomic_entity: Option<usize>,
 }
 
 /// Something the file draws that the import can't represent, and where.
@@ -584,7 +586,7 @@ struct Ring {
 ///
 /// # Errors
 /// Refuses empty artwork and artwork reaching outside the board coordinate range.
-fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize>) -> Result<Vec<Ring>, CommandError> {
+fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize>) -> Result<(Vec<Ring>, Vec<(usize, Finding)>), CommandError> {
     let sign = if options.mirror { -1. } else { 1. };
     let scaled = |p: P| [p[0] * sign * options.scale, p[1] * options.scale];
     let mut bounds: Option<(P, P)> = None;
@@ -605,7 +607,10 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
     };
     let limit = crate::schematic::MAX_CENTER_NM as f64;
     let mut rings = Vec::new();
+    let mut damaged_hatches = Vec::new();
     for (shape_index, shape) in shapes.iter().enumerate() {
+        let mut shape_rings = Vec::with_capacity(shape.contours.len());
+        let mut collapsed = false;
         for contour in &shape.contours {
             let mut placed_raw: Vec<Point> = Vec::with_capacity(contour.points.len());
             for &point in &contour.points {
@@ -639,9 +644,15 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                     points.pop();
                 }
             }
-            if points.len() < 2 || (closed && points.len() < 3) {
-                // A collapsed region is not a stroke: opening it would create a track.
-                *notes.entry("contours collapsed at board resolution left out".into()).or_default() += 1;
+            let collapsed_contour =
+                points.len() < 2 || (closed && (points.len() < 3 || (shape.atomic_entity.is_some() && twice_area(&points) == 0)));
+            if collapsed_contour {
+                if shape.atomic_entity.is_some() {
+                    collapsed = true;
+                } else {
+                    // A collapsed region is not a stroke: opening it would create a track.
+                    *notes.entry("contours collapsed at board resolution left out".into()).or_default() += 1;
+                }
                 continue;
             }
             let mut entities = Vec::new();
@@ -650,10 +661,23 @@ fn place(shapes: &[Shape], options: &Options, notes: &mut BTreeMap<String, usize
                     entities.push(entity);
                 }
             }
-            rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index, entities });
+            shape_rings.push(Ring { points, closed, source: contour.source.clone(), shape: shape_index, entities });
+        }
+        if let Some(entity) = shape.atomic_entity
+            && collapsed
+        {
+            if shape_rings.is_empty() {
+                *notes.entry("contours collapsed at board resolution left out".into()).or_default() += shape.contours.len();
+            } else {
+                // Keep HATCH loops atomic: never emit an outer loop after a hole collapsed on the grid.
+                let location = shape.contours.first().map(|contour| contour.source.clone()).unwrap_or_default();
+                damaged_hatches.push((entity, Finding { what: "hatch boundary loop collapsed at board resolution".into(), location }));
+            }
+        } else {
+            rings.extend(shape_rings);
         }
     }
-    Ok(rings)
+    Ok((rings, damaged_hatches))
 }
 
 /// Split a path into drawings of at most `limit` points that meet end to end. A closed path that
@@ -1035,7 +1059,30 @@ fn plan(project: &Project, view: BoardView<'_>, text: &str, options: &Options) -
         }
     }
     let mut notes = std::mem::take(&mut parsed.notes);
-    let rings = place(&parsed.shapes, options, &mut notes)?;
+    let (rings, damaged_hatches) = place(&parsed.shapes, options, &mut notes)?;
+    if !damaged_hatches.is_empty() {
+        let mut collapsed_skipped = Vec::with_capacity(damaged_hatches.len());
+        for (entity, finding) in damaged_hatches {
+            collapsed_skipped.push(format!("{}: {}", finding.what, finding.location));
+            if let Some(row) = parsed.entities.get_mut(entity) {
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("error_mm");
+                }
+                row["status"] = json!("dropped");
+                row["reason"] = json!(finding.what);
+            }
+            parsed.unsupported.push(finding);
+        }
+        if !options.skip_unsupported {
+            let mut hint =
+                "Convert them in the source program, or pass skip_unsupported to import the rest; the reply lists what was left out.".to_owned();
+            if let Some(layers) = &layer_hint {
+                hint.push('\n');
+                hint.push_str(layers);
+            }
+            return Err(refusal("This artwork contains elements the import can't represent:", &collapsed_skipped, Some(&hint)));
+        }
+    }
     let mut present = vec![false; parsed.entities.len()];
     for ring in &rings {
         if !mask || ring.closed {

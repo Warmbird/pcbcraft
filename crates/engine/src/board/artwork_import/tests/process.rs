@@ -872,3 +872,141 @@ fn hatch_style_controls_nested_copper_and_mask_regions() {
         assert_eq!(rows[1]["status"], "exact", "{rows:?}");
     }
 }
+
+/// Two diagonally separated foreign pads inside an imported copper zone must report a witness on
+/// an actual clipped patch rather than the aggregate bounding-box corner in intact copper.
+#[test]
+fn clipped_pour_reports_witness_on_actual_clipped_patch() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (index, (x_nm, y_nm)) in [(5_000_000_i64, 15_000_000_i64), (15_000_000_i64, 5_000_000_i64)].into_iter().enumerate() {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let component = s.project().unwrap().symbols[index].component;
+        s.apply(
+            crate::board::assignment::ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(
+            crate::board::assignment::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":format!("component-{component}"),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(
+        crate::board::INITIALIZE_BOARD_SETUP,
+        &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    drc::tests::outline(&mut s);
+    let top = copper_layers(&s)[0];
+    let square: &[(i32, &str)] =
+        &[(0, "LWPOLYLINE"), (70, "1"), (10, "0"), (20, "0"), (10, "20"), (20, "0"), (10, "20"), (20, "20"), (10, "0"), (20, "20")];
+    let text = dxf_text(&[square], Some("4"));
+    let mut params = json!({"format":"dxf","layer":top,"text":text,"origin":pt(0, 20_000_000),"dry_run":true});
+    let preview = import(&mut s, params.clone()).unwrap();
+    let conflicts = preview["artwork_import"]["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let at = &conflicts[0]["at"];
+    let (x, y) = (at["x_nm"].as_i64().unwrap(), at["y_nm"].as_i64().unwrap());
+    let near_first = (x - 5_000_000).abs() <= 2_000_000 && (y - 15_000_000).abs() <= 2_000_000;
+    let near_second = (x - 15_000_000).abs() <= 2_000_000 && (y - 5_000_000).abs() <= 2_000_000;
+    assert!(near_first || near_second, "witness ({x}, {y}) must lie on a clipped patch near (5,15) or (15,5) mm, not (5,5)");
+    params["dry_run"] = json!(false);
+    let refused = message(import(&mut s, params).unwrap_err());
+    assert!(refused.contains("clip"), "{refused}");
+    assert!(refused.contains(&at.to_string()), "refusal must report the same witness {at}: {refused}");
+}
+
+/// A solid HATCH whose inner hole collapses on the nanometre board grid must not silently emit its
+/// surviving outer loop as exact: it refuses by default and drops as a whole under
+/// `skip_unsupported` while importing a valid companion shape on both copper and mask.
+#[test]
+fn hatch_with_grid_collapsing_hole_refuses_or_drops_whole_entity() {
+    let damaged_hatch: &[(i32, &str)] = &[
+        (0, "HATCH"),
+        (70, "1"),
+        (91, "2"),
+        // Outer 10x10 mm square
+        (92, "3"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "0"),
+        (20, "0"),
+        (10, "10"),
+        (20, "0"),
+        (10, "10"),
+        (20, "10"),
+        (10, "0"),
+        (20, "10"),
+        (97, "0"),
+        // Inner 0.4 nm-wide slit from x=2 to 2.0000004 mm, y=2 to 4 mm (collapses to 2 grid points)
+        (92, "2"),
+        (72, "0"),
+        (73, "1"),
+        (93, "4"),
+        (10, "2"),
+        (20, "2"),
+        (10, "2.0000004"),
+        (20, "2"),
+        (10, "2.0000004"),
+        (20, "4"),
+        (10, "2"),
+        (20, "4"),
+        (97, "0"),
+        (75, "0"),
+    ];
+    let companion: &[(i32, &str)] =
+        &[(0, "LWPOLYLINE"), (70, "1"), (10, "12"), (20, "0"), (10, "14"), (20, "0"), (10, "14"), (20, "2"), (10, "12"), (20, "2")];
+    let text = dxf_text(&[damaged_hatch, companion], Some("4"));
+
+    for is_copper in [false, true] {
+        let mut s = session();
+        drc::tests::outline(&mut s);
+        let dest = if is_copper {
+            copper_layers(&s)[0]
+        } else {
+            view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Mask && l.side == Some(crate::board::setup::Side::Front)).unwrap().id
+        };
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let refused = message(import(&mut s, json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000)})).unwrap_err());
+        assert!(refused.contains("hatch boundary loop collapsed at board resolution"), "{refused}");
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+        let applied = import(
+            &mut s,
+            json!({"format":"dxf","layer":dest,"text":text,"origin":pt(10_000_000, 25_000_000),"skip_unsupported":true}),
+        )
+        .unwrap()["artwork_import"]
+            .clone();
+        let rows = applied["entities"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["status"], "dropped", "{rows:?}");
+        assert!(rows[0]["reason"].as_str().unwrap().contains("hatch boundary loop collapsed at board resolution"), "{rows:?}");
+        assert!(rows[0].get("max_error_nm").is_none());
+        assert_eq!(rows[1]["status"], "exact", "{rows:?}");
+        let skipped = applied["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0]["what"].as_str().unwrap().contains("hatch boundary loop collapsed at board resolution"), "{skipped:?}");
+
+        if is_copper {
+            assert_eq!(view(&s).zones().len(), 1);
+            let poured = view(&s).fill_for_check().unwrap();
+            let has_copper = |p: [i64; 2]| poured.zones.iter().flat_map(|z| &z.islands).any(|i| i.region.contains(p).unwrap() == Some(true));
+            assert!(!has_copper([15_000_000, 20_000_000]), "damaged hatch outer must not be emitted");
+            assert!(has_copper([23_000_000, 24_000_000]), "companion shape must be emitted");
+        } else {
+            let drawings = drawings_on(&s, dest);
+            assert_eq!(drawings.len(), 1);
+            let mask_area: i128 = drawings.iter().map(|d| twice_area(&d.points).abs()).sum();
+            assert_eq!(mask_area, 2 * 4 * 1_000_000_000_000, "only the 2x2 mm companion opening may be emitted");
+            let output = view(&s).fabrication_outputs().unwrap();
+            let gerber = output.iter().find(|file| file.name.ends_with("-Mask_Top.gbr")).unwrap();
+            assert_eq!(gerber.contents.matches("G36*").count(), 1);
+        }
+    }
+}

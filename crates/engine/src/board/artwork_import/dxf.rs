@@ -204,10 +204,10 @@ pub(super) fn read(text: &str, options: &ReadOptions<'_>) -> Result<Parsed, Stri
     // SOLID and TRACE add material, even inside another filled entity. Only loose
     // boundaries toggle parity. Ignore nested positive rings to avoid duplicate pours.
     if !solids.is_empty() {
-        parsed.shapes.push(Shape { contours: solids, fill_rule: FillRule::Ignore });
+        parsed.shapes.push(Shape { contours: solids, fill_rule: FillRule::Ignore, atomic_entity: None });
     }
     if !contours.is_empty() {
-        parsed.shapes.push(Shape { contours, fill_rule: FillRule::EvenOdd });
+        parsed.shapes.push(Shape { contours, fill_rule: FillRule::EvenOdd, atomic_entity: None });
     }
     Ok(parsed)
 }
@@ -284,7 +284,7 @@ impl Reader<'_> {
             })
             .collect();
         match fill_rule {
-            Some(fill_rule) => self.parsed.shapes.push(Shape { contours, fill_rule }),
+            Some(fill_rule) => self.parsed.shapes.push(Shape { contours, fill_rule, atomic_entity: Some(index) }),
             None if matches!(entity.kind, "SOLID" | "TRACE") => self.solids.extend(contours),
             None => self.contours.extend(contours),
         }
