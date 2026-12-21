@@ -1,5 +1,5 @@
 use super::*;
-use crate::{INITIALIZE_BOARD_SETUP, schematic::Point, wire::MAX_CENTER_NM};
+use crate::{INITIALIZE_BOARD_SETUP, schematic::{MAX_CENTER_NM, Point}};
 
 fn pt(x_nm: i64, y_nm: i64) -> Value {
     json!({"x_nm":x_nm,"y_nm":y_nm})
@@ -82,7 +82,7 @@ fn kind_and_region_terms_round_trip_and_select_format_5() {
         let record: Record = serde_json::from_str(&encoded).unwrap();
         assert_eq!(record.format, TERM_FORMAT);
         assert_eq!(record.content_format(), Some(TERM_FORMAT));
-        assert_eq!(record.sets.is_some(), true);
+        assert!(record.sets.is_some());
         assert_eq!(&decode(record).unwrap(), &cat);
         for earlier_fmt in [LAYER_FORMAT, SET_FORMAT] {
             assert!(refuse(encoded.replace(TERM_FORMAT, earlier_fmt)).contains(TERM_FORMAT));
@@ -124,7 +124,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
     edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4})).unwrap();
     let board = board_id(&s);
     let layers: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
-    let power = class(&mut s, "Power");
+    let project_plain = create(&mut s, definition("Project plain", "clearance_nm", json!({}), 100_000));
     let plain = create(&mut s, definition("Board plain", "clearance_nm", json!({"boards":[board]}), 150_000));
     let combined = create(
         &mut s,
@@ -145,7 +145,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
     );
     assert_eq!(rules(&s).iter().find(|r| r.id == combined).unwrap().scope.level(), Level::Board);
 
-    let resolve = |layer: Option<Uuid>, kind: Option<&str>, at: Option<Value>| -> Value {
+    let resolve = |s: &mut Session, layer: Option<Uuid>, kind: Option<&str>, at: Option<Value>| -> Value {
         let mut q = json!({"board":board,"kind":"clearance_nm","mode":"full"});
         if let Some(l) = layer {
             q["layer"] = json!(l);
@@ -166,7 +166,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
         ("track", pt(1_000_000, 500_000)),
         ("pad", pt(5_000_000, 5_000_000)),
     ] {
-        let res = resolve(Some(layers[0]), Some(kind), Some(point));
+        let res = resolve(&mut s, Some(layers[0]), Some(kind), Some(point));
         assert_eq!(res["level"], json!("board"));
         assert_eq!(res["winner"]["id"], json!(combined));
     }
@@ -181,7 +181,7 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
         (Some(layers[0]), None, Some(pt(500_000, 500_000))),              // omitted object_kind skips object_kinds
         (Some(layers[0]), Some("track"), None),                           // omitted at skips regions
     ] {
-        let res = resolve(layer, kind, point);
+        let res = resolve(&mut s, layer, kind, point);
         assert_eq!(res["winner"]["id"], json!(plain));
     }
 
@@ -205,11 +205,18 @@ fn kind_and_region_terms_filter_combined_matches_and_nonmatches_without_changing
             120_000,
         ),
     );
-    let tied_via = resolve(None, Some("via"), None);
+    let tied_via = resolve(&mut s, None, Some("via"), None);
     assert_eq!(tied_via["winner"]["id"], json!(tighter));
     assert_eq!(tied_via["winner"]["value_nm"], json!(500_000));
     assert_eq!(tied_via["contributors"].as_array().unwrap().len(), 3);
-    let _ = (looser, power);
+    assert_ne!(looser, tighter);
+
+    // Removing the board plain rule shows that an omitted object_kind skips higher-level kind-scoped
+    // board rules and falls back to the project-level plain rule.
+    edit(&mut s, REMOVE, json!({"rule":plain})).unwrap();
+    let fallback = resolve(&mut s, None, None, None);
+    assert_eq!(fallback["level"], json!("project"));
+    assert_eq!(fallback["winner"]["id"], json!(project_plain));
 
     // Equal-ranked conflicting preferences produce an explicit conflict without UUID picking a winner.
     create(
