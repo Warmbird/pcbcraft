@@ -27,6 +27,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "multiply_driven",
             "pin_conflict",
             "voltage_rating",
+            "capacitor_polarity",
             "reference_designators",
             "multi_unit_consistency",
         ]
@@ -36,8 +37,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
     assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
     assert_eq!(rules()[6].title, "Voltage ratings");
-    assert_eq!(rules()[7].title, "Duplicate and unannotated references");
-    assert_eq!(rules()[8].title, "Multi-unit consistency");
+    assert_eq!(rules()[7].title, "Capacitor polarity");
+    assert_eq!(rules()[8].title, "Duplicate and unannotated references");
+    assert_eq!(rules()[9].title, "Multi-unit consistency");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -67,6 +69,9 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[8].title, rules()[8].title);
     assert_eq!(report.rules[8].total_findings, 0);
     assert!(!report.rules[8].truncated);
+    assert_eq!(report.rules[9].title, rules()[9].title);
+    assert_eq!(report.rules[9].total_findings, 0);
+    assert!(!report.rules[9].truncated);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -671,7 +676,7 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(i, part);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[7];
+    let rule_run = &report.rules[8];
     assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);
@@ -1453,7 +1458,7 @@ fn multi_unit_consistency_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(second.ordinal, second);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[8];
+    let rule_run = &report.rules[9];
     assert_eq!(rule_run.rule, MULTI_UNIT_CONSISTENCY.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);

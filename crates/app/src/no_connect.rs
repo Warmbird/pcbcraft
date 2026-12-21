@@ -679,6 +679,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
+        erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -783,6 +784,7 @@ fn show_waived_row(ui: &mut Ui, project: Option<&Project>, waived: &Waived, acti
             ("pin conflict".into(), summary, position)
         }
         Finding::VoltageRating(finding) => (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from)),
+        Finding::CapacitorPolarity(finding) => (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from)),
         Finding::ReferenceDesignators(finding) => {
             let reference = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
             let name = match finding.parts.as_slice() {
@@ -969,6 +971,9 @@ impl PcbApp {
         let buses = current_report.and_then(|report| report.bus()).map_or(&[][..], |report| report.findings.as_slice());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let labels = pairing.map_or(&[][..], |report| report.findings.as_slice());
+        let polarity = current_report.and_then(|report| report.capacitor_polarity());
+        let polarity_findings = polarity.map_or(&[][..], |report| report.findings.as_slice());
+        let polarity_not_checked = polarity.map_or(&[][..], |report| report.not_checked.as_slice());
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -1029,13 +1034,21 @@ impl PcbApp {
                         let (within, over) = (ratings.total_within_limit, ratings.total_findings);
                         ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
                     }
+                    let unchecked_polarity = polarity.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = polarity.filter(|r| r.total_not_checked > 0 || r.total_findings > 0) {
+                        ui.label(format!(
+                            "Capacitor polarity: {} reversed · {unchecked_polarity} not checked ({} shown)",
+                            report.total_findings,
+                            report.not_checked.len()
+                        ));
+                    }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -1060,6 +1073,7 @@ impl PcbApp {
                     + ref_report.map_or(0, |report| report.findings.len())
                     + multi_unit_report.map_or(0, |report| report.findings.len())
                     + nets.len()
+                    + polarity_findings.len()
                     + rating_findings.len();
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
@@ -1075,6 +1089,8 @@ impl PcbApp {
                 + labels.len()
                 + rating_findings.len()
                 + rating_not_checked.len()
+                + polarity_findings.len()
+                + polarity_not_checked.len()
                 + waived_rows.len()
                 + stale_rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
@@ -1216,6 +1232,52 @@ impl PcbApp {
                         continue;
                     }
                     offset -= rating_not_checked.len();
+                    if offset < polarity_findings.len() {
+                        let finding = &polarity_findings[offset];
+                        let action = ui.push_id(index, |ui| {
+                            ui.set_min_height(row_height);
+                            report_label(ui, finding.message.clone());
+                            let mut action = None;
+                            ui.horizontal(|ui| {
+                                let handle = format!("erc_report:report:{revision}:row:{index}:show");
+                                let show = input.is_some() && !finding.appearances.is_empty();
+                                if controls::named_button(ui, show, format!("Show {}", finding.reference), handle).clicked()
+                                    && let Some(at) = finding.appearances.first()
+                                {
+                                    action = Some(RowAction::Navigate(Navigation::from(at)));
+                                }
+                                let id = FindingId { key: finding.key.clone(), sheet: None };
+                                if controls::named_button(ui, input.is_some(), "Waive…", waiver_target("waive", &id)).clicked() {
+                                    action = Some(RowAction::Waive(id, finding.message.clone()));
+                                }
+                            });
+                            action
+                        });
+                        record(action.inner);
+                        continue;
+                    }
+                    offset -= polarity_findings.len();
+                    if offset < polarity_not_checked.len() {
+                        let part = &polarity_not_checked[offset];
+                        let action = ui.push_id(index, |ui| {
+                            ui.set_min_height(row_height);
+                            report_label(ui, part.message.clone());
+                            let mut action = None;
+                            ui.horizontal(|ui| {
+                                let handle = format!("erc_report:report:{revision}:row:{index}:show");
+                                let show = input.is_some() && !part.appearances.is_empty();
+                                if controls::named_button(ui, show, format!("Show {}", part.reference), handle).clicked()
+                                    && let Some(at) = part.appearances.first()
+                                {
+                                    action = Some(RowAction::Navigate(Navigation::from(at)));
+                                }
+                            });
+                            action
+                        });
+                        record(action.inner);
+                        continue;
+                    }
+                    offset -= polarity_not_checked.len();
                     if offset < waived_rows.len() {
                         let action = ui.push_id(index, |ui| {
                             ui.set_min_height(row_height);

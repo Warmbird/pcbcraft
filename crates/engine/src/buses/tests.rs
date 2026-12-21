@@ -245,8 +245,9 @@ fn unnamed_bus_is_one_warning() {
             "multiply_driven",
             "pin_conflict",
             "voltage_rating",
+            "capacitor_polarity",
             "reference_designators",
-            "multi_unit_consistency"
+            "multi_unit_consistency",
         ]
     );
 }
