@@ -115,6 +115,28 @@ fn invalid_length_limits_are_refused_without_mutation() {
     assert_eq!(inspect(&mut session, &target)["min_length_nm"], 25_000_000);
 }
 
+/// A scoped patch validates against the surviving bound and never clears the voltage.
+#[test]
+fn length_limits_patch_validates_against_the_retained_bound() {
+    let (mut session, _, target) = named_net();
+    let voltage = json!({"magnitude":{"value":"3.3","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
+    let initial = json!({"working_voltage":voltage,"max_length_nm":25});
+    session.apply(SET, &request(&session, &target, &initial)).unwrap();
+    let before = session.snapshot().unwrap();
+    let mut patch = request(&session, &target, &json!({"min_length_nm":26}));
+    patch["only"] = json!("length_limits");
+    assert!(session.apply(SET, &patch).is_err());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    patch["intent"]["min_length_nm"] = json!(25);
+    session.apply(SET, &patch).unwrap();
+    patch["intent"] = json!({"max_length_nm":null});
+    assert!(session.apply(SET, &patch).is_err(), "stale edit");
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":voltage,"min_length_nm":25,"max_length_nm":25}));
+    patch["expected_revision"] = json!(session.revision());
+    session.apply(SET, &patch).unwrap();
+    assert_eq!(inspect(&mut session, &target), json!({"working_voltage":voltage,"min_length_nm":25}));
+}
+
 /// The net's saved registry record, in the schematic-only project's entry document.
 fn saved_record(docs: &Documents, net: uuid::Uuid) -> Value {
     let document: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();

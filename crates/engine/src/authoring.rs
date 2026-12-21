@@ -17,7 +17,7 @@ mod symbol_source_tests;
 use crate::{
     board::definition as footprint,
     library,
-    schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
+    schematic::{ElectricalType, Point, Shape, SwapGroups, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
 pub use operations::{next_number, number_in_use};
@@ -63,6 +63,8 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 /// Format 19 requires a castellated pad and allows all format 18 features.
 const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/19";
+/// A version-12 symbol draft with explicit pin or gate swap groups.
+const SWAP_GROUP_FORMAT: &str = "pcbcraft-library-item/20";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -306,6 +308,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     /// Optional model binding. Its terminal IDs and parameters are validated when publishing a symbol.
     pub simulation: Option<library::SimulationBinding>,
+    #[serde(default, skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: SwapGroups,
     pub unit: String,
     /// Native drawing order, whose first entry remains the default independently of the active editor unit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -681,6 +685,7 @@ impl Item {
             defaults: None,
             category: None,
             simulation: None,
+            swap_groups: SwapGroups::default(),
             unit: "main".into(),
             unit_order: Vec::new(),
             other_units: BTreeMap::new(),
@@ -839,6 +844,7 @@ impl Item {
         item.category = definition.category.clone();
         item.simulation = definition.simulation.clone();
         item.original_source = definition.source.clone();
+        item.swap_groups = definition.swap_groups().clone();
         item.allocation.object = 0;
         for unit in &definition.units {
             let mut consumed = std::collections::BTreeSet::new();
@@ -877,6 +883,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
+            library::SWAP_GROUP_FORMAT => item.format = SWAP_GROUP_FORMAT.into(),
             library::SYMBOL_FORMAT_V10 => item.format = SIMULATION_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V11 => item.format = SEMICONDUCTOR_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
@@ -1132,6 +1139,7 @@ impl Item {
                 SIMULATION_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V10,
                 SEMICONDUCTOR_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V11,
                 SOURCED_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V9,
+                SWAP_GROUP_FORMAT => library::SWAP_GROUP_FORMAT,
                 WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
                 SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
                 EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
@@ -1153,6 +1161,9 @@ impl Item {
             }
             if let Some(binding) = &self.simulation {
                 value["simulation"] = json!(binding);
+            }
+            if !self.swap_groups.is_empty() {
+                value["swap_groups"] = json!(self.swap_groups);
             }
             if draft {
                 library::read_saved_draft(value.clone())?;
@@ -1238,6 +1249,7 @@ impl Item {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | SWAP_GROUP_FORMAT
                 ) =>
             {
                 MAX_EXACT_SYMBOL_OBJECTS
@@ -1267,6 +1279,7 @@ impl Item {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
         let limit = self.max_objects();
+        let grouped = self.format == SWAP_GROUP_FORMAT;
         if !matches!(
             self.format.as_str(),
             FORMAT
@@ -1281,6 +1294,7 @@ impl Item {
                 | USER_ARTWORK_ITEM_FORMAT
                 | SIMULATION_SYMBOL_FORMAT
                 | SEMICONDUCTOR_SYMBOL_FORMAT
+                | SWAP_GROUP_FORMAT
                 | WINDOWED_PASTE_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
@@ -1288,12 +1302,18 @@ impl Item {
                 | PAD_NET_AREA_ITEM_FORMAT
                 | FINISHED_HOLE_ITEM_FORMAT
                 | CASTELLATED_ITEM_FORMAT
-        ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+        ) || grouped == self.swap_groups.is_empty()
+            || (grouped && self.kind != Kind::Symbol)
+            || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && self.original_source.is_some()
-                && !matches!(self.format.as_str(), SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT))
+                && !matches!(
+                    self.format.as_str(),
+                    SOURCED_SYMBOL_FORMAT | SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT
+                ))
             || (self.simulation.is_some()
-                && (self.kind != Kind::Symbol || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT)))
+                && (self.kind != Kind::Symbol
+                    || !matches!(self.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT)))
             || (self.kind == Kind::Symbol
                 && matches!(
                     self.format.as_str(),
@@ -1333,6 +1353,7 @@ impl Item {
                     | SOURCED_SYMBOL_FORMAT
                     | SIMULATION_SYMBOL_FORMAT
                     | SEMICONDUCTOR_SYMBOL_FORMAT
+                    | SWAP_GROUP_FORMAT
             ) && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
@@ -1423,6 +1444,10 @@ impl Item {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
         let scope = footprint::HeightKeyScope::enter();
+        let raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if let Some(swap_groups) = raw.get("swap_groups") {
+            crate::library::validate_swap_groups_json(swap_groups)?;
+        }
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
         let heights =
@@ -1455,6 +1480,14 @@ impl Item {
     /// MCP and other callers that pass item data rather than a file.
     pub fn decode_file(bytes: &[u8]) -> Result<Self, String> {
         Self::decode(bytes).map_err(|error| not_an_item(bytes, &error))
+    }
+
+    /// Whether the two differ at most in their allocation counters, which Undo keeps counting.
+    fn same_content(&self, other: &Self) -> bool {
+        if self.allocation == other.allocation {
+            return self == other;
+        }
+        Self { allocation: other.allocation, ..self.clone() } == *other
     }
 
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
@@ -1508,6 +1541,8 @@ impl Item {
 pub struct Session {
     item: Arc<Item>,
     saved: Option<Arc<Item>>,
+    /// What an editor created on its own when it was opened, see [`Self::starter`].
+    starter: Option<Arc<Item>>,
     undo: Vec<Arc<Item>>,
     redo: Vec<Arc<Item>>,
     revision: u64,
@@ -1527,6 +1562,7 @@ impl Session {
         let item = Arc::new(item);
         Ok(Self {
             saved: saved.then(|| item.clone()),
+            starter: None,
             item,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1538,6 +1574,15 @@ impl Session {
             published_symbol: None,
         })
     }
+    /// Start the document that an editor shows when nothing is open yet. Nobody made it, so it
+    /// isn't dirty until an edit changes it, and Undo back to it leaves nothing to save. It has
+    /// no saved content either: `inspect` gives no saved revision, and saving works as for any new
+    /// item.
+    pub fn starter(item: Item) -> Result<Self, String> {
+        let mut session = Self::new(item, false)?;
+        session.starter = Some(session.item.clone());
+        Ok(session)
+    }
     /// Retain immutable data for rendering or an in-flight save.
     pub fn snapshot(&self) -> Arc<Item> {
         self.item.clone()
@@ -1546,9 +1591,15 @@ impl Session {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// A download or an older save cannot clear newer unsaved changes.
+    /// Whether this is a [`Self::starter`] that was never saved and holds what it started with, so
+    /// closing it loses nothing.
+    pub fn untouched(&self) -> bool {
+        self.saved.is_none() && self.starter.as_ref().is_some_and(|starter| self.item.same_content(starter))
+    }
+    /// A download or an older save cannot clear newer unsaved changes. A [`Self::starter`] that was
+    /// never saved is clean while its content is what it started with.
     pub fn dirty(&self) -> bool {
-        self.saved.as_ref() != Some(&self.item)
+        self.saved.as_ref().map_or_else(|| !self.untouched(), |saved| saved != &self.item)
     }
     /// Whether an authored transaction can be undone without restoring project history.
     pub fn can_undo(&self) -> bool {
@@ -1670,6 +1721,7 @@ impl Session {
                                 | SOURCED_SYMBOL_FORMAT
                                 | SIMULATION_SYMBOL_FORMAT
                                 | SEMICONDUCTOR_SYMBOL_FORMAT
+                                | SWAP_GROUP_FORMAT
                         ) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
@@ -1794,7 +1846,9 @@ impl Session {
                                 next.category = category;
                             }
                             if let Some(source) = settings.source {
-                                if source.is_some() && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT) {
+                                if source.is_some()
+                                    && !matches!(next.format.as_str(), SIMULATION_SYMBOL_FORMAT | SEMICONDUCTOR_SYMBOL_FORMAT | SWAP_GROUP_FORMAT)
+                                {
                                     next.format = SOURCED_SYMBOL_FORMAT.into();
                                 }
                                 next.original_source = source;
@@ -1944,6 +1998,7 @@ impl Session {
                         | SOURCED_SYMBOL_FORMAT
                         | SIMULATION_SYMBOL_FORMAT
                         | SEMICONDUCTOR_SYMBOL_FORMAT
+                        | SWAP_GROUP_FORMAT
                 ) && next.has_alternate_functions()
                 {
                     next.format = PIN_FUNCTION_FORMAT.into();
@@ -2472,6 +2527,28 @@ mod tests {
         assert!(s.snapshot().objects.contains_key(&4));
         s.mark_saved(before);
         assert!(s.dirty());
+    }
+    /// A starter is clean until an edit, and clean again once Undo takes every edit back. It never
+    /// counts as saved, and after a save it is an ordinary document.
+    #[test]
+    fn a_starter_is_dirty_only_while_it_is_edited() {
+        for kind in [Kind::Symbol, Kind::Footprint] {
+            let mut s = Session::starter(Item::new(kind).unwrap()).unwrap();
+            assert!(!s.dirty());
+            assert_eq!(s.inspect()["saved_content_revision"], Value::Null);
+            let object = *s.snapshot().objects.keys().next().unwrap();
+            s.execute(0, Action::Delete { objects: vec![object] }).unwrap();
+            assert!(s.dirty());
+            let edited = s.snapshot();
+            s.execute(1, Action::Undo).unwrap();
+            assert!(!s.dirty());
+            s.execute(2, Action::Redo).unwrap();
+            assert!(s.dirty());
+            s.mark_saved(edited);
+            s.execute(3, Action::Undo).unwrap();
+            assert!(s.dirty(), "the saved item differs from the starter");
+            assert!(Session::new(Item::new(kind).unwrap(), false).unwrap().dirty(), "a new item that was asked for");
+        }
     }
     /// Native terminal checks and deterministic encoding apply to symbol authoring too.
     #[test]

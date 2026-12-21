@@ -8,7 +8,7 @@
 //! (a net with other than two pads, unrouted or ambiguous copper, an ambiguous net identity or a
 //! net missing from the board) is reported as unchecked with the reason, never passed.
 
-use super::{Findings, Kind, Point, Violation, mm};
+use super::{Findings, Kind, Point, Violation};
 use crate::{
     board::{
         clearance::BoardGeometry,
@@ -17,7 +17,7 @@ use crate::{
         route_length::{MemberLength, measure_two_pad_net_in},
         view::{BoardView, NetCounterparts},
     },
-    nets::{NetAddress, State, intent::LengthKind},
+    nets::{NetAddress, intent::LengthKind},
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 /// The record family that owns length limits, as `rules.kinds` names it.
 const OWNER: &str = "electrical_intent";
+const BASIS: &str = "Two-pad track and swept arc centerlines, excluding via barrels";
 
 /// The authored length limit a `net_length` or `net_length_unchecked` finding is about, with the
 /// lengths that were measured.
@@ -32,6 +33,10 @@ const OWNER: &str = "electrical_intent";
 pub struct LengthFinding {
     /// Which authored limit: its owner, kind and net.
     pub rule: LengthRule,
+    /// Same compared path as `pcb.measure_routes`, not the whole-net copper total.
+    pub basis: &'static str,
+    /// Sum of crossed barrel heights, when known. Not part of `length_nm`.
+    pub barrel_length_nm: Option<i64>,
     /// The authored limit.
     pub limit_nm: i64,
     /// Routed track and arc length between the net's two pads; `None` when unchecked.
@@ -68,6 +73,14 @@ pub enum LengthTarget {
     },
 }
 
+impl LengthRule {
+    /// The editor shows only the message, not the structured finding.
+    fn selector(self) -> String {
+        let LengthTarget::Net { address } = self.target;
+        format!("{}.{} on {}/{:?}:{}/{}", self.owner, self.kind.as_str(), address.project, address.scope.kind, address.scope.id, address.net)
+    }
+}
+
 /// Shared per-board inputs built once when at least one net carries a length limit.
 struct PreparedLengthInputs {
     copper: BoardCopperIndex,
@@ -82,7 +95,7 @@ struct PreparedLengthInputs {
 /// measures at most `budget` limited nets in registry order (minimum before maximum), reusing
 /// the caller's prepared [`BoardGeometry`] and captured zone fill.
 pub(super) struct LengthCheck {
-    limited: Vec<(Uuid, Vec<(LengthKind, i64)>)>,
+    limited: Vec<crate::board::rules::NetLengths>,
     next: usize,
     prepared: Option<PreparedLengthInputs>,
 }
@@ -90,16 +103,8 @@ pub(super) struct LengthCheck {
 impl LengthCheck {
     /// Collect limited active and ambiguous nets in registry order and prepare shared lookup
     /// tables when at least one net has a length limit.
-    pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
-        let limited: Vec<(Uuid, Vec<(LengthKind, i64)>)> = view
-            .project()
-            .net_registry
-            .records
-            .iter()
-            .filter(|record| matches!(record.state, State::Active {} | State::Ambiguous { .. }))
-            .map(|record| (record.id, record.authored_intent.length_limits().collect::<Vec<_>>()))
-            .filter(|(_, limits)| !limits.is_empty())
-            .collect();
+    pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, effective: &crate::board::rules::Effective) -> Self {
+        let limited = effective.net_lengths.clone();
         let prepared = (!limited.is_empty())
             .then(|| PreparedLengthInputs { copper: BoardCopperIndex::new(view, geometry), counterparts: view.net_counterparts() });
         Self { limited, next: 0, prepared }
@@ -137,19 +142,43 @@ impl LengthCheck {
         };
         let project = view.project();
         let copper = BoardCopper::from_prepared(view, geometry, fill.cloned(), &prepared.copper);
-        let (id, scope) = (project.id(), project.net_scope());
         let end = self.next.saturating_add(budget).min(self.limited.len());
-        for (net, limits) in &self.limited[self.next..end] {
-            let measured = measure_two_pad_net_in(project, view, Ok(&copper), &prepared.counterparts, *net);
-            for &(kind, limit_nm) in limits {
-                let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: NetAddress { project: id, scope, net: *net } } };
-                if let Some(finding) = finding(geometry, &measured, *net, rule, limit_nm) {
+        for entry in &self.limited[self.next..end] {
+            let address = entry.address;
+            let measured = measure_two_pad_net_in(project, view, Ok(&copper), &prepared.counterparts, address.net);
+            for &(kind, limit_nm) in &entry.limits {
+                let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address } };
+                if let Some(finding) = finding(geometry, &measured, address.net, rule, limit_nm) {
                     found.push(finding);
                 }
             }
         }
         self.next = end;
         self.next >= self.limited.len()
+    }
+}
+
+/// Board-wide geometry refusal must also account for the specific limits not checked.
+pub(super) fn unsupported(effective: &crate::board::rules::Effective, reason: &str, found: &mut Findings) {
+    for entry in &effective.net_lengths {
+        for &(kind, limit_nm) in &entry.limits {
+            let rule = LengthRule { owner: OWNER, kind, target: LengthTarget::Net { address: entry.address } };
+            let message = format!("Rule {} ({limit_nm} nm) was not checked (unsupported): {reason}. {BASIS}.", rule.selector());
+            found.push(unchecked(rule, limit_nm, message, Point { x_nm: 0, y_nm: 0 }, Vec::new()));
+        }
+    }
+}
+
+fn unchecked(rule: LengthRule, limit_nm: i64, message: String, at: Point, items: Vec<String>) -> Violation {
+    Violation {
+        kind: Kind::NetLengthUnchecked,
+        message,
+        at,
+        items,
+        clearance: None,
+        nets: Vec::new(),
+        measure: None,
+        length: Some(LengthFinding { rule, basis: BASIS, barrel_length_nm: None, limit_nm, length_nm: None, with_vias_nm: None, deviation_nm: None }),
     }
 }
 
@@ -171,15 +200,12 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
     };
     let Some(length_nm) = measured.length_nm.filter(|_| measured.status == "measured") else {
         let reason = if measured.reasons.is_empty() { measured.status.to_owned() } else { measured.reasons.join("; ") };
-        return Some(Violation {
-            kind: Kind::NetLengthUnchecked,
-            message: format!("The {role} length {} of net {name} was not checked ({}): {reason}", mm(limit_nm as f64), measured.status),
-            at,
-            items,
-            clearance: None,
-            nets: Vec::new(),
-            length: Some(LengthFinding { rule, limit_nm, length_nm: None, with_vias_nm: None, deviation_nm: None }),
-        });
+        let message = format!(
+            "The {role} length {limit_nm} nm of net {name} was not checked ({}): {reason}. {BASIS}. Rule: {}.",
+            measured.status,
+            rule.selector()
+        );
+        return Some(unchecked(rule, limit_nm, message, at, items));
     };
     let deviation_nm = length_nm - limit_nm;
     let (broken, side) = match rule.kind {
@@ -193,17 +219,19 @@ fn finding(geometry: &BoardGeometry, measured: &MemberLength, net: Uuid, rule: L
     Some(Violation {
         kind: Kind::NetLength,
         message: format!(
-            "Net {name} is {} long, {} {side} its {role} of {}",
-            mm(length_nm as f64),
-            mm(deviation_nm.abs() as f64),
-            mm(limit_nm as f64)
+            "Net {name} is {length_nm} nm long, {} nm {side} its {role} of {limit_nm} nm. {BASIS}. Rule: {}.",
+            deviation_nm.abs(),
+            rule.selector()
         ),
         at,
         items,
         clearance: None,
         nets: Vec::new(),
+        measure: Some(super::Measure::new(length_nm as f64, limit_nm)),
         length: Some(LengthFinding {
             rule,
+            basis: BASIS,
+            barrel_length_nm: measured.with_vias_nm.map(|total| total - length_nm),
             limit_nm,
             length_nm: Some(length_nm),
             with_vias_nm: measured.with_vias_nm,

@@ -101,6 +101,10 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(page, view),
+            None => Findings::new(page),
+        };
         CheckJob {
             source: CheckSource {
                 fill_authority: fill.authority,
@@ -126,7 +130,7 @@ impl Session {
             cursor: (0, 1),
             work: 0,
             projection: Default::default(),
-            found: Findings::new(page),
+            found,
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
@@ -491,7 +495,7 @@ impl CheckJob {
             }
             14 => {
                 if let Some(g) = &self.geometry {
-                    let check = self.length_check.get_or_insert_with(|| super::length::LengthCheck::new(view, g));
+                    let check = self.length_check.get_or_insert_with(|| super::length::LengthCheck::new(view, g, &self.source.effective));
                     if !check.step(view, g, self.zone_fill.as_ref(), budget, &mut self.found) {
                         return false;
                     }
@@ -539,6 +543,7 @@ mod tests {
         // including the page fields.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
+            #[serde(serialize_with = "crate::board::rules::serialize_resolved")]
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -699,6 +704,7 @@ mod tests {
                 clearance: None,
                 nets: Vec::new(),
                 length: None,
+                measure: None,
             });
             assert!(findings.listed.len() <= MAX_LISTED);
         }
@@ -729,6 +735,7 @@ mod tests {
                 clearance: None,
                 nets: Vec::new(),
                 length: None,
+                measure: None,
             });
             assert!(findings.listed.len() <= bound);
         }

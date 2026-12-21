@@ -1,7 +1,7 @@
 //! One authored working-voltage requirement per net or net class, and the minimum and maximum
 //! routed length of a net. Ownership and transaction policy stay separate from future rule
-//! resolution; neither class membership nor connectivity derives values here. No checker
-//! verifies the voltage yet; the design check measures length limits on the board.
+//! resolution; neither class membership nor connectivity derives values here. ERC compares
+//! declared voltage with part ratings; the design check measures length limits on the board.
 
 use super::{NetAddress, Record, Retirement, Scope, State, graph::Graph};
 use crate::{CommandError, Project, Session};
@@ -88,6 +88,75 @@ struct WorkingVoltage {
     /// Split branches of the reference net known when the declaration was last saved.
     #[serde(default, skip_serializing_if = "is_zero")]
     reference_splits_seen: u32,
+}
+
+impl WorkingVoltage {
+    /// Why the declaration may no longer describe the nets it was made for: one reason for the
+    /// owning net, unless a class owns it, and one for the reference net. Empty while it is current.
+    fn review_reasons(&self, project: &Project, owner: Option<Uuid>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
+            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
+            Some(State::Active {}) => {}
+            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
+            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
+            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
+            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        };
+        if let Some(net) = owner {
+            check(net, self.net_splits_seen, "net");
+        }
+        if let Reference::Net { net } = self.reference {
+            check(net, self.reference_splits_seen, "reference");
+        }
+        reasons
+    }
+}
+
+/// The working voltage that applies to a net, for checks that compare it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Declared {
+    /// Neither the net nor one of its classes declares a voltage.
+    Missing,
+    /// The declaration needs review, or the net's classes declare different voltages.
+    Unclear,
+    /// Canonical decimal volts against a net, or against Earth without one. `peak` values go both ways.
+    Voltage { volts: String, peak: bool, reference: Option<Uuid> },
+}
+
+impl Project {
+    /// The voltage declared on an active net itself, else the one its classes agree on. A class
+    /// that measures against this very net says nothing about it.
+    pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {
+        let Some(record) = self.net_registry.record(net) else { return Declared::Missing };
+        let resolve = |voltage: &WorkingVoltage, owner: Option<Uuid>| {
+            if !voltage.review_reasons(self, owner).is_empty() {
+                return Declared::Unclear;
+            }
+            let reference = match voltage.reference {
+                Reference::Earth {} => None,
+                Reference::Net { net } => Some(net),
+            };
+            Declared::Voltage { volts: voltage.magnitude_volts.0.clone(), peak: voltage.basis == VoltageBasis::PeakAc, reference }
+        };
+        if let Some(voltage) = &record.authored_intent.voltage {
+            return resolve(voltage, Some(net));
+        }
+        let mut agreed = Declared::Missing;
+        for binding in &record.class_bindings {
+            let Some(voltage) = self.net_classes.get(binding.class).and_then(|class| class.authored_intent.voltage.as_ref()) else { continue };
+            if matches!(voltage.reference, Reference::Net { net: reference } if reference == net) {
+                continue;
+            }
+            let declared = resolve(voltage, None);
+            match &agreed {
+                Declared::Missing => agreed = declared,
+                earlier if *earlier != declared => return Declared::Unclear,
+                _ => {}
+            }
+        }
+        agreed
+    }
 }
 
 /// Omit an empty split baseline so declarations on unsplit nets keep their saved shape.
@@ -526,8 +595,14 @@ impl IntentV1 {
                 if matches!(target, Target::NetClass { .. }) {
                     return Err(CommandError::InvalidParams("Length limits are authored on a net, not a net class.".into()));
                 }
-                let (min_length_nm, max_length_nm, length_splits_seen) =
-                    Self::checked_lengths(input.min_length_nm.flatten(), input.max_length_nm.flatten(), project, target)?;
+                // A scoped edit patches just the named bounds. Explicit null clears one;
+                // an empty section still clears both, including on a historical owner.
+                let previous = target.existing(project, false)?;
+                let (min, max) = match (input.min_length_nm, input.max_length_nm) {
+                    (None, None) => (None, None),
+                    (min, max) => (min.unwrap_or(previous.min_length_nm), max.unwrap_or(previous.max_length_nm)),
+                };
+                let (min_length_nm, max_length_nm, length_splits_seen) = Self::checked_lengths(min, max, project, target)?;
                 let before = target.existing(project, min_length_nm.is_some() || max_length_nm.is_some())?;
                 let intent = Self { voltage: before.voltage.clone(), min_length_nm, max_length_nm, length_splits_seen };
                 Ok((before, intent))
@@ -556,7 +631,7 @@ impl IntentV1 {
 
     /// Report where an authored requirement came from and whether it still describes current
     /// nets. Inspection itself does not verify board compliance (the design check measures length
-    /// limits on a board, while working voltage has no checker yet). An owner or reference that
+    /// limits on a board, while ERC uses the declared voltage for rating checks). An owner or reference that
     /// was split (even when one branch kept its UUID), merged, left ambiguous, retired by
     /// resolution or removed keeps the original declaration and reference but flags it for review;
     /// nothing is redirected.
@@ -593,24 +668,12 @@ impl IntentV1 {
     /// baseline on length limits. Used by the Working voltage editor so it never prompts to
     /// reaffirm length limits that it does not edit.
     fn voltage_requirement(&self, project: &Project, target: Target) -> Value {
-        let Some(voltage) = &self.voltage else {
-            return Value::Null;
+        let Some(voltage) = &self.voltage else { return Value::Null };
+        let (source, owner) = match target {
+            Target::Net { address } => ("authored_on_net", Some(address.net)),
+            Target::NetClass { .. } => ("authored_on_net_class", None),
         };
-        let mut reasons = Vec::new();
-        let source = match target {
-            Target::Net { address } => {
-                if let Some(reason) = net_review_reason(project, address.net, voltage.net_splits_seen, "net") {
-                    reasons.push(reason);
-                }
-                "authored_on_net"
-            }
-            Target::NetClass { .. } => "authored_on_net_class",
-        };
-        if let Reference::Net { net } = voltage.reference
-            && let Some(reason) = net_review_reason(project, net, voltage.reference_splits_seen, "reference")
-        {
-            reasons.push(reason);
-        }
+        let reasons = voltage.review_reasons(project, owner);
         requirement_json(source, reasons)
     }
 
@@ -786,6 +849,18 @@ impl Project {
     pub fn inspect_working_voltage_requirement(&self, target: &Value) -> Result<Value, CommandError> {
         let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
         Ok(target.existing(self, false)?.voltage_requirement(self, target))
+    }
+
+    /// Read the length section's review state independently of voltage and its reference.
+    pub fn inspect_length_requirement(&self, target: &Value) -> Result<Value, CommandError> {
+        let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
+        let intent = target.existing(self, false)?;
+        let Target::Net { address } = target else { return Ok(Value::Null) };
+        if intent.length_limits().next().is_none() {
+            return Ok(Value::Null);
+        }
+        let reasons = net_review_reason(self, address.net, intent.length_splits_seen, "net").into_iter().collect();
+        Ok(requirement_json("authored_on_net", reasons))
     }
 
     /// Share one read path between the command adapter and in-process editors.

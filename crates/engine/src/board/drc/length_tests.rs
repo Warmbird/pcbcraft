@@ -152,7 +152,7 @@ fn routed_net_over_its_maximum_reports_the_deviation_and_rule() {
     assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Maximum));
     assert_eq!((detail.limit_nm, detail.length_nm, detail.deviation_nm), (25_000_000, Some(length), Some(5_000_000)));
     assert_eq!(detail.with_vias_nm, Some(length), "the route crosses no via");
-    assert!(finding.message.contains("30.000 mm") && finding.message.contains("5.000 mm over its maximum of 25.000 mm"), "{}", finding.message);
+    assert!(finding.message.contains("30000000 nm long, 5000000 nm over its maximum of 25000000 nm"), "{}", finding.message);
     assert!(nets[0].ends.contains(&finding.at), "the finding sits on an end pad: {:?}", finding.at);
     let tracks: Vec<String> = view(&session).tracks().iter().map(|track| track.id.to_string()).collect();
     let (pads, path) = finding.items.split_at(2);
@@ -170,6 +170,126 @@ fn routed_net_over_its_maximum_reports_the_deviation_and_rule() {
     assert_eq!(command["counts"]["net_length"], 1);
 }
 
+fn check_both(session: &Session) -> Report {
+    let direct = check(session);
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(job.take_report().unwrap(), direct);
+    direct
+}
+
+/// The full route belongs in the finding, but not in the continuation key. Replay both
+/// checkers' serialized cursors across the measured and unchecked findings.
+#[test]
+fn long_length_route_cursor_round_trips() {
+    let (mut session, nets) = two_nets();
+    let [a, b] = nets[0].ends;
+    let layer = copper_layers(&session)[0];
+    let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm - 199_000_000 };
+    for end in [a, b] {
+        let mut points: Vec<_> = (0..=199).map(|i| Point { x_nm: end.x_nm, y_nm: end.y_nm - i * 1_000_000 }).collect();
+        points.push(middle);
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    for net in &nets {
+        limit(&mut session, net, json!({"max_length_nm":25_000_000}));
+    }
+    let full = session.check_design(&json!({})).unwrap();
+    let findings = full["violations"].as_array().unwrap();
+    let start = findings.iter().position(|v| v["kind"] == "net_length").unwrap();
+    assert_eq!(findings[start]["items"].as_array().unwrap().len(), 402);
+    assert_eq!(findings[start + 1]["kind"], "net_length_unchecked");
+    let mut params = json!({"offset":start,"limit":1});
+    for (index, expected) in findings.iter().enumerate().skip(start).take(2) {
+        let direct = session.check_design(&params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(1000) {}
+        let resumed = json!(job.take_report().unwrap());
+        assert_eq!(resumed, direct);
+        assert_eq!(direct["offset"], index);
+        assert_eq!(direct["violations"], json!([expected]));
+        if index == start {
+            assert!(resumed["next"].as_str().unwrap().len() <= super::MAX_CURSOR_LEN);
+            params = json!({"after":resumed["next"],"limit":1});
+        }
+    }
+}
+
+/// A semicircle exceeds its chord. Comparing the chord would miss this finding.
+#[test]
+fn length_limits_use_the_swept_arc_centerline() {
+    let (mut session, nets) = two_nets();
+    let [a, b] = nets[0].ends;
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let center = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+    let arc = json!({"id":uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000001),"layer":layer,"width_nm":200_000,"center":center,"start":a,"end":b,"direction":"clockwise"});
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let chord = b.x_nm - a.x_nm;
+    let swept = (std::f64::consts::PI * chord as f64 / 2.).round() as i64;
+    limit(&mut session, &nets[0], json!({"max_length_nm":chord}));
+    let report = check_both(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!(detail.length_nm, Some(swept));
+    assert_eq!(detail.deviation_nm, Some(swept - chord));
+    assert!(detail.basis.contains("swept arc"));
+}
+
+/// A route changing layers twice reports both barrels separately. They cannot break an exact bound.
+#[test]
+fn length_limits_exclude_via_barrels() {
+    let (mut session, nets) = two_nets();
+    let board = view(&session).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut session, board);
+    let layers = copper_layers(&session);
+    let [a, b] = nets[0].ends;
+    let left = Point { x_nm: a.x_nm, y_nm: a.y_nm - 3_000_000 };
+    let right = Point { x_nm: b.x_nm, y_nm: left.y_nm };
+    for at in [left, right] {
+        session
+            .apply(
+                crate::ADD_VIA,
+                &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for (layer, points) in [(layers[0], [a, left]), (layers[1], [left, right]), (layers[0], [right, b])] {
+        session.apply(ADD_TRACKS, &json!({"layer":layer,"points":points,"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    }
+    let length = b.x_nm - a.x_nm + 6_000_000;
+    limit(&mut session, &nets[0], json!({"max_length_nm":length-1}));
+    let report = check_both(&session);
+    let found = length_findings(&report);
+    assert_eq!(found.len(), 1);
+    let detail = found[0].length.as_ref().unwrap();
+    assert_eq!((detail.length_nm, detail.barrel_length_nm, detail.deviation_nm), (Some(length), Some(3_100_000), Some(1)));
+    let message = &found[0].message;
+    assert!(message.contains(&format!("{length} nm long, 1 nm over its maximum of {} nm", length - 1)), "{message}");
+    assert!(message.contains("electrical_intent.max_length_nm"));
+    let address = nets[0].address;
+    assert!(message.contains(&format!("{}/{:?}:{}/{}", address.project, address.scope.kind, address.scope.id, address.net)));
+
+    // A waiver keyed only by route objects cannot distinguish the two bounds.
+    assert!(!found[0].can_be_waived());
+    let revision = session.revision();
+    let args = json!({"board":view(&session).target.board,"finding":found[0],"reason":"Allow excess","expected_revision":revision});
+    assert!(session.apply(super::waivers::WAIVE_FINDING, &args).is_err());
+    assert_eq!(session.revision(), revision);
+    limit(&mut session, &nets[0], json!({"min_length_nm":length+1,"max_length_nm":length+1}));
+    let shorter = check_both(&session);
+    let minimum = length_findings(&shorter);
+    assert_eq!(minimum.len(), 1);
+    assert_eq!(minimum[0].items, found[0].items);
+    assert!(!minimum[0].can_be_waived());
+    let message = &minimum[0].message;
+    assert!(message.contains(&format!("{length} nm long, 1 nm under its minimum of {} nm", length + 1)), "{message}");
+    assert!(message.contains("electrical_intent.min_length_nm"));
+    limit(&mut session, &nets[0], json!({"min_length_nm":length,"max_length_nm":length}));
+    assert!(length_findings(&check_both(&session)).is_empty());
+}
+
 /// A net shorter than its minimum is reported with a negative deviation; a net within both
 /// limits, including one exactly at a limit, is not reported.
 #[test]
@@ -184,7 +304,7 @@ fn minimum_is_checked_and_lengths_within_limits_pass() {
     assert_eq!(found[0].kind, Kind::NetLength);
     assert_eq!(detail.rule, rule(&nets[0], intent::LengthKind::Minimum));
     assert_eq!((detail.length_nm, detail.deviation_nm), (Some(length), Some(-5_000_000)));
-    assert!(found[0].message.contains("5.000 mm under its minimum of 35.000 mm"), "{}", found[0].message);
+    assert!(found[0].message.contains("5000000 nm under its minimum of 35000000 nm"), "{}", found[0].message);
 
     for limits in [
         json!({"min_length_nm":25_000_000,"max_length_nm":35_000_000}),

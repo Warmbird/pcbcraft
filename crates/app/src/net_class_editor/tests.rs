@@ -500,6 +500,33 @@ fn equal_clearance_is_labelled_as_matching_the_baseline() {
     assert!(h.query_by_label_contains("Active · My constraint").is_some());
 }
 
+/// The Rules host edits both bounds without rounding or replacing the owner's voltage.
+#[test]
+fn length_limits_page_edits_and_clears_bounds() {
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    app.run(pcbcraft_engine::net_labels::ADD, &json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let label = app.session.project().unwrap().net_labels()[0].object_id();
+    app.views.active.schematic.selection.net_labels.insert(label);
+    app.begin_net_rules();
+    h.run();
+    click(&mut h, "Net lengths");
+    let target = {
+        let Dialog::Rules(edit) = &h.state().dialog else { panic!("rules") };
+        edit.owners[edit.voltage.as_ref().unwrap().owner].target.clone()
+    };
+    replace(&mut h, "Maximum length", "25 mm");
+    click(&mut h, "Save length limits");
+    replace(&mut h, "Minimum length", "25 mm");
+    click(&mut h, "Save length limits");
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"], json!({"min_length_nm":25_000_000,"max_length_nm":25_000_000,"working_voltage":null}));
+    click(&mut h, "Clear both limits");
+    click(&mut h, "Save length limits");
+    let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(report["intent"], json!({"working_voltage":null}));
+}
+
 /// A designer declares a working voltage on a selected schematic net in Rules, reads its
 /// source and unverified status, and sees a needs-review notice after the reference net is
 /// deleted. Saving a new value keeps the retained reference. Each save is one Undo step and
