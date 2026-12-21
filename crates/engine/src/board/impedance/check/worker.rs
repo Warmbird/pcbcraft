@@ -653,6 +653,8 @@ impl Upload {
                 let Some(baseline) = &self.project.board.baseline else {
                     self.phase = 7;
                     self.index = 0;
+                    self.subphase = 0;
+                    self.sub_index = 0;
                     return Ok((1, 0));
                 };
                 if let Some(net) = baseline.nets.get(self.index) {
@@ -690,31 +692,75 @@ impl Upload {
                 } else if self.needs_intent {
                     self.phase = 7;
                     self.index = 0;
+                    self.subphase = 0;
+                    self.sub_index = 0;
                     Ok((1, 0))
                 } else {
                     self.done = true;
                     Ok((1, 0))
                 }
             }
-            // Phase 7: net registry records (for unbaselined boards or explicit via assignments).
+            // Phase 7: net registry records (for unbaselined boards or explicit via assignments),
+            // streaming ambiguous branches and retired successors within the remaining budget.
             7 => {
                 if (self.needs_intent || self.project.board.baseline.is_none())
                     && let Some(rec) = self.project.net_registry.records.get(self.index)
                 {
-                    let record = WireRecord::NetRecord(Box::new(WireNetRecord {
-                        id: rec.id,
-                        generated_number: rec.generated_number,
-                        primary: rec.primary.clone(),
-                        fallbacks: rec.fallbacks.clone(),
-                        state: rec.state.clone(),
-                    }));
-                    self.push_record(&record)?;
-                    self.index += 1;
+                    if self.subphase == 0 {
+                        let (state, has_history) = match &rec.state {
+                            crate::nets::State::Active {} => (WireNetState::Active, false),
+                            crate::nets::State::Ambiguous { snapshot, branches } => {
+                                (WireNetState::Ambiguous { snapshot: snapshot.clone() }, !branches.is_empty())
+                            }
+                            crate::nets::State::Retired { snapshot, reason, successors } => {
+                                (WireNetState::Retired { snapshot: snapshot.clone(), reason: *reason }, !successors.is_empty())
+                            }
+                        };
+                        let record = WireRecord::NetRecord(Box::new(WireNetRecord {
+                            id: rec.id,
+                            generated_number: rec.generated_number,
+                            primary: rec.primary.clone(),
+                            fallbacks: rec.fallbacks.clone(),
+                            state,
+                        }));
+                        self.push_record(&record)?;
+                        if has_history {
+                            self.subphase = 1;
+                            self.sub_index = 0;
+                        } else {
+                            self.index += 1;
+                        }
+                        Ok((1, 0))
+                    } else {
+                        let ids: &[Uuid] = match &rec.state {
+                            crate::nets::State::Ambiguous { branches, .. } => branches,
+                            crate::nets::State::Retired { successors, .. } => successors,
+                            crate::nets::State::Active {} => &[],
+                        };
+                        let total = ids.len();
+                        let end = (self.sub_index + budget).min(total);
+                        let chunk = ids[self.sub_index..end].to_vec();
+                        let cost = chunk.len().max(1);
+                        if !chunk.is_empty() {
+                            self.push_record(&WireRecord::NetRecordHistory(chunk))?;
+                        }
+                        if end >= total {
+                            self.index += 1;
+                            self.subphase = 0;
+                            self.sub_index = 0;
+                        } else {
+                            self.sub_index = end;
+                        }
+                        Ok((cost, 0))
+                    }
                 } else {
                     self.phase = 8;
+                    self.index = 0;
+                    self.subphase = 0;
+                    self.sub_index = 0;
                     self.id_cursor = None;
+                    Ok((1, 0))
                 }
-                Ok((1, 0))
             }
             // Phase 8: schematic components (only for unbaselined boards or explicit via assignments).
             8 => {
@@ -1052,12 +1098,19 @@ struct WireFootprintDefHeader {
 }
 
 #[derive(Serialize, Deserialize)]
+enum WireNetState {
+    Active,
+    Ambiguous { snapshot: SourceCapture },
+    Retired { snapshot: SourceCapture, reason: crate::nets::Retirement },
+}
+
+#[derive(Serialize, Deserialize)]
 struct WireNetRecord {
     id: Uuid,
     generated_number: Option<u32>,
     primary: crate::nets::Anchor,
     fallbacks: Vec<crate::nets::Anchor>,
-    state: crate::nets::State,
+    state: WireNetState,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1196,6 +1249,7 @@ enum WireRecord {
     BaselineNetNames(Vec<String>),
     BaselineNetTerminal { component: u64, terminal: String },
     NetRecord(Box<WireNetRecord>),
+    NetRecordHistory(Vec<Uuid>),
     Component(Box<WireComponent>),
     SymDefHeader(Box<WireSymDefHeader>),
     SymDefPin(Box<WirePin>),
@@ -1439,17 +1493,30 @@ fn decode_stream(stream: &str) -> Result<Project, String> {
             }
             WireRecord::NetRecord(rec) => {
                 let rec = *rec;
+                let state = match rec.state {
+                    WireNetState::Active => crate::nets::State::Active {},
+                    WireNetState::Ambiguous { snapshot } => crate::nets::State::Ambiguous { snapshot, branches: Vec::new() },
+                    WireNetState::Retired { snapshot, reason } => crate::nets::State::Retired { snapshot, reason, successors: Vec::new() },
+                };
                 net_records.push(crate::nets::Record {
                     id: rec.id,
                     generated_number: rec.generated_number,
                     primary: rec.primary,
                     fallbacks: rec.fallbacks,
                     lineage: Vec::new(),
-                    state: rec.state,
+                    state,
                     class_bindings: Vec::new(),
                     authored_intent: Default::default(),
                     appearance: None,
                 });
+            }
+            WireRecord::NetRecordHistory(ids) => {
+                let rec = net_records.last_mut().ok_or("net record history without net record header")?;
+                match &mut rec.state {
+                    crate::nets::State::Ambiguous { branches, .. } => branches.extend(ids),
+                    crate::nets::State::Retired { successors, .. } => successors.extend(ids),
+                    crate::nets::State::Active {} => return Err("net record history on active net record".into()),
+                }
             }
             WireRecord::Component(part) => raw_components.push(*part),
             WireRecord::SymDefHeader(h) => {

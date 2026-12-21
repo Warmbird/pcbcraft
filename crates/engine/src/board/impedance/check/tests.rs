@@ -794,3 +794,190 @@ fn worker_upload_streams_oversized_records_within_step_budget() {
     assert!(max_bytes <= 64 * 1024);
     assert_eq!(actual, expected);
 }
+
+/// Count actual emitted wire-record members (independent of Upload's self-reported cost).
+fn wire_record_actual_members(record: &Value) -> usize {
+    let Some(obj) = record.as_object() else {
+        return 1;
+    };
+    let Some((tag, payload)) = obj.iter().next() else {
+        return 1;
+    };
+    match tag.as_str() {
+        "ProfileLayers"
+        | "FootprintDefNonPlatedHoles"
+        | "FootprintDefMechanicalSlots"
+        | "FootprintDefUserLayers"
+        | "FootprintDefLayerArtwork"
+        | "FootprintDefNetTiePads"
+        | "FootprintDefJumperGroupPads"
+        | "FootprintDefOutlineCutoutPoints"
+        | "FootprintDefOutlineSegmentPoints"
+        | "BaselineNetNames"
+        | "NetRecordHistory"
+        | "SheetWireBends" => payload.as_array().map_or(1, Vec::len),
+        "FootprintMappingChunk" => payload["pads"].as_array().map_or(1, Vec::len),
+        "FootprintDefPadStack" => payload.as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len),
+        "FootprintPadOverrideStack" => {
+            payload["chunk"].as_object().and_then(|m| m.values().next()).and_then(Value::as_array).map_or(1, Vec::len)
+        }
+        _ => 1,
+    }
+}
+
+/// Large net-registry histories (ambiguous branches and retired successors > 32 entries) stream
+/// in bounded slices without embedding ID vectors in the header, keep active and empty-history
+/// records advancing, and match headless execution.
+#[test]
+fn worker_upload_streams_large_net_registry_histories_within_step_budget() {
+    let mut unbaselined = routed_fixture();
+    let front = copper_layers(&unbaselined)[0];
+    let accepted_baseline = unbaselined.project().unwrap().board.baseline.clone().unwrap();
+    let unnamed = view(&unbaselined)
+        .ratsnest()
+        .unwrap()
+        .lines
+        .into_iter()
+        .find(|line| accepted_baseline.net_name(line.net).as_deref() != Some("ACCEPTED"))
+        .unwrap();
+    let (from, to) = (unnamed.from.position, unnamed.to.position);
+    let y = from.y_nm.max(to.y_nm) + 2_000_000;
+    route(&mut unbaselined, front, &[from, Point { x_nm: from.x_nm, y_nm: y }, Point { x_nm: to.x_nm, y_nm: y }, to]).unwrap();
+    let unnamed_pad = format!("{}:{}", unnamed.from.footprint, unnamed.from.pad.number.as_str());
+    set_profiles(&mut unbaselined, json!([profile(PROFILE, "SE50", &[(front, Some(300_000))])]));
+
+    let unnamed_symbol = unbaselined.project().unwrap().symbols[1].id();
+    let rev = unbaselined.revision();
+    unbaselined.apply(crate::nets::PROMOTE, &json!({"anchor": {"symbol": unnamed_symbol, "terminal": "2"}, "expected_revision": rev})).unwrap();
+
+    let mut project = (*unbaselined.snapshot().unwrap()).clone();
+    let capture = crate::board::update::capture_source(&project).unwrap();
+    let ambiguous_branches: Vec<Uuid> = (1..=80u128).map(|i| Uuid::from_u128(0xA000 + i)).collect();
+    let retired_successors: Vec<Uuid> = (1..=80u128).map(|i| Uuid::from_u128(0xB000 + i)).collect();
+    let expected_num = {
+        let registry = Arc::make_mut(&mut project.net_registry);
+        let records = Arc::make_mut(&mut registry.records);
+        let max_num = records.iter().filter_map(|rec| rec.generated_number).max().unwrap_or(0);
+        let active = records
+            .iter_mut()
+            .find(|rec| matches!(rec.state, crate::nets::State::Active {}) && rec.primary.terminal == "2")
+            .expect("promoted unnamed net record");
+        let expected_num = max_num + 7;
+        active.generated_number = Some(expected_num);
+        let template = active.clone();
+        records.push(crate::nets::Record {
+            id: Uuid::from_u128(0x9001),
+            generated_number: Some(max_num + 1),
+            state: crate::nets::State::Ambiguous { snapshot: capture.clone(), branches: ambiguous_branches.clone() },
+            ..template.clone()
+        });
+        records.push(crate::nets::Record {
+            id: Uuid::from_u128(0x9002),
+            generated_number: Some(max_num + 2),
+            state: crate::nets::State::Retired {
+                snapshot: capture.clone(),
+                reason: crate::nets::Retirement::Merged,
+                successors: retired_successors.clone(),
+            },
+            ..template.clone()
+        });
+        records.push(crate::nets::Record {
+            id: Uuid::from_u128(0x9003),
+            generated_number: Some(max_num + 3),
+            state: crate::nets::State::Retired { snapshot: capture, reason: crate::nets::Retirement::Removed, successors: Vec::new() },
+            ..template
+        });
+        records.sort_by_key(|rec| rec.id);
+        expected_num
+    };
+    Arc::make_mut(&mut project.board).baseline = None;
+    project.named_graph = Arc::default();
+    for sheet in Arc::make_mut(&mut project.sheets) {
+        sheet.connectivity = Arc::default();
+    }
+    unbaselined.open_snapshot(Arc::new(project));
+
+    let expected_net = format!("Net-{expected_num:04}");
+    let params = json!({"bindings":[{"copper":unnamed_pad,"profile":PROFILE}]});
+    let expected = unbaselined.execute(CHECK_WIDTHS, &params).unwrap();
+    assert_eq!(expected["impedance_width_check"]["bindings"][0]["net"], expected_net);
+
+    let job = unbaselined.prepare_impedance_width_check(&params).unwrap();
+    let (header, mut upload) = job.worker_upload();
+    let mut docs = std::collections::BTreeMap::<String, Vec<u8>>::new();
+    let mut steps = 0usize;
+    let mut first_fragment_step = None;
+    let mut max_units = 0usize;
+    let mut max_actual_members = 0usize;
+    let mut max_bytes = 0usize;
+    let mut history_chunks = 0usize;
+    let mut emitted_history_ids: Vec<Uuid> = Vec::new();
+    let mut net_record_headers = 0usize;
+    let mut carry = String::new();
+    loop {
+        steps += 1;
+        let mut step_bytes = Vec::new();
+        let done = upload
+            .step(|path, bytes| {
+                if first_fragment_step.is_none() {
+                    first_fragment_step = Some(steps);
+                }
+                max_bytes = max_bytes.max(bytes.len());
+                step_bytes.extend_from_slice(bytes);
+                docs.entry(path.to_owned()).or_default().extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        assert!(upload.last_step_units() > 0 || !step_bytes.is_empty() || done, "worker upload step {steps} must make forward progress");
+        max_units = max_units.max(upload.last_step_units());
+        carry.push_str(std::str::from_utf8(&step_bytes).unwrap());
+        let mut step_actual = 0usize;
+        while let Some(pos) = carry.find('\n') {
+            let line = carry[..pos].to_owned();
+            carry.drain(..=pos);
+            if line.is_empty() {
+                continue;
+            }
+            let record: Value = serde_json::from_str(&line).unwrap();
+            if let Some(rec) = record.get("NetRecord") {
+                net_record_headers += 1;
+                let state = &rec["state"];
+                if let Some(amb) = state.get("Ambiguous") {
+                    assert!(amb.get("branches").is_none(), "NetRecord header must not embed ambiguous branches");
+                }
+                if let Some(ret) = state.get("Retired") {
+                    assert!(ret.get("successors").is_none(), "NetRecord header must not embed retired successors");
+                }
+            }
+            if let Some(ids) = record.get("NetRecordHistory").and_then(Value::as_array) {
+                history_chunks += 1;
+                assert!(!ids.is_empty() && ids.len() <= 32, "NetRecordHistory chunk must contain 1..=32 IDs, got {}", ids.len());
+                for id in ids {
+                    emitted_history_ids.push(Uuid::parse_str(id.as_str().unwrap()).unwrap());
+                }
+            }
+            step_actual += wire_record_actual_members(&record);
+        }
+        assert!(step_actual <= 32, "step {steps} emitted {step_actual} actual members, exceeding 32");
+        max_actual_members = max_actual_members.max(step_actual);
+        if done {
+            break;
+        }
+    }
+    assert!(carry.is_empty(), "stream ended with trailing unterminated record");
+    assert_eq!(first_fragment_step, Some(1));
+    assert!(max_units <= 32, "reported step units must stay within 32, got {max_units}");
+    assert!(max_actual_members <= 32, "actual emitted members per step must stay within 32, got {max_actual_members}");
+    assert!(max_bytes <= 64 * 1024);
+    assert!(net_record_headers >= 4, "expected active, ambiguous, merged-retired and removed-retired records, got {net_record_headers}");
+    assert!(history_chunks >= 6, "80 ambiguous branches + 80 retired successors must stream in >= 6 chunks, got {history_chunks}");
+    assert_eq!(emitted_history_ids.len(), ambiguous_branches.len() + retired_successors.len());
+    let mut expected_ids = ambiguous_branches;
+    expected_ids.extend(retired_successors);
+    assert_eq!(emitted_history_ids, expected_ids);
+
+    let text: std::collections::BTreeMap<_, _> = docs.into_iter().map(|(path, bytes)| (path, String::from_utf8(bytes).unwrap())).collect();
+    let raw = worker::execute(&header, &serde_json::to_string(&text).unwrap()).unwrap();
+    let actual = job.worker_response(&raw).unwrap().unwrap();
+    assert_eq!(actual, expected);
+}
