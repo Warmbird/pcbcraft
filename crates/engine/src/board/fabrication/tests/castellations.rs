@@ -440,15 +440,9 @@ fn castellated_clipboard_copy_remaps_paired_outline_and_leaves_unmatched_unresol
 #[test]
 fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     use crate::{
-        SET_RULES,
-        board::{
-            geometry::Contour,
-            power::resolve_net_membership,
-            rules::Values,
-            track::{bundle_route::ROUTE_BUNDLE, pair_route::ROUTE_PAIR},
-        },
-        nets::{CREATE_PAIR, PROMOTE, State, new_pair_id},
-        rules::ClassTarget,
+        ROUTE_PAIR, SET_RULES,
+        board::{geometry::Contour, power::resolve_net_membership, rules::Values, track::bundle_route::ROUTE_BUNDLE},
+        nets::{CREATE_PAIR, ClassTarget, PROMOTE, State, new_pair_id},
     };
     let mut s = place_castellated_board(&castellated_module_item(true), 0);
     move_edge(&mut s, 200_000, 0);
