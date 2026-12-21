@@ -2464,6 +2464,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         if !reference_format && !curved_vocabulary && !relations_format {
             return Err("board.json: pad_override_format is a board format 83–101 record".into());
         }
+        if impedance_format && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+            return Err("board.json: pad_override_format must be omitted when pad overrides are present".into());
+        }
         if !marker {
             return Err("board.json: pad_override_format must be true when present".into());
         }
