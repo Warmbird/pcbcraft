@@ -2026,17 +2026,8 @@ fn merge_protects_zero_terminal_port_net_referenced_only_by_imported_copper_trac
             {"x_nm":0,"y_nm":0},{"x_nm":40_000_000,"y_nm":0},{"x_nm":40_000_000,"y_nm":40_000_000},{"x_nm":0,"y_nm":40_000_000}
         ]}),
     );
-    let top = s
-        .project()
-        .unwrap()
-        .board_view(s.project().unwrap().board_target().unwrap())
-        .unwrap()
-        .setup()
-        .unwrap()
-        .copper_stack()
-        .next()
-        .unwrap()
-        .layer;
+    let top =
+        s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
 
     // Import an unassigned floating copper pour first: its private zone.id key must not block
     // merging an unrelated bare zero-terminal port net.

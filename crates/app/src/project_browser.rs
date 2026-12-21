@@ -1168,18 +1168,7 @@ mod tests {
             .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
             .unwrap()
             .id;
-        let top = app
-            .session
-            .project()
-            .unwrap()
-            .board_view(target)
-            .unwrap()
-            .setup()
-            .unwrap()
-            .copper_stack()
-            .next()
-            .unwrap()
-            .layer;
+        let top = app.session.project().unwrap().board_view(target).unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
         let rev = app.session.revision();
         app.session
             .apply(

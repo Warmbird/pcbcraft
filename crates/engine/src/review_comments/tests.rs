@@ -560,28 +560,14 @@ fn board_net_comment_locates_track_only_imported_net_and_ignores_floating_zone_k
         ]}),
     )
     .unwrap();
-    let top = s
-        .project()
-        .unwrap()
-        .board_view(s.project().unwrap().board_target().unwrap())
-        .unwrap()
-        .setup()
-        .unwrap()
-        .copper_stack()
-        .next()
-        .unwrap()
-        .layer;
+    let top =
+        s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap().setup().unwrap().copper_stack().next().unwrap().layer;
 
     // Create a schematic net with no placed footprints on the board.
     run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
     run(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0})).unwrap();
     let symbols: Vec<String> = s.project().unwrap().symbols().iter().map(|sym| sym.id().to_owned()).collect();
-    run(
-        &mut s,
-        crate::CONNECT_PINS,
-        json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}),
-    )
-    .unwrap();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}})).unwrap();
     let net_id = s.project().unwrap().net_registry.records[0].id;
 
     // Import an open DXF copper track assigned to that net, plus a floating copper pour.
@@ -599,6 +585,7 @@ fn board_net_comment_locates_track_only_imported_net_and_ignores_floating_zone_k
     assert_eq!(row["exists"], json!(true), "{row}");
 
     // Floating zone's private zone.id key must not resolve as a board net.
-    let floating_anchor = Anchor { place: Place::Board(board), object: Some(Object::Net(floating_id)), at: Point { x_nm: 4_000_000, y_nm: 4_000_000 } };
+    let floating_anchor =
+        Anchor { place: Place::Board(board), object: Some(Object::Net(floating_id)), at: Point { x_nm: 4_000_000, y_nm: 4_000_000 } };
     assert!(!s.project().unwrap().locate_comment(&floating_anchor).exists);
 }

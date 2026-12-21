@@ -1015,26 +1015,33 @@ fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
     let silk = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
     let outline = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let dxf_logo = dxf_text(&[LOGO], Some("4"));
-    let svg_box = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><rect x="1" y="1" width="4" height="4"/></svg>"#;
+    let svg_box =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><rect x="1" y="1" width="4" height="4"/></svg>"#;
 
     let copper_report =
-        import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"].clone();
+        import(&mut s, json!({"format":"dxf","layer":top,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"]
+            .clone();
     assert_eq!(copper_report["tolerance_nm"], COPPER_MASK_DEFAULT_TOLERANCE_NM);
 
     let mask_report =
-        import(&mut s, json!({"format":"dxf","layer":mask,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"].clone();
+        import(&mut s, json!({"format":"dxf","layer":mask,"text":dxf_logo,"origin":pt(0,20_000_000),"dry_run":true})).unwrap()["artwork_import"]
+            .clone();
     assert_eq!(mask_report["tolerance_nm"], COPPER_MASK_DEFAULT_TOLERANCE_NM);
 
-    let dxf_silk = import(&mut s, json!({"format":"dxf","layer":silk,"text":dxf_logo,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
+    let dxf_silk =
+        import(&mut s, json!({"format":"dxf","layer":silk,"text":dxf_logo,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
     assert_eq!(dxf_silk["tolerance_nm"], DEFAULT_TOLERANCE_NM);
 
-    let dxf_outline =
-        import(&mut s, json!({"format":"dxf","layer":outline,"text":dxf_logo,"origin":pt(5_000_000,5_000_000),"replace_outline":true,"dry_run":true}))
-            .unwrap()["artwork_import"]
-            .clone();
+    let dxf_outline = import(
+        &mut s,
+        json!({"format":"dxf","layer":outline,"text":dxf_logo,"origin":pt(5_000_000,5_000_000),"replace_outline":true,"dry_run":true}),
+    )
+    .unwrap()["artwork_import"]
+        .clone();
     assert_eq!(dxf_outline["tolerance_nm"], DEFAULT_TOLERANCE_NM);
 
-    let svg_silk = import(&mut s, json!({"format":"svg","layer":silk,"text":svg_box,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
+    let svg_silk =
+        import(&mut s, json!({"format":"svg","layer":silk,"text":svg_box,"stroke_nm":150_000,"dry_run":true})).unwrap()["artwork_import"].clone();
     assert_eq!(svg_silk["tolerance_nm"], DEFAULT_TOLERANCE_NM);
 }
 
@@ -1043,8 +1050,8 @@ fn default_tolerance_is_one_micron_only_for_dxf_copper_and_mask() {
 /// present, and steps back down to format 100 when the artwork is undone.
 #[test]
 fn jumper_waiver_and_imported_artwork_work_together() {
-    use crate::board::drc::waivers;
     use crate::board::definition::USER_ARTWORK_FORMAT;
+    use crate::board::drc::waivers;
 
     let manifest = json!({
         "format": crate::library::LIBRARY_FORMAT,
@@ -1091,13 +1098,7 @@ fn jumper_waiver_and_imported_artwork_work_together() {
 
     let board = view(&s).target.board;
     let report = s.check_design(&json!({})).unwrap();
-    let finding = report["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["kind"] == "jumper_nets")
-        .expect("jumper finding")
-        .clone();
+    let finding = report["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "jumper_nets").expect("jumper finding").clone();
     run(&mut s, waivers::WAIVE_FINDING, json!({ "board": board, "finding": finding, "reason": "Intentional bridge" })).unwrap();
 
     let with_jumper = encode_documents(s.snapshot().unwrap()).unwrap();
