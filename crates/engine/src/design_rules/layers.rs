@@ -249,29 +249,12 @@ impl Session {
         if layers.is_none() && logical_layers.is_none() {
             return Err(CommandError::InvalidParams("Provide layers or logical_layers.".into()));
         }
-        let layers_empty = layers.as_deref().unwrap_or(&[]).is_empty();
-        let logical_empty = logical_layers.as_deref().unwrap_or(&[]).is_empty();
         let mut policies = project.routing_layers.as_ref().clone();
 
-        if layers_empty && logical_empty {
-            if kind == Kind::Region && context.board.is_none() {
-                return Err(CommandError::InvalidParams("Region policies require a board.".into()));
-            }
-            if let Ok(position) = policies.binary_search_by_key(&(context.board, kind, owner), Policy::key) {
-                policies.remove(position);
-            } else if context.board.is_some()
-                && kind != Kind::Region
-                && let Ok(position) = policies.binary_search_by_key(&(None, kind, owner), Policy::key)
-            {
-                policies.remove(position);
-            } else {
-                return Err(CommandError::InvalidParams("No policy to clear.".into()));
-            }
-        } else if !layers_empty {
+        if let Some(layers) = layers.filter(|ids| !ids.is_empty()) {
             let Some(board) = context.board else {
                 return Err(CommandError::InvalidParams("Physical copper layers require a board.".into()));
             };
-            let layers = layers.unwrap();
             if !context.active(kind, owner) || layers.iter().any(|layer| !context.copper.contains(layer)) {
                 return Err(CommandError::InvalidParams("Choose a current owner and copper layers on this board.".into()));
             }
@@ -303,7 +286,7 @@ impl Session {
                 Err(i) if policies.len() < MAX_RULES => policies.insert(i, policy),
                 Err(_) => return Err(CommandError::InvalidParams("Routing policy limit reached.".into())),
             }
-        } else {
+        } else if let Some(logical_layers) = logical_layers.filter(|names| !names.is_empty()) {
             if kind == Kind::Region {
                 return Err(CommandError::InvalidParams("Region policies require a board and copper layers.".into()));
             }
@@ -322,12 +305,26 @@ impl Session {
                 policies.remove(mapped_pos);
                 removed_mapped = true;
             }
-            let policy = Policy { board: None, kind, owner, layers: Vec::new(), logical_layers: logical_layers.unwrap(), endpoints };
+            let policy = Policy { board: None, kind, owner, layers: Vec::new(), logical_layers, endpoints };
             match policies.binary_search_by_key(&(None, kind, owner), Policy::key) {
                 Ok(i) if !removed_mapped && policies[i] == policy => return Ok(()),
                 Ok(i) => policies[i] = policy,
                 Err(i) if policies.len() < MAX_RULES => policies.insert(i, policy),
                 Err(_) => return Err(CommandError::InvalidParams("Routing policy limit reached.".into())),
+            }
+        } else {
+            if kind == Kind::Region && context.board.is_none() {
+                return Err(CommandError::InvalidParams("Region policies require a board.".into()));
+            }
+            if let Ok(position) = policies.binary_search_by_key(&(context.board, kind, owner), Policy::key) {
+                policies.remove(position);
+            } else if context.board.is_some()
+                && kind != Kind::Region
+                && let Ok(position) = policies.binary_search_by_key(&(None, kind, owner), Policy::key)
+            {
+                policies.remove(position);
+            } else {
+                return Err(CommandError::InvalidParams("No policy to clear.".into()));
             }
         }
         let mut candidate = project.clone();
