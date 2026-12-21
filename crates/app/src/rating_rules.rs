@@ -1,8 +1,8 @@
 //! "Voltage ratings…" chooses, per part category, the field that holds the voltage rating and how
-//! much of it may be used. It opens from the ERC dialog and returns there. The engine stores and
+//! much of it may be used. It opens from the ERC report and returns there. The engine stores and
 //! checks the rules; this form only edits the list.
 
-use crate::{Dialog, PcbApp, editor_view::ViewInput, no_connect::Inspection};
+use crate::{Dialog, PcbApp, editor_view::ViewInput};
 use egui::Ui;
 use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::erc::voltage_rating::{Category, Rule, SET};
@@ -60,7 +60,7 @@ impl Edit {
 }
 
 impl PcbApp {
-    /// Open the form over the ERC dialog of `source`, with every category that has a voltage field.
+    /// Open the form over the ERC report of `source`, with every category that has a voltage field.
     pub(super) fn begin_rating_rules(&mut self, source: ViewInput) {
         let Some(project) = self.session.project() else { return };
         let rules = project.rating_rules();
@@ -77,7 +77,7 @@ impl PcbApp {
     }
 
     /// Render the form. OK stores the list through the shared engine command, when it changed, and
-    /// runs the check again; Cancel and closing go back to the ERC dialog without a change.
+    /// runs the check again; Cancel and closing go back to the ERC report without a change.
     pub(super) fn rating_rules_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.session.revision() == edit.revision;
         let scope = edit.scope();
@@ -100,7 +100,7 @@ impl PcbApp {
             });
         });
         if closing || cancel {
-            self.dialog = Dialog::NoConnects(Box::new(Inspection::new(edit.source)));
+            self.show_erc_report(edit.source);
             return;
         }
         if submit

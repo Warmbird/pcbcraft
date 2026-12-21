@@ -1,7 +1,12 @@
-//! Pin- and wire-attached original schematic marks and the read-only ERC report dialog.
+//! Pin- and wire-attached original schematic marks and the read-only ERC report window.
 use crate::{Dialog, PcbApp, Selection, Tool, ViewInput, Workspace, editor_view::DocumentTarget, erc_waivers, schematic_canvas::Camera};
 use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
-use pcbcraft_chrome::{Tokens, controls, shell};
+use pcbcraft_chrome::{
+    Tokens, controls,
+    pcb_update::Kind,
+    report_window::{self, Entry, Group, List, ListState},
+    shell,
+};
 use pcbcraft_engine::{
     Project,
     erc::{
@@ -15,12 +20,26 @@ use pcbcraft_engine::{
 use serde_json::json;
 use std::sync::Arc;
 
-/// Cached formatted rows for one immutable ERC report and project snapshot so consecutive frames
-/// reuse the prepared rows without re-querying components.
+/// Formatted rows for one immutable ERC report and project snapshot, so consecutive frames
+/// reuse them without re-querying components. They outlive the snapshot while the report is stale.
 struct CachedRows {
     report: Arc<erc::Report>,
     project: Option<Arc<Project>>,
     rows: Vec<Row>,
+    groups: Vec<Group>,
+    lines: Vec<String>,
+    /// The current row and where its finding is.
+    current: Option<(usize, String)>,
+}
+
+impl CachedRows {
+    /// Find the current row again by its key, which survives a rerun that still reports it.
+    fn locate(&mut self, key: Option<&str>) {
+        self.current = key.and_then(|key| {
+            let index = self.rows.iter().position(|row| row.key == key)?;
+            Some((index, self.rows[index].detail(self.project.as_deref())))
+        });
+    }
 }
 
 impl std::fmt::Debug for CachedRows {
@@ -29,33 +48,118 @@ impl std::fmt::Debug for CachedRows {
     }
 }
 
-/// The ERC dialog remembers the view that asked for it and caches the formatted rows for the
-/// current report snapshot. Its findings are always the session's one ERC report, the same
-/// results MCP reads, so the two cannot disagree.
+/// The open ERC report window. It remembers the view that asked for it, the current row and the
+/// formatted rows of the report it shows. Its findings are always the session's one ERC report,
+/// the same results MCP reads, so the two cannot disagree.
 #[derive(Debug)]
 pub(super) struct Inspection {
     pub(super) source: ViewInput,
+    project: Option<uuid::Uuid>,
     cached: Option<CachedRows>,
+    /// Counts the row lists built, so the window measures each once.
+    generation: u64,
+    /// Key of the row last shown on the canvas.
+    current: Option<String>,
+    list: ListState,
     canceled_frame: Option<u64>,
+    /// The person last worked in this window, so Escape is for it rather than the canvas.
+    focused: bool,
+    had_keyboard: bool,
+    /// Bring the window to the front in the next painted frame.
+    raise: bool,
+    /// Escape was pressed for the window in this frame.
+    dismiss: bool,
+    painted: bool,
+    rect: Rect,
     #[cfg(test)]
     pub(super) row_builds: usize,
 }
 
 impl Inspection {
-    pub(super) fn new(source: ViewInput) -> Self {
+    fn new(source: ViewInput, project: Option<uuid::Uuid>) -> Self {
         Self {
             source,
+            project,
             cached: None,
+            generation: 0,
+            current: None,
+            list: ListState::default(),
             canceled_frame: None,
+            focused: true,
+            had_keyboard: false,
+            raise: true,
+            dismiss: false,
+            painted: false,
+            rect: Rect::NOTHING,
             #[cfg(test)]
             row_builds: 0,
         }
     }
 
+    /// Whether the rows shown are those of the session's report, current or not.
     #[cfg(test)]
     pub(super) fn has_cached_rows(&self) -> bool {
         self.cached.is_some()
     }
+
+    /// The text of the current row and where its finding is.
+    #[cfg(test)]
+    pub(super) fn current_row(&self) -> Option<(&str, &str)> {
+        let cached = self.cached.as_ref()?;
+        let (index, detail) = cached.current.as_ref()?;
+        Some((&cached.rows[*index].summary, detail))
+    }
+
+    /// Make the rows those of `report`. A stale report keeps the rows it had when it was current,
+    /// and has none if it was never shown while current.
+    fn refresh(&mut self, report: Option<&Arc<erc::Report>>, current: bool, snapshot: Option<Arc<Project>>) {
+        let same_report = |cached: &CachedRows| report.is_some_and(|report| Arc::ptr_eq(&cached.report, report));
+        let same_project = |cached: &CachedRows| match (&cached.project, &snapshot) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.cached.as_ref().is_some_and(|cached| same_report(cached) && (!current || same_project(cached))) {
+            return;
+        }
+        self.cached = None;
+        let Some(report) = report.filter(|_| current) else { return };
+        let rows = Rows::new(snapshot.as_deref()).of(report);
+        let mut cached = CachedRows {
+            report: Arc::clone(report),
+            groups: Section::groups(report, &rows),
+            lines: summary_lines(report),
+            project: snapshot,
+            rows,
+            current: None,
+        };
+        cached.locate(self.current.as_deref());
+        self.cached = Some(cached);
+        self.generation += 1;
+        #[cfg(test)]
+        {
+            self.row_builds += 1;
+        }
+    }
+}
+
+/// What the person asked of the report window in one frame.
+#[derive(Default)]
+struct Request {
+    show: Option<usize>,
+    remove: Option<Attachment>,
+    waive: Option<erc_waivers::Draft>,
+    unwaive: Option<FindingId>,
+    rerun: bool,
+    ratings: bool,
+    close: bool,
+}
+
+/// The current findings a canvas marks, and the places of the report's current row.
+#[derive(Debug)]
+pub(crate) struct CanvasFindings {
+    report: Arc<erc::Report>,
+    current: Vec<(pcbcraft_engine::SheetTarget, Point)>,
 }
 
 /// Report navigation carries a sheet-local selection, independently of which marker kind owns it.
@@ -92,14 +196,131 @@ enum Waiver {
     Remove(FindingId, String),
 }
 
+/// The report's groups of rows, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Errors,
+    Warnings,
+    Markers,
+    NotChecked,
+    Waived,
+    Stale,
+}
+
+impl Section {
+    const ALL: [Self; 6] = [Self::Errors, Self::Warnings, Self::Markers, Self::NotChecked, Self::Waived, Self::Stale];
+
+    fn of(severity: &str) -> Self {
+        if severity == "error" { Self::Errors } else { Self::Warnings }
+    }
+
+    /// Automation key, heading and the mark on each row.
+    fn heading(self) -> (&'static str, &'static str, Kind) {
+        match self {
+            Self::Errors => ("errors", "Errors", Kind::Error),
+            Self::Warnings => ("warnings", "Warnings", Kind::Warning),
+            Self::Markers => ("markers", "No-connect markers", Kind::Info),
+            Self::NotChecked => ("not_checked", "Not checked", Kind::Info),
+            Self::Waived => ("waived", "Waived", Kind::Info),
+            Self::Stale => ("stale_waivers", "Stale waivers", Kind::Info),
+        }
+    }
+
+    /// Group the rows under exact totals, saying so where the report lists fewer.
+    fn groups(report: &erc::Report, rows: &[Row]) -> Vec<Group> {
+        let errors = report.total_errors();
+        Self::ALL
+            .into_iter()
+            .map(|section| {
+                let (key, title, kind) = section.heading();
+                let listed: Vec<usize> = rows.iter().enumerate().filter(|(_, row)| row.section == section).map(|(index, _)| index).collect();
+                let shown = listed.len();
+                let (total, note) = match section {
+                    Self::Errors => (errors, None),
+                    Self::Warnings => (report.total_findings - errors, None),
+                    Self::NotChecked => {
+                        let ratings = report.voltage_rating().map_or(0, |report| report.total_not_checked);
+                        (ratings + report.capacitor_polarity().map_or(0, |report| report.total_not_checked), None)
+                    }
+                    // How many of the markers left out have a problem is not known, so all count.
+                    Self::Markers => match report.no_connect() {
+                        Some(check) if check.markers.len() + check.wire_markers.len() < check.total_markers => {
+                            (check.total_markers, Some("This list is shortened. The count includes markers with a problem.".to_owned()))
+                        }
+                        _ => (shown, None),
+                    },
+                    Self::Waived => (shown, report.waived_truncated.then(|| "This list is shortened.".to_owned())),
+                    Self::Stale => (shown, None),
+                };
+                let note = note.or_else(|| (shown < total).then(|| format!("Showing {shown} of {total}.")));
+                Group { key, title, kind, total, note, rows: listed }
+            })
+            .collect()
+    }
+}
+
+/// The net, component and pins a finding is about, as far as its rule names them.
+#[derive(Default)]
+struct Subject {
+    net: Option<String>,
+    component: Option<String>,
+    pin: Option<String>,
+    /// Several pins or interface ends, the first [`MAX_MEMBERS`] by name.
+    members: Vec<String>,
+    total_members: usize,
+}
+
+/// How many pins the current row names before it counts the rest.
+const MAX_MEMBERS: usize = 8;
+
 /// One bounded display row uses an optional marker target for removal and sheet positions for navigation.
 struct Row {
+    /// Identifies the row across runs of the check.
+    key: String,
+    section: Section,
     target: Option<Attachment>,
     label: String,
     summary: String,
+    subject: Subject,
     positions: Vec<Navigation>,
     issue: Option<&'static str>,
     waiver: Option<Waiver>,
+}
+
+impl Row {
+    /// Name the row's net, component, pin and sheet in the snapshot the report describes.
+    fn detail(&self, project: Option<&Project>) -> String {
+        let Subject { net, component, pin, members, total_members } = &self.subject;
+        let net = net.clone().or_else(|| {
+            let (project, pin) = (project?, pin.as_ref()?);
+            self.positions.iter().find_map(|at| {
+                let symbol = at.selection.symbols.iter().next()?;
+                let graph = project.connectivity();
+                let index = graph.net_index_for(Terminal::parse(&json!({"symbol":symbol,"terminal":pin}))?)?;
+                Some(graph.net_name(index))
+            })
+        });
+        let mut parts = Vec::new();
+        parts.extend(net.map(|net| format!("Net {net}")));
+        parts.extend(component.as_ref().map(|component| format!("Component {component}")));
+        parts.extend(pin.as_ref().map(|pin| format!("Pin {pin}")));
+        if !members.is_empty() {
+            let more = total_members.saturating_sub(members.len());
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            parts.push(format!("{}{more}", members.join(", ")));
+        }
+        match self.positions.first() {
+            Some(at) => {
+                let name = project.and_then(|project| project.sheets().find(|sheet| sheet.target == at.sheet).map(|sheet| sheet.name));
+                parts.extend(name.map(|name| format!("Sheet {name}")));
+                if self.positions.len() > 1 {
+                    parts.push(format!("first of {} places", self.positions.len()));
+                }
+            }
+            None => parts.push("No place on a sheet".into()),
+        }
+        parts.join(" · ")
+    }
 }
 
 /// A geometric hit carries a stable authored address and the exact snapped placement point.
@@ -249,10 +470,87 @@ fn register_marker_label(ui: &mut Ui, marker_rect: Rect, id: egui::Id, label: im
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label()));
 }
 
-/// Paint canvas markers for findings in a current ERC report on the displayed sheet.
-/// Never draws stale findings, scans only the bounded report list with keyed component lookups,
-/// keeps pointer hit-testing clear of pins and wire ends, and shows a non-blocking tooltip only
-/// on idle canvas hover.
+/// Every place a report's listed findings give, with the address that keeps its canvas marker
+/// apart from others and the marker's name.
+fn located(report: &erc::Report, project: &Project, mut mark: impl FnMut(egui::Id, pcbcraft_engine::SheetTarget, Point, &dyn Fn() -> String)) {
+    let mut pins = |key: &str, rule: &str, net: &str, pins: &[erc::undriven_input::ReceiverPin]| {
+        for pin in pins {
+            for at in &pin.appearances {
+                let id = egui::Id::unique(("erc_finding_net", key, &pin.target.part, &pin.target.terminal, &at.symbol));
+                mark(id, at.sheet, at.at, &|| format!("ERC: {} pin {} · {} · {net}", pin.reference, pin.target.terminal, rule_label(rule)));
+            }
+        }
+    };
+    for finding in report.undriven_input().into_iter().flat_map(|check| &check.findings) {
+        pins(&finding.key, finding.rule, &finding.net_name, &finding.receivers);
+    }
+    for finding in report.multiply_driven().into_iter().flat_map(|check| &check.findings) {
+        pins(&finding.key, finding.rule, &finding.net_name, &finding.drivers);
+    }
+    for finding in report.no_connect().into_iter().flat_map(|check| &check.findings) {
+        for at in &finding.appearances {
+            let id = egui::Id::unique(("erc_finding_pin", &finding.key, &at.symbol, at.at.x_nm, at.at.y_nm));
+            mark(id, at.sheet, at.at, &|| {
+                let name = project.component_by_id(&finding.target.part).map_or(finding.target.part.as_str(), PartInstance::reference);
+                format!("ERC: {name} pin {} · {}", finding.target.terminal, rule_label(finding.rule))
+            });
+        }
+    }
+    for finding in report.no_connect().into_iter().flat_map(|check| &check.wire_findings) {
+        let id = egui::Id::unique(("erc_finding_wire", finding.rule, &finding.target.junction));
+        mark(id, finding.appearance.sheet, finding.appearance.at, &|| format!("ERC: wire end · {}", rule_label(finding.rule)));
+    }
+    for finding in report.pin_conflict().into_iter().flat_map(|check| &check.findings) {
+        for (index, member) in finding.members.iter().enumerate() {
+            let Some(at) = member_position(member) else { continue };
+            let id = egui::Id::unique(("erc_finding_conflict", &finding.key, index));
+            mark(id, at.sheet, at.at, &|| format!("ERC: {} · {} · {}", member_name(member), rule_label(finding.rule), finding.net));
+        }
+    }
+    for finding in report.bus().into_iter().flat_map(|check| &check.findings) {
+        let id = egui::Id::unique(("erc_finding_bus", &finding.key, finding.sheet.id()));
+        mark(id, finding.sheet, finding.at, &|| format!("ERC: {}", rule_label(finding.rule)));
+    }
+    for finding in report.hierarchy_pairing().into_iter().flat_map(|check| &check.findings) {
+        let id = egui::Id::unique(("erc_finding_label", &finding.key));
+        mark(id, finding.appearance.sheet, finding.appearance.at, &|| format!("ERC: {} · {}", finding.name, rule_label(finding.rule)));
+    }
+    let ratings = report.voltage_rating().into_iter().flat_map(|check| &check.findings);
+    let ratings = ratings.map(|finding| (&finding.key, finding.rule, &finding.reference, &finding.appearances));
+    let polarity = report.capacitor_polarity().into_iter().flat_map(|check| &check.findings);
+    let polarity = polarity.map(|finding| (&finding.key, finding.rule, &finding.reference, &finding.appearances));
+    for (key, rule, reference, appearances) in ratings.chain(polarity) {
+        for at in appearances {
+            let id = egui::Id::unique(("erc_finding_part", key, &at.symbol));
+            mark(id, at.sheet, at.at, &|| format!("ERC: {reference} · {}", rule_label(rule)));
+        }
+    }
+}
+
+/// Where a pin conflict's endpoint is: a multi-unit pin's first place.
+fn member_position(member: &erc::pin_conflict::Member) -> Option<Navigation> {
+    match &member.endpoint {
+        Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
+        Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
+            Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
+        }
+    }
+}
+
+/// How the report and the canvas name a pin conflict's endpoint.
+fn member_name(member: &erc::pin_conflict::Member) -> String {
+    match &member.endpoint {
+        Endpoint::Pin { reference, terminal, .. } => format!("{reference} pin {terminal}"),
+        Endpoint::SheetPin { name, .. } => format!("sheet pin {name}"),
+        Endpoint::HierarchicalLabel { name, .. } => format!("label {name}"),
+    }
+}
+
+/// Paint canvas markers for the located findings of a current ERC report on the displayed sheet,
+/// and a ring around the places of the report window's current row. Never draws stale findings,
+/// scans only the bounded report lists, keeps pointer hit-testing clear of pins and wire ends,
+/// and shows a non-blocking tooltip only on idle canvas hover. Findings at one place share a
+/// diamond; each keeps its own accessible label.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_erc_markers(
     ui: &mut Ui,
@@ -262,72 +560,49 @@ pub(super) fn paint_erc_markers(
     revision: u64,
     camera: &Camera,
     rect: Rect,
-    report: &erc::Report,
+    findings: &CanvasFindings,
     show_tooltips: bool,
 ) {
+    let report = &*findings.report;
     if report.status(project.id(), revision) != erc::Status::Current {
         return;
     }
-    let Some(check) = report.no_connect() else {
-        return;
-    };
     let sheet = project.sheet_target();
     let ink = Tokens::get().error;
     let fill = ink.gamma_multiply(0.18);
     let r = (camera.unit_step() * 0.42).clamp(4.5, 9.0);
     let hover_pos = if show_tooltips { canvas.hover_pos() } else { None };
+    let mut drawn = std::collections::BTreeSet::new();
     let mut hovered_tip: Option<(f32, Rect, String)> = None;
-    let mut consider_tip = |center: Pos2, marker_rect: Rect, label: String| {
+    located(report, project, |id, on, at, label| {
+        let center = camera.screen(at, rect);
+        if on != sheet || !rect.contains(center) {
+            return;
+        }
+        if drawn.insert((at.x_nm, at.y_nm)) {
+            erc_diamond(painter, center, r, fill, ink);
+        }
+        let marker_rect = Rect::from_center_size(center, vec2(16., 16.));
+        register_marker_label(ui, marker_rect, ui.scope_id().with(id), label);
         if let Some(pointer) = hover_pos
             && marker_rect.contains(pointer)
         {
-            let dist_sq = center.distance_sq(pointer);
-            if hovered_tip.as_ref().is_none_or(|(best, _, _)| dist_sq < *best) {
-                hovered_tip = Some((dist_sq, marker_rect, label));
+            let distance = center.distance_sq(pointer);
+            match &mut hovered_tip {
+                Some((best, at, text)) if *at == marker_rect && *best == distance => {
+                    text.push('\n');
+                    text.push_str(&label());
+                }
+                Some((best, ..)) if *best <= distance => {}
+                _ => hovered_tip = Some((distance, marker_rect, label())),
             }
         }
-    };
-    for finding in &check.findings {
-        let name = project.component_by_id(&finding.target.part).map(PartInstance::reference).unwrap_or(finding.target.part.as_str());
-        let rule = rule_label(finding.rule);
-        for appearance in &finding.appearances {
-            if appearance.sheet != sheet {
-                continue;
-            }
-            let center = camera.screen(appearance.at, rect);
-            if !rect.contains(center) {
-                continue;
-            }
-            erc_diamond(painter, center, r, fill, ink);
-            let marker_rect = Rect::from_center_size(center, vec2(16., 16.));
-            let label = format!("ERC: {name} pin {} · {rule}", finding.target.terminal);
-            let id = ui.scope_id().with((
-                "erc_finding_pin",
-                finding.rule,
-                &finding.target.part,
-                &finding.target.terminal,
-                &appearance.symbol,
-                appearance.at.x_nm,
-                appearance.at.y_nm,
-            ));
-            register_marker_label(ui, marker_rect, id, || label.clone());
-            consider_tip(center, marker_rect, label);
+    });
+    for (_, at) in findings.current.iter().filter(|(on, _)| *on == sheet) {
+        let center = camera.screen(*at, rect);
+        if rect.contains(center) {
+            painter.circle_stroke(center, r * 2.0, Stroke::new(2.5, Tokens::drawing().schematic_highlight));
         }
-    }
-    for finding in &check.wire_findings {
-        if finding.appearance.sheet != sheet {
-            continue;
-        }
-        let center = camera.screen(finding.appearance.at, rect);
-        if !rect.contains(center) {
-            continue;
-        }
-        erc_diamond(painter, center, r, fill, ink);
-        let marker_rect = Rect::from_center_size(center, vec2(16., 16.));
-        let label = format!("ERC: wire end · {}", rule_label(finding.rule));
-        let id = ui.scope_id().with(("erc_finding_wire", finding.rule, &finding.target.junction));
-        register_marker_label(ui, marker_rect, id, || label.clone());
-        consider_tip(center, marker_rect, label);
     }
     if let Some((_, mut tip_rect, tip_label)) = hovered_tip
         && egui::Tooltip::should_show_tooltip(canvas, false)
@@ -494,6 +769,13 @@ impl<'a> Rows<'a> {
     fn pin(&self, target: &no_connect::Target, appearances: &[Appearance], issue: Option<&'static str>) -> Row {
         let label = format!("{} pin {}", self.reference(&target.part), target.terminal);
         Row {
+            key: format!("marker:{}/{}", target.part, target.terminal),
+            section: Section::Markers,
+            subject: Subject {
+                component: Some(self.reference(&target.part).to_owned()),
+                pin: Some(target.terminal.clone()),
+                ..Default::default()
+            },
             target: Some(Attachment::Pin(target.clone())),
             summary: format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label)),
             label,
@@ -506,6 +788,9 @@ impl<'a> Rows<'a> {
     /// The same for a wire end.
     fn wire_end(target: &WireTarget, appearance: &WireAppearance, issue: Option<&'static str>) -> Row {
         Row {
+            key: format!("marker:{target:?}"),
+            section: Section::Markers,
+            subject: Subject::default(),
             target: Some(Attachment::WireEnd(target.clone())),
             label: "wire end".into(),
             summary: format!("wire end · {}", issue.map_or("Intentionally unconnected", rule_label)),
@@ -515,70 +800,119 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// A part whose rating or polarity could not be compared.
+    fn unchecked(rule: &str, reference: &str, message: &str, appearances: &[Appearance]) -> Row {
+        Row {
+            key: format!("unchecked:{rule}/{reference}"),
+            section: Section::NotChecked,
+            target: None,
+            label: reference.to_owned(),
+            summary: message.to_owned(),
+            subject: Subject { component: Some(reference.to_owned()), ..Default::default() },
+            positions: appearances.iter().map(Navigation::from).collect(),
+            issue: None,
+            waiver: None,
+        }
+    }
+
     /// Describe one finding of any rule, without an action for waivers.
     fn finding(&self, finding: &Finding) -> Row {
-        let row = |label: String, summary: String, positions, rule| Row { target: None, label, summary, positions, issue: Some(rule), waiver: None };
+        let row = |severity: &str, label: String, summary: String, subject, positions, rule| Row {
+            key: String::new(),
+            section: Section::of(severity),
+            target: None,
+            label,
+            summary,
+            subject,
+            positions,
+            issue: Some(rule),
+            waiver: None,
+        };
+        let component = |reference: &str| Subject { component: Some(reference.to_owned()), ..Default::default() };
+        let on_net = |net: &str, pins: &[erc::undriven_input::ReceiverPin], total_members| Subject {
+            net: Some(net.to_owned()),
+            members: pins.iter().take(MAX_MEMBERS).map(|pin| format!("{} pin {}", pin.reference, pin.target.terminal)).collect(),
+            total_members,
+            ..Default::default()
+        };
         match finding {
-            Finding::Pin(finding) => self.pin(&finding.target, &finding.appearances, Some(finding.rule)),
-            Finding::WireEnd(finding) => Self::wire_end(&finding.target, &finding.appearance, Some(finding.rule)),
+            Finding::Pin(finding) => {
+                Row { section: Section::of(finding.severity), ..self.pin(&finding.target, &finding.appearances, Some(finding.rule)) }
+            }
+            Finding::WireEnd(finding) => {
+                Row { section: Section::of(finding.severity), ..Self::wire_end(&finding.target, &finding.appearance, Some(finding.rule)) }
+            }
             Finding::Bus(finding) => {
                 let label = if finding.rule.starts_with("bus_entry") { "bus entry" } else { "bus" };
                 // A label conflict lists the labels by identity, which says nothing here.
                 let named = !finding.names.is_empty() && finding.rule != "bus_label_conflict";
                 let names = if named { format!(" ({})", finding.names.join(", ")) } else { String::new() };
                 let position = Navigation { sheet: finding.sheet, selection: Selection::default(), at: finding.at };
-                row(label.into(), format!("{label} · {}{names}", rule_label(finding.rule)), vec![position], finding.rule)
+                let summary = format!("{label} · {}{names}", rule_label(finding.rule));
+                row(finding.severity, label.into(), summary, Subject::default(), vec![position], finding.rule)
             }
             Finding::HierarchyPairing(finding) => {
                 let label = format!("{} ({})", finding.name, finding.child.sheet.path);
                 let summary = format!("{label} · {}", rule_label(finding.rule));
-                row(label, summary, vec![Navigation::from(&finding.appearance)], finding.rule)
+                row(finding.severity, label, summary, Subject::default(), vec![Navigation::from(&finding.appearance)], finding.rule)
             }
             Finding::UndrivenInput(finding) => {
                 let label = finding.net_name.clone();
                 let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
                 let positions = finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
-                row(label, summary, positions, finding.rule)
+                let subject = on_net(&finding.net_name, &finding.receivers, finding.total_receivers);
+                row(finding.severity, label, summary, subject, positions, finding.rule)
             }
             Finding::MultiplyDriven(finding) => {
                 let label = finding.net_name.clone();
-                let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                let severity = finding.severity.as_str();
+                let summary = format!("{label} · {} conflicting drivers ({severity})", finding.total_drivers);
                 let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
-                row(label, summary, positions, finding.rule)
+                row(severity, label, summary, on_net(&finding.net_name, &finding.drivers, finding.total_drivers), positions, finding.rule)
             }
             Finding::PinConflict(finding) => {
-                // Show jumps to the first located member, without copying a multi-unit pin's whole list of places.
-                let position = finding.members.iter().find_map(|member| match &member.endpoint {
-                    Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
-                    Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
-                        Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
-                    }
-                });
+                let positions = finding.members.iter().filter_map(member_position).collect();
                 let reason = finding.reason.unwrap_or("Conflicting connection types");
                 let severity = finding.severity.as_str();
                 let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
-                row("pin conflict".into(), summary, position.into_iter().collect(), finding.rule)
+                let subject = Subject {
+                    net: Some(finding.net.clone()),
+                    members: finding.members.iter().take(MAX_MEMBERS).map(member_name).collect(),
+                    total_members: finding.total_members,
+                    ..Default::default()
+                };
+                row(severity, "pin conflict".into(), summary, subject, positions, finding.rule)
             }
             Finding::CapacitorPolarity(finding) => {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
-                row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
+                let (reference, message) = (finding.reference.clone(), finding.message.clone());
+                row(finding.severity, reference, message, component(&finding.reference), positions, finding.rule)
             }
             Finding::VoltageRating(finding) => {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
-                row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
+                let (reference, message) = (finding.reference.clone(), finding.message.clone());
+                row(finding.severity, reference, message, component(&finding.reference), positions, finding.rule)
             }
         }
     }
 
     /// A finding that counts, which can be waived.
     fn open(&self, key: &str, sheet: Option<uuid::Uuid>, finding: &Finding) -> Row {
-        Row { waiver: Some(Waiver::Add(FindingId { key: key.into(), sheet })), ..self.finding(finding) }
+        let id = FindingId { key: key.into(), sheet };
+        Row { key: row_key("finding", &id), waiver: Some(Waiver::Add(id)), ..self.finding(finding) }
     }
 
     /// An accepted finding with its reason.
     fn waived(&self, Waived { id, reason, finding }: &Waived) -> Row {
         let row = self.finding(finding);
-        Row { target: None, summary: format!("Waived · {}", row.summary), waiver: Some(Waiver::Remove(id.clone(), reason.clone())), ..row }
+        Row {
+            key: row_key("waived", id),
+            section: Section::Waived,
+            target: None,
+            summary: format!("Waived · {}", row.summary),
+            waiver: Some(Waiver::Remove(id.clone(), reason.clone())),
+            ..row
+        }
     }
 
     /// A waiver that does not apply. Its finding may be gone, so the key alone says what it was.
@@ -596,8 +930,17 @@ impl<'a> Rows<'a> {
             (None, _) => String::new(),
         };
         let summary = format!("{status} · {subject}{rule}");
-        let waiver = Some(Waiver::Remove(waiver.finding.clone(), waiver.reason.clone()));
-        Row { target: None, label: String::new(), summary, positions: Vec::new(), issue: None, waiver }
+        Row {
+            key: row_key("stale", &waiver.finding),
+            section: Section::Stale,
+            target: None,
+            label: String::new(),
+            summary,
+            subject: Subject::default(),
+            positions: Vec::new(),
+            issue: None,
+            waiver: Some(Waiver::Remove(waiver.finding.clone(), waiver.reason.clone())),
+        }
     }
 
     /// Every row of a report: the findings and markers of each rule, parts whose rating could not
@@ -632,30 +975,77 @@ impl<'a> Rows<'a> {
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
-            rows.extend(ratings.not_checked.iter().map(|part| Row {
-                target: None,
-                label: part.reference.clone(),
-                summary: part.message.clone(),
-                positions: part.appearances.iter().map(Navigation::from).collect(),
-                issue: None,
-                waiver: None,
-            }));
+            rows.extend(ratings.not_checked.iter().map(|part| Self::unchecked("rating", &part.reference, &part.message, &part.appearances)));
         }
         if let Some(polarity) = report.capacitor_polarity() {
             rows.extend(polarity.findings.iter().map(|found| self.open(&found.key, None, &Finding::CapacitorPolarity(found.clone()))));
-            rows.extend(polarity.not_checked.iter().map(|part| Row {
-                target: None,
-                label: part.reference.clone(),
-                summary: part.message.clone(),
-                positions: part.appearances.iter().map(Navigation::from).collect(),
-                issue: None,
-                waiver: None,
-            }));
+            rows.extend(polarity.not_checked.iter().map(|part| Self::unchecked("polarity", &part.reference, &part.message, &part.appearances)));
         }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
         rows
     }
+}
+
+/// Identify a row by the finding it is about and the group it belongs to.
+fn row_key(group: &str, FindingId { key, sheet }: &FindingId) -> String {
+    format!("{group}:{key}@{}", sheet.unwrap_or_default())
+}
+
+/// The counts above the groups: what ran, what it found and what the lists leave out.
+fn summary_lines(ran: &erc::Report) -> Vec<String> {
+    let (no_connect, conflicts, polarity) = (ran.no_connect(), ran.pin_conflict(), ran.capacitor_polarity());
+    // Without a part to compare, the report does not claim that ratings were checked.
+    let ratings = ran.voltage_rating().filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
+    let rated = ran.rules.iter().filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none());
+    let rule_titles = rated.map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+    let total_markers = no_connect.map_or(0, |report| report.total_markers);
+    let mut lines = vec![
+        format!("Revision {} · {rule_titles}", ran.revision),
+        format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings),
+    ];
+    if let Some(conflicts) = conflicts {
+        lines.push(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
+        if conflicts.findings.len() < conflicts.total_findings {
+            lines.push(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
+        }
+    }
+    let not_checked = ratings.map_or(0, |report| report.total_not_checked);
+    if let Some(ratings) = ratings {
+        let (within, over) = (ratings.total_within_limit, ratings.total_findings);
+        lines.push(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
+    }
+    let unchecked_polarity = polarity.map_or(0, |report| report.total_not_checked);
+    if let Some(report) = polarity.filter(|report| report.total_not_checked > 0 || report.total_findings > 0) {
+        let (reversed, shown) = (report.total_findings, report.not_checked.len());
+        lines.push(format!("Capacitor polarity: {reversed} reversed · {unchecked_polarity} not checked ({shown} shown)"));
+    }
+    // Accepted findings and waivers that no longer apply are not "no problems".
+    let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
+    if waived + stale > 0 {
+        let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
+        lines.push(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
+    }
+    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+        lines.push("No problems found.".into());
+    }
+    if ran.rules.iter().any(|rule| rule.truncated) {
+        let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
+        let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
+            + ran.bus().map_or(0, |report| report.findings.len())
+            + ran.hierarchy_pairing().map_or(0, |report| report.findings.len())
+            + conflicts.map_or(0, |report| report.findings.len())
+            + ran.multiply_driven().map_or(0, |report| report.findings.len())
+            + ran.undriven_input().map_or(0, |report| report.findings.len())
+            + polarity.map_or(0, |report| report.findings.len())
+            + ratings.map_or(0, |report| report.findings.len());
+        lines.push(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+        // Unchecked parts are not findings, so their own list says when it is cut short.
+        if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
+            lines.push(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
+        }
+    }
+    lines
 }
 
 /// The live target of a row's waiver button. A bus finding needs its sheet to be unique.
@@ -693,18 +1083,24 @@ impl PcbApp {
         }
     }
 
-    /// Current ERC report to show as canvas markers. Returns `None` while stale or when
-    /// Live ERC is off and the ERC dialog is closed, so old findings never appear as current.
-    pub(crate) fn erc_canvas_report(&self) -> Option<Arc<erc::Report>> {
-        if !self.preferences.live_erc && !matches!(self.dialog, Dialog::NoConnects(_)) {
+    /// Current ERC findings to show as canvas markers. Returns `None` while stale or when Live ERC
+    /// is off and the report window is closed, so old findings never appear as current.
+    pub(crate) fn erc_canvas_report(&self) -> Option<CanvasFindings> {
+        if !self.preferences.live_erc && self.erc_report.is_none() {
             return None;
         }
         let (report, status) = self.session.erc_report()?;
-        (status == erc::Status::Current).then_some(report)
+        if status != erc::Status::Current {
+            return None;
+        }
+        let cached = self.erc_report.as_ref().and_then(|window| window.cached.as_ref()).filter(|cached| Arc::ptr_eq(&cached.report, &report));
+        let row = cached.and_then(|cached| cached.rows.get(cached.current.as_ref()?.0));
+        let current = row.map(|row| row.positions.iter().map(|at| (at.sheet, at.at)).collect()).unwrap_or_default();
+        Some(CanvasFindings { report, current })
     }
 
-    /// Start ERC as a background snapshot run and show the dialog at once. The run changes no
-    /// project data, history or revision; when it finishes on an unchanged schematic its report
+    /// Start ERC as a background snapshot run and show the report window at once. The run changes
+    /// no project data, history or revision; when it finishes on an unchanged schematic its report
     /// is the session's, the one MCP's `schematic.erc_report` returns.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
@@ -715,18 +1111,75 @@ impl PcbApp {
     pub(super) fn run_erc_from(&mut self, source: ViewInput) {
         self.message = self.erc.start(&self.session).err();
         if self.message.is_none() {
-            self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
+            self.show_erc_report(source);
         }
     }
 
-    /// Shared modal chrome shows the session's ERC report. Rows and wording follow only the
-    /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
-    /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
-    /// sheet input, preferring the source, then the active view, then another open schematic.
-    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
-    /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
+    /// Open the report window for a sheet view, or bring the open one forward as it is.
+    pub(super) fn show_erc_report(&mut self, source: ViewInput) {
+        let project = self.session.project().map(Project::id);
+        let report = self.erc_report.get_or_insert_with(|| Box::new(Inspection::new(source, project)));
+        report.source = source;
+        report.raise = true;
+        report.focused = true;
+    }
+
+    /// Where the report window covers the main host's canvases, as last drawn.
+    pub(super) fn erc_report_rect(&self) -> Option<Rect> {
+        let report = self.erc_report.as_ref().filter(|_| !self.home && self.views.host == self.views.main)?;
+        report.rect.is_positive().then_some(report.rect)
+    }
+
+    /// Whether the report window takes input: nothing modal is open over it.
+    fn erc_report_enabled(&self) -> bool {
+        matches!(self.dialog, Dialog::None) && !self.parts.is_modal() && !self.project_action_pending()
+    }
+
+    /// Take Escape for the report window when the person last worked there. A menu, text field,
+    /// drag or canvas tool in use keeps it. Call before the canvas reads its keys.
+    pub(super) fn take_erc_escape(&mut self, ctx: &egui::Context) {
+        let active = &self.views.active;
+        let busy = active.schematic.tool.is_some()
+            || active.schematic.text_edit.is_some()
+            || active.schematic.clipboard.active()
+            || (active.workspace == Workspace::Board && (crate::board_clipboard::busy(&active.board) || active.board.drc.pending()))
+            || self.parts.is_dragging()
+            || ctx.dragged_id().is_some();
+        if self.home || self.views.host != self.views.main || busy || !self.erc_report_enabled() {
+            return;
+        }
+        let Some(report) = self.erc_report.as_mut().filter(|report| report.focused) else { return };
+        if ctx.input(|input| input.focused) && !egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused() {
+            report.dismiss |= ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
+    }
+
+    /// Draw the open report window over the main host, leaving the schematic usable beside it.
+    /// Rows and wording follow only the report's status, as MCP's `schematic.erc_report` does: a
+    /// report from an older revision keeps its rows for reading, dimmed and without actions, and
+    /// asks for a rerun. Show, Remove marker and Run again require current sheet input, preferring
+    /// the source, then the active view, then another open schematic. Navigation focuses the target
+    /// host and leaves the window open; nothing here edits the document except the explicit Remove
+    /// marker and waiver actions, ordinary revision-checked edits.
     /// Waived findings and stale waivers are counted apart; "No problems found." needs none of them.
-    pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
+    pub(super) fn erc_report_window(&mut self, ctx: &egui::Context) {
+        if self.home || self.erc_report.is_none() {
+            return;
+        }
+        if self.views.host != self.views.main {
+            // A detached window asked for the report, which belongs to the main one.
+            if self.erc_report.as_ref().is_some_and(|report| report.raise) {
+                let main = crate::editor_windows::viewport(self.views.main);
+                ctx.send_viewport_cmd_to(main, egui::ViewportCommand::Focus);
+                ctx.request_repaint_of(main);
+            }
+            return;
+        }
+        let Some(mut inspection) = self.erc_report.take() else { return };
+        if inspection.project != self.session.project().map(Project::id) {
+            self.erc.clear_notice();
+            return;
+        }
         let input = self
             .views
             .view(inspection.source.view())
@@ -738,267 +1191,228 @@ impl PcbApp {
         }
         let ran = self.session.erc_report();
         let current = ran.as_ref().is_some_and(|(_, status)| *status == erc::Status::Current);
-        let report_revision = ran.as_ref().map(|(ran, _)| ran.revision);
-        let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
-        let no_connect = current_report.and_then(|report| report.no_connect());
-        let pairing = current_report.and_then(|report| report.hierarchy_pairing());
-        let conflicts = current_report.and_then(|report| report.pin_conflict());
-        let polarity = current_report.and_then(|report| report.capacitor_polarity());
-        // Without a part to compare, the dialog does not claim that ratings were checked.
-        let ratings = current_report
-            .and_then(|report| report.voltage_rating())
-            .filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
-        let snapshot = self.session.snapshot();
-        let rows: &[Row] = match current_report {
-            Some(ran_report) => {
-                let hit = inspection.cached.as_ref().is_some_and(|cached| {
-                    Arc::ptr_eq(&cached.report, ran_report)
-                        && match (&cached.project, &snapshot) {
-                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                            (None, None) => true,
-                            _ => false,
-                        }
-                });
-                if !hit {
-                    let built = Rows::new(self.session.project()).of(ran_report);
-                    inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
-                    #[cfg(test)]
-                    {
-                        inspection.row_builds += 1;
-                    }
-                }
-                inspection.cached.as_ref().map_or(&[], |cached| cached.rows.as_slice())
-            }
-            None => {
-                inspection.cached = None;
-                &[]
-            }
-        };
-        let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
-        let mut waive = None::<erc_waivers::Draft>;
-        let mut unwaive = None::<FindingId>;
+        inspection.refresh(ran.as_ref().map(|(report, _)| report), current, self.session.snapshot());
         let pending = self.erc.pending();
-        let mut sizing = false;
-        let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
-            sizing = ui.is_sizing_pass() || !ui.is_visible();
-            if ui.is_sizing_pass() {
-                ctx.request_discard("ERC dialog sizing pass");
-            }
-            // Reserve a steady status line so starting, canceling or finishing a run does not
-            // resize and re-center the modal under the pointer.
-            let status_height = ui.text_style_height(&egui::TextStyle::Body);
-            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), status_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_height(status_height);
-                if let Some(revision) = pending {
-                    let progress = self.erc.progress();
-                    let text = match progress {
-                        Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
-                        None => format!("Checking revision {revision}"),
-                    };
-                    ui.add(egui::Label::new(shell::dim(text)).truncate());
-                } else if let Some(notice) = self.erc.notice() {
-                    ui.add(egui::Label::new(shell::dim(notice)).truncate());
-                }
-            });
-            match (&ran, current_report) {
-                (Some((ran, _)), Some(_)) => {
-                    let rule_titles = ran
-                        .rules
-                        .iter()
-                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
-                        .map(|rule| rule.title)
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
-                    let total_markers = no_connect.map_or(0, |report| report.total_markers);
-                    ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
-                    if let Some(conflicts) = conflicts {
-                        ui.label(format!("Pin conflicts · Errors: {} · Warnings: {}", conflicts.error_count, conflicts.warning_count));
-                        if conflicts.findings.len() < conflicts.total_findings {
-                            ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
-                        }
-                    }
-                    let not_checked = ratings.map_or(0, |report| report.total_not_checked);
-                    if let Some(ratings) = ratings {
-                        let (within, over) = (ratings.total_within_limit, ratings.total_findings);
-                        ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
-                    }
-                    let unchecked_polarity = polarity.map_or(0, |report| report.total_not_checked);
-                    if let Some(report) = polarity.filter(|r| r.total_not_checked > 0 || r.total_findings > 0) {
-                        ui.label(format!(
-                            "Capacitor polarity: {} reversed · {unchecked_polarity} not checked ({} shown)",
-                            report.total_findings,
-                            report.not_checked.len()
-                        ));
-                    }
-                    // Accepted findings and waivers that no longer apply are not "no problems".
-                    let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
-                    if waived + stale > 0 {
-                        let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
-                        ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
-                    }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
-                        ui.label("No problems found.");
-                    }
-                }
-                (Some((ran, _)), None) => {
-                    if pending.is_none() {
-                        ui.label(shell::dim("The schematic changed since this check. Run again to refresh."));
-                    } else {
-                        ui.label(shell::dim("The schematic changed since this check."));
-                    }
-                    ui.label(shell::dim(format!("Checked revision {} · current revision {}", ran.revision, self.session.revision())));
-                }
-                (None, _) => {
-                    ui.label(shell::dim("Not run"));
-                }
-            }
-            if input.is_none() {
-                ui.label(shell::dim("Open a schematic view to navigate."));
-            }
-            if let Some(ran) = current_report
-                && ran.rules.iter().any(|rule| rule.truncated)
-            {
-                let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
-                let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
-                    + ran.bus().map_or(0, |report| report.findings.len())
-                    + pairing.map_or(0, |report| report.findings.len())
-                    + conflicts.map_or(0, |report| report.findings.len())
-                    + ran.multiply_driven().map_or(0, |report| report.findings.len())
-                    + ran.undriven_input().map_or(0, |report| report.findings.len())
-                    + polarity.map_or(0, |report| report.findings.len())
-                    + ratings.map_or(0, |report| report.findings.len());
-                ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
-                // Unchecked parts are not findings, so their own list says when it is cut short.
-                if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
-                    ui.label(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
-                }
-            }
-            let count = rows.len();
-            let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
-            egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
-                let revision = report_revision.unwrap_or_default();
-                for index in range {
-                    let Some(Row { target, label, summary, positions, issue, waiver }) = rows.get(index) else { continue };
-                    ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
-                    ui.horizontal(|ui| {
-                        let show = input.is_some() && pending.is_none() && !positions.is_empty();
-                        if !label.is_empty()
-                            && controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
-                                .clicked()
-                        {
-                            navigate = positions.first().cloned();
-                        }
-                        if let Some(target) = target
-                            && !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
-                            && controls::named_button(
-                                ui,
-                                input.is_some() && pending.is_none(),
-                                "Remove marker",
-                                format!("erc_report:report:{revision}:row:{index}:remove"),
-                            )
-                            .clicked()
-                        {
-                            remove = Some(target.clone());
-                        }
-                        let Some(waiver) = waiver else { return };
-                        let (name, action, id) = match waiver {
-                            Waiver::Add(id) => ("Waive…", "waive", id),
-                            Waiver::Remove(id, _) => ("Remove waiver", "remove_waiver", id),
+        let ready = input.is_some() && pending.is_none();
+        let enabled = self.erc_report_enabled();
+        let raise = inspection.raise;
+        let mut state = (inspection, Request::default());
+        let shown = report_window::show(
+            ctx,
+            "erc_report",
+            "Electrical rules check",
+            enabled,
+            raise,
+            &mut state,
+            |ui, (inspection, request)| {
+                // Reserve a steady status line so starting, canceling or finishing a run does not
+                // move the rows under the pointer.
+                let status_height = ui.text_style_height(&egui::TextStyle::Body);
+                let status = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), status_height), status, |ui| {
+                    ui.set_min_height(status_height);
+                    if let Some(revision) = pending {
+                        let text = match self.erc.progress() {
+                            Some(p) => format!("Checking revision {revision} · {} {}/{}", p.stage, p.completed, p.total),
+                            None => format!("Checking revision {revision}"),
                         };
-                        if controls::named_button(ui, input.is_some() && pending.is_none(), name, waiver_target(action, id)).clicked() {
-                            match (waiver, input, current_report) {
-                                (Waiver::Add(_), Some(source), Some(report)) => {
-                                    waive = Some(erc_waivers::Draft::new(source, report, id.clone(), summary.clone()));
-                                }
-                                (Waiver::Add(_), ..) => {}
-                                (Waiver::Remove(..), ..) => unwaive = Some(id.clone()),
-                            }
-                        }
-                        if let Waiver::Remove(_, reason) = waiver {
-                            let label = egui::Label::new(shell::dim(reason.as_str())).truncate().show_tooltip_when_elided(false);
-                            ui.add(label).on_hover_text(reason.as_str());
-                        }
-                    });
+                        ui.add(egui::Label::new(shell::dim(text)).truncate());
+                    } else if let Some(notice) = self.erc.notice() {
+                        ui.add(egui::Label::new(shell::dim(notice)).truncate());
+                    }
+                });
+                match &ran {
+                    Some((ran, _)) if !current => {
+                        let rerun = if pending.is_none() { " Run again to refresh." } else { "" };
+                        ui.add(egui::Label::new(shell::error(format!("The schematic changed since this check.{rerun}"))).wrap());
+                        let now = self.session.revision();
+                        ui.add(egui::Label::new(shell::dim(format!("Checked revision {} · current revision {now}", ran.revision))).wrap());
+                    }
+                    Some(_) => {}
+                    None => {
+                        ui.label(shell::dim("Not run"));
+                    }
                 }
-            });
-            ui.horizontal(|ui| {
-                rerun = controls::named_button(ui, input.is_some() && pending.is_none(), "Run again", "erc_report:run_again").clicked();
-                ratings_form = controls::named_button(
-                    ui,
-                    input.is_some() && pending.is_none(),
-                    "Voltage ratings…",
-                    crate::dialog_target!("no_connect_check", "voltage_ratings"),
-                )
-                .clicked();
-                close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
-            });
-        });
-        self.erc.set_sizing_pass(sizing);
+                if input.is_none() {
+                    ui.label(shell::dim("Open a schematic view to navigate."));
+                }
+                let Inspection { cached, list, generation, .. } = &mut **inspection;
+                let Some(cached) = cached else { return };
+                let CachedRows { report, rows, groups, lines, current: selected, .. } = &*cached;
+                let rows_shown = List {
+                    scope: "erc_report",
+                    // Counts of an older check would read as the state of this schematic.
+                    lines: if current { lines.as_slice() } else { &[] },
+                    groups,
+                    rows: rows.len(),
+                    generation: *generation,
+                    current: selected.as_ref().map(|(index, _)| *index),
+                    enabled: current && ready,
+                };
+                let entry = |index: usize| {
+                    let row = &rows[index];
+                    Entry {
+                        text: &row.summary,
+                        note: match &row.waiver {
+                            Some(Waiver::Remove(_, reason)) => Some(reason.as_str()),
+                            _ => None,
+                        },
+                        detail: selected.as_ref().filter(|(at, _)| *at == index).map(|(_, detail)| detail.as_str()),
+                        selectable: !row.label.is_empty(),
+                        actions: true,
+                    }
+                };
+                let clicked = report_window::list(ui, list, rows_shown, entry, |ui, index| {
+                    row_actions(ui, report, &rows[index], index, current, input.filter(|_| ready), request);
+                });
+                request.show = request.show.or(clicked);
+            },
+            |ui, (_, request)| {
+                request.rerun = controls::named_button(ui, ready, "Run again", "erc_report:run_again").clicked();
+                let ratings = crate::dialog_target!("no_connect_check", "voltage_ratings");
+                request.ratings = controls::named_button(ui, ready, "Voltage ratings…", ratings).clicked();
+                request.close = controls::named_button(ui, true, "Close", "erc_report:close").clicked();
+            },
+        );
+        let (mut inspection, request) = state;
+        self.erc.set_sizing_pass(shown.sizing);
+        inspection.rect = shown.rect;
+        if !shown.sizing {
+            inspection.raise = false;
+        }
+        if enabled {
+            inspection.focused = shown.pressed.unwrap_or(inspection.focused || (shown.focused && !inspection.had_keyboard));
+            inspection.had_keyboard = shown.focused;
+        }
+        // Escape before the first painted frame can only stop the run, not close an unseen window.
+        let escape = std::mem::take(&mut inspection.dismiss) && (inspection.painted || pending.is_some());
+        inspection.painted |= !shown.sizing;
         let frame = ctx.cumulative_frame_nr();
-        if pending.is_some() && (close || closing) {
-            // The first Close or Escape stops the run; the dialog stays to say so, even if egui
-            // replays this frame on a second pass.
-            self.erc.cancel();
-            ctx.request_repaint();
-            inspection.canceled_frame = Some(frame);
-            self.dialog = Dialog::NoConnects(inspection);
+        if escape || shown.close || request.close {
+            if pending.is_some() {
+                // The first Close or Escape stops the run; the window stays to say so, even if
+                // egui replays this frame on a second pass.
+                self.erc.cancel();
+                inspection.canceled_frame = Some(frame);
+            } else if inspection.canceled_frame != Some(frame) {
+                self.erc.clear_notice();
+                self.repaint_editors(ctx);
+                return;
+            }
+            self.erc_report = Some(inspection);
+            self.repaint_editors(ctx);
             return;
         }
-        if inspection.canceled_frame == Some(frame) && (close || closing) {
-            self.dialog = Dialog::NoConnects(inspection);
+        let place = request.show.and_then(|index| {
+            let cached = inspection.cached.as_mut()?;
+            let key = cached.rows.get(index)?.key.clone();
+            cached.locate(Some(&key));
+            inspection.current = Some(key);
+            cached.rows.get(index)?.positions.first().cloned()
+        });
+        self.erc_report = Some(inspection);
+        self.act_on_erc_report(ctx, input.filter(|_| pending.is_none()), current, place, request);
+    }
+
+    /// Carry out what was asked in the report window for a sheet view with current input.
+    /// The window stays open, and the main host keeps or restores its focused pane.
+    fn act_on_erc_report(&mut self, ctx: &egui::Context, source: Option<ViewInput>, current: bool, place: Option<Navigation>, request: Request) {
+        let Request { show, remove, waive, unwaive, rerun, ratings, .. } = request;
+        let Some(source) = source.filter(|_| {
+            let edits = remove.is_some() || waive.is_some() || unwaive.is_some();
+            rerun || ratings || (current && (show.is_some() || edits))
+        }) else {
             return;
-        }
-        if rerun && input.is_some() && pending.is_none() {
+        };
+        let previous = self.views.active.id();
+        let focus = |app: &Self| app.views.hosts.values().map(|host| host.focused).collect::<Vec<_>>();
+        let before = focus(self);
+        if rerun {
             self.message = self.erc.start(&self.session).err();
-            self.dialog = Dialog::NoConnects(inspection);
-            return;
-        }
-        if let Some(draft) = waive {
+        } else if ratings {
+            self.begin_rating_rules(source);
+        } else if let Some(draft) = waive {
             self.message = None;
             self.dialog = Dialog::WaiveErc(Box::new(draft));
-            return;
-        }
-        if let Some(finding) = unwaive {
+        } else if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
                 self.message = self.erc.start(&self.session).err();
             }
-            self.dialog = Dialog::NoConnects(inspection);
-            return;
-        }
-        if ratings_form && let Some(source) = input {
-            self.begin_rating_rules(source);
-            return;
-        }
-        if current
-            && pending.is_none()
-            && let (Some(source), Some(target)) = (input, remove)
-        {
+        } else if let Some(target) = remove {
             self.erc.clear_notice();
             self.set_no_connect(source, target, false);
-            return;
-        }
-        if current
-            && pending.is_none()
-            && let (Some(source), Some(at)) = (input, navigate)
-        {
+        } else if let Some(at) = place {
             self.erc.clear_notice();
-            if let Some(id) = self.views.open_document(source.view(), DocumentTarget::Sheet(at.sheet), &self.session)
-                && let Some(view) = self.views.view_mut(id)
-            {
-                view.schematic.selection = at.selection;
-                view.camera.center_on(at.at);
-                if let Some(host) = self.views.owner(id) {
-                    ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
-                }
-            }
-            return;
+            self.show_erc_place(ctx, source, at);
         }
-        if !close && !closing {
-            self.dialog = Dialog::NoConnects(inspection);
+        if focus(self) == before {
+            self.views.bind(previous);
         } else {
-            self.erc.clear_notice();
+            self.views.bind_main();
         }
+        self.views.sync(&self.session);
+        self.repaint_editors(ctx);
+    }
+
+    /// Open the finding's sheet beside the source view, select what it is about and center it in
+    /// the part of the canvas the window leaves clear. A tool in progress ends first.
+    fn show_erc_place(&mut self, ctx: &egui::Context, source: ViewInput, at: Navigation) {
+        let Some(id) = self.views.open_document(source.view(), DocumentTarget::Sheet(at.sheet), &self.session) else { return };
+        let Some(view) = self.views.view_mut(id) else { return };
+        view.cancel_gesture();
+        view.schematic.selection = at.selection;
+        view.camera.request_center(at.at);
+        // The report's own window keeps the keyboard; another window comes forward to show it.
+        if let Some(host) = self.views.owner(id) {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+        }
+    }
+}
+
+/// A row's buttons. Without a current report they stay in place, disabled and unpublished, so
+/// nothing can act on an outdated target. `source` is the sheet input they act for.
+fn row_actions(
+    ui: &mut Ui,
+    report: &Arc<erc::Report>,
+    row: &Row,
+    index: usize,
+    current: bool,
+    source: Option<ViewInput>,
+    request: &mut Request,
+) {
+    let Row { target, label, summary, positions, issue, waiver, .. } = row;
+    let mut button = |name: &'static str, enabled: bool, handle: String| {
+        if current { controls::named_button(ui, enabled, name, handle) } else { controls::enabled_button(ui, false, name) }
+    };
+    let handle = |action: &str| format!("erc_report:report:{}:row:{index}:{action}", report.revision);
+    if !label.is_empty() {
+        let show = button("Show", source.is_some() && !positions.is_empty(), handle("show"));
+        // The visible name is short; the accessible one says which finding it shows.
+        show.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, show.enabled(), format!("Show {label}")));
+        if show.clicked() {
+            request.show = Some(index);
+        }
+    }
+    if let Some(target) = target
+        && !matches!(issue, Some("unconnected_pin" | "dangling_wire"))
+        && button("Remove marker", source.is_some(), handle("remove")).clicked()
+    {
+        request.remove = Some(target.clone());
+    }
+    match waiver {
+        Some(Waiver::Add(id)) => {
+            if button("Waive…", source.is_some(), waiver_target("waive", id)).clicked()
+                && let Some(source) = source
+            {
+                request.waive = Some(erc_waivers::Draft::new(source, report, id.clone(), summary.clone()));
+            }
+        }
+        Some(Waiver::Remove(id, _)) => {
+            if button("Remove waiver", source.is_some(), waiver_target("remove_waiver", id)).clicked() {
+                request.unwaive = Some(id.clone());
+            }
+        }
+        None => {}
     }
 }

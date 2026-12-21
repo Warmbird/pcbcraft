@@ -43,6 +43,7 @@ pub mod preview;
 pub mod preview_style;
 pub mod properties;
 pub mod render_workspace;
+pub mod report_window;
 mod ribbon_icons;
 pub mod rule_form;
 pub mod selection;

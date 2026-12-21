@@ -424,7 +424,7 @@ pub(crate) fn show(
     editing: Option<&crate::inline_text::Target>,
     keymap: &crate::keymap::Keymap,
     library: Option<crate::library_editors::placed::Access<'_>>,
-    erc_report: Option<&pcbcraft_engine::erc::Report>,
+    erc_findings: Option<&crate::no_connect::CanvasFindings>,
     preview_selection: bool,
     preview_hierarchy: &std::collections::BTreeSet<(crate::hierarchy::Kind, u64)>,
 ) -> Option<Click> {
@@ -737,9 +737,9 @@ pub(crate) fn show(
     }
     sheet.annotations(&overlay, |mark| mark.announce(ui));
     let previewing = !std::ptr::eq(project, base_project) || moved.is_some();
-    if !previewing && let Some(report) = erc_report {
+    if !previewing && let Some(findings) = erc_findings {
         let show_tooltips = input_enabled && tool.is_none() && response.hovered();
-        crate::no_connect::paint_erc_markers(ui, &painter, &response, project, revision, camera, rect, report, show_tooltips);
+        crate::no_connect::paint_erc_markers(ui, &painter, &response, project, revision, camera, rect, findings, show_tooltips);
     }
     // Handles go over the symbols, so a corner under a symbol's outline can still be grabbed.
     if !whole_wire_drag

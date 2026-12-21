@@ -263,7 +263,7 @@ pub fn report(
                 continue;
             }
             let open = groups.open_mut(kind);
-            group_heading(ui, scope, kind, total, open);
+            group_heading(ui, scope, kind.title(), kind.key(), total, open);
             if !*open {
                 continue;
             }
@@ -317,7 +317,7 @@ pub fn report(
 
 /// Collapsible group heading in the toolkit's section style: disclosure, uppercase caption and
 /// count pill. The accessible name carries the count, such as "Errors (1)".
-fn group_heading(ui: &mut Ui, scope: &str, kind: Kind, count: usize, open: &mut bool) {
+pub(crate) fn group_heading(ui: &mut Ui, scope: &str, title: &str, key: &str, count: usize, open: &mut bool) {
     let t = solidcraft_theme::Tokens::get();
     let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height), Sense::click());
     if response.clicked() {
@@ -332,7 +332,7 @@ fn group_heading(ui: &mut Ui, scope: &str, kind: Kind, count: usize, open: &mut 
     kit::disclosure(&painter, icon, *open, t.form_dim);
     let mut format = egui::text::TextFormat::simple(kit::type_face::semibold(t.font_caption), t.form_dim);
     format.extra_letter_spacing = t.font_caption * t.font_section_tracking;
-    let caption = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::single_section(kind.title().to_uppercase(), format)));
+    let caption = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::single_section(title.to_uppercase(), format)));
     let left = rect.left() + t.form_section_icon_size + t.form_gap_y;
     let caption_width = caption.size().x;
     painter.galley(egui::pos2(left, rect.center().y - caption.size().y / 2.0), caption, t.form_dim);
@@ -343,11 +343,11 @@ fn group_heading(ui: &mut Ui, scope: &str, kind: Kind, count: usize, open: &mut 
     );
     painter.rect_filled(pill, (t.space_16 / 2.0).round() as u8, t.text.gamma_multiply(0.13));
     painter.galley(pill.center() - number.size() / 2.0, number, t.form_dim);
-    let label = format!("{} ({count})", kind.title());
+    let label = format!("{title} ({count})");
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, &label));
     ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    crate::automation::publish(ui, &response, format!("{scope}:group:{}", kind.key()));
+    crate::automation::publish(ui, &response, format!("{scope}:group:{key}"));
 }
 
 /// One full-width message row, indented under its group heading: severity glyph, wrapped text
@@ -462,7 +462,7 @@ fn report_row(
 
 /// Severity marks: the toolkit's error × and warning ! in their status colours, a filled accent
 /// dot for a change and a hollow dim dot for detail.
-fn paint_glyph(ui: &Ui, center: egui::Pos2, kind: Kind) {
+pub(crate) fn paint_glyph(ui: &Ui, center: egui::Pos2, kind: Kind) {
     let t = solidcraft_theme::Tokens::get();
     let painter = ui.painter();
     match kind {

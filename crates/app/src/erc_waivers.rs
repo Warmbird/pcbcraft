@@ -1,7 +1,7 @@
 //! "Waive…" asks why one finding of the electrical rules check is accepted. It opens from the ERC
-//! dialog and returns there. The engine finds the circuit behind the finding and keeps the waiver.
+//! report and returns there. The engine finds the circuit behind the finding and keeps the waiver.
 
-use crate::{Dialog, PcbApp, dialog_target, editor_view::ViewInput, no_connect::Inspection};
+use crate::{Dialog, PcbApp, dialog_target, editor_view::ViewInput};
 use pcbcraft_chrome::{controls, properties, shell};
 use pcbcraft_engine::erc::{
     Report, Status,
@@ -10,10 +10,10 @@ use pcbcraft_engine::erc::{
 use serde_json::json;
 use std::sync::Arc;
 
-/// One finding about to be accepted, as the ERC dialog described it.
+/// One finding about to be accepted, as the ERC report described it.
 #[derive(Debug)]
 pub(super) struct Draft {
-    /// The sheet view the ERC dialog works for.
+    /// The sheet view the ERC report works for.
     source: ViewInput,
     /// The revision the check describes; the engine refuses the waiver after an edit.
     revision: u64,
@@ -39,7 +39,7 @@ impl Draft {
 
 impl PcbApp {
     /// Render the form. Waive stores the waiver in one Undo step and runs the check again. Cancel
-    /// and closing go back to the ERC dialog without a change; a refusal stays in the form.
+    /// and closing go back to the ERC report without a change; a refusal stays in the form.
     /// Waive is refused unless the session still holds, as current, the very check result the
     /// finding came from. A save can change resolved net names and then drops that check, so the
     /// reason is never bound to a circuit the person did not review.
@@ -63,7 +63,7 @@ impl PcbApp {
             });
         });
         if closing || cancel {
-            self.dialog = Dialog::NoConnects(Box::new(Inspection::new(draft.source)));
+            self.show_erc_report(draft.source);
             return;
         }
         // Only the very result the finding was listed in counts: a rerun after a renaming save is

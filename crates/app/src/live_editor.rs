@@ -65,9 +65,7 @@ impl LiveEditor<'_> {
         #[cfg(target_arch = "wasm32")]
         let item_delete_review = false;
         let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        // Reading the displayed ERC report exempts only its dialog, not a pending file or project action.
-        let erc_report = command == pcbcraft_engine::erc::REPORT && matches!(app.dialog, Dialog::NoConnects(_));
-        app.editor_blocker(item_delete_review || pin_remap_review || erc_report)
+        app.editor_blocker(item_delete_review || pin_remap_review)
     }
 
     /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the

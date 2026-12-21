@@ -395,7 +395,6 @@ pub(crate) fn name_prompt(command: &str) -> NamePrompt {
 enum Dialog {
     #[default]
     None,
-    NoConnects(Box<no_connect::Inspection>),
     /// Which category field holds the voltage rating, and how much of it may be used.
     RatingRules(Box<rating_rules::Edit>),
     /// The reason for accepting one ERC finding.
@@ -655,6 +654,8 @@ pub struct PcbApp {
     net_inspector: net_inspector::NetInspector,
     /// The schematic ERC run in flight, if any.
     erc: erc_job::ErcCheck,
+    /// The open ERC report window. Editing goes on beside it.
+    erc_report: Option<Box<no_connect::Inspection>>,
     comments: comments::Comments,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -3049,7 +3050,7 @@ impl PcbApp {
                         } else {
                             input_enabled
                         };
-                        let erc_report = self.erc_canvas_report();
+                        let erc_findings = self.erc_canvas_report();
                         let click = schematic_canvas::show(
                             ui,
                             project,
@@ -3082,7 +3083,7 @@ impl PcbApp {
                             edited.as_ref(),
                             &self.keymap,
                             Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
-                            erc_report.as_deref(),
+                            erc_findings.as_ref(),
                             false,
                             &Default::default(),
                         );
@@ -3996,7 +3997,6 @@ impl PcbApp {
             self.keymap.custom = shortcuts;
         }
         match std::mem::take(&mut self.dialog) {
-            Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             Dialog::RatingRules(edit) => self.rating_rules_dialog(ctx, edit),
             Dialog::WaiveErc(draft) => self.waive_erc_dialog(ctx, draft),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4816,7 +4816,7 @@ impl PcbApp {
             }
         }
         if !ctx.will_discard() {
-            let schematic_visible = !self.home && (matches!(self.dialog, Dialog::NoConnects(_)) || self.views.has_schematic_view());
+            let schematic_visible = !self.home && (self.erc_report.is_some() || self.views.has_schematic_view());
             let erc_poll = self.erc.poll(&mut self.session, self.preferences.live_erc, schematic_visible);
             if erc_poll.repaint {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
@@ -4886,7 +4886,9 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
+        self.take_erc_escape(&ctx);
         let workspace = self.editor_host_contents(ui, integrated_titlebar);
+        self.erc_report_window(&ctx);
         self.paint_frame_rate(ui, workspace);
         // Native host gestures remain outside every workspace's early return,
         // while automation publishes only after the complete host pass.

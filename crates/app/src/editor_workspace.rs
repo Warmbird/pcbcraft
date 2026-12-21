@@ -1867,7 +1867,8 @@ impl PcbApp {
         let target = *id;
         let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
         let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
-        if workspace_card || (foreground || navigating) && !self.views.view(target).is_some_and(|view| view.auxiliary()) {
+        let report = foreground && self.erc_report_rect().is_some_and(|rect| rect.contains(pointer));
+        if workspace_card || report || (foreground || navigating) && !self.views.view(target).is_some_and(|view| view.auxiliary()) {
             return None;
         }
         Some(target)
@@ -2459,7 +2460,16 @@ impl PcbApp {
                     .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
                     .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &docked), true));
                 let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
-                let uncovered = workspace::catalog::uncovered(canvas, &covered);
+                // A finding is centered beside the open ERC report where that leaves enough canvas.
+                let schematic = self.views.view(id).is_some_and(|view| view.workspace == Workspace::Schematic);
+                let uncovered = self
+                    .erc_report_rect()
+                    .filter(|_| schematic)
+                    .and_then(|report| {
+                        let roomy = |clear: Rect| clear.width() >= 160.0 && clear.height() >= 120.0;
+                        workspace::catalog::uncovered_where(canvas, &[covered.as_slice(), &[report]].concat(), roomy)
+                    })
+                    .unwrap_or_else(|| workspace::catalog::uncovered(canvas, &covered));
                 if let Some(view) = self.views.view_mut(id) {
                     view.canvas_cards = covered.iter().map(|card| card.intersect(canvas)).filter(|card| card.is_positive()).collect();
                 }
@@ -2533,7 +2543,7 @@ impl PcbApp {
                     let highlight = self.views.schematic_paint_highlight(id, &self.session);
                     let counterparts = self.views.inspection_counterparts(id, &self.session);
                     let net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.schematic.clone());
-                    let erc_report = self.erc_canvas_report();
+                    let erc_findings = self.erc_canvas_report();
                     let label = format!("Schematic canvas {}", id.0 + 1);
                     let navigation = self.group_pan_navigation();
                     let Some(view) = self.views.view_mut(id) else {
@@ -2581,7 +2591,7 @@ impl PcbApp {
                                     None,
                                     &self.keymap,
                                     None,
-                                    erc_report.as_deref(),
+                                    erc_findings.as_ref(),
                                     false,
                                     &Default::default(),
                                 );

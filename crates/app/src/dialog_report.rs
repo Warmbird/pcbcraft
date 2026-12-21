@@ -154,7 +154,6 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// has none either: UI input waits for the file job, so its report carries the operation ID
 /// that `file.abandon` takes instead. Some targets do more
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
-/// `no_connect_check` cancels an in-flight ERC run before a second click closes it,
 /// `board_color` and `agent` return to the Rules or Preferences dialog they were opened from,
 /// and `library_pin_table` names Discard while its discard question replaces the footer.
 /// Package replacement reports Cancel for the originating view, not the destructive action.
@@ -163,7 +162,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::None => return None,
         Dialog::WaiveErc(_) => ("waive_erc_finding", Some("Waive Finding"), fixed(dialog_target!("waive_erc_finding", "cancel"))),
         Dialog::RatingRules(edit) => ("rating_rules", Some("Voltage Ratings"), owned(edit.dismiss_target())),
-        Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed("erc_report:close")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -426,7 +424,6 @@ mod tests {
             | Dialog::Statistics(_)
             | Dialog::Mass(_)
             | Dialog::FabricationCheck(_)
-            | Dialog::NoConnects(_)
             | Dialog::RatingRules(_)
             | Dialog::WaiveErc(_)
             | Dialog::Sheet(_)
