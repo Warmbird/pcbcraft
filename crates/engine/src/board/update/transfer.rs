@@ -38,6 +38,7 @@ impl DirectiveReview {
         let mut targets = Vec::new();
         let mut requested = BTreeMap::new();
         let mut affected_nets = BTreeSet::new();
+        let mut class_nets = BTreeSet::new();
         for directive in project.schematic_directives() {
             let id = directive.id;
             for net in directive.targets() {
@@ -62,6 +63,7 @@ impl DirectiveReview {
                     }
                     Entry::Class { class } => {
                         affected_nets.insert(directive.net);
+                        class_nets.insert(directive.net);
                         self.membership(next, directive.net, *class);
                     }
                     Entry::Pair { negative, name, gap_nm } => {
@@ -98,9 +100,45 @@ impl DirectiveReview {
         if let Err(reason) = design_rules::validate(next, next.design_rules()) {
             self.conflicts.push(reason);
         }
+        self.check_staged_classes(next, &class_nets);
         self.check_staged_rules(next, proposed.board, &affected_nets);
         self.check_pair_references(next);
         Ok(())
+    }
+
+    /// Resolve each class-touched net's final staged class set once so complementary
+    /// multi-class directives do not produce order-dependent conflicts.
+    fn check_staged_classes(&mut self, next: &Project, class_nets: &BTreeSet<Uuid>) {
+        for &net in class_nets {
+            let Some(record) = next.net_registry.record(net) else {
+                continue;
+            };
+            let mut classes: Vec<_> = record.class_bindings.iter().map(|b| b.class).collect();
+            classes.sort();
+            classes.dedup();
+            match next.resolve_net_classes(&classes, next.board_target()) {
+                Ok(result) => {
+                    for conflict in result.conflicts {
+                        let message = format!("{net}: {}", conflict.message);
+                        if !self.conflicts.contains(&message) {
+                            self.conflicts.push(message);
+                        }
+                    }
+                    for setting in result.thermal.conflicts {
+                        let message = format!("{net}: conflicting class thermal setting ({}).", setting.as_str());
+                        if !self.conflicts.contains(&message) {
+                            self.conflicts.push(message);
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if !self.conflicts.contains(&message) {
+                        self.conflicts.push(message);
+                    }
+                }
+            }
+        }
     }
 
     /// Resolve final staged rules for every affected net across live and full modes so
@@ -226,25 +264,6 @@ impl DirectiveReview {
             bindings.sort();
             self.messages.push(format!("{net}: assign class {class}."));
             self.changed = true;
-        }
-        let mut classes: Vec<_> = bindings.iter().map(|b| b.class).collect();
-        classes.dedup();
-        match next.resolve_net_classes(&classes, next.board_target()) {
-            Ok(result) => {
-                for conflict in result.conflicts {
-                    let message = format!("{net}: {}", conflict.message);
-                    if !self.conflicts.contains(&message) {
-                        self.conflicts.push(message);
-                    }
-                }
-                for setting in result.thermal.conflicts {
-                    let message = format!("{net}: conflicting class thermal setting ({}).", setting.as_str());
-                    if !self.conflicts.contains(&message) {
-                        self.conflicts.push(message);
-                    }
-                }
-            }
-            Err(error) => self.conflicts.push(error.to_string()),
         }
     }
 

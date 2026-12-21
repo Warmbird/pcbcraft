@@ -352,6 +352,90 @@ fn directive_transfer_blocks_conflicting_class_thermal_settings() {
     assert_eq!(assigned, BTreeSet::from([thermal_a, thermal_agree]));
 }
 
+#[test]
+fn directive_transfer_resolves_complementary_classes_regardless_of_order() {
+    let (mut s, request) = directive_fixture();
+    let project = &request["project"];
+    let net_value = &request["directives"][0]["net"];
+    let net: Uuid = serde_json::from_value(net_value.clone()).unwrap();
+
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"MinWidth500","rules":{"min_track_width_nm":500_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"PrefWidth500","rules":{"preferred_track_width_nm":500_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"PrefWidth300","rules":{"preferred_track_width_nm":300_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaDrill450","rules":{"preferred_via_drill_nm":450_000}}));
+    edit(&mut s, crate::net_classes::CREATE, json!({"name":"ViaDia750","rules":{"preferred_via_diameter_nm":750_000}}));
+    let class_id = |s: &Session, name: &str| s.project().unwrap().net_classes().definitions.iter().find(|d| d.name == name).unwrap().id;
+    let min_w = class_id(&s, "MinWidth500");
+    let pref_w = class_id(&s, "PrefWidth500");
+    let bad_pref_w = class_id(&s, "PrefWidth300");
+    let via_drill = class_id(&s, "ViaDrill450");
+    let via_dia = class_id(&s, "ViaDia750");
+
+    // Complementary track-width classes pass in either entry order and when split across directives.
+    for directives in [
+        json!([{"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":min_w},{"kind":"class","class":pref_w}]}]),
+        json!([{"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":pref_w},{"kind":"class","class":min_w}]}]),
+        json!([
+            {"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":min_w}]},
+            {"id":Uuid::from_u128(92),"net":net_value,"entries":[{"kind":"class","class":pref_w}]}
+        ]),
+        json!([
+            {"id":Uuid::from_u128(91),"net":net_value,"entries":[{"kind":"class","class":pref_w}]},
+            {"id":Uuid::from_u128(92),"net":net_value,"entries":[{"kind":"class","class":min_w}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let valid = plan(&mut s);
+        assert_eq!(valid["can_apply"], true, "{valid}");
+        assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+        let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+        assert_eq!(assigned, BTreeSet::from([min_w, pref_w]));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+
+    // Complementary via classes pass in either entry order and when split across directives.
+    for directives in [
+        json!([{"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_drill},{"kind":"class","class":via_dia}]}]),
+        json!([{"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_dia},{"kind":"class","class":via_drill}]}]),
+        json!([
+            {"id":Uuid::from_u128(93),"net":net_value,"entries":[{"kind":"class","class":via_drill}]},
+            {"id":Uuid::from_u128(94),"net":net_value,"entries":[{"kind":"class","class":via_dia}]}
+        ]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let valid = plan(&mut s);
+        assert_eq!(valid["can_apply"], true, "{valid}");
+        assert!(valid["directives"]["conflicts"].as_array().unwrap().is_empty(), "{valid}");
+        edit(&mut s, APPLY_UPDATE, json!({"plan_token":valid["plan_token"]}));
+        let assigned: BTreeSet<_> = s.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|b| b.class).collect();
+        assert_eq!(assigned, BTreeSet::from([via_drill, via_dia]));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+
+    // Genuinely conflicting final class sets still block Apply without mutating board state.
+    for directives in [
+        json!([{"id":Uuid::from_u128(95),"net":net_value,"entries":[{"kind":"class","class":min_w}]}]),
+        json!([{"id":Uuid::from_u128(95),"net":net_value,"entries":[{"kind":"class","class":min_w},{"kind":"class","class":bad_pref_w}]}]),
+    ] {
+        edit(&mut s, crate::directives::SET, json!({"project":project,"directives":directives}));
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let before_arc = s.snapshot().unwrap();
+        let rev = s.revision();
+        let blocked = plan(&mut s);
+        assert_eq!(blocked["can_apply"], false, "{blocked}");
+        let conflicts = blocked["directives"]["conflicts"].to_string();
+        assert!(conflicts.contains("Preference is below a hard minimum."), "{conflicts}");
+        assert!(s.apply(APPLY_UPDATE, &json!({"plan_token":blocked["plan_token"],"expected_revision":rev})).is_err());
+        assert_eq!(s.revision(), rev);
+        assert!(Arc::ptr_eq(&before_arc, &s.snapshot().unwrap()));
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        assert!(s.project().unwrap().net_registry.record(net).unwrap().class_bindings.is_empty());
+    }
+}
+
 /// Update PCB keeps a local override across a revision whose pad is unchanged.
 /// The preview identifies overrides that Apply cannot carry and leaves the board untouched.
 #[test]
