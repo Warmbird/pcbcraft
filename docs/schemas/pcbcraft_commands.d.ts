@@ -3445,6 +3445,15 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "pcb.pin_fabrication_profile"(options: {
+    "board": string;
+    "expected_revision": number;
+    "pin": (null | {
+      "digest"?: string;
+      "profile": string;
+      "revision": number;
+    });
+  }): unknown;
   "pcb.place_assigned_footprint"(options: {
     "board"?: string;
     "component": string;
@@ -5020,6 +5029,282 @@ export interface CommandSignatures {
       "vertical": ("top" | "middle" | "bottom");
       "width_nm": number;
     };
+  }): unknown;
+  "pcb.set_fabrication_profile"(options: {
+    "content": (null | {
+      "constraints": {
+        "copper"?: {
+          "copper_to_edge_clearance_nm"?: number;
+          "min_copper_spacing_nm"?: number;
+          "min_trace_width_nm"?: number;
+        };
+        "holes"?: {
+          "min_annular_ring_nm"?: number;
+          "min_finished_plated_hole_nm"?: number;
+          "min_finished_unplated_hole_nm"?: number;
+          "min_hole_to_hole_clearance_nm"?: number;
+          "min_tool_drill_plated_nm"?: number;
+          "min_tool_drill_unplated_nm"?: number;
+          "min_via_land_diameter_nm"?: number;
+        };
+        "silkscreen"?: {
+          "min_pad_or_mask_clearance_nm"?: number;
+          "min_stroke_width_nm"?: number;
+          "min_text_height_nm"?: number;
+        };
+        "via_capabilities"?: {
+          "blind_buried"?: {
+            "max_aspect_ratio"?: string;
+            "min_annular_ring_nm"?: number;
+            "min_drill_nm"?: number;
+            "min_finished_hole_nm"?: number;
+            "min_land_diameter_nm"?: number;
+            "permitted_spans"?: Array<{
+              "end_copper_index": number;
+              "start_copper_index": number;
+            }>;
+            "stacked"?: ("allowed" | "restricted" | "prohibited");
+            "staggered"?: ("allowed" | "restricted" | "prohibited");
+            "supported": boolean;
+          };
+          "microvia"?: {
+            "max_aspect_ratio"?: string;
+            "max_diameter_nm"?: number;
+            "max_stacked_levels"?: number;
+            "min_annular_ring_nm"?: number;
+            "min_diameter_nm"?: number;
+            "min_land_diameter_nm"?: number;
+            "permitted_spans"?: Array<{
+              "end_copper_index": number;
+              "start_copper_index": number;
+            }>;
+            "stacked"?: ("allowed" | "restricted" | "prohibited");
+            "staggered"?: ("allowed" | "restricted" | "prohibited");
+            "supported": boolean;
+          };
+          "through"?: {
+            "max_aspect_ratio"?: string;
+            "min_annular_ring_nm"?: number;
+            "min_drill_nm"?: number;
+            "min_finished_hole_nm"?: number;
+            "min_land_diameter_nm"?: number;
+            "supported": boolean;
+          };
+        };
+      };
+      "fabricator"?: string;
+      "format": "pcbcraft-fabrication-profile/1";
+      "id": string;
+      "name": string;
+      "offered_stackups"?: Array<{
+        "id": string;
+        "max_finished_thickness_nm"?: number;
+        "min_finished_thickness_nm"?: number;
+        "name": string;
+        "setup": {
+          "layers": Array<{
+            "id": string;
+            "name": string;
+            "purpose": ("copper" | "mask" | "paste" | "silkscreen" | "adhesive" | "fabrication" | "courtyard" | "outline" | "mechanical" | "user");
+            "side"?: ("front" | "back");
+          }>;
+          "materials"?: Array<{
+            "cte"?: Array<{
+              "axis"?: ("x" | "y" | "z");
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "cte_ppb_per_k": number;
+              "from_milli_c"?: number;
+              "method"?: string;
+              "region"?: ("below_tg" | "above_tg");
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "to_milli_c"?: number;
+            }>;
+            "cti"?: Array<({
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "cti_v"?: number;
+              "material_group"?: ("I" | "II" | "IIIa" | "IIIb");
+              "method"?: string;
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+            } & ({
+              "cti_v": unknown;
+            } | {
+              "material_group": unknown;
+            }))>;
+            "dielectric"?: Array<({
+              "axis"?: ("x" | "y" | "z");
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "df_millionths"?: number;
+              "dk_millionths"?: number;
+              "frequency_hz"?: number;
+              "glass_construction"?: string;
+              "method"?: string;
+              "resin_content_ppm"?: number;
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "specimen_thickness_nm"?: number;
+              "temperature_milli_c"?: number;
+              "value_kind"?: ("test" | "design");
+            } & ({
+              "dk_millionths": unknown;
+            } | {
+              "df_millionths": unknown;
+            }))>;
+            "dielectric_strength"?: Array<{
+              "axis"?: ("x" | "y" | "z");
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "breakdown_v": number;
+              "method"?: string;
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "specimen_thickness_nm": number;
+            }>;
+            "family"?: string;
+            "id": string;
+            "manufacturer"?: string;
+            "name": string;
+            "product"?: string;
+            "revision": number;
+            "source"?: {
+              "document": string;
+              "locator"?: string;
+              "revision"?: string;
+            };
+            "tg"?: Array<{
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "method": ("dsc" | "tma" | "dma");
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "temperature_milli_c": number;
+              "test_standard"?: string;
+            }>;
+            "thermal_conductivity"?: Array<{
+              "axis"?: ("x" | "y" | "z");
+              "basis": ("typical" | "minimum" | "maximum" | "measured");
+              "conductivity_mw_per_m_k": number;
+              "method"?: string;
+              "source": {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "temperature_milli_c"?: number;
+            }>;
+          }>;
+          "stackup": {
+            "back_solder_mask"?: {
+              "df_millionths"?: number;
+              "dk_millionths": number;
+              "material"?: string;
+              "source"?: {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "thickness_nm": number;
+            };
+            "declared_minimum_thickness_nm"?: number;
+            "finished_thickness_nm"?: number;
+            "finished_thickness_tolerance_nm"?: number;
+            "front_solder_mask"?: {
+              "df_millionths"?: number;
+              "dk_millionths": number;
+              "material"?: string;
+              "source"?: {
+                "document": string;
+                "locator"?: string;
+                "revision"?: string;
+              };
+              "thickness_nm": number;
+            };
+            "id": string;
+            "layer_groups"?: Array<{
+              "id": string;
+              "layers": Array<string>;
+              "name": string;
+            }>;
+            "strata": Array<({
+              "base_copper"?: {
+                "thickness_nm"?: number;
+                "weight_milli_oz"?: number;
+              };
+              "construction"?: never;
+              "id"?: never;
+              "kind": "copper";
+              "layer": string;
+              "material"?: never;
+              "role"?: ("signal" | "plane" | "mixed");
+              "thickness_basis"?: ("nominal" | "minimum");
+              "thickness_nm"?: number;
+              "thickness_tolerance_nm"?: number;
+            } | {
+              "base_copper"?: never;
+              "construction"?: ({
+                "glass_construction"?: string;
+                "kind": "core";
+                "material"?: {
+                  "id": string;
+                  "revision": number;
+                };
+                "plies"?: never;
+              } | {
+                "glass_construction"?: never;
+                "kind": "prepreg";
+                "material"?: never;
+                "plies": Array<{
+                  "glass_style"?: string;
+                  "id": string;
+                  "material"?: {
+                    "id": string;
+                    "revision": number;
+                  };
+                  "nominal_thickness_nm"?: number;
+                  "resin_content_ppm"?: number;
+                }>;
+              });
+              "id": string;
+              "kind": "dielectric";
+              "layer"?: never;
+              "material"?: string;
+              "role"?: never;
+              "thickness_basis"?: never;
+              "thickness_nm"?: number;
+              "thickness_tolerance_nm"?: number;
+            })>;
+          };
+        };
+      }>;
+      "process"?: string;
+      "provenance": {
+        "document": string;
+        "locator"?: string;
+        "revision"?: string;
+      };
+      "revision": number;
+      "units": {
+        "length": "nm";
+        "ratio": "1";
+      };
+      "version_date": string;
+    });
+    "expected_revision": number;
+    "profile": string;
   }): unknown;
   "pcb.set_footprint_reference_offset"(options: {
     "board"?: string;

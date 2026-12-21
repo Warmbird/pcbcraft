@@ -249,7 +249,7 @@ fn pinned_via_drill_uses_finished_hole_not_tool_drill_and_floors_hole_minimums()
         "fabricator": "Synthetic Fab Co",
         "process": "2-layer",
         "version_date": "2026-12-01",
-        "provenance": {"document": "Spec", "revision": "r1", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "provenance": {"document": "Spec", "revision": "r1", "locator": "https://example.invalid/fab"},
         "units": {"length": "nm", "ratio": "decimal"},
         "constraints": {
             "holes": {
@@ -293,7 +293,7 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         "fabricator": "Synthetic Fab Co",
         "process": "2-layer",
         "version_date": "2026-12-01",
-        "provenance": {"document": "Spec", "revision": "r1", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "provenance": {"document": "Spec", "revision": "r1", "locator": "https://example.invalid/fab"},
         "units": {"length": "nm", "ratio": "decimal"},
         "constraints": {"holes": {"min_via_land_diameter_nm": 700_000}}
     });
@@ -324,7 +324,11 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         ..Rules::default()
     };
     s.apply(crate::SET_RULES, &json!({"board":board,"rules":authored,"expected_revision":s.revision()})).unwrap();
-    for err in [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()] {
+    for err in [
+        s.execute(CHECK_DESIGN, &json!({})).unwrap_err(),
+        s.check_design(&json!({})).unwrap_err(),
+        s.design_check_job(&json!({})).err().unwrap(),
+    ] {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("Maximum via diameter"), "{err}");
     }
@@ -349,14 +353,18 @@ fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
         "fabricator": "Synthetic Fab Co",
         "process": "2-layer",
         "version_date": "2026-12-01",
-        "provenance": {"document": "Spec", "revision": "r2", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "provenance": {"document": "Spec", "revision": "r2", "locator": "https://example.invalid/fab"},
         "units": {"length": "nm", "ratio": "decimal"},
         "constraints": {"holes": {"min_annular_ring_nm": 160_000}}
     });
     s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":ring_profile})).unwrap();
     s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":2}}))
         .unwrap();
-    for err in [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()] {
+    for err in [
+        s.execute(CHECK_DESIGN, &json!({})).unwrap_err(),
+        s.check_design(&json!({})).unwrap_err(),
+        s.design_check_job(&json!({})).err().unwrap(),
+    ] {
         assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
         assert!(err.to_string().contains("annular ring"), "{err}");
     }
