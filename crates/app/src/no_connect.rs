@@ -1092,9 +1092,7 @@ impl PcbApp {
                                 ui.set_min_height(row_height);
                                 show_multi_unit_row(ui, row, sheet_name, input.is_some(), revision, index)
                             });
-                            if let Some(target) = action.inner {
-                                navigate = Some(target);
-                            }
+                            record(action.inner.map(RowAction::Navigate));
                         }
                         continue;
                     }
