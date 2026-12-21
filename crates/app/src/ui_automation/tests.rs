@@ -3806,7 +3806,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
 
     let mut h = ready();
     let revision = h.state().session.revision();
-    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_160_000,"y_nm":0,"expected_revision":revision})).unwrap();
+    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":revision})).unwrap();
     let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();
     assert_eq!(parts.len(), 2);
     for part in &parts {
@@ -3831,6 +3831,13 @@ fn named_erc_ribbon_and_dialog_workflow() {
     let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(live_read["status"], "current");
     assert_eq!(live_read["revision"], rev0);
+    let check = live_read["erc_report"]["rules"].as_array().unwrap().iter().find_map(|run| run["result"].get("no_connect_check")).unwrap();
+    let findings = check["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{check}");
+    assert!(findings.iter().all(|found| found["rule"] == "unconnected_pin" && found["target"]["terminal"] == "2"), "{check}");
+    let markers = check["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 2, "{check}");
+    assert!(markers.iter().all(|marker| marker["target"]["terminal"] == "1" && marker["issues"].as_array().unwrap().is_empty()), "{check}");
 
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
     let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
