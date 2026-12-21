@@ -88,6 +88,14 @@ fn reject_dangling_or_ambiguous_sources_before_publication_and_on_open() {
     let set = add_set(&mut s);
     let cell = create(&mut s, reference(set, json!({"class_pair":[a,b]})));
     let before = s.snapshot().unwrap();
+    let fields = &draft_schema()["properties"]["values"]["properties"];
+    for kind in Property::ALL {
+        assert_eq!(fields.get(kind.as_str()).is_some(), RULE_KINDS.contains(&kind));
+        if !RULE_KINDS.contains(&kind) {
+            let invalid = json!({"name":"Unsupported","values":{(kind.as_str()):kind.range().1}});
+            assert!(edit(&mut s, CREATE, json!({"definition":invalid})).is_err(), "{kind:?}");
+        }
+    }
     let mut both = reference(set, json!({}));
     both["value_nm"] = json!(1);
     let mut disabled = reference(set, json!({"class_pair":[a,b]}));
@@ -162,7 +170,14 @@ fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
     assert_eq!(content_format(&netted.rules), NET_FORMAT);
     assert_eq!(netted.format(), NET_FORMAT);
     let netted_text = round_trip(&netted);
+    assert_eq!(content_format(&[Arc::new(cell.clone())]), SET_FORMAT);
+    let mut net_reference = borrowing.clone();
+    net_reference.scope.nets.clone_from(&net_rule.scope.nets);
+    assert_eq!(content_format(&[Arc::new(net_reference)]), SET_FORMAT);
+    // A preceding net rule must not hide a later reference, even without the catalog's sets.
+    assert_eq!(content_format(&[Arc::new(net_rule.clone()), Arc::new(borrowing.clone())]), SET_FORMAT);
     for (rules, sets, rule_format) in [
+        (Vec::new(), vec![set.clone()], FORMAT),
         (vec![Rule::clone(&inline), cell.clone()], Vec::new(), SET_FORMAT),
         (vec![Rule::clone(&inline), net_rule.clone(), cell.clone()], Vec::new(), SET_FORMAT),
         (vec![net_rule.clone(), borrowing.clone()], vec![set.clone()], SET_FORMAT),
@@ -188,4 +203,61 @@ fn catalogs_select_the_oldest_vocabulary_that_expresses_them() {
         let overstated = text.replace(earlier, SET_FORMAT).replacen("\n  ]}", "\n  ],\"sets\":[]}", 1);
         assert!(refuse(overstated).contains(SET_FORMAT));
     }
+}
+
+/// Equal-specificity, equal-priority matrix cells tighten to the strictest clearance instead of
+/// letting UUID order pick a looser rule; UUID order breaks ties only among equal clearances.
+#[test]
+fn equal_rank_matrix_cells_tighten_minimum_clearance_before_uuid_tie_break() {
+    let mut s = board_fixture();
+    let board = s.project().unwrap().board_target().unwrap();
+    let a = class(&mut s, "A");
+    let b = class(&mut s, "B");
+    let set = add_set(&mut s);
+    let pair_scope = json!({"class_pair":[a,b]});
+    let inline = |name: &str, scope: Value, value_nm: i64, priority: u32| json!({"name":name,"kind":"clearance_nm","scope":scope,"value_nm":value_nm,"priority":priority,"enabled":{"live":true,"full":true}});
+
+    // Order two equal-priority project cells by UUID and give the higher UUID the stricter value.
+    let first = create(&mut s, inline("First", pair_scope.clone(), 250_000, 1));
+    let second = create(&mut s, inline("Second", pair_scope.clone(), 250_000, 1));
+    let (low, high) = if first < second { (first, second) } else { (second, first) };
+    edit(&mut s, UPDATE, json!({"rule":low,"definition":inline("Looser", pair_scope.clone(), 250_000, 1)})).unwrap();
+    edit(&mut s, UPDATE, json!({"rule":high,"definition":inline("Stricter", pair_scope.clone(), 450_000, 1)})).unwrap();
+
+    let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
+    assert_eq!(resolved.clearance_nm, 450_000);
+    assert_eq!(resolved.cells.len(), 1);
+    assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (high, 450_000));
+
+    // A higher-UUID named-set cell with a stricter value also beats a looser lower-UUID inline cell.
+    edit(&mut s, UPDATE, json!({"rule":high,"definition":reference(set, pair_scope.clone())})).unwrap();
+    let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
+    assert_eq!(resolved.clearance_nm, 300_000);
+    assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (high, 300_000));
+    assert_eq!(resolved.cells[0].rule_set.as_ref().unwrap().id, set);
+
+    // When effective clearances match at equal specificity and priority, lowest UUID breaks the tie.
+    edit(&mut s, UPDATE, json!({"rule":set,"definition":shared(250_000)})).unwrap();
+    let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
+    assert_eq!(resolved.clearance_nm, 250_000);
+    assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (low, 250_000));
+    assert!(resolved.cells[0].rule_set.is_none());
+
+    // Higher priority still outranks a stricter lower-priority cell at the same specificity.
+    edit(&mut s, UPDATE, json!({"rule":set,"definition":shared(500_000)})).unwrap();
+    edit(&mut s, UPDATE, json!({"rule":low,"definition":inline("Higher priority", pair_scope, 220_000, 2)})).unwrap();
+    let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
+    assert_eq!(resolved.clearance_nm, 220_000);
+    assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (low, 220_000));
+
+    // Board-specific equal-priority cells also tighten to the stricter clearance before UUID order.
+    let board_scope = json!({"class_pair":[a,b],"boards":[board.board]});
+    let b1 = create(&mut s, inline("Board A", board_scope.clone(), 260_000, 0));
+    let b2 = create(&mut s, inline("Board B", board_scope.clone(), 260_000, 0));
+    let (board_low, board_high) = if b1 < b2 { (b1, b2) } else { (b2, b1) };
+    edit(&mut s, UPDATE, json!({"rule":board_low,"definition":inline("Board looser", board_scope.clone(), 260_000, 0)})).unwrap();
+    edit(&mut s, UPDATE, json!({"rule":board_high,"definition":inline("Board stricter", board_scope, 380_000, 0)})).unwrap();
+    let resolved = s.project().unwrap().resolve_class_clearance(&[a], &[b], Some(board)).unwrap();
+    assert_eq!(resolved.clearance_nm, 380_000);
+    assert_eq!((resolved.cells[0].rule.id, resolved.cells[0].value_nm), (board_high, 380_000));
 }
