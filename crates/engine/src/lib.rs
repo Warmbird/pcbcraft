@@ -5445,7 +5445,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "tolerance_nm",
                 required: false,
-                summary: "Largest distance between a curve and its straight pieces, default 1000",
+                summary: "Largest distance between a curve and its straight pieces, default 1000 for DXF copper and solder mask, 10000 otherwise",
                 kind: ParamKind::Artwork(board::artwork_import::Parameter::Tolerance),
             },
             Param {

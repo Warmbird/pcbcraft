@@ -98,6 +98,7 @@ pub(super) struct Edit {
     fill: Fill,
     stroke: String,
     tolerance: String,
+    tolerance_edited: bool,
     replace_outline: bool,
     skip_unsupported: bool,
     source_layers: Vec<String>,
@@ -242,6 +243,16 @@ impl Edit {
         self.take_loaded(result);
     }
 
+    /// Keep the displayed tolerance aligned with the engine's default for the current format and
+    /// layer until the user edits the field explicitly.
+    fn sync_default_tolerance(&mut self, layers: &[LayerChoice]) {
+        if self.tolerance_edited {
+            return;
+        }
+        let purpose = self.layer.and_then(|id| layers.iter().find(|layer| layer.id == id)).map(|layer| layer.purpose);
+        self.tolerance = units::edit_label(default_tolerance_nm(self.format, purpose), self.unit);
+    }
+
     /// The command options from the dialog's fields, without the file text, revision or
     /// `dry_run`, or the first field that doesn't parse. Fields that don't apply to the chosen
     /// layer are left out: fill and stroke width on Board Outline, replace elsewhere, and stroke
@@ -256,14 +267,19 @@ impl Edit {
         }
         let x = coordinate(&self.x, self.unit, "X")?;
         let y = coordinate(&self.y, self.unit, "Y")?;
-        let tolerance = units::parse_length(self.tolerance.trim(), self.unit).map_err(|error| format!("Curve tolerance: {error}"))?;
-        if !(artwork_import::MIN_TOLERANCE_NM..=artwork_import::MAX_TOLERANCE_NM).contains(&tolerance) {
-            return Err(format!(
-                "Curve tolerance must be from {} to {}.",
-                units::label(artwork_import::MIN_TOLERANCE_NM, self.unit),
-                units::label(artwork_import::MAX_TOLERANCE_NM, self.unit)
-            ));
-        }
+        let tolerance = if self.tolerance_edited {
+            let tolerance = units::parse_length(self.tolerance.trim(), self.unit).map_err(|error| format!("Curve tolerance: {error}"))?;
+            if !(artwork_import::MIN_TOLERANCE_NM..=artwork_import::MAX_TOLERANCE_NM).contains(&tolerance) {
+                return Err(format!(
+                    "Curve tolerance must be from {} to {}.",
+                    units::label(artwork_import::MIN_TOLERANCE_NM, self.unit),
+                    units::label(artwork_import::MAX_TOLERANCE_NM, self.unit)
+                ));
+            }
+            tolerance
+        } else {
+            default_tolerance_nm(self.format, Some(layer.purpose))
+        };
         let mut options = json!({
             "board": self.board.board,
             "format": self.format.key(),
@@ -306,6 +322,14 @@ impl Edit {
     /// for the current inputs succeeded.
     fn can_import(&self) -> bool {
         self.file.is_some() && self.loading.is_none() && self.preview.is_ok()
+    }
+}
+
+/// The engine's default chord tolerance for `format` on a layer with `purpose`.
+fn default_tolerance_nm(format: Format, purpose: Option<LayerPurpose>) -> i64 {
+    match purpose {
+        Some(LayerPurpose::Copper | LayerPurpose::Mask) if format == Format::Dxf => artwork_import::COPPER_MASK_DEFAULT_TOLERANCE_NM,
+        _ => artwork_import::DEFAULT_TOLERANCE_NM,
     }
 }
 
@@ -511,9 +535,11 @@ impl PcbApp {
         let Some(board) = self.views.view(view).filter(|shown| shown.workspace == Workspace::Board).and_then(|shown| shown.board.target) else {
             return;
         };
-        let Some(layer) = layer_choices(self, board).first().map(|layer| layer.id) else {
+        let layers = layer_choices(self, board);
+        let Some(first) = layers.first() else {
             return;
         };
+        let layer = first.id;
         let unit = self.preferences.units;
         self.dialog = Dialog::ArtworkImport(Box::new(Edit {
             view,
@@ -533,7 +559,8 @@ impl PcbApp {
             mirror: false,
             fill: Fill::Outline,
             stroke: units::edit_label(DEFAULT_STROKE_NM, unit),
-            tolerance: units::edit_label(artwork_import::DEFAULT_TOLERANCE_NM, unit),
+            tolerance: units::edit_label(default_tolerance_nm(Format::Svg, Some(first.purpose)), unit),
+            tolerance_edited: false,
             replace_outline: false,
             skip_unsupported: false,
             source_layers: Vec::new(),
@@ -619,6 +646,7 @@ impl PcbApp {
         edit.poll();
         let current = self.views.view(edit.view).is_some_and(|view| view.workspace == Workspace::Board && view.board.target == Some(edit.board));
         let layers = layer_choices(self, edit.board);
+        edit.sync_default_tolerance(&layers);
         let scope = edit.scope();
         let chosen = edit.layer.and_then(|id| layers.iter().find(|layer| layer.id == id)).map(|layer| layer.purpose);
         let (mut submit, mut cancel) = (false, false);
@@ -722,10 +750,13 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
     ui.add_space(6.0);
     let layer_keys: Vec<(Uuid, String, String)> = layers.iter().map(|layer| (layer.id, layer.id.to_string(), layer.name.clone())).collect();
     let layer_options: Vec<(Uuid, &str, &str)> = layer_keys.iter().map(|(id, key, name)| (*id, key.as_str(), name.as_str())).collect();
-    pick(ui, "Format", &mut edit.format, &FORMAT_CHOICES, &format!("{scope}:format"));
+    if pick(ui, "Format", &mut edit.format, &FORMAT_CHOICES, &format!("{scope}:format")) {
+        edit.sync_default_tolerance(layers);
+    }
     let mut layer = edit.layer.unwrap_or_default();
     if pick(ui, "Layer", &mut layer, &layer_options, &format!("{scope}:layer")) {
         edit.layer = Some(layer);
+        edit.sync_default_tolerance(layers);
     }
     pick(ui, "Units", &mut edit.units, &UNIT_CHOICES, &format!("{scope}:units"));
     properties::named_text(ui, "Scale", &mut edit.scale, format!("{scope}:scale"));
@@ -746,7 +777,9 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
     if mask_openings {
         ui.label(shell::dim("Closed contours become solder-mask openings; open paths are left out."));
     }
-    properties::named_text(ui, &format!("Tolerance ({symbol})"), &mut edit.tolerance, format!("{scope}:tolerance"));
+    if properties::named_text(ui, &format!("Tolerance ({symbol})"), &mut edit.tolerance, format!("{scope}:tolerance")).changed() {
+        edit.tolerance_edited = true;
+    }
     ui.add_space(4.0);
     controls::named_checkbox(ui, &mut edit.mirror, "Mirror horizontally", format!("{scope}:mirror"));
     if chosen == Some(LayerPurpose::Outline) {
@@ -861,5 +894,112 @@ mod tests {
         assert_eq!(area, 2 * 3 * i128::from(mm) * i128::from(mm), "the triangles cover the L shape exactly");
         assert!(preview.drawings[1].triangles.is_empty(), "strokes aren't filled");
         assert!(preview.drawings[2].triangles.is_empty(), "a degenerate fill falls back to its outline");
+    }
+
+    fn test_edit(layer: Uuid) -> Edit {
+        let unit = Unit::Mm;
+        Edit {
+            view: ViewId(0),
+            board: BoardTarget { project: Uuid::from_u128(1), board: Uuid::from_u128(2) },
+            unit,
+            path: String::new(),
+            file: None,
+            loads: 0,
+            loading: None,
+            format: Format::Svg,
+            layer: Some(layer),
+            units: None,
+            scale: "1".into(),
+            x: units::edit_label(0, unit),
+            y: units::edit_label(0, unit),
+            anchor: Anchor::FileOrigin,
+            mirror: false,
+            fill: Fill::Outline,
+            stroke: units::edit_label(DEFAULT_STROKE_NM, unit),
+            tolerance: units::edit_label(artwork_import::DEFAULT_TOLERANCE_NM, unit),
+            tolerance_edited: false,
+            replace_outline: false,
+            skip_unsupported: false,
+            source_layers: Vec::new(),
+            layers_listed: None,
+            excluded: BTreeSet::new(),
+            preview_key: None,
+            preview: Err(String::new()),
+            error: None,
+        }
+    }
+
+    /// Untouched tolerance tracks the engine default (1 µm for DXF solder mask, 10 µm elsewhere)
+    /// regardless of whether format or layer changes first, while explicit edits stay intact.
+    #[test]
+    fn untouched_tolerance_follows_format_and_layer_default_and_preserves_edits() {
+        let outline_id = Uuid::from_u128(10);
+        let silk_id = Uuid::from_u128(11);
+        let mask_id = Uuid::from_u128(12);
+        let layers = vec![
+            LayerChoice { id: outline_id, name: "Board Outline".into(), purpose: LayerPurpose::Outline },
+            LayerChoice { id: silk_id, name: "Front Silkscreen".into(), purpose: LayerPurpose::Silkscreen },
+            LayerChoice { id: mask_id, name: "Front Solder Mask".into(), purpose: LayerPurpose::Mask },
+        ];
+        let one_um = units::edit_label(artwork_import::COPPER_MASK_DEFAULT_TOLERANCE_NM, Unit::Mm);
+        let ten_um = units::edit_label(artwork_import::DEFAULT_TOLERANCE_NM, Unit::Mm);
+
+        // Order 1: format changes to DXF first, then layer changes to solder mask and back.
+        let mut edit = test_edit(outline_id);
+        assert_eq!(edit.tolerance, ten_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(10_000));
+
+        edit.format = Format::Dxf;
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, ten_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(10_000));
+
+        edit.layer = Some(mask_id);
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, one_um);
+        let mask_opts = edit.options(&layers).unwrap();
+        assert_eq!(mask_opts["tolerance_nm"], json!(1_000));
+        assert_eq!(mask_opts["fill"], json!("solid"));
+
+        edit.layer = Some(silk_id);
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, ten_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(10_000));
+
+        // Order 2: layer changes to solder mask first, then loading a DXF file sets format to DXF.
+        let mut edit = test_edit(outline_id);
+        edit.layer = Some(mask_id);
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, ten_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(10_000));
+
+        edit.load_text("openings.dxf", "");
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, one_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(1_000));
+
+        edit.format = Format::Svg;
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, ten_um);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(10_000));
+
+        // Explicit user edit is preserved across format and layer changes in both orders.
+        let custom = units::edit_label(5_000, Unit::Mm);
+        edit.tolerance = custom.clone();
+        edit.tolerance_edited = true;
+        edit.format = Format::Dxf;
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, custom);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(5_000));
+
+        edit.layer = Some(outline_id);
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, custom);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(5_000));
+
+        edit.layer = Some(mask_id);
+        edit.sync_default_tolerance(&layers);
+        assert_eq!(edit.tolerance, custom);
+        assert_eq!(edit.options(&layers).unwrap()["tolerance_nm"], json!(5_000));
     }
 }
