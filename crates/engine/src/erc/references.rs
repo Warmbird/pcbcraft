@@ -8,7 +8,14 @@
 //! - `unannotated_reference`: a part whose reference is empty/whitespace-only or ends with `?`
 //!   produces one error naming the part and every placed appearance.
 
-use crate::{PartInstance, Project, SheetTarget, erc::Batch, schematic::Point};
+use crate::{
+    PartInstance, Project, SheetTarget,
+    erc::{
+        Batch,
+        waivers::{self, Screen},
+    },
+    schematic::Point,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -72,10 +79,34 @@ pub fn is_unannotated(reference: &str) -> bool {
     trimmed.is_empty() || trimmed.ends_with('?')
 }
 
+/// Collect placed appearances for a single waived finding, in part, sheet and symbol order.
+fn appearances_for_parts(project: &Project, ordinals: &[u64]) -> Vec<Appearance> {
+    let mut ordered = BTreeMap::new();
+    for (sheet_index, sheet) in project.sheets.iter().enumerate() {
+        let sheet_target = SheetTarget { project: project.id(), sheet: sheet.sheet_id };
+        for symbol in sheet.symbols.iter() {
+            if ordinals.contains(&symbol.component) {
+                ordered.insert((symbol.component, sheet_index, symbol.ordinal), (sheet_target, symbol));
+            }
+        }
+    }
+    ordered
+        .into_values()
+        .map(|(sheet, symbol)| Appearance {
+            part: symbol.component_id(),
+            sheet,
+            symbol: symbol.id(),
+            unit: symbol.unit_id().to_owned(),
+            at: symbol.position,
+        })
+        .collect()
+}
+
 /// Classify parts before looking at placements: only retained findings need display addresses.
 /// Groups keep reference order, followed by unannotated parts in component order. Within a
 /// finding, appearances are ordered by part, sheet order and symbol ordinal as before.
-pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -> Report {
+/// Findings `screen` covers are left out.
+pub(crate) async fn check(project: &Project, revision: u64, screen: &mut Screen<'_>, batch: &mut Batch) -> Report {
     let mut groups: BTreeMap<&str, Vec<&PartInstance>> = BTreeMap::new();
     let mut unannotated = Vec::new();
     for part in project.components.values() {
@@ -96,13 +127,15 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
         if rule == DUPLICATE_REFERENCE && parts.len() < 2 {
             continue;
         }
-        if report.findings.len() == MAX_FINDINGS {
+        let listed = report.findings.len() < MAX_FINDINGS;
+        if !listed && !screen.watches() {
             report.total_findings += 1;
             report.truncated = true;
             continue;
         }
         let mut key = if rule == DUPLICATE_REFERENCE { format!("{rule}/{reference}/") } else { format!("{rule}/") };
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(parts.len());
+        let mut ordinals = Vec::with_capacity(parts.len());
         for part in parts {
             batch.item().await;
             let id = part.id();
@@ -110,8 +143,28 @@ pub(crate) async fn check(project: &Project, revision: u64, batch: &mut Batch) -
                 key.push(',');
             }
             key.push_str(&id);
-            detail_owners.insert(part.ordinal, report.findings.len());
+            ordinals.push(part.ordinal);
             ids.push(id);
+        }
+        let circuit = || std::iter::once(reference.to_owned()).chain(ids.iter().cloned()).collect();
+        let waived = || {
+            waivers::Finding::ReferenceDesignators(Finding {
+                key: key.clone(),
+                rule,
+                severity: "error",
+                reference: reference.to_owned(),
+                parts: ids.clone(),
+                appearances: appearances_for_parts(project, &ordinals),
+            })
+        };
+        if screen.covers(&key, None, circuit, waived) {
+            continue;
+        }
+        if listed {
+            let finding_index = report.findings.len();
+            for ordinal in ordinals {
+                detail_owners.insert(ordinal, finding_index);
+            }
         }
         report.push(rule, key, reference.to_owned(), ids, Vec::new());
     }
