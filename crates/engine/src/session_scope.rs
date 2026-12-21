@@ -147,14 +147,18 @@ pub fn is_read_command(id: &str) -> bool {
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | crate::CHECK_OUTPUT_ORIGINS
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
             | design_rules::KINDS
+            | crate::rule_set::EXPORT
+            | crate::rule_set::PREVIEW
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -191,6 +195,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
+            | sources::PREVIEW_LOCAL_SYMBOL
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT

@@ -245,6 +245,7 @@ fn unnamed_bus_is_one_warning() {
             "multiply_driven",
             "pin_conflict",
             "voltage_rating",
+            "capacitor_polarity",
             "no_connect_pin_connected",
             "net_names",
             "label_names"

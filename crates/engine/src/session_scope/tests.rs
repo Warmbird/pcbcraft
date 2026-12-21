@@ -186,9 +186,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
                     "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
             }
+            crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::PREVIEW => {
+                let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
+                json!({"board":board,"document":document})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
+            }
+            crate::CHECK_OUTPUT_ORIGINS => {
+                // A read: both hosts compare the same recorded output origins and give the same report.
+                json!({"board":board,"outputs":[{"name":"placement.csv","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0}}}]})
             }
             crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
@@ -221,6 +230,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::schematic::sheet_inspect::INSPECT_SHEET
             | crate::BOM
             | crate::CHECK_BOM
+            | crate::EXPORT_VARIANT_MATRIX
             | crate::COMPARE_BOM
             | crate::decoupling::INSPECT
             | crate::erc::voltage_rating::INSPECT => json!({}),
@@ -521,11 +531,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
-            sources::PREVIEW_LOCAL_FOOTPRINT => {
+            sources::PREVIEW_LOCAL_FOOTPRINT | sources::PREVIEW_LOCAL_SYMBOL => {
                 // Read-only preview shares the same lookup/validation errors as edit sessions
                 // without ever mutating project state or returning OutOfScope.
-                let item = serde_json::to_value(crate::authoring::Item::new(crate::authoring::Kind::Footprint).unwrap()).unwrap();
-                let params = json!({"part_instance":"component-999","item":item});
+                let kind = if id == sources::PREVIEW_LOCAL_SYMBOL { crate::authoring::Kind::Symbol } else { crate::authoring::Kind::Footprint };
+                let item = serde_json::to_value(crate::authoring::Item::new(kind).unwrap()).unwrap();
+                let params = if id == sources::PREVIEW_LOCAL_SYMBOL {
+                    json!({"instances":["component-999"],"item":item})
+                } else {
+                    json!({"part_instance":"component-999","item":item})
+                };
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {

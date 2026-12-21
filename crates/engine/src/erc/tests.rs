@@ -94,6 +94,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "multiply_driven",
             "pin_conflict",
             "voltage_rating",
+            "capacitor_polarity",
             "no_connect_pin_connected",
             "net_names",
             "label_names"
@@ -106,9 +107,10 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(rules()[4].title, "Conflicting drivers");
     assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
     assert_eq!(rules()[6].title, "Voltage ratings");
-    assert_eq!(rules()[7].title, "Connected no-connect pins");
-    assert_eq!(rules()[8].title, "Net name conflicts");
-    assert_eq!(rules()[9].title, "Label name conflicts");
+    assert_eq!(rules()[7].title, "Capacitor polarity");
+    assert_eq!(rules()[8].title, "Connected no-connect pins");
+    assert_eq!(rules()[9].title, "Net name conflicts");
+    assert_eq!(rules()[10].title, "Label name conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);

@@ -188,7 +188,7 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][9]["result"]["label_names"];
+        let report = &ran["erc_report"]["rules"][10]["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];
@@ -352,11 +352,11 @@ fn the_erc_run_reports_label_names_without_editing() {
     let before_nets = nets(&s);
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(rules[9]["rule"], erc::LABEL_NAMES.id);
-    assert_eq!(rules[9]["title"], "Label name conflicts");
-    assert_eq!(rules[9]["total_findings"], 1);
-    assert_eq!(rules[9]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
-    assert_eq!(rules[9]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
+    assert_eq!(rules[10]["rule"], erc::LABEL_NAMES.id);
+    assert_eq!(rules[10]["title"], "Label name conflicts");
+    assert_eq!(rules[10]["total_findings"], 1);
+    assert_eq!(rules[10]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
+    assert_eq!(rules[10]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
     assert_eq!(s.erc_report().unwrap().0.label_names().unwrap().total_findings, 1);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
@@ -373,7 +373,7 @@ fn a_single_global_label_is_ignored_by_default_and_reported_when_raised() {
     let id = label(&mut s, second, "SPARE", "global", 0);
     assert_eq!(s.project().unwrap().check_label_names().total_findings, 0);
     let ran = s.execute(RUN, &json!({})).unwrap();
-    assert_eq!(ran["erc_report"]["rules"][9]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][10]["total_findings"], 0);
     assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"ignore"}));
 
     let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
@@ -396,11 +396,11 @@ fn a_single_global_label_is_ignored_by_default_and_reported_when_raised() {
     let batched = job.take_report().unwrap();
     assert_eq!(batched.total_errors(), 1);
     assert_eq!(batched.current_reply(), error);
-    assert_eq!(error["erc_report"]["rules"][9]["result"]["label_names"]["findings"][0]["severity"], "error");
+    assert_eq!(error["erc_report"]["rules"][10]["result"]["label_names"]["findings"][0]["severity"], "error");
     for severities in [json!({}), json!({"lone_global_label":"ignore"})] {
         let ignored = s.execute(RUN, &json!({"severities":severities})).unwrap();
         assert_eq!(ignored["erc_report"]["severities"]["lone_global_label"], "ignore");
-        assert_eq!(ignored["erc_report"]["rules"][9]["total_findings"], 0);
+        assert_eq!(ignored["erc_report"]["rules"][10]["total_findings"], 0);
     }
 }
 
@@ -433,7 +433,7 @@ fn only_a_global_name_used_once_is_lone() {
         json!({"sheet":second.id(),"library":"power","definition":"gnd","definition_revision":definition.revision(),"definition_digest":digest,"x_nm":80 * G,"y_nm":0}),
     );
     let ran = s.execute(RUN, &json!({"severities":{"lone_global_label":"warning"}})).unwrap();
-    let findings = ran["erc_report"]["rules"][9]["result"]["label_names"]["findings"].as_array().unwrap();
+    let findings = ran["erc_report"]["rules"][10]["result"]["label_names"]["findings"].as_array().unwrap();
     let keys = findings.iter().map(|finding| finding["key"].as_str().unwrap()).collect::<Vec<_>>();
     assert_eq!(keys, ["case_only_names/exact", "local_global_same_name/Exact", "lone_global_label/Exact", "lone_global_label/exact"]);
     let at = findings[2]["names"][0]["placements"].as_array().unwrap();

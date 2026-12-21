@@ -1,6 +1,6 @@
 //! Cooperative evaluation. The future retains loop cursors across editor polls; only `step`
 //! drives it. The graph and name passes meter individual visits; the registry evaluators
-//! for authored waivers and voltage ratings use a separate poll per synchronous call.
+//! for authored waivers, voltage ratings and capacitor polarity use a separate poll per synchronous call.
 mod buses;
 mod drivers;
 mod expressions;
@@ -457,6 +457,7 @@ fn needs_screen(kind: RuleKind, project: &Project) -> bool {
             RuleKind::UndrivenInput => prefix == undriven_input::RULE_ID,
             RuleKind::MultiplyDriven => prefix == multiply_driven::RULE_ID,
             RuleKind::PinConflict => prefix == pin_conflict::RULE_ID,
+            RuleKind::CapacitorPolarity => prefix == capacitor_polarity::RULE_ID,
             RuleKind::VoltageRating | RuleKind::ConnectedPin | RuleKind::NetNames | RuleKind::LabelNames => false,
         }
     })
@@ -498,6 +499,13 @@ async fn collect<'a>(
                 result
             }
             RuleKind::VoltageRating => rule.screened(project, revision, screen),
+            RuleKind::CapacitorPolarity => {
+                meter.left.store(0, Ordering::Relaxed);
+                meter.visit().await;
+                let result = rule.screened_with(project, revision, screen, &severities);
+                meter.left.store(0, Ordering::Relaxed);
+                result
+            }
             RuleKind::PinConflict => {
                 let mut hierarchy = false;
                 for sheet in project.sheets.iter() {

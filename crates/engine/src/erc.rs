@@ -8,9 +8,12 @@
 //! no-connect evaluator ([`Project::check_no_connects`]) unchanged, so its finding keys and the
 //! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
 //! and bus entry assignments ([`Project::check_buses`]), unmatched hierarchical labels on
-//! sheets without a parent placement ([`hierarchy_pairing::check`]), undriven inputs, conflicting drivers, pin-type and interface conflicts, voltage ratings, connected `no_connect`-type
-//! pins, conflicting authored net names and label names, and (when enabled for the run through
-//! `severities`) lone global labels.
+//! sheets without a parent placement ([`hierarchy_pairing::check`]), undriven inputs, conflicting
+//! drivers, pin-type and interface conflicts, voltage ratings, polarized capacitor DC orientation
+//! ([`capacitor_polarity`]), connected `no_connect`-type pins, conflicting authored net names and
+//! label names, and (when enabled for the run through `severities`) lone global labels. A run
+//! leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,7 @@ use std::sync::{
 
 use waivers::{Screen, StaleWaiver, Waived};
 mod budget;
+pub mod capacitor_polarity;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod label_names;
@@ -130,6 +134,7 @@ enum RuleKind {
     MultiplyDriven,
     PinConflict,
     VoltageRating,
+    CapacitorPolarity,
     ConnectedPin,
     NetNames,
     LabelNames,
@@ -162,6 +167,7 @@ impl Rule {
             RuleKind::MultiplyDriven => RuleResult::MultiplyDrivenCheck(multiply_driven::screen(project, revision, screen)),
             RuleKind::PinConflict => RuleResult::PinConflictCheck(project.screen_pin_conflicts(revision, &ConflictTable::defaults(), screen)),
             RuleKind::VoltageRating => RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen)),
+            RuleKind::CapacitorPolarity => capacitor_polarity::evaluate(project, revision, screen),
             RuleKind::ConnectedPin => no_connect_pin_connected_rule(project, revision, &no_connect::PinConnectivity::collect(project)),
             RuleKind::NetNames => RuleResult::NetNames(net_names::evaluate(project)),
             RuleKind::LabelNames => RuleResult::LabelNames(label_names::evaluate(project, severities)),
@@ -202,6 +208,9 @@ pub const NET_NAMES: Rule = Rule { id: "net_names", title: "Net name conflicts",
 /// other global label or power symbol of the same name.
 pub const LABEL_NAMES: Rule = Rule { id: "label_names", title: "Label name conflicts", kind: RuleKind::LabelNames };
 
+/// Polarized capacitors with their positive terminal at the lower DC potential.
+pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", kind: RuleKind::CapacitorPolarity };
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -211,6 +220,7 @@ static RULES: &[Rule] = &[
     MULTIPLY_DRIVEN,
     PIN_CONFLICT,
     VOLTAGE_RATING,
+    CAPACITOR_POLARITY,
     NO_CONNECT_PIN_CONNECTED,
     NET_NAMES,
     LABEL_NAMES,
@@ -300,6 +310,8 @@ pub enum RuleResult {
     PinConflictCheck(pin_conflict::Report),
     /// Parts over their voltage limit, and parts that could not be compared.
     VoltageRating(voltage_rating::Report),
+    /// Reversed polarized capacitors, and polarized parts that could not be checked.
+    CapacitorPolarity(capacitor_polarity::Report),
     /// Pin-addressed findings from a single ERC rule.
     PinFindings(PinFindingsReport),
     /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
@@ -321,6 +333,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.total_findings,
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(report) => report.total_findings,
             Self::LabelNames(report) => report.total_findings,
@@ -340,6 +353,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.total_errors,
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
+            Self::CapacitorPolarity(report) => report.total_findings,
             Self::PinFindings(report) => report.total_findings,
             Self::NetNames(_) => 0,
             Self::LabelNames(report) => report.total_errors,
@@ -356,6 +370,7 @@ impl RuleResult {
             Self::MultiplyDrivenCheck(report) => report.truncated,
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
+            Self::CapacitorPolarity(report) => report.truncated,
             Self::PinFindings(report) => report.truncated,
             Self::NetNames(report) => report.truncated,
             Self::LabelNames(report) => report.truncated,
@@ -530,6 +545,14 @@ impl Report {
     /// The pin-conflict rule's report.
     pub fn pin_conflict(&self) -> Option<&pin_conflict::Report> {
         self.rules.iter().find_map(|run| run.result.pin_conflict())
+    }
+
+    /// Reversed capacitors and those whose orientation could not be checked.
+    pub fn capacitor_polarity(&self) -> Option<&capacitor_polarity::Report> {
+        self.rules.iter().find_map(|run| match &run.result {
+            RuleResult::CapacitorPolarity(report) => Some(report),
+            _ => None,
+        })
     }
 
     /// The voltage rating rule's report, which the schematic findings list navigates.
