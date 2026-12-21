@@ -1300,7 +1300,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
-    let placement_format = insulation_format || matching_format || class_hole_format || project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let placement_format = insulation_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1386,7 +1387,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in a later supported format, require each other."
+                "{}: {SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in a later supported format, require each other.",
+                project.format
             ));
         }
         (false, false) => Default::default(),
@@ -1483,7 +1485,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         has_columns = true;
     }
-    if project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT && !has_columns {
+    if requires_columns && !has_columns {
         return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
     }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
