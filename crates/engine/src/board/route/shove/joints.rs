@@ -351,20 +351,6 @@ pub(in crate::board::route) async fn drag(
                     }
                 }
             }
-            let name = track.id.to_string();
-            let source = Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
-            let layers = [track.layer];
-            let object = query.candidates(&source, &layers)?.into_iter().map(|i| &query.objects()[i]).find(|o| o.name == name);
-            let nets = &object.ok_or_else(|| CommandError::Unavailable("Missing drag source.".into()))?.intended_nets;
-            let base = query.membership_clearance(nets, nets);
-            let leg = |i: usize| Contour::capsule(points[i], points[i + 1], track.width_nm as f64 / 2.);
-            let spacing = |a, b| {
-                let clearance = query.scoped_spacing(base, (&leg(a), &layers), (&leg(b), &layers));
-                drag_return_spacing(&points, (track.width_nm + clearance) as f64)
-            };
-            if !chains::legal_stroke_with_spacing(&points, spacing).await {
-                return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
-            }
             requested.push(Replacement { track: row.track, points: points.clone() });
         }
         let motion = if track.start != row.start && track.end != row.end {
@@ -402,6 +388,19 @@ pub(in crate::board::route) async fn drag(
         }
     }
     let (island, nets) = membership.ok_or_else(|| CommandError::InvalidParams("Missing drag source.".into()))?;
+    // A return faces the dragged island itself, not the board's widest class pair.
+    let base = query.membership_clearance(&nets, &nets);
+    for path in &requested {
+        let track = crate::board::track::drag_source(tracks, path.track)?;
+        let layers = [track.layer];
+        let spacing = |a, b| {
+            let spacing = chains::stroke_spacing(query, &path.points, &layers, base, (a, track.width_nm), (b, track.width_nm));
+            drag_return_spacing(&path.points, spacing)
+        };
+        if !chains::legal_stroke_with_spacing(&path.points, spacing).await {
+            return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
+        }
+    }
     if mode == Mode::Highlight {
         // The compound validator tests the exact requested legs against fixed obstacles.
         return Ok(fixed_drag_plan(requested, 0));
