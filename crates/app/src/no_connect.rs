@@ -657,9 +657,7 @@ fn show_waived_row(ui: &mut Ui, project: Option<&Project>, waived: &Waived, acti
             let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
             ("pin conflict".into(), summary, position)
         }
-        Finding::VoltageRating(finding) => {
-            (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from))
-        }
+        Finding::VoltageRating(finding) => (finding.reference.clone(), finding.message.clone(), finding.appearances.first().map(Navigation::from)),
         Finding::ReferenceDesignators(finding) => {
             let reference = if finding.reference.trim().is_empty() { "(empty)" } else { finding.reference.as_str() };
             let name = match finding.parts.as_slice() {
