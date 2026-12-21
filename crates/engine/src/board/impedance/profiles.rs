@@ -650,6 +650,7 @@ async fn copy_board(board: &Board, impedance_profiles: Vec<Profile>) -> Board {
         impedance_profiles,
         silkscreen: board.silkscreen,
         rules: board.rules.clone(),
+        waivers: board.waivers.clone(),
         placement_origin: board.placement_origin.clone(),
         assembly_profiles: copy_records(&board.assembly_profiles).await,
         tracks: copy_records(&board.tracks).await,
