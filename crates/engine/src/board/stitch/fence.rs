@@ -174,7 +174,10 @@ pub(super) async fn prepare(
 
     // Validate cheap structural inputs before obtaining the baseline zone fill.
     enum ResolvedMode<'a> {
-        Track { tracks: &'a [Uuid], legs: Vec<Leg> },
+        Track {
+            tracks: &'a [Uuid],
+            legs: Vec<Leg>,
+        },
         Pair {
             positive: Uuid,
             negative: Uuid,
