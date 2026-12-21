@@ -83,6 +83,7 @@ impl Session {
                             net_assignment: None,
                             stitch_group: None,
                             protection: None,
+                            span: None,
                             at,
                             diameter_nm: DEFAULT_VIA_DIAMETER_NM,
                             drill_nm: DEFAULT_VIA_DRILL_NM,
