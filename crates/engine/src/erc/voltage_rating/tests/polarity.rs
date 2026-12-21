@@ -1,8 +1,25 @@
 //! Exercise both rules on the same declared rails and real part selections.
 use super::*;
 
+/// Evaluate directly, and require the background job and its browser worker to agree. The worker's
+/// snapshot leaves out part selections, so declared roles reach it separately.
 fn run(s: &Session) -> erc::Report {
-    erc::run(s.project().unwrap(), s.revision())
+    let expected = erc::run(s.project().unwrap(), s.revision());
+    let mut native = s.erc_job().unwrap();
+    while !native.step(1) {}
+    let mut job = s.erc_job().unwrap();
+    let request = loop {
+        if let Some(request) = job.worker_batch().unwrap() {
+            break request;
+        }
+    };
+    let response = erc::execute_worker(request.strip_prefix("erc:").unwrap(), &mut |_| {}).unwrap();
+    let worker = job.worker_completed(&response).unwrap();
+    for actual in [&native.take_report().unwrap(), worker.report()] {
+        assert_eq!(actual.total_errors(), expected.total_errors());
+        assert_eq!(serde_json::to_vec(actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+    }
+    expected
 }
 
 /// Verify a 25 V electrolytic with + on GND (0 V) and − on VCC (12 V) passes voltage rating,

@@ -5,7 +5,7 @@ use super::{
     waivers::{self, Screen},
 };
 use crate::{PartInstance, Project, library::parts::CapacitorPolarity, no_connect::Appearance};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Stable ERC rule identifier for reversed polarized capacitors.
@@ -13,7 +13,7 @@ pub const RULE_ID: &str = "capacitor_polarity";
 const MAX_LISTED: usize = 256;
 
 /// Connected terminal, net identity, and signed DC potential for one capacitor lead.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Terminal {
     pub terminal: String,
     pub net: String,
@@ -22,11 +22,13 @@ pub struct Terminal {
 }
 
 /// One unwaived reversed polarized capacitor finding with navigable symbol appearances.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
     pub key: String,
-    pub rule: &'static str,
-    pub severity: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub rule: super::transport::Label,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub severity: super::transport::Label,
     pub part: String,
     pub reference: String,
     pub positive: Terminal,
@@ -36,17 +38,18 @@ pub struct Finding {
 }
 
 /// One declared polarized capacitor whose orientation could not be verified.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NotChecked {
     pub part: String,
     pub reference: String,
-    pub reason: &'static str,
+    #[serde(deserialize_with = "super::transport::label")]
+    pub reason: super::transport::Label,
     pub message: String,
     pub appearances: Vec<Appearance>,
 }
 
 /// Per-project capacitor-polarity ERC results, totals, and bounded detail lists.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Report {
     pub project: Uuid,
     pub revision: u64,
@@ -57,13 +60,18 @@ pub struct Report {
     pub truncated: bool,
 }
 
+/// The polarity the selected part declares, the only selection data this check reads.
+pub(super) fn declared(part: &PartInstance) -> Option<&CapacitorPolarity> {
+    part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()
+}
+
 /// Return two-terminal polarity roles (`Some(Some([+, -]))`), unknown/ineligible polarized roles
 /// (`Some(None)`), or `None` for non-polarized parts.
-fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
+fn roles<'a>(part: &PartInstance, declared: Option<&'a CapacitorPolarity>) -> Option<Option<[&'a str; 2]>> {
     if part.definition.bundled_polarized_capacitor() {
         return Some((part.definition.pins().len() == 2).then_some(["1", "2"]));
     }
-    match part.part.as_ref()?.resolved.definition.capacitor_polarity.as_ref()? {
+    match declared? {
         CapacitorPolarity::Unknown {} => Some(None),
         CapacitorPolarity::Terminals { positive, negative } => Some((part.definition.pins().len() == 2).then_some([positive, negative])),
     }
@@ -76,9 +84,20 @@ fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
 /// `screen` before counting, and both detail lists are capped at `MAX_LISTED` while totals count
 /// every item.
 pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    evaluate_declared(project, revision, screen, declared)
+}
+
+/// The same check with each part's declaration from `declared`, for a worker whose snapshot
+/// leaves out part selections.
+pub(super) fn evaluate_declared<'a>(
+    project: &'a Project,
+    revision: u64,
+    screen: &mut Screen,
+    declared: impl Fn(&'a PartInstance) -> Option<&'a CapacitorPolarity>,
+) -> RuleResult {
     let mut report =
         Report { project: project.id(), revision, total_findings: 0, findings: vec![], total_not_checked: 0, not_checked: vec![], truncated: false };
-    let mut parts = project.components().filter_map(|part| Some((part, roles(part)?))).peekable();
+    let mut parts = project.components().filter_map(|part| Some((part, roles(part, declared(part))?))).peekable();
     if parts.peek().is_none() {
         return RuleResult::CapacitorPolarity(report);
     }
