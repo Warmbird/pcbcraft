@@ -352,3 +352,71 @@ fn the_erc_run_reports_label_names_without_editing() {
     assert_eq!(s.inspect(), inspected);
     assert_eq!(nets(&s), before_nets);
 }
+
+/// Hierarchical interface labels do not participate in either `case_only_names` or
+/// `local_global_same_name` (neither against local/global labels nor against each other).
+#[test]
+fn hierarchical_interface_labels_do_not_participate() {
+    let (mut s, main, second) = session();
+    label(&mut s, main, "CLK", "local", 0);
+    label(&mut s, main, "RESET", "global", 10 * G);
+    for (index, name) in ["clk", "CLK", "reset", "RESET", "PORT", "port"].into_iter().enumerate() {
+        apply(
+            &mut s,
+            crate::hierarchy::ADD_LABEL,
+            json!({"sheet": second.id(), "name": name, "direction": "input", "x_nm": 0, "y_nm": i64::try_from(index).unwrap() * 4 * G}),
+        );
+    }
+    let report = s.project().unwrap().check_label_names();
+    assert_eq!(report.total_findings, 0);
+    assert!(report.findings.is_empty());
+    assert_batched_parity(&s, 8);
+}
+
+/// `label_names` tracks edits, stale `REPORT` status, undo/redo transitions, and native document
+/// save/reopen identically across synchronous and cooperative ERC runs.
+#[test]
+fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
+    fn rerun(s: &mut Session, expected_keys: &[&str]) -> Vec<u8> {
+        s.execute(RUN, &json!({})).unwrap();
+        let (report, status) = s.erc_report().unwrap();
+        assert_eq!(status, erc::Status::Current);
+        assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "current");
+        let labels = report.label_names().unwrap();
+        let keys: Vec<&str> = labels.findings.iter().map(|finding| finding.key.as_str()).collect();
+        assert_eq!(keys, expected_keys);
+        assert_batched_parity(s, 8);
+        serde_json::to_vec(labels).unwrap()
+    }
+
+    let (mut s, main, second) = session();
+    label(&mut s, main, "CLK", "local", 0);
+    label(&mut s, second, "EN", "global", 0);
+    rerun(&mut s, &[]);
+
+    let clk_lower = label(&mut s, main, "clk", "local", 10 * G);
+    label(&mut s, main, "EN", "local", 20 * G);
+    assert_eq!(s.erc_report().unwrap().1, erc::Status::Stale);
+    assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+    let both = rerun(&mut s, &["case_only_names/clk", "local_global_same_name/EN"]);
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, erc::Status::Stale);
+    assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+    rerun(&mut s, &["case_only_names/clk"]);
+
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.erc_report().unwrap().1, erc::Status::Stale);
+    assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+    assert_eq!(rerun(&mut s, &["case_only_names/clk", "local_global_same_name/EN"]), both);
+
+    let docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+    assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "not_run");
+    assert_eq!(rerun(&mut s, &["case_only_names/clk", "local_global_same_name/EN"]), both);
+
+    apply(&mut s, crate::net_labels::DELETE, json!({"sheet": main.id(), "id": clk_lower}));
+    assert_eq!(s.erc_report().unwrap().1, erc::Status::Stale);
+    assert_eq!(s.execute(erc::REPORT, &json!({})).unwrap()["status"], "stale");
+    rerun(&mut s, &["local_global_same_name/EN"]);
+}
