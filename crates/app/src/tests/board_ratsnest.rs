@@ -251,7 +251,7 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     }
     assert!(h.state().views.active.has_pending_input(&h.state().session));
     h.get_by_label("U1 pin: 1 ↔ 2");
-    h.get_by_label("Estimated length change: +1 mm longer");
+    h.get_by_label("Estimated length change: +39.3701 mil longer");
     h.get_by_label("Pad 1: Net-0002 → Unconnected (no-connect: unmarked → marked)");
     h.get_by_label("Pad 2: Unconnected → Net-0002 (no-connect: marked → unmarked)");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
