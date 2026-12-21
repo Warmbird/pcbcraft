@@ -597,12 +597,9 @@ fn command_nested_pads_report_zero_and_finding() {
     assert!(small_p1.width_nm < large_p1.width_nm && small_p1.height_nm < large_p1.height_nm);
     // Place R3 so its pad 1 sits at the exact centre of R1 pad 1 (strictly contained, no boundary crossing).
     let r3_pos = (10_000_000 + large_p1.center.x_nm - small_p1.center.x_nm, 10_000_000 + large_p1.center.y_nm - small_p1.center.y_nm);
-    for (index, def, pos) in [
-        (0, &large, (10_000_000, 10_000_000)),
-        (1, &large, (20_000_000, 10_000_000)),
-        (2, &small, r3_pos),
-        (3, &small, (25_000_000, 10_000_000)),
-    ] {
+    for (index, def, pos) in
+        [(0, &large, (10_000_000, 10_000_000)), (1, &large, (20_000_000, 10_000_000)), (2, &small, r3_pos), (3, &small, (25_000_000, 10_000_000))]
+    {
         let component = symbols[index].1;
         apply(
             &mut session,

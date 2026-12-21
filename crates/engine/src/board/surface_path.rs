@@ -553,9 +553,8 @@ impl Filled {
         let Some(bounds) = region.bounds_nm() else {
             return Ok(None);
         };
-        let edge_count = region
-            .boundary_edge_count()
-            .map_err(|error| CommandError::Unavailable(format!("Copper outline could not be read: {error}")))? as u64;
+        let edge_count =
+            region.boundary_edge_count().map_err(|error| CommandError::Unavailable(format!("Copper outline could not be read: {error}")))? as u64;
         Ok(Some(Self::Region { region, bounds, edge_count: edge_count.max(1) }))
     }
 
