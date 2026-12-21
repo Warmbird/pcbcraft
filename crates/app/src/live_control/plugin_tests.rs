@@ -268,8 +268,24 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     assert_eq!(app.session.project().unwrap().name, name_before);
     assert_eq!(app.session.project().unwrap().symbols().len(), 0);
 
-    // Part B: MCP `Remote::execute_with_context` cancellation sends `plugin.cancel` over loopback.
-    let endpoint = app.live_control.as_ref().unwrap();
+    assert_remote_cancel(false);
+}
+
+#[test]
+fn assistant_mcp_cancel_targets_the_chat_listener_without_adopting_edits() {
+    assert_remote_cancel(true);
+}
+
+fn assert_remote_cancel(chat: bool) {
+    let (mut app, ctx) = app_with_live(None);
+    if chat {
+        app.assistant.open_plugin_turn(LiveControl::start_with_timing(&ctx, None).unwrap());
+    }
+    let before = app.session.snapshot().unwrap();
+    let rev_before = app.session.revision();
+    let edit_dir = fixture_dir("two-edits");
+    let approval = approval_hash(&std::fs::read(edit_dir.join("manifest.json")).unwrap(), &std::fs::read(edit_dir.join("plugin.wasm")).unwrap());
+    let endpoint = app.plugin_control(chat).unwrap();
     let port = endpoint.port();
     let secret = endpoint.token.secret().to_owned();
     let mut remote = Remote::new(port, &secret).unwrap();
@@ -279,29 +295,36 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_trigger = Arc::clone(&cancel_flag);
     let edit_dir_str = edit_dir.display().to_string();
-    let approval_clone = approval.clone();
     let client_handle = thread::spawn(move || {
         let mut remote = Remote::new(port, &secret).unwrap();
         let context = CallContext { cancelled: cancel_flag, on_progress: None };
         remote.execute_with_context(
             json!({
                 "command": RUN_COMMAND,
-                "params": {"path": edit_dir_str, "approval": approval_clone, "entry": "rename-and-place", "params": {}}
+                "params": {"path": edit_dir_str, "approval": approval, "entry": "rename-and-place", "params": {}}
             }),
             &context,
         )
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let request = loop {
-        if let Some(request) = app.next_live_request() {
+        let next = if chat { app.assistant.take_request() } else { app.next_live_request() };
+        if let Some(request) = next {
             break request;
         }
         assert!(Instant::now() < deadline, "Remote plugin.run did not reach editor");
         thread::yield_now();
     };
-    // Cancel while queued, before the UI has registered the worker's flag.
-    cancel_trigger.store(true, Ordering::Release);
-    app.run_live_request(&ctx, request);
+    if chat {
+        // Dispatch as an approved Assistant tool call, then cancel while the turn remains open.
+        app.run_chat_request(&ctx, request);
+        assert!(app.live_control.as_ref().unwrap().plugin_cancel.lock().unwrap().is_none());
+        cancel_trigger.store(true, Ordering::Release);
+    } else {
+        // Cancel while queued, before the UI has registered the worker's flag.
+        cancel_trigger.store(true, Ordering::Release);
+        app.run_live_request(&ctx, request);
+    }
     assert!(app.remote_plugin_run.busy());
     // Wait for `Remote`'s out-of-band `plugin.cancel` RPC to reach `LiveControl::serve_peer` and
     // flip the active run's cancellation flag before adopting on the UI thread.
@@ -313,7 +336,9 @@ fn live_editor_stop_button_and_mcp_cancel_abort_plugin_without_changing_project(
     pump_until_done(&mut app, &ctx);
     let err = client_handle.join().unwrap().expect_err("expected MCP cancellation");
     assert_eq!(err.code(), ErrorCode::Cancelled.as_str());
+    assert!(app.plugin_control(chat).unwrap().plugin_cancel.lock().unwrap().is_none());
     assert_eq!(app.session.revision(), rev_before);
-    assert_eq!(app.session.project().unwrap().name, name_before);
-    assert_eq!(app.session.project().unwrap().symbols().len(), 0);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    assert_eq!(app.session.inspect()["can_undo"], false);
+    assert_eq!(app.session.inspect()["can_redo"], false);
 }

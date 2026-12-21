@@ -442,6 +442,17 @@ impl Chat {
         self.control.as_ref().map(LiveControl::current)
     }
 
+    #[cfg(feature = "plugins")]
+    pub(super) fn plugin_control(&self) -> Option<&LiveControl> {
+        self.control.as_ref()
+    }
+
+    #[cfg(all(test, feature = "plugins"))]
+    pub(super) fn open_plugin_turn(&mut self, control: LiveControl) {
+        self.control = Some(control);
+        self.turn_open = true;
+    }
+
     /// Bind queued input to this exact endpoint as well as its originating reply generation.
     pub(super) fn automation_owner(&self, generation: u64) -> Option<crate::ui_automation::Owner> {
         self.control.as_ref().map(|control| control.automation_owner(true, generation))
