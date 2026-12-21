@@ -4,6 +4,7 @@
 //! identities), never from net-name suffixes. This rule reports declared pairs with a missing
 //! member net and live nets shared across multiple declared pairs.
 
+use super::waivers::{self, Screen};
 use crate::{
     Project,
     nets::{PairMemberResolver, PairMemberStatus, Retirement, State},
@@ -159,7 +160,7 @@ impl ContinuationWalk {
 }
 
 /// Resumable, bounded-batch differential-pair ERC evaluator over one immutable snapshot.
-/// Shared by synchronous [`check`] and incremental/off-thread [`super::CheckJob`].
+/// Shared by synchronous [`screen`] and incremental/off-thread [`super::CheckJob`].
 pub(super) struct CheckState {
     order: Option<Vec<usize>>,
     cursor: usize,
@@ -207,11 +208,11 @@ impl CheckState {
     }
 
     /// Charge each pair, continuation hop, cache write or shared-net candidate to the budget.
-    pub(super) fn step(&mut self, project: &Project, budget: usize) -> bool {
+    pub(super) fn step(&mut self, project: &Project, budget: usize, screen: &mut Screen) -> bool {
         let pairs = &project.net_registry.pairs;
         for _ in 0..budget.max(1) {
             if self.cursor == pairs.len() {
-                if self.step_shared(project) {
+                if self.step_shared(project, screen) {
                     return true;
                 }
                 continue;
@@ -229,10 +230,10 @@ impl CheckState {
             let positive = self.resolver.resolve(project, pair.positive);
             let negative = self.resolver.resolve(project, pair.negative);
             if let Some(member_state) = missing_state(positive) {
-                self.record_finding(project, pair, MemberPolarity::Positive, pair.positive, pair.negative, negative, member_state);
+                self.record_finding(project, pair, MemberPolarity::Positive, pair.positive, pair.negative, negative, member_state, screen);
             }
             if let Some(member_state) = missing_state(negative) {
-                self.record_finding(project, pair, MemberPolarity::Negative, pair.negative, pair.positive, positive, member_state);
+                self.record_finding(project, pair, MemberPolarity::Negative, pair.negative, pair.positive, positive, member_state, screen);
             }
             for (side, net, status) in [(MemberPolarity::Positive, pair.positive, positive), (MemberPolarity::Negative, pair.negative, negative)] {
                 if pairs.len() >= 2 {
@@ -258,15 +259,38 @@ impl CheckState {
     }
 
     /// Consume one candidate net after ordinary member findings have claimed their detail slots.
-    fn step_shared(&mut self, project: &Project) -> bool {
+    fn step_shared(&mut self, project: &Project, screen: &mut Screen) -> bool {
         let Some((net, memberships)) = self.shared_users.pop_first() else { return true };
         if memberships.first().zip(memberships.last()).is_some_and(|(a, b)| a.pair != b.pair)
             && let PairMemberStatus::Active { network, generated_number } = self.resolver.resolve(project, net)
         {
+            if !screen.watches() && self.report.retained() >= MAX_FINDINGS {
+                self.report.total_findings += 1;
+                self.report.truncated = true;
+                return self.shared_users.is_empty();
+            }
+            let name = self.resolver.active_name(project, network, generated_number);
+            let finding = shared_finding(net, &name, memberships);
+            if screen.watches() {
+                let circuit = || {
+                    let mut parts = Vec::with_capacity(2 + finding.pairs.len() * 4);
+                    parts.push(finding.net.to_string());
+                    parts.push(finding.net_name.clone());
+                    for membership in &finding.pairs {
+                        parts.push(membership.pair.to_string());
+                        parts.push(membership.pair_name.clone());
+                        parts.push(membership.polarity.as_str().to_owned());
+                        parts.push(membership.member.to_string());
+                    }
+                    parts
+                };
+                if screen.covers(&finding.key, None, circuit, || waivers::Finding::DifferentialPairSharedNet(finding.clone())) {
+                    return self.shared_users.is_empty();
+                }
+            }
             self.report.total_findings += 1;
             if self.report.retained() < MAX_FINDINGS {
-                let name = self.resolver.active_name(project, network, generated_number);
-                self.report.shared_net_findings.push(shared_finding(net, &name, memberships));
+                self.report.shared_net_findings.push(finding);
             }
             self.report.truncated = self.report.total_findings > self.report.retained();
         }
@@ -325,34 +349,71 @@ impl CheckState {
         other_net: Uuid,
         other_status: PairMemberStatus,
         member_state: MemberState,
+        screen: &mut Screen,
     ) {
-        if self.report.retained() >= MAX_FINDINGS {
+        if !screen.watches() && self.report.retained() >= MAX_FINDINGS {
             self.report.total_findings += 1;
             self.report.truncated = true;
             return;
         }
-        let (present_net, present_net_name) = match other_status {
-            PairMemberStatus::Active { network, generated_number } => {
-                (Some(other_net), Some(self.resolver.active_name(project, network, generated_number)))
-            }
-            _ => (None, None),
-        };
         let (rule, missing_label, other_label) = match missing_polarity {
             MemberPolarity::Positive => ("missing_positive_net", "positive", "negative"),
             MemberPolarity::Negative => ("missing_negative_net", "negative", "positive"),
         };
-        let message = match &present_net_name {
-            Some(name) => format!("Missing {missing_label} net for differential pair {} ({other_label} net {name}).", pair.name),
-            None => format!("Missing {missing_label} net for differential pair {}.", pair.name),
+        let key = format!("{rule}/{}", pair.id);
+        let state_label = match member_state {
+            MemberState::RetiredRemoved => "retired_removed",
+            MemberState::RetiredMerged => "retired_merged",
+            MemberState::RetiredResolution => "retired_resolution",
+            MemberState::Ambiguous => "ambiguous",
+            MemberState::Missing => "missing",
         };
-        self.report.push(Finding {
-            key: format!("{rule}/{}", pair.id),
-            rule,
-            severity: "error",
-            message,
-            target: Target { pair: pair.id, pair_name: pair.name.clone(), missing_polarity, missing_net, present_net, present_net_name },
-            member_state,
-        });
+        let present = |resolver: &mut PairMemberResolver| match other_status {
+            PairMemberStatus::Active { network, generated_number } => {
+                (Some(other_net), Some(resolver.active_name(project, network, generated_number)))
+            }
+            _ => (None, None),
+        };
+        let build = |key: String, (present_net, present_net_name): (Option<Uuid>, Option<String>)| {
+            let message = match &present_net_name {
+                Some(name) => format!("Missing {missing_label} net for differential pair {} ({other_label} net {name}).", pair.name),
+                None => format!("Missing {missing_label} net for differential pair {}.", pair.name),
+            };
+            Finding {
+                key,
+                rule,
+                severity: "error",
+                message,
+                target: Target { pair: pair.id, pair_name: pair.name.clone(), missing_polarity, missing_net, present_net, present_net_name },
+                member_state,
+            }
+        };
+        if screen.watches() {
+            let (present_net, present_net_name) = present(&mut self.resolver);
+            let circuit = || {
+                vec![
+                    pair.id.to_string(),
+                    missing_label.to_owned(),
+                    missing_net.to_string(),
+                    state_label.to_owned(),
+                    present_net.map(|id| id.to_string()).unwrap_or_default(),
+                    present_net_name.clone().unwrap_or_default(),
+                ]
+            };
+            if screen.covers(&key, None, circuit, || waivers::Finding::DifferentialPair(build(key.clone(), (present_net, present_net_name.clone()))))
+            {
+                return;
+            }
+            if self.report.retained() >= MAX_FINDINGS {
+                self.report.total_findings += 1;
+                self.report.truncated = true;
+                return;
+            }
+            self.report.push(build(key, (present_net, present_net_name)));
+            return;
+        }
+        let present_val = present(&mut self.resolver);
+        self.report.push(build(key, present_val));
     }
 
     /// Checked pairs and total declared pairs for incremental progress reporting.
@@ -366,11 +427,12 @@ impl CheckState {
     }
 }
 
-/// Check every declared differential pair in canonical pair-ID order for missing members and shared nets.
+/// Check every declared differential pair in canonical pair-ID order for missing members and shared nets,
+/// leaving out the findings `screen` covers.
 /// Read-only: never mutates the project, promotes nets, or infers pairs from net-name suffixes.
-pub(super) fn check(project: &Project, revision: u64) -> Report {
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let mut state = CheckState::new(project, revision);
-    while !state.step(project, 1024) {}
+    while !state.step(project, 1024, screen) {}
     state.into_report()
 }
 

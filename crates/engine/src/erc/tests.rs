@@ -24,10 +24,14 @@ fn stub() -> Session {
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "differential_pair"]);
+    assert_eq!(
+        ids,
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "differential_pair"]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
     assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
@@ -45,8 +49,13 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert!(!report.rules[3].truncated);
     assert_eq!(report.rules[4].title, "Conflicting drivers");
     assert_eq!(report.rules[4].total_findings, 0);
-    assert_eq!(report.rules[5].title, "Differential pairs");
+    assert_eq!(report.rules[5].title, rules()[5].title);
     assert_eq!(report.rules[5].total_findings, 0);
+    assert!(!report.rules[5].truncated);
+    assert_eq!(report.rules[6].title, "Voltage ratings");
+    assert_eq!(report.rules[6].total_findings, 0);
+    assert_eq!(report.rules[7].title, "Differential pairs");
+    assert_eq!(report.rules[7].total_findings, 0);
     assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
@@ -64,6 +73,23 @@ fn runs_on_one_revision_are_byte_identical() {
     assert_eq!(ran, again);
     let reply: Value = serde_json::from_slice(&ran).unwrap();
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&first).unwrap()).unwrap());
+}
+
+/// Oversized details outside the conflict rule must also fit the complete frame.
+#[test]
+fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
+    let s = stub();
+    let mut report = run(s.project().unwrap(), s.revision());
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    let check = report.no_connect().unwrap();
+    assert!(check.truncated && report.rules[0].truncated);
+    assert!(check.findings.is_empty() && check.wire_findings.is_empty());
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 2));
+    let frame = json!({"result": budget::current(&report)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
 
 /// Findings in the ERC report keep the keys the focused check has always produced:
@@ -515,8 +541,8 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     assert_eq!(finding.member_state, MemberState::RetiredRemoved);
     assert_eq!(finding.message, "Missing negative net for differential pair USB (positive net USB_P).");
     assert_eq!(ran["erc_report"]["total_findings"], 1);
-    assert_eq!(ran["erc_report"]["rules"][5]["rule"], "differential_pair");
-    assert_eq!(ran["erc_report"]["rules"][5]["total_findings"], 1);
+    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "differential_pair");
+    assert_eq!(ran["erc_report"]["rules"][7]["total_findings"], 1);
 
     // Restoring USB_N through Undo clears the finding on the next run.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -525,6 +551,20 @@ fn usb_pair_with_only_usb_p_declared_reports_one_error() {
     let (restored, _) = s.erc_report().unwrap();
     assert_eq!(restored.total_findings, 0);
     assert_eq!(restored.differential_pair().unwrap().total_findings, 0);
+}
+
+/// The shared reply budget may drop pair details without losing the error or its count.
+#[test]
+fn frame_budget_trims_differential_pair_details_but_keeps_exact_errors() {
+    let (mut s, _, _, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    let mut report = run(s.project().unwrap(), s.revision());
+    let limit = serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() - 1;
+    budget::fit(&mut report, limit);
+    let pairs = report.differential_pair().unwrap();
+    assert!(pairs.findings.is_empty() && pairs.truncated && report.rules[7].truncated);
+    assert_eq!((pairs.total_findings, report.total_findings, report.total_errors()), (1, 1, 1));
+    assert!(serde_json::to_vec(&json!({"result": budget::current(&report)})).unwrap().len() <= limit);
 }
 
 /// Deleting the positive member reports a missing-positive-net error; deleting both reports both.
@@ -1042,7 +1082,7 @@ fn a_member_merged_into_another_pairs_net_reports_the_shared_net() {
     let finding = &dp.shared_net_findings[0];
     assert_eq!((finding.net, finding.net_name.as_str()), (*merged, "USB_P"));
     assert_eq!(finding.pairs.iter().map(|m| (m.pair, m.member)).collect::<Vec<_>>(), [(usb.id, usb.positive), (b.id, b_p)]);
-    assert_eq!(ran["erc_report"]["rules"][5]["result"]["differential_pair_check"]["shared_net_findings"][0], json!(finding));
+    assert_eq!(ran["erc_report"]["rules"][7]["result"]["differential_pair_check"]["shared_net_findings"][0], json!(finding));
 
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "stale");
@@ -1559,4 +1599,86 @@ fn shared_net_retired_positive_continuing_to_own_active_negative_preserves_canon
         );
         assert_eq!(finding.message, "Net USB_N belongs to more than one differential pair: A (positive), A (negative) and B (positive).");
     }
+}
+
+/// Differential-pair missing-member findings participate in ERC waivers and `CheckJob` matches
+/// `erc::run` byte-for-byte with both active and stale waivers.
+#[test]
+fn differential_pair_waivers_and_check_job_match_run() {
+    let (mut s, pair, pos_label, neg_label) = usb_pair_fixture();
+    s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
+    let key = format!("missing_negative_net/{}", pair.id);
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Single-ended test fixture","expected_revision":s.revision()})).unwrap();
+
+    let direct = run(s.project().unwrap(), s.revision());
+    assert_eq!(direct.total_findings, 0);
+    assert_eq!(direct.differential_pair().unwrap().total_findings, 0);
+    assert_eq!(direct.waived.len(), 1);
+    assert_eq!(direct.stale_waivers.len(), 0);
+    assert!(matches!(&direct.waived[0].finding, waivers::Finding::DifferentialPair(f) if f.key == key));
+
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    let job_report = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&direct).unwrap());
+
+    // Deleting the remaining positive net changes the circuit behind the waiver, so the waiver becomes stale.
+    s.apply(crate::net_labels::DELETE, &json!({"id":pos_label,"expected_revision":s.revision()})).unwrap();
+    let changed = run(s.project().unwrap(), s.revision());
+    assert_eq!(changed.waived.len(), 0);
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::Changed);
+    assert_eq!(changed.differential_pair().unwrap().total_findings, 2);
+
+    let mut stale_job = s.prepare_erc_job(&json!({})).unwrap();
+    while !stale_job.step(1) {}
+    let stale_job_report = stale_job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&stale_job_report).unwrap(), serde_json::to_vec(&changed).unwrap());
+}
+
+/// Shared differential-pair net findings participate in ERC waivers and `CheckJob` matches
+/// `erc::run` byte-for-byte with active and stale waivers.
+#[test]
+fn shared_net_waivers_and_check_job_match_run() {
+    let (mut s, _, _, _) = usb_pair_fixture();
+    let b_p = add_net(&mut s, "B_P", 50_800_000);
+    let b_n = add_net(&mut s, "B_N", 76_200_000);
+    let c_p = add_net(&mut s, "C_P", 101_600_000);
+    let c_n = add_net(&mut s, "C_N", 127_000_000);
+    let b_p_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "B_P").unwrap().object_id();
+    let c_p_label = s.project().unwrap().net_labels().iter().find(|label| label.name == "C_P").unwrap().object_id();
+    for (id, name, pos, neg) in [
+        ("00000000-0000-0000-0000-000000009002", "B", b_p, b_n),
+        ("00000000-0000-0000-0000-000000009003", "C", c_p, c_n),
+    ] {
+        let params = json!({"pair":id,"name":name,"positive":pos,"negative":neg,"expected_revision":s.revision()});
+        s.apply(crate::nets::CREATE_PAIR, &params).unwrap();
+    }
+    s.apply(crate::net_labels::SET, &json!({"id":b_p_label,"name":"USB_P","style":"local","x_nm":50_800_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+
+    let initial = run(s.project().unwrap(), s.revision());
+    let key = initial.differential_pair().unwrap().shared_net_findings[0].key.clone();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Intentional bus tie","expected_revision":s.revision()})).unwrap();
+
+    let direct = run(s.project().unwrap(), s.revision());
+    assert_eq!(direct.differential_pair().unwrap().shared_net_findings.len(), 0);
+    assert_eq!(direct.differential_pair().unwrap().total_findings, 2);
+    assert_eq!(direct.waived.len(), 1);
+    assert_eq!(direct.stale_waivers.len(), 0);
+    assert!(matches!(&direct.waived[0].finding, waivers::Finding::DifferentialPairSharedNet(f) if f.key == key));
+
+    let mut job = s.prepare_erc_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    let job_report = job.take_report().unwrap();
+    assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&direct).unwrap());
+
+    // Merging a third pair onto the same net changes the circuit behind the waiver, so it becomes stale.
+    s.apply(crate::net_labels::SET, &json!({"id":c_p_label,"name":"USB_P","style":"local","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()}))
+        .unwrap();
+    let changed = run(s.project().unwrap(), s.revision());
+    assert_eq!(changed.waived.len(), 0);
+    assert_eq!(changed.stale_waivers.len(), 1);
+    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::Changed);
+    assert_eq!(changed.differential_pair().unwrap().shared_net_findings.len(), 1);
 }
