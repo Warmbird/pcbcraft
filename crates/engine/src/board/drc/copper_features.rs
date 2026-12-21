@@ -2116,7 +2116,7 @@ async fn measure_sliver(parent: &Regions, target: &Regions, opened: Option<&Regi
     if width_nm + WIDTH_TOL_NM >= limit_nm as f64 {
         return None;
     }
-    if opened.is_none() && !isolated_below_limit(parent, limit_nm).await? {
+    if !isolated_below_limit(target, limit_nm).await? {
         return None;
     }
     // Ensure protruding slivers report a point strictly inside `target` (outside `opened`).
