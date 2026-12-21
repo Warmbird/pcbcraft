@@ -189,12 +189,12 @@ fn show_text(step: f32) -> bool {
 
 /// Bus interfaces keep authored text; scalar interfaces resolve schematic text variables.
 fn label_display_name<'a>(project: &Project, label: &'a engine::Label) -> std::borrow::Cow<'a, str> {
-    if label.bus { std::borrow::Cow::Borrowed(&label.name) } else { project.resolved_net_name(&label.name) }
+    project.hierarchical_label_display_name(label)
 }
 
 /// Parent sheet pins mirror their child label's display rule: literal for buses, resolved for scalars.
 fn pin_display_name<'a>(project: &Project, block: &engine::SheetSymbol, pin: &engine::SheetPin<'a>) -> std::borrow::Cow<'a, str> {
-    if pin.label.bus { std::borrow::Cow::Borrowed(&pin.label.name) } else { project.resolved_sheet_pin_name(block, &pin.label.name) }
+    project.sheet_pin_display_name(block, pin)
 }
 
 /// Paint native hierarchy geometry with shared chrome colors, metrics and typography.

@@ -614,7 +614,7 @@ impl Project {
         self.wire_markers().find(|(_, value, _, _)| self.resolved_net_name(value) == name).map(|(end, _, _, _)| end)
     }
 
-    fn member_contacts(&self) -> BTreeMap<String, WireEndpoint> {
+    pub(crate) fn member_contacts(&self) -> BTreeMap<String, WireEndpoint> {
         self.wire_markers().map(|(end, name, _, _)| (self.resolved_net_name(name).into_owned(), end)).collect()
     }
 }

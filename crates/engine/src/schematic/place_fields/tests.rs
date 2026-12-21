@@ -433,3 +433,40 @@ fn gaps_in_patterned_lines_are_clear() {
         assert!(scene.covered("", "", &around(clear)).is_empty(), "{style}");
     }
 }
+
+/// Bus hierarchical label obstacles size to their literal authored name, while scalar hierarchical
+/// labels size to their resolved text.
+#[test]
+fn bus_hierarchical_label_obstacle_uses_literal_text_width() {
+    let mut s = session();
+    let root = s.project().unwrap().sheet_target();
+    run(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"A","x_nm":20 * GRID_NM,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    run(
+        &mut s,
+        crate::hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"${SHEETNAME}[0..1]","direction":"input","bus":true,"x_nm":0,"y_nm":0}),
+    );
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"${SHEETNAME}_SIG","direction":"input","x_nm":0,"y_nm":10 * GRID_NM}));
+
+    let view = s.project().unwrap().for_sheet(child).unwrap();
+    let bus_label = view.hierarchical_labels().iter().find(|label| label.bus).expect("bus label");
+    let scalar_label = view.hierarchical_labels().iter().find(|label| !label.bus).expect("scalar label");
+    let scene = Scene::new(&view);
+    let bus_obstacle = scene
+        .obstacles
+        .iter()
+        .find(|o| o.kind == Kind::HierarchicalLabel && &*o.id == format!("label-{}", bus_label.id))
+        .expect("bus obstacle");
+    let scalar_obstacle = scene
+        .obstacles
+        .iter()
+        .find(|o| o.kind == Kind::HierarchicalLabel && &*o.id == format!("label-{}", scalar_label.id))
+        .expect("scalar obstacle");
+
+    let literal_box = hierarchical_box(bus_label, "${SHEETNAME}[0..1]");
+    let expanded_box = hierarchical_box(bus_label, "A[0..1]");
+    assert_eq!(bus_obstacle.extent, literal_box);
+    assert!(bus_obstacle.extent.max.x_nm - bus_obstacle.extent.min.x_nm > expanded_box.max.x_nm - expanded_box.min.x_nm);
+    assert_eq!(scalar_obstacle.extent, hierarchical_box(scalar_label, "A_SIG"));
+}

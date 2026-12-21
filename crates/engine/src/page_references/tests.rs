@@ -207,3 +207,32 @@ fn copying_leaves_the_setting_behind() {
     apply(&mut s, SET, json!({"show":true}));
     assert_eq!(copy(&mut s), plain);
 }
+
+/// Bus hierarchical labels and bus sheet pins report their literal authored name in
+/// `project.page_references`, while scalar interfaces resolve sheet variables.
+#[test]
+fn bus_interface_keeps_literal_name_in_page_references() {
+    let (mut s, pages) = project(1);
+    let root = pages[0];
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"A","x_nm":20 * G,"y_nm":10 * G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(
+        &mut s,
+        hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"${SHEETNAME}[0..1]","direction":"input","bus":true,"x_nm":10 * G,"y_nm":10 * G}),
+    );
+    apply(&mut s, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"${SHEETNAME}_SIG","direction":"input","x_nm":10 * G,"y_nm":20 * G}));
+
+    let reply = s.execute(LIST, &json!({})).unwrap();
+    let entries: Vec<(&str, &str)> = reply["page_references"]["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["kind"].as_str().unwrap(), entry["name"].as_str().unwrap()))
+        .collect();
+    assert!(entries.contains(&("sheet_pin", "${SHEETNAME}[0..1]")), "{entries:?}");
+    assert!(entries.contains(&("hierarchical_label", "${SHEETNAME}[0..1]")), "{entries:?}");
+    assert!(entries.contains(&("sheet_pin", "A_SIG")), "{entries:?}");
+    assert!(entries.contains(&("hierarchical_label", "A_SIG")), "{entries:?}");
+    assert!(!entries.iter().any(|(_, name)| *name == "A[0..1]" || *name == "${SHEETNAME}_SIG"), "{entries:?}");
+}

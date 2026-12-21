@@ -133,6 +133,22 @@ impl Project {
             .map_or(std::borrow::Cow::Borrowed(name), |child| child.resolved_net_name(name))
     }
 
+    /// Displayed text for a hierarchical label: bus interfaces keep authored text, while scalar
+    /// interfaces resolve schematic text variables.
+    pub fn hierarchical_label_display_name<'a>(&self, label: &'a crate::hierarchy::Label) -> std::borrow::Cow<'a, str> {
+        if label.bus { std::borrow::Cow::Borrowed(&label.name) } else { self.resolved_net_name(&label.name) }
+    }
+
+    /// Displayed text for a sheet pin: bus interfaces keep authored text, while scalar interfaces
+    /// resolve schematic text variables in the child sheet.
+    pub fn sheet_pin_display_name<'a>(
+        &self,
+        block: &crate::hierarchy::SheetSymbol,
+        pin: &crate::hierarchy::SheetPin<'a>,
+    ) -> std::borrow::Cow<'a, str> {
+        if pin.label.bus { std::borrow::Cow::Borrowed(&pin.label.name) } else { self.resolved_sheet_pin_name(block, &pin.label.name) }
+    }
+
     /// Compare variable-based electrical names before and after a metadata change.
     /// Literal-only sheets need no projection or resolution.
     pub(crate) fn electrical_names_change(&self, next: &Self) -> bool {

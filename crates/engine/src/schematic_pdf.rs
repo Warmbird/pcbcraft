@@ -682,9 +682,10 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
+        let shown = sheet.hierarchical_label_display_name(label);
+        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &shown)?;
         // Cover the marker and the name on whichever side the direction puts it.
-        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
+        let width = page.text_width(LABEL_NM, &shown)?;
         let end = dx + dx / 2 + dx.signum() * width;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
             page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
@@ -711,7 +712,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.sheet_pin_display_name(block, &pin))?;
             let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
             refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;
         }

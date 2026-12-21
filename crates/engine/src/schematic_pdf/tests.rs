@@ -1306,3 +1306,36 @@ fn small_formatted_notes_keep_their_proportional_pdf_strokes() {
     assert!(vector_ink(&objects, 3).iter().flat_map(|ink| ink.lines()).any(|line| line == width));
     assert!(extract(&objects, 3).lines().any(|line| line == "RESET"));
 }
+
+/// Bus hierarchical labels and bus sheet pins export their literal authored text in PDFs even
+/// when their name contains `${...}`, while scalar interfaces resolve variables normally.
+#[test]
+fn bus_interface_stays_literal_in_pdf_while_scalar_resolves() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let root = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"A","x_nm":40 * GRID_NM,"y_nm":20 * GRID_NM}));
+    let child = session.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(
+        &mut session,
+        crate::hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"${SHEETNAME}[0..1]","direction":"input","bus":true,"x_nm":10 * GRID_NM,"y_nm":10 * GRID_NM}),
+    );
+    apply(
+        &mut session,
+        crate::hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"${SHEETNAME}_SIG","direction":"input","x_nm":10 * GRID_NM,"y_nm":20 * GRID_NM}),
+    );
+
+    let bytes = export_project(session.project().unwrap()).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    for (index, &page) in pages.iter().enumerate() {
+        let text = extract(&objects, page);
+        assert!(text.lines().any(|line| line == "${SHEETNAME}[0..1]"), "page {}: {text}", index + 1);
+        assert!(!text.lines().any(|line| line == "A[0..1]"), "page {}: {text}", index + 1);
+        assert!(text.lines().any(|line| line == "A_SIG"), "page {}: {text}", index + 1);
+        assert!(!text.lines().any(|line| line == "${SHEETNAME}_SIG"), "page {}: {text}", index + 1);
+    }
+}

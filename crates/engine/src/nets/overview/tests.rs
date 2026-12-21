@@ -399,3 +399,63 @@ fn root_with_three_children_lists_shared_global_nets_with_private_navigation_anc
     }
     assert!(sheets.iter().all(|sheet| sheet["sheet"] != json!(root.id())));
 }
+
+/// Group bus members carried across a sheet boundary report `sheet_pin` on the parent sheet and
+/// `hierarchical_label` on the child sheet, while an unmatched member does not report a boundary
+/// crossing.
+#[test]
+fn group_bus_through_sheet_entry_reports_sheet_pin_and_hierarchical_label_via() {
+    let mut s = session();
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"USB","x_nm":20 * G,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let root_dp = resistor(&mut s, root, 0);
+    let root_dm = resistor(&mut s, root, 10 * G);
+    label(&mut s, root, root_dp, "USB.DP", "local");
+    label(&mut s, root, root_dm, "USB.DM", "local");
+    apply(&mut s, net_labels::ADD, json!({"sheet":root.id(),"name":"USB{DP DM}","style":"bus","x_nm":20 * G,"y_nm":0}));
+    let parent_bus_id = s.project().unwrap().for_sheet(root).unwrap().net_labels().last().unwrap().id;
+
+    let child_dp = resistor(&mut s, child, 0);
+    let child_dm = resistor(&mut s, child, 10 * G);
+    label(&mut s, child, child_dp, "DP", "local");
+    label(&mut s, child, child_dm, "DM", "local");
+    apply(
+        &mut s,
+        hierarchy::ADD_LABEL,
+        json!({"sheet":child.id(),"name":"USB{DP DM}","direction":"bidirectional","bus":true,"x_nm":0,"y_nm":10 * G}),
+    );
+
+    let report = overview(&mut s, json!({}));
+    assert_eq!(names(&report), ["USB.DM", "USB.DP"], "{report}");
+    for expected in ["USB.DM", "USB.DP"] {
+        let net = report["nets"].as_array().unwrap().iter().find(|net| net["name"] == expected).unwrap();
+        let sheets = net["sheets"].as_array().unwrap();
+        assert_eq!(sheets.len(), 2, "{net}");
+        assert_eq!((&sheets[0]["sheet"], &sheets[0]["via"]), (&json!(root.id()), &json!(["sheet_pin"])), "{net}");
+        assert_eq!((&sheets[1]["sheet"], &sheets[1]["via"]), (&json!(child.id()), &json!(["hierarchical_label"])), "{net}");
+    }
+
+    // Narrow the parent bus so DM is unmatched: USB.DP keeps its boundary crossing while DM does not.
+    apply(
+        &mut s,
+        net_labels::SET,
+        json!({"sheet":root.id(),"id":format!("net-label-{parent_bus_id}"),"name":"USB{DP}","style":"bus","x_nm":20 * G,"y_nm":0,"rotation":0}),
+    );
+    let mismatched = overview(&mut s, json!({}));
+    assert_eq!(names(&mismatched), ["USB.DP"], "{mismatched}");
+    let dp = &mismatched["nets"][0]["sheets"];
+    assert_eq!((&dp[0]["via"], &dp[1]["via"]), (&json!(["sheet_pin"]), &json!(["hierarchical_label"])));
+
+    // Even when an unmatched member name is shared globally across sheets, it reports only its
+    // global crossing and never a bus sheet_pin / hierarchical_label crossing.
+    let root_global = resistor(&mut s, root, 40 * G);
+    let child_global = resistor(&mut s, child, 40 * G);
+    label(&mut s, root, root_global, "DM", "global");
+    label(&mut s, child, child_global, "DM", "global");
+    let with_global = overview(&mut s, json!({}));
+    let dm = with_global["nets"].as_array().unwrap().iter().find(|net| net["name"] == "DM").unwrap();
+    let dm_sheets = dm["sheets"].as_array().unwrap();
+    assert_eq!((&dm_sheets[0]["via"], &dm_sheets[1]["via"]), (&json!(["global_label"]), &json!(["global_label"])), "{dm}");
+}

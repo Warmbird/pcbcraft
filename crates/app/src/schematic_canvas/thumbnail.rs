@@ -109,7 +109,7 @@ impl Thumbnail {
             .map(|label| {
                 let at = grid_pos(label.at);
                 bounds = bounds.union(Rect::from_pos(at));
-                let name = if label.bus { label.name.clone() } else { project.resolved_net_name(&label.name).into_owned() };
+                let name = project.hierarchical_label_display_name(label).into_owned();
                 (at, name, label.direction, label.orientation())
             })
             .collect();

@@ -245,6 +245,44 @@ impl Project {
                 }
             }
         }
+        // A bus sheet pin and its child hierarchical label bridge member nets by name across
+        // distinct sheets without creating single-net label endpoints.
+        let bus_bridges = crate::net_labels::bus::interface_bridges(self);
+        if !bus_bridges.is_empty() {
+            let mut sheet_contacts = BTreeMap::<Uuid, BTreeMap<String, WireEndpoint>>::new();
+            for bridge in bus_bridges {
+                if bridge.parent_sheet == bridge.child_sheet {
+                    continue;
+                }
+                let parent_end = sheet_contacts
+                    .entry(bridge.parent_sheet)
+                    .or_insert_with(|| {
+                        self.for_sheet(SheetTarget { project: self.id, sheet: bridge.parent_sheet })
+                            .map_or_else(BTreeMap::new, |sheet| sheet.member_contacts())
+                    })
+                    .get(&bridge.parent_name)
+                    .copied();
+                let child_end = sheet_contacts
+                    .entry(bridge.child_sheet)
+                    .or_insert_with(|| {
+                        self.for_sheet(SheetTarget { project: self.id, sheet: bridge.child_sheet })
+                            .map_or_else(BTreeMap::new, |sheet| sheet.member_contacts())
+                    })
+                    .get(&bridge.child_name)
+                    .copied();
+                if let (Some(parent_end), Some(child_end)) = (parent_end, child_end)
+                    && let (Some(parent_row), Some(child_row)) = (electrical.overview_net_index(parent_end), electrical.overview_net_index(child_end))
+                    && parent_row == child_row
+                {
+                    if let Some(reach) = rows.reached.get_mut(&parent_row).and_then(|reached| reached.get_mut(&bridge.parent_sheet)) {
+                        reach.via.insert(Via::SheetPin);
+                    }
+                    if let Some(reach) = rows.reached.get_mut(&child_row).and_then(|reached| reached.get_mut(&bridge.child_sheet)) {
+                        reach.via.insert(Via::HierarchicalLabel);
+                    }
+                }
+            }
+        }
         // A part terminal drawn on units placed on several sheets carries its net to each of them.
         for (row, reached) in units.into_values().filter(|(_, reached)| reached.len() > 1) {
             for sheet in reached {

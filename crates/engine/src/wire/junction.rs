@@ -226,7 +226,7 @@ impl Project {
                 .labels
                 .iter()
                 .find(|l| l.id == id)
-                .map_or_else(|| format!("label-{id}"), |l| format!("hierarchical label {}", self.resolved_net_name(&l.name))),
+                .map_or_else(|| format!("label-{id}"), |l| format!("hierarchical label {}", self.hierarchical_label_display_name(l))),
             WireEndpoint::SheetPin(id) => self
                 .subsheets
                 .iter()

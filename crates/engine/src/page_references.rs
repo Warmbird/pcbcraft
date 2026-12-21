@@ -271,11 +271,11 @@ impl Session {
                 list(WireEndpoint::NetLabel(label.id), "global_label", &sheet.resolved_net_name(&label.name));
             }
             for label in sheet.hierarchical_labels() {
-                list(WireEndpoint::Label(label.id), "hierarchical_label", &sheet.resolved_net_name(&label.name));
+                list(WireEndpoint::Label(label.id), "hierarchical_label", &sheet.hierarchical_label_display_name(label));
             }
             for block in sheet.sheet_symbols() {
                 for pin in sheet.sheet_pins(block) {
-                    list(WireEndpoint::SheetPin(pin.label.id), "sheet_pin", &sheet.resolved_sheet_pin_name(block, &pin.label.name));
+                    list(WireEndpoint::SheetPin(pin.label.id), "sheet_pin", &sheet.sheet_pin_display_name(block, &pin));
                 }
             }
         }
