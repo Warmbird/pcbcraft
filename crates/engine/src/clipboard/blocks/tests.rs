@@ -3329,14 +3329,12 @@ fn group_bus_and_nested_vector_group_bus_block_capture_and_place() {
     }
 
     let project = source.project().unwrap();
-    let bus_names: BTreeSet<&str> =
-        project.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
+    let bus_names: BTreeSet<&str> = project.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
     assert_eq!(bus_names, BTreeSet::from(["USB{DP DM}", "USB~1_{DP DM}", "G{ABCDEFGH[0..1] X}", "G~1_{ABCDEFGH[0..1] X}"]));
     for name in &bus_names {
         assert!(net_labels::bus::parse(name).is_ok(), "{name}");
     }
-    let locals: BTreeSet<&str> =
-        project.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
+    let locals: BTreeSet<&str> = project.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
     for expected_local in ["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X"] {
         assert!(locals.contains(expected_local), "missing {expected_local} in {locals:?}");
     }

@@ -543,7 +543,13 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
         let (flat, number) =
             if sheet.sheet_id == child { (&parent, page(destination.sheet_target().id())? + 1) } else { (&view, page(sheet.sheet_id)?) };
         let before = |name: &str| flat.resolved_net_name_on_page(name, Some((number, order.len() - 1))).into_owned();
-        for name in view.hierarchical_labels().iter().filter(|label| !label.bus).map(|label| label.name.as_str()).chain(view.power_terminals().map(|(_, value, _)| value)) {
+        for name in view
+            .hierarchical_labels()
+            .iter()
+            .filter(|label| !label.bus)
+            .map(|label| label.name.as_str())
+            .chain(view.power_terminals().map(|(_, value, _)| value))
+        {
             if before(name) != view.resolved_net_name(name) {
                 return Err(error());
             }

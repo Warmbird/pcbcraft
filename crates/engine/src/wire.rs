@@ -318,8 +318,11 @@ impl Project {
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));
         // Even a zero-length wire contacts a port at its end. Unlike ordinary labels,
         // that port need not have been connected to the bare pin before this command.
-        if let Some(port) =
-            self.hierarchical_labels().iter().filter(|port| !port.bus).find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id)))
+        if let Some(port) = self
+            .hierarchical_labels()
+            .iter()
+            .filter(|port| !port.bus)
+            .find(|port| (port.at == a || port.at == b) && foreign(WireEndpoint::Label(port.id)))
         {
             return Err(CommandError::Unavailable(format!("Connecting these pins would also connect hierarchical label {}.", port.name)));
         }
@@ -1544,10 +1547,7 @@ mod tests {
             .unwrap();
         connect(&mut session, ("symbol-2", "1"), ("symbol-3", "1")).unwrap();
         session
-            .apply(
-                crate::MOVE_SYMBOL,
-                &json!({"symbol":"symbol-3","x_nm":16 * GRID_NM,"y_nm":10 * GRID_NM,"expected_revision":session.revision()}),
-            )
+            .apply(crate::MOVE_SYMBOL, &json!({"symbol":"symbol-3","x_nm":16 * GRID_NM,"y_nm":10 * GRID_NM,"expected_revision":session.revision()}))
             .unwrap();
         let project = session.project().unwrap();
         assert_eq!(project.hierarchical_labels()[0].name, "USB{DP DM}");
