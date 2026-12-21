@@ -1927,12 +1927,11 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
     let mut fallback_heap = BinaryHeap::new();
     let mut samples = 0_usize;
     yield_unit().await;
-    let mut parts = core.islands();
     let mut found_witness = false;
-    for part in &parts {
+    for part in core.islands() {
         yield_unit().await;
         if samples < ISOLATED_FALLBACK_SAMPLES
-            && let Some(pt) = interior_point(part).await
+            && let Some(pt) = interior_point(&part).await
         {
             samples += 1;
             yield_unit().await;
@@ -1956,9 +1955,6 @@ async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Optio
                 }
             }
         }
-    }
-    while parts.pop().is_some() {
-        yield_unit().await;
     }
     if found_witness {
         return Some(false);
