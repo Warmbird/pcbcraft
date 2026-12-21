@@ -504,7 +504,13 @@ impl PcbApp {
                 {
                     edit.vias = via_types::Draft::new(setup);
                     let mut draft = json!(edit.candidate.setup);
-                    draft["stackup"]["via_types"] = json!(setup.stackup().via_types);
+                    if let Some(stackup) = draft.get_mut("stackup").and_then(serde_json::Value::as_object_mut) {
+                        if setup.stackup().via_types.is_empty() {
+                            stackup.remove("via_types");
+                        } else {
+                            stackup.insert("via_types".into(), json!(setup.stackup().via_types));
+                        }
+                    }
                     match serde_json::from_value(draft) {
                         Ok(updated) => edit.candidate.setup = updated,
                         Err(_) => edit.error = Some("Via types saved. Reopen Board setup before changing the draft stack.".into()),
