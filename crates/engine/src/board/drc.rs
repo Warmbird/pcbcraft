@@ -759,8 +759,8 @@ fn profile_differences(view: BoardView<'_>) -> Vec<String> {
             ));
         }
     };
-    for property in crate::net_classes::Property::ALL {
-        compare(property.as_str(), property.value(&board.values));
+    for field in super::rules::Field::ALL {
+        compare(field.as_str(), field.value(&board.values));
     }
     if let Some(spacing) = board.hole_spacing.hole_to_hole_nm {
         compare("hole_to_hole_nm", spacing);

@@ -550,6 +550,17 @@
           "properties": {"kind": {"const": "board"}, "rule": {"type": "string", "format": "uuid"}},
           "additionalProperties": false,
           "required": ["kind", "rule"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "fabrication_profile"},
+            "profile": {"type": "string", "format": "uuid"},
+            "revision": {"type": "integer", "minimum": 1},
+            "requested": {"type": "boolean"}
+          },
+          "additionalProperties": false,
+          "required": ["kind", "profile", "revision", "requested"]
         }
       ]
     },
@@ -663,6 +674,7 @@
       "type": "object",
       "properties": {
         "rules": {"$ref": "#/$defs/rules"},
+        "profile_differences": {"type": "array", "items": {"type": "string"}},
         "sources": {"$ref": "#/$defs/sources"},
         "class_rules": {
           "type": "object",

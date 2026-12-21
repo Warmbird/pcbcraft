@@ -228,6 +228,140 @@ fn pinned_clearance_floor_is_read_only_and_shared_by_job_and_command() {
     assert_eq!(job_report(&s), original);
 }
 
+#[test]
+fn pinned_via_drill_uses_finished_hole_not_tool_drill_and_floors_hole_minimums() {
+    let mut s = mixed_holes_board(true);
+    let board = view(&s).target.board;
+    // 0.20 mm finished via drill passes a 0.20 mm finished minimum even when plated tool drill is 0.25 mm.
+    s.apply(
+        ADD_VIA,
+        &json!({"board":board,"at":{"x_nm":18_000_000,"y_nm":18_000_000},"via_diameter_nm":600_000,"via_drill_nm":200_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let authored = Rules { min_non_plated_drill_nm: 200_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &crate::board::rules::set_rules_params(board, s.revision(), Some(authored))).unwrap();
+    let profile_id = Uuid::from_u128(0xfab4);
+    let profile = json!({
+        "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+        "id": profile_id,
+        "revision": 1,
+        "name": "Hole Floor Fab",
+        "fabricator": "Synthetic Fab Co",
+        "process": "2-layer",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Spec", "revision": "r1", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "units": {"length": "nm", "ratio": "decimal"},
+        "constraints": {
+            "holes": {
+                "min_finished_plated_hole_nm": 200_000,
+                "min_tool_drill_plated_nm": 250_000,
+                "min_finished_unplated_hole_nm": 300_000,
+                "min_tool_drill_unplated_nm": 250_000
+            }
+        }
+    });
+    s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":profile})).unwrap();
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":1}}))
+        .unwrap();
+
+    let report = job_report(&s);
+    assert_eq!(count(&report, Kind::ViaDrill), 0, "0.20 mm finished via must pass 0.20 mm finished / 0.25 mm tool");
+    assert_eq!(report.rules.min_via_drill_nm, 200_000);
+    assert_eq!(report.rules.min_plated_drill_nm, 200_000);
+    assert_eq!(report.rules.min_plated_slot_width_nm, 200_000);
+    assert_eq!(report.rules.min_non_plated_drill_nm, 300_000);
+    assert_eq!(report.rules.min_non_plated_slot_width_nm, 300_000);
+    // mixed_holes_board has a 0.20 mm NPTH, which passes authored 0.20 mm but fails pinned 0.30 mm.
+    assert_eq!(count(&report, Kind::NonPlatedDrill), 1, "{report:#?}");
+    for field in ["min_plated_drill_nm", "min_plated_slot_width_nm", "min_non_plated_drill_nm", "min_non_plated_slot_width_nm"] {
+        assert!(report.profile_differences.iter().any(|line| line.starts_with(field)), "missing {field} in {:?}", report.profile_differences);
+    }
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"], json!(report));
+}
+
+#[test]
+fn pinned_floor_contradicting_board_maximum_is_refused_across_paths() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let profile_id = Uuid::from_u128(0xfab5);
+    let profile = json!({
+        "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+        "id": profile_id,
+        "revision": 1,
+        "name": "Strict Via Fab",
+        "fabricator": "Synthetic Fab Co",
+        "process": "2-layer",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Spec", "revision": "r1", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "units": {"length": "nm", "ratio": "decimal"},
+        "constraints": {"holes": {"min_via_land_diameter_nm": 700_000}}
+    });
+    s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":profile})).unwrap();
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":1}}))
+        .unwrap();
+
+    // Default board (no authored rules) with diagnostic max_via_diameter_nm 600_000 < pinned 700_000.
+    let override_params = json!({"max_via_diameter_nm": 600_000});
+    for err in [
+        s.execute(CHECK_DESIGN, &override_params).unwrap_err(),
+        s.check_design(&override_params).unwrap_err(),
+        s.design_check_job(&override_params).err().unwrap(),
+    ] {
+        assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
+        assert!(err.to_string().contains("Pinned fabrication profile conflicts with board limits"), "{err}");
+    }
+
+    // Authored board with max_via_diameter_nm 600_000 < pinned 700_000.
+    let authored = Rules {
+        min_via_diameter_nm: 400_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 500_000,
+        min_via_drill_nm: 200_000,
+        max_via_drill_nm: 350_000,
+        preferred_via_drill_nm: 250_000,
+        min_annular_ring_nm: 100_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":authored,"expected_revision":s.revision()})).unwrap();
+    for err in [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()] {
+        assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
+        assert!(err.to_string().contains("Maximum via diameter"), "{err}");
+    }
+
+    // Authored board where pinned annular ring (160_000) + min_via_drill (300_000) exceeds max_via_diameter (600_000).
+    let authored_ring = Rules {
+        min_via_diameter_nm: 500_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 550_000,
+        min_via_drill_nm: 300_000,
+        max_via_drill_nm: 350_000,
+        preferred_via_drill_nm: 300_000,
+        min_annular_ring_nm: 100_000,
+        ..Rules::default()
+    };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":authored_ring,"expected_revision":s.revision()})).unwrap();
+    let ring_profile = json!({
+        "format": crate::board::fabrication_profile::CURRENT_FORMAT,
+        "id": profile_id,
+        "revision": 2,
+        "name": "Strict Ring Fab",
+        "fabricator": "Synthetic Fab Co",
+        "process": "2-layer",
+        "version_date": "2026-12-01",
+        "provenance": {"document": "Spec", "revision": "r2", "locator": "[https://example.invalid/fab](https://example.invalid/fab)"},
+        "units": {"length": "nm", "ratio": "decimal"},
+        "constraints": {"holes": {"min_annular_ring_nm": 160_000}}
+    });
+    s.apply(crate::SET_FABRICATION_PROFILE, &json!({"expected_revision":s.revision(),"profile":profile_id,"content":ring_profile})).unwrap();
+    s.apply(crate::PIN_FABRICATION_PROFILE, &json!({"board":board,"expected_revision":s.revision(),"pin":{"profile":profile_id,"revision":2}}))
+        .unwrap();
+    for err in [s.execute(CHECK_DESIGN, &json!({})).unwrap_err(), s.check_design(&json!({})).unwrap_err(), s.design_check_job(&json!({})).err().unwrap()] {
+        assert!(matches!(err, CommandError::InvalidParams(_)), "{err:?}");
+        assert!(err.to_string().contains("annular ring"), "{err}");
+    }
+}
+
 /// A routed connection between pads of one net is not a clearance finding, and routing it
 /// removes its unconnected item.
 #[test]

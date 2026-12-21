@@ -142,16 +142,22 @@ This is a limit on geometry. It does not estimate crosstalk, and routing does no
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise
-from its built-in value. Board inspection includes `rules.authored` and
-`rules.effective`, whose `values` and per-property `sources` identify `builtin`,
-`board` (with the stable rule UUID), or a diagnostic `request`. The addressed
-board supplies the scope. DRC reports the values and sources it actually used.
+from its built-in value, and any stricter pinned fabrication profile minimum
+floors the effective value. Board inspection includes `rules.authored`,
+`rules.defaults` (unfloored board or built-in defaults), and `rules.effective`,
+whose `values` and per-property `sources` identify `builtin`, `board` (with the
+stable rule UUID), `fabrication_profile` (with `profile` UUID, `revision`, and
+`requested`), or a diagnostic `request`. The addressed board supplies the scope.
+DRC reports the values and sources it actually used.
 
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
 a complete object containing the eight core limit fields and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
-authored defaults. You can edit `rules.effective.values` from project inspection
-and pass that object directly as `rules`. The optional limits (`min_plated_drill_nm`,
+authored defaults. Start from `rules.authored.values` when present, or from
+`rules.defaults.values` when `rules.authored` is `null`, and pass the edited
+object as `rules`; do not copy `rules.effective.values` back when a fabrication
+profile is pinned, because that would save the profile floor as authored board
+rules. The optional limits (`min_plated_drill_nm`,
 `max_plated_drill_nm`, `min_plated_slot_width_nm`, `max_plated_slot_width_nm`,
 `min_non_plated_drill_nm`, `max_non_plated_drill_nm`,
 `min_non_plated_slot_width_nm`, `max_non_plated_slot_width_nm`) set per-hole-kind

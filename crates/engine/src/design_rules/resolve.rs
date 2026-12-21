@@ -84,11 +84,12 @@ impl Project {
     /// Resolve one dimension for a board object without changing the authored rule or board defaults.
     pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<LimitResolution<'_>, CommandError> {
         let (view, groups) = self.matching_rule_groups(board, net, kind, mode)?;
-        let (resolution, unresolved) = resolve_groups(&groups, kind, view.pinned_fabrication_profile());
+        let base = view.base_rules().values;
+        let (resolution, unresolved) = resolve_groups(&groups, kind, view.pinned_fabrication_profile(), Some(&base));
         if unresolved {
             return Ok(LimitResolution { resolution, value_nm: None, profile: None });
         }
-        let value_nm = resolution.winner.map_or_else(|| kind.value(&view.base_rules().values), |rule| rule.value_nm);
+        let value_nm = resolution.winner.map_or_else(|| kind.value(&base), |rule| rule.value_nm);
         if let Some(minimum) = view.pinned_fabrication_profile().and_then(|profile| profile.minimum(kind.as_str())).filter(|n| *n > value_nm) {
             return Ok(LimitResolution { resolution, value_nm: Some(minimum), profile: view.fabrication_profile() });
         }
@@ -101,7 +102,7 @@ impl Project {
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
         let (_, groups) = self.matching_rule_groups(board, net, kind, mode)?;
-        Ok(resolve_groups(&groups, kind, None).0)
+        Ok(resolve_groups(&groups, kind, None, None).0)
     }
 
     fn matching_rule_groups(
@@ -149,7 +150,12 @@ impl Project {
 /// involving the requested property. A bad preference cannot invalidate a hard limit.
 /// When a pinned fabrication profile is present, relationships evaluate effective
 /// post-floor minima and report whether conflicts leave the requested dimension unresolved.
-fn resolve_groups<'a>(groups: &RuleGroups<'a>, kind: Property, profile: Option<&FabricationProfile>) -> (Resolution<'a>, bool) {
+fn resolve_groups<'a>(
+    groups: &RuleGroups<'a>,
+    kind: Property,
+    profile: Option<&FabricationProfile>,
+    base: Option<&crate::board::rules::Values>,
+) -> (Resolution<'a>, bool) {
     let requested = groups.get(&kind);
     if requested.is_none() && profile.is_none() {
         return (Resolution::default(), false);
@@ -168,6 +174,11 @@ fn resolve_groups<'a>(groups: &RuleGroups<'a>, kind: Property, profile: Option<&
         let mut values: BTreeMap<Property, i64> =
             groups.iter().filter_map(|(&property, rules)| combine(rules).map(|rule| (property, rule.value_nm))).collect();
         if let Some(profile) = profile {
+            if let Some(base) = base {
+                for property in super::RULE_KINDS.into_iter().filter(|property| !property.is_preference()) {
+                    values.entry(property).or_insert_with(|| property.value(base));
+                }
+            }
             for property in super::RULE_KINDS {
                 if let Some(minimum) = profile.minimum(property.as_str()) {
                     values.entry(property).and_modify(|value| *value = (*value).max(minimum)).or_insert(minimum);

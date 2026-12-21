@@ -562,6 +562,30 @@ fn pages_preserve_totals_and_fingerprint_with_rule_metadata() {
     }
 }
 
+#[test]
+fn pinned_fabrication_profile_report_validates_against_schema() {
+    let mut s = routed_fixture();
+    super::tests::outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    apply(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules}));
+    let profile = crate::board::fabrication_profile::pin_clearance(&mut s, 150_000);
+
+    let pinned = report(&mut s, json!({}));
+    assert_eq!(pinned.profile_differences.len(), 1);
+    assert_eq!(
+        pinned.sources["clearance_nm"],
+        crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: false }
+    );
+
+    let overridden = report(&mut s, json!({"clearance_nm": 120_000}));
+    assert_eq!(overridden.profile_differences.len(), 1);
+    assert_eq!(
+        overridden.sources["clearance_nm"],
+        crate::board::rules::Source::FabricationProfile { profile, revision: 1, requested: true }
+    );
+}
+
 /// Fail-closed Draft 2020-12 subset evaluator for the checked-in `drc-report-v1.schema.json`.
 /// Any unrecognized keyword panics rather than silently passing.
 mod draft2020_12 {

@@ -789,7 +789,15 @@ impl<'a> BoardView<'a> {
         if self.authored_rules().is_some() {
             effective.values.validate_limits().map_err(CommandError::InvalidParams)?;
         }
-        Ok(effective.with_profile(self.pinned_fabrication_profile()))
+        let profile = self.pinned_fabrication_profile();
+        let effective = effective.with_profile(profile);
+        if profile.is_some() {
+            effective
+                .values
+                .validate_limits()
+                .map_err(|error| CommandError::InvalidParams(format!("Pinned fabrication profile conflicts with board limits: {error}")))?;
+        }
+        Ok(effective)
     }
 }
 

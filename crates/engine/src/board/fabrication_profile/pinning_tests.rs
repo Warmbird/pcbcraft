@@ -97,6 +97,8 @@ fn pinned_minima_apply_only_to_corresponding_limits() {
     let (mut session, board) = project_with_board();
     let id = Uuid::from_u128(0xfab);
     let mut content = sample_profile_json(id, 1, "Standard", 200_000);
+    content["constraints"]["holes"]["min_finished_unplated_hole_nm"] = json!(300_000);
+    content["constraints"]["holes"]["min_tool_drill_unplated_nm"] = json!(350_000);
     content["constraints"]["holes"]["min_hole_to_hole_clearance_nm"] = json!(120_000);
     set_profile(&mut session, id, content).unwrap();
     let original = board_view(&session).effective_rules();
@@ -105,15 +107,36 @@ fn pinned_minima_apply_only_to_corresponding_limits() {
     let mut expected = original.values;
     expected.min_track_width_nm = 200_000;
     expected.min_via_diameter_nm = 450_000;
-    expected.min_via_drill_nm = 250_000;
+    expected.min_via_drill_nm = 200_000;
+    expected.min_plated_drill_nm = 200_000;
+    expected.min_plated_slot_width_nm = 200_000;
+    expected.min_non_plated_drill_nm = 350_000;
+    expected.min_non_plated_slot_width_nm = 350_000;
     assert_eq!(result.values, expected);
     assert_eq!(result.hole_spacing.hole_to_hole_nm, Some(120_000));
     for field in ["clearance_nm", "min_annular_ring_nm", "edge_clearance_nm"] {
         assert_eq!(result.sources[field], original.sources[field]);
     }
-    for field in ["min_track_width_nm", "min_via_diameter_nm", "min_via_drill_nm", "hole_to_hole_nm"] {
-        assert_eq!(json!(result.sources[field])["profile"], json!(id));
+    for field in [
+        "min_track_width_nm",
+        "min_via_diameter_nm",
+        "min_via_drill_nm",
+        "min_plated_drill_nm",
+        "min_plated_slot_width_nm",
+        "min_non_plated_drill_nm",
+        "min_non_plated_slot_width_nm",
+        "hole_to_hole_nm",
+    ] {
+        assert_eq!(json!(result.sources[field])["profile"], json!(id), "{field}");
     }
+    // Inspection exposes unfloored defaults alongside effective values so clients never save floors back.
+    let inspected = session.inspect();
+    let rules = &inspected["project"]["boards"][0]["rules"];
+    assert!(rules["authored"].is_null());
+    assert_eq!(rules["defaults"]["values"]["min_track_width_nm"], original.values.min_track_width_nm);
+    assert_eq!(rules["defaults"]["values"]["min_via_drill_nm"], original.values.min_via_drill_nm);
+    assert_eq!(rules["effective"]["values"]["min_track_width_nm"], 200_000);
+    assert_eq!(rules["effective"]["values"]["min_via_drill_nm"], 200_000);
 }
 
 #[test]
@@ -190,9 +213,12 @@ fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_contr
         session.apply(crate::design_rules::CREATE, &json!({"expected_revision":revision,"definition":definition})).unwrap();
     }
 
-    // Incompatible pinned floor: plated tool drill minimum 250_000 > scoped max_via_drill_nm 200_000.
+    // Incompatible pinned floor: finished plated hole minimum 250_000 > scoped max_via_drill_nm 200_000.
     let id = Uuid::from_u128(0xfab2);
-    set_profile(&mut session, id, sample_profile_json(id, 1, "Strict drill", 150_000)).unwrap();
+    let mut strict = sample_profile_json(id, 1, "Strict drill", 150_000);
+    strict["constraints"]["holes"]["min_finished_plated_hole_nm"] = json!(250_000);
+    strict["constraints"]["holes"]["min_tool_drill_plated_nm"] = json!(300_000);
+    set_profile(&mut session, id, strict).unwrap();
     pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
 
     for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
@@ -215,10 +241,11 @@ fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_contr
         }
     }
 
-    // Compatible control: plated tool drill minimum 180_000 <= scoped max_via_drill_nm 200_000.
+    // Compatible control: finished plated hole minimum 180_000 <= scoped max_via_drill_nm 200_000
+    // even when plated tool drill is 250_000.
     let mut compatible = sample_profile_json(id, 2, "Compatible drill", 150_000);
-    compatible["constraints"]["holes"]["min_finished_plated_hole_nm"] = json!(150_000);
-    compatible["constraints"]["holes"]["min_tool_drill_plated_nm"] = json!(180_000);
+    compatible["constraints"]["holes"]["min_finished_plated_hole_nm"] = json!(180_000);
+    compatible["constraints"]["holes"]["min_tool_drill_plated_nm"] = json!(250_000);
     set_profile(&mut session, id, compatible).unwrap();
     pin_profile(&mut session, board, json!({"profile":id,"revision":2})).unwrap();
 
@@ -247,6 +274,52 @@ fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_contr
         assert_eq!(max_result["winner"]["value_nm"], 200_000);
         assert_eq!(max_result["conflicts"], json!([]));
         assert!(max_result.get("effective").is_none());
+    }
+}
+
+#[test]
+fn pinned_minimum_exceeding_board_default_maximum_reports_conflict_in_live_and_full_queries() {
+    let (mut session, board) = project_with_board();
+    let rules = crate::board::rules::Values {
+        min_via_diameter_nm: 400_000,
+        max_via_diameter_nm: 600_000,
+        preferred_via_diameter_nm: 500_000,
+        min_via_drill_nm: 200_000,
+        max_via_drill_nm: 350_000,
+        preferred_via_drill_nm: 250_000,
+        min_annular_ring_nm: 100_000,
+        ..crate::board::rules::Values::default()
+    };
+    session.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":session.revision()})).unwrap();
+    let id = Uuid::from_u128(0xfab3);
+    let mut strict = sample_profile_json(id, 1, "Strict via land", 150_000);
+    strict["constraints"]["holes"]["min_via_land_diameter_nm"] = json!(700_000);
+    set_profile(&mut session, id, strict).unwrap();
+    pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
+
+    for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
+        for (kind, kind_name) in [
+            (crate::net_classes::Property::MinViaDiameterNm, "min_via_diameter_nm"),
+            (crate::net_classes::Property::MaxViaDiameterNm, "max_via_diameter_nm"),
+        ] {
+            let resolved = session.project().unwrap().resolve_design_limit(board, None, kind, mode).unwrap();
+            assert!(resolved.resolution.winner.is_none(), "{mode_name} {kind_name}");
+            assert!(resolved.resolution.contributors.is_empty(), "{mode_name} {kind_name}");
+            assert_eq!(resolved.resolution.conflicts.len(), 1, "{mode_name} {kind_name}");
+            assert_eq!(resolved.value_nm, None, "{mode_name} {kind_name}");
+            assert!(resolved.profile.is_none(), "{mode_name} {kind_name}");
+
+            let query = json!({"resolve":{"board":board,"kind":kind_name,"mode":mode_name}});
+            let result = session.execute(crate::design_rules::INSPECT, &query).unwrap();
+            assert!(result["winner"].is_null(), "{mode_name} {kind_name}");
+            assert_eq!(result["contributors"], json!([]), "{mode_name} {kind_name}");
+            assert_eq!(result["conflicts"].as_array().unwrap().len(), 1, "{mode_name} {kind_name}");
+            assert!(result.get("effective").is_none(), "{mode_name} {kind_name}");
+        }
+        // Unrelated properties still resolve cleanly.
+        let clearance = session.project().unwrap().resolve_design_limit(board, None, crate::net_classes::Property::ClearanceNm, mode).unwrap();
+        assert_eq!(clearance.value_nm, Some(rules.clearance_nm));
+        assert!(clearance.resolution.conflicts.is_empty());
     }
 }
 

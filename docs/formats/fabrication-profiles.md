@@ -129,10 +129,13 @@ project-level immutable pinning (`pcbcraft-project/86`) and single-board profile
 ## Pinned minima in design checks
 
 The board's exact pinned revision sets a floor for copper spacing, trace width, copper-to-edge
-clearance, annular ring, via land diameter, plated tool drill and hole-to-hole spacing. A missing
-minimum leaves that dimension alone. Finished hole sizes are not tool drills. Preferences and
-maximums are not rewritten. A stricter design or diagnostic limit wins; an equal minimum keeps
-its existing source. No board rules or geometry are edited.
+clearance, annular ring, via land diameter, finished plated hole (for via drill, plated pad drill
+and plated slot width), unplated hole/tool drill (the larger of `min_finished_unplated_hole_nm`
+and `min_tool_drill_unplated_nm`, for non-plated hole drill and non-plated slot width) and
+hole-to-hole spacing. Plated tool drill (`min_tool_drill_plated_nm`) is left to
+`pcb.check_capability` because board drill fields are finished sizes. A missing minimum leaves
+that dimension alone. Preferences and maximums are not rewritten. A stricter design or diagnostic
+limit wins; an equal minimum keeps its existing source. No board rules or geometry are edited.
 
 The design-check panel and `pcb.check_design` share the same report. `profile_differences` lists
 one line per looser board default, independent of request overrides. For example, board clearance

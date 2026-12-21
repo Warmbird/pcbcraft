@@ -17,8 +17,12 @@ checked snapshot. A net index is local to that snapshot, not a persistent net ID
 ## Which rule applied?
 
 For a `rule_source` of `sources`, look up `design_check.sources[rule_id]`:
-`builtin`, `board` (with its `rule` UUID), or `request`. The corresponding values
-live in `rules`, `hole_spacing` or `solder_mask`. A request can have the same
+`builtin`, `board` (with its `rule` UUID), `fabrication_profile` (with its
+`profile` UUID, `revision`, and `requested` boolean when a pinned fabrication
+profile raises a minimum), or `request`. The corresponding values
+live in `rules`, `hole_spacing` or `solder_mask`. When a pinned profile raises
+any saved board default, `profile_differences` lists one advisory line per
+looser board default (omitted when empty). A request can have the same
 value as the board. Use the source, not value equality, to distinguish those two.
 
 - `class_rules`: the effective limit differs from the baseline. For each copper
