@@ -769,9 +769,9 @@ fn worker_upload_streams_oversized_records_within_step_budget() {
 
         let mut base_pad = def.pads[0].clone();
         base_pad.pad_stack = Some(Box::new(crate::board::padstack::PadStack {
-            copper: (1..=40u128)
-                .map(|i| crate::board::padstack::CopperOverride {
-                    layer: crate::board::padstack::CopperSelector::Layer(Uuid::from_u128(i)),
+            copper: (1..=40u8)
+                .map(|index| crate::board::padstack::CopperOverride {
+                    layer: crate::board::padstack::CopperSelector::Inner { index },
                     feature: crate::board::padstack::LayerFeature::Omitted,
                 })
                 .collect(),

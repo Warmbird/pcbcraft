@@ -460,13 +460,14 @@ impl Upload {
             1 => {
                 if let Some(profile) = self.project.board.impedance_profiles.get(self.index) {
                     if self.subphase == 0 {
+                        let empty = profile.layers.is_empty();
                         let record = WireRecord::ProfileHeader {
                             id: profile.id,
                             name: profile.name.clone(),
                             target: profile.target.clone(),
                         };
                         self.push_record(&record)?;
-                        if profile.layers.is_empty() {
+                        if empty {
                             self.index += 1;
                         } else {
                             self.subphase = 1;
@@ -474,11 +475,12 @@ impl Upload {
                         }
                         Ok((1, 0))
                     } else {
-                        let end = (self.sub_index + budget).min(profile.layers.len());
+                        let total = profile.layers.len();
+                        let end = (self.sub_index + budget).min(total);
                         let chunk = profile.layers[self.sub_index..end].to_vec();
                         let cost = chunk.len().max(1);
                         self.push_record(&WireRecord::ProfileLayers(chunk))?;
-                        if end >= profile.layers.len() {
+                        if end >= total {
                             self.index += 1;
                             self.subphase = 0;
                             self.sub_index = 0;
@@ -566,14 +568,15 @@ impl Upload {
                     1 => {
                         if let Some((terminal, pads)) = footprint.mapping.as_ref().and_then(|map| next_str_entry(map, self.key_cursor.as_deref())) {
                             let slice = pads.pads();
+                            let total = slice.len();
                             let start = self.sub_index;
-                            let end = (start + budget).min(slice.len());
+                            let end = (start + budget).min(total);
                             let chunk = slice[start..end].to_vec();
                             let cost = chunk.len().max(1);
                             let terminal = terminal.clone();
                             let record = WireRecord::FootprintMappingChunk { terminal: terminal.clone(), pads: chunk };
                             self.push_record(&record)?;
-                            if end >= slice.len() {
+                            if end >= total {
                                 self.key_cursor = Some(terminal);
                                 self.sub_index = 0;
                             } else {
@@ -657,17 +660,19 @@ impl Upload {
                 };
                 if let Some(net) = baseline.nets.get(self.index) {
                     if self.subphase == 0 {
+                        let empty = net.names.is_empty();
                         let record = WireRecord::BaselineNetHeader { display_name: net.display_name.clone(), origin: net.origin };
                         self.push_record(&record)?;
-                        self.subphase = if net.names.is_empty() { 2 } else { 1 };
+                        self.subphase = if empty { 2 } else { 1 };
                         self.sub_index = 0;
                         Ok((1, 0))
                     } else if self.subphase == 1 {
-                        let end = (self.sub_index + budget).min(net.names.len());
+                        let total = net.names.len();
+                        let end = (self.sub_index + budget).min(total);
                         let chunk = net.names[self.sub_index..end].to_vec();
                         let cost = chunk.len().max(1);
                         self.push_record(&WireRecord::BaselineNetNames(chunk))?;
-                        if end >= net.names.len() {
+                        if end >= total {
                             self.subphase = 2;
                             self.sub_index = 0;
                         } else {
@@ -828,11 +833,12 @@ impl Upload {
                         if let Some(wire) = sheet.wires.get(self.sub_index) {
                             if let Some(start) = self.wire_bend_cursor {
                                 let bends = wire.bends.as_deref().unwrap_or(&[]);
-                                let end = (start + budget).min(bends.len());
+                                let total = bends.len();
+                                let end = (start + budget).min(total);
                                 let chunk = bends[start..end].to_vec();
                                 let cost = chunk.len().max(1);
                                 self.push_record(&WireRecord::SheetWireBends(chunk))?;
-                                if end >= bends.len() {
+                                if end >= total {
                                     self.wire_bend_cursor = None;
                                     self.sub_index += 1;
                                 } else {
@@ -841,13 +847,14 @@ impl Upload {
                                 Ok((cost, 0))
                             } else {
                                 let has_bends = wire.bends.is_some();
+                                let non_empty_bends = wire.bends.as_ref().is_some_and(|b| !b.is_empty());
                                 let record = WireRecord::SheetWireHeader(Box::new(WireSheetWireHeader {
                                     ordinal: wire.ordinal,
                                     endpoints: [WireEnd::from(wire.endpoints[0]), WireEnd::from(wire.endpoints[1])],
                                     has_bends,
                                 }));
                                 self.push_record(&record)?;
-                                if wire.bends.as_ref().is_some_and(|b| !b.is_empty()) {
+                                if non_empty_bends {
                                     self.wire_bend_cursor = Some(0);
                                 } else {
                                     self.sub_index += 1;
