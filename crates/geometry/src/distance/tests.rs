@@ -162,3 +162,65 @@ fn horizontal_minimum_ignores_vertical_separation_for_analytic_and_step_bodies()
     assert!(over.is_size_limit());
     assert!(!mesh::estimate_horizontal(&mesh(1), &mesh(0)).unwrap_err().is_size_limit());
 }
+
+fn rect_box_mesh(min: [i64; 3], max: [i64; 3]) -> substrate::BoardMesh {
+    let mut mesh = substrate::BoardMesh { positions_nm: Vec::new(), triangles: Vec::new() };
+    for face in [[0_usize, 2, 3, 1], [0, 1, 5, 4], [1, 3, 7, 5], [3, 2, 6, 7], [2, 0, 4, 6], [4, 5, 7, 6]] {
+        let i = mesh.positions_nm.len() as u32;
+        for corner in face {
+            mesh.positions_nm.push(std::array::from_fn(|axis| if ((corner >> axis) & 1) == 0 { min[axis] } else { max[axis] }));
+        }
+        mesh.triangles.extend([[i, i + 1, i + 2], [i, i + 2, i + 3]]);
+    }
+    mesh
+}
+
+fn append_mesh(dst: &mut substrate::BoardMesh, src: &substrate::BoardMesh) {
+    let base = dst.positions_nm.len() as u32;
+    dst.positions_nm.extend_from_slice(&src.positions_nm);
+    dst.triangles.extend(src.triangles.iter().map(|&[a, b, c]| [a + base, b + base, c + base]));
+}
+
+#[test]
+fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
+    // 100 x 60 x 20 mm hollow enclosure: outer [0..100, 0..60, -5..15], inner cavity [2..98, 2..58, -3..15].
+    let mut enclosure = rect_box_mesh([0, 0, -5 * MM], [100 * MM, 60 * MM, -3 * MM]); // floor
+    append_mesh(&mut enclosure, &rect_box_mesh([0, 0, -3 * MM], [2 * MM, 60 * MM, 15 * MM])); // left wall
+    append_mesh(&mut enclosure, &rect_box_mesh([98 * MM, 0, -3 * MM], [100 * MM, 60 * MM, 15 * MM])); // right wall
+    append_mesh(&mut enclosure, &rect_box_mesh([2 * MM, 0, -3 * MM], [98 * MM, 2 * MM, 15 * MM])); // front wall
+    append_mesh(&mut enclosure, &rect_box_mesh([2 * MM, 58 * MM, -3 * MM], [98 * MM, 60 * MM, 15 * MM])); // back wall
+
+    // Board [5..95, 5..55, -1.6..0]: 3.0 mm from every wall and 1.4 mm above the floor.
+    let board = rect_box_mesh([5 * MM, 5 * MM, -1_600_000], [95 * MM, 55 * MM, 0]);
+    // Global horizontal distance is 0 (overlaps floor in XY).
+    assert_eq!(mesh::estimate_horizontal(&board, &enclosure).unwrap().distance_nm, 0);
+    // With vertical_gap_nm = 1.0 mm, the floor (1.4 mm below) is excluded and wall clearance is 3.0 mm.
+    let clear = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, MM).unwrap().unwrap();
+    assert_eq!(clear.distance_nm, 3 * MM);
+    // With vertical_gap_nm = 2.0 mm, the floor (1.4 mm below) enters the band -> horizontal distance 0.
+    let floor_hit = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, 2 * MM).unwrap().unwrap();
+    assert_eq!(floor_hit.distance_nm, 0);
+
+    // Component 0.2 mm from the left wall, 3.0 mm above the floor.
+    let near_wall = rect_box_mesh([2_200_000, 10 * MM, 0], [5 * MM, 15 * MM, 2 * MM]);
+    let wall_hit = mesh::estimate_horizontal_within_vertical_gap(&near_wall, &enclosure, MM).unwrap().unwrap();
+    assert_eq!(wall_hit.distance_nm, 200_000);
+
+    // Parallel sloped triangles: T1 lies on z = x (x in [0..10 mm]), T2 lies on z = x + 2 mm (x in [0..10 mm]).
+    // At any single x their vertical separation is 2 mm, so with vertical_gap_nm = 1 mm,
+    // the minimum horizontal distance with |z1 - z2| <= 1 mm is 1 mm (e.g. x1=1,z1=1 vs x2=0,z2=2).
+    let slope_a = substrate::BoardMesh { positions_nm: vec![[0, 0, 0], [10 * MM, 0, 10 * MM], [0, MM, 0]], triangles: vec![[0, 1, 2]] };
+    let slope_b = substrate::BoardMesh {
+        positions_nm: vec![[0, 0, 2 * MM], [10 * MM, 0, 12 * MM], [0, MM, 2 * MM]],
+        triangles: vec![[0, 1, 2]],
+    };
+    let sloped = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM).unwrap().unwrap();
+    assert_eq!(sloped.distance_nm, MM);
+
+    // Pair budget and empty mesh checks match estimate_horizontal.
+    let mesh = |count| substrate::BoardMesh { positions_nm: vec![[0; 3], [MM, 0, 0], [0, MM, 0]], triangles: vec![[0, 1, 2]; count] };
+    let over = mesh::estimate_horizontal_within_vertical_gap(&mesh(1500), &mesh(1500), MM).unwrap_err();
+    assert_eq!(over.code(), ErrorCode::OperationFailed);
+    assert!(over.is_size_limit());
+    assert!(!mesh::estimate_horizontal_within_vertical_gap(&mesh(1), &mesh(0), MM).unwrap_err().is_size_limit());
+}

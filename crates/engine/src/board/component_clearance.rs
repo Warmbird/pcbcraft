@@ -23,7 +23,7 @@ use super::{
 use crate::{
     Command, CommandError, Param, ParamKind, Project, Session,
     library::{
-        parts::ModelRecord,
+        parts::{ModelRecord, Reference},
         sources::{Catalog, ModelAssetError},
     },
     schematic::Point,
@@ -648,27 +648,71 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                 (Distance::Approximate(m3d), Distance::Approximate(mh))
                 | (Distance::Approximate(m3d), Distance::Analytic(mh, _))
                 | (Distance::Analytic(m3d, _), Distance::Approximate(mh)) => {
+                    if m3d.distance_nm == 0 {
+                        return PairOutcome::ApproximateViolation {
+                            distance_nm: 0,
+                            horizontal_distance_nm: mh.distance_nm,
+                            vertical_gap_nm: v_gap,
+                            required_nm: rule.min_clearance_nm,
+                            on_first_nm: m3d.on_subject_nm,
+                            on_second_nm: m3d.on_reference_nm,
+                        };
+                    }
                     let h_clear = mh.distance_nm >= rule.min_clearance_nm && mh.distance_nm > 0;
                     let v_clear = if vertical_gap_nm > 0 { v_gap >= vertical_gap_nm } else { v_gap > 0 };
                     if h_clear || v_clear {
-                        PairOutcome::ApproximateClear {
+                        return PairOutcome::ApproximateClear {
                             distance_nm: m3d.distance_nm,
                             horizontal_distance_nm: mh.distance_nm,
                             vertical_gap_nm: v_gap,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
-                        }
-                    } else {
-                        let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
-                        let required_nm = if mh.distance_nm == 0 && z_disjoint_or_touching { vertical_gap_nm } else { rule.min_clearance_nm };
-                        PairOutcome::ApproximateViolation {
+                        };
+                    }
+                    // For non-convex or hollow tessellated bodies (e.g. enclosures with floor + walls,
+                    // or overhanging components), evaluate horizontal clearance only between feature
+                    // pairs within the finite vertical band so vertically clear features do not mask
+                    // horizontal clearance.
+                    match distance::horizontal_minimum_within_vertical_gap(Geometry::Placed(a), Geometry::Placed(b), vertical_gap_nm) {
+                        Ok(None) => PairOutcome::ApproximateClear {
                             distance_nm: m3d.distance_nm,
                             horizontal_distance_nm: mh.distance_nm,
                             vertical_gap_nm: v_gap,
-                            required_nm,
                             on_first_nm: m3d.on_subject_nm,
                             on_second_nm: m3d.on_reference_nm,
+                        },
+                        Ok(Some(Distance::Approximate(mhb) | Distance::Analytic(mhb, _))) => {
+                            let band_h_clear = mhb.distance_nm >= rule.min_clearance_nm && mhb.distance_nm > 0;
+                            if band_h_clear {
+                                PairOutcome::ApproximateClear {
+                                    distance_nm: m3d.distance_nm,
+                                    horizontal_distance_nm: mhb.distance_nm,
+                                    vertical_gap_nm: v_gap,
+                                    on_first_nm: m3d.on_subject_nm,
+                                    on_second_nm: m3d.on_reference_nm,
+                                }
+                            } else {
+                                let local_v_gap = mhb.on_subject_nm[2].abs_diff(mhb.on_reference_nm[2]).min(i64::MAX as u64) as i64;
+                                let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
+                                let required_nm =
+                                    if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
+                                        vertical_gap_nm
+                                    } else {
+                                        rule.min_clearance_nm
+                                    };
+                                PairOutcome::ApproximateViolation {
+                                    distance_nm: m3d.distance_nm,
+                                    horizontal_distance_nm: mhb.distance_nm,
+                                    vertical_gap_nm: if v_gap > 0 { v_gap } else { local_v_gap },
+                                    required_nm,
+                                    on_first_nm: mhb.on_subject_nm,
+                                    on_second_nm: mhb.on_reference_nm,
+                                }
+                            }
                         }
+                        Ok(Some(Distance::Missing)) => PairOutcome::Missing { reason: "missing body geometry".into() },
+                        Ok(Some(Distance::Unsupported)) => PairOutcome::Unsupported { reason: "unsupported body geometry".into() },
+                        Err(err) => PairOutcome::Unsupported { reason: err.to_string() },
                     }
                 }
                 (Distance::Missing, _) | (_, Distance::Missing) => PairOutcome::Missing { reason: "missing body geometry".into() },
@@ -1010,9 +1054,15 @@ enum AssetSource {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct AssetKey {
+    library_ref: Option<Reference>,
     sha256: String,
     size_bytes: u64,
-    from_library: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct VerifiedBytesKey {
+    sha256: String,
+    size_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -1103,7 +1153,11 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
                     Ok(pose) => pose,
                     Err(reason) => return CapturedGeometry::Missing(reason),
                 };
-                let key = AssetKey { sha256: item.record.geometry.sha256.clone(), size_bytes: item.record.geometry.size_bytes, from_library: false };
+                let key = AssetKey {
+                    library_ref: None,
+                    sha256: item.record.geometry.sha256.clone(),
+                    size_bytes: item.record.geometry.size_bytes,
+                };
                 let source = if item.embedded { AssetSource::Embedded(item.bytes.clone()) } else { AssetSource::Linked(item.bytes.clone()) };
                 sources.push(CapturedBodySource { key, source, world_pose });
             }
@@ -1125,7 +1179,11 @@ fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id
             } else {
                 AssetSource::Library(record.clone())
             };
-            let key = AssetKey { sha256: record.geometry.sha256.clone(), size_bytes: record.geometry.size_bytes, from_library: !embedded };
+            let key = AssetKey {
+                library_ref: (!embedded).then(|| record.reference()),
+                sha256: record.geometry.sha256.clone(),
+                size_bytes: record.geometry.size_bytes,
+            };
             CapturedGeometry::Models(vec![CapturedBodySource { key, source, world_pose }])
         }
     }
@@ -1136,8 +1194,10 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
         return None;
     }
 
-    // Load each distinct STEP asset at most once.
-    let mut loaded_assets: BTreeMap<AssetKey, Result<Vec<Body>, AssetLoadError>> = BTreeMap::new();
+    // Resolve each distinct library/project asset lookup at most once, and parse each distinct
+    // verified STEP payload at most once.
+    let mut loaded_assets: BTreeMap<AssetKey, Result<VerifiedBytesKey, AssetLoadError>> = BTreeMap::new();
+    let mut parsed_bodies: BTreeMap<VerifiedBytesKey, Result<Vec<Body>, AssetLoadError>> = BTreeMap::new();
     for item in captured {
         let CapturedGeometry::Models(models) = item else { continue };
         for model in models {
@@ -1147,10 +1207,17 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
             if loaded_assets.contains_key(&model.key) {
                 continue;
             }
+            let bytes_key = VerifiedBytesKey { sha256: model.key.sha256.clone(), size_bytes: model.key.size_bytes };
             let loaded = match &model.source {
-                AssetSource::Embedded(bytes) | AssetSource::Linked(bytes) => read_exact_step_bodies(bytes),
+                AssetSource::Embedded(bytes) | AssetSource::Linked(bytes) => {
+                    parsed_bodies.entry(bytes_key.clone()).or_insert_with(|| read_exact_step_bodies(bytes));
+                    Ok(bytes_key)
+                }
                 AssetSource::Library(record) => match catalog.verified_model_asset(record) {
-                    Ok(bytes) => read_exact_step_bodies(&bytes),
+                    Ok(bytes) => {
+                        parsed_bodies.entry(bytes_key.clone()).or_insert_with(|| read_exact_step_bodies(&bytes));
+                        Ok(bytes_key)
+                    }
                     Err(ModelAssetError::Missing(reason)) => Err(AssetLoadError::Missing(reason)),
                     Err(ModelAssetError::Mismatch(reason)) => Err(AssetLoadError::Unsupported(reason)),
                 },
@@ -1174,7 +1241,22 @@ fn resolve_captured_geometries(captured: &[CapturedGeometry], catalog: &Catalog,
                 let mut missing: Option<String> = None;
                 let mut unsupported: Option<String> = None;
                 for model in models {
-                    match loaded_assets.get(&model.key) {
+                    let body_result = match loaded_assets.get(&model.key) {
+                        Some(Ok(bytes_key)) => parsed_bodies.get(bytes_key),
+                        Some(Err(AssetLoadError::Missing(reason))) => {
+                            missing.get_or_insert_with(|| reason.clone());
+                            continue;
+                        }
+                        Some(Err(AssetLoadError::Unsupported(reason))) => {
+                            unsupported.get_or_insert_with(|| reason.clone());
+                            continue;
+                        }
+                        None => {
+                            missing.get_or_insert_with(|| "model asset was not loaded".into());
+                            continue;
+                        }
+                    };
+                    match body_result {
                         Some(Ok(bodies)) if missing.is_none() && unsupported.is_none() => {
                             for body in bodies {
                                 match body.transformed(&model.world_pose) {
@@ -1836,6 +1918,146 @@ mod tests {
                     |_, _| ComponentGeometry::Bodies(&tall_component),
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn finite_vertical_clearance_handles_hollow_step_enclosure_and_overhanging_body() {
+        use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath};
+        if !HAS_STEP_KERNEL {
+            return;
+        }
+        let session = routed_fixture();
+        let board = view(&session);
+        let ids: Vec<String> = board.footprint_ids().collect();
+        assert!(ids.len() >= 3);
+
+        // Rotate XY profile extruded along Z=[0..depth] into XZ with Y=[0..depth] (det = +1).
+        let xz_extrusion = |points_xz: &[[i64; 2]], depth_y_nm: i64| -> Body {
+            let outline = OutlinePath { points: points_xz.iter().copied().map(BoardPoint).collect(), closed: true };
+            let raw = pcbcraft_geometry::substrate::build(&[outline], &[], depth_y_nm).unwrap();
+            let rot = Transform { axes: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]], translation_nm: [0, depth_y_nm, 0] };
+            let placed = raw.transformed(&rot).unwrap();
+            let step = write_step("solid", &[placed]).unwrap();
+            pcbcraft_geometry::read_step(&step).unwrap().placed_bodies().unwrap().into_iter().next().unwrap()
+        };
+
+        // Single non-convex 100 x 60 x 20 mm hollow enclosure (floor z=[-5..-3], left wall x=[0..2], right wall x=[98..100]).
+        let enclosure = vec![xz_extrusion(
+            &[
+                [0, -5 * MM],
+                [100 * MM, -5 * MM],
+                [100 * MM, 15 * MM],
+                [98 * MM, 15 * MM],
+                [98 * MM, -3 * MM],
+                [2 * MM, -3 * MM],
+                [2 * MM, 15 * MM],
+                [0, 15 * MM],
+            ],
+            60 * MM,
+        )];
+        let enc_bb = enclosure[0].bounding_box().unwrap();
+        assert!(
+            enc_bb.max_deviation_nm(&BoundingBox { min_nm: [0, 0, -5 * MM], max_nm: [100 * MM, 60 * MM, 15 * MM] }) <= 1_000,
+            "enclosure bbox {enc_bb:?}"
+        );
+
+        let board_body = vec![cuboid("board", [5 * MM, 5 * MM, -1_600_000], [90 * MM, 50 * MM, 1_600_000])];
+        let clear_comp = vec![cuboid("clear", [20 * MM, 20 * MM, 0], [5 * MM, 5 * MM, 2 * MM])];
+        let near_wall = vec![cuboid("near_wall", [2_200_000, 20 * MM, 0], [2 * MM, 5 * MM, 2 * MM])];
+        let near_floor = vec![cuboid("near_floor", [20 * MM, 20 * MM, -2_600_000], [5 * MM, 5 * MM, MM])];
+
+        let rule = ComponentClearanceRule {
+            min_clearance_nm: 500_000,
+            vertical: VerticalMode::Finite { vertical_gap_nm: MM },
+            max_height_nm: None,
+            first: ComponentScope::default(),
+            second: None,
+        };
+        let reference = ReferenceIdentity { id: "hollow-enclosure".into(), name: Some("Hollow Enclosure".into()) };
+
+        let report = board
+            .check_reference_clearance(
+                rule,
+                reference,
+                ComponentGeometry::Bodies(&enclosure),
+                ComponentGeometry::Bodies(&board_body),
+                |_, id| {
+                    if id == ids[0] {
+                        ComponentGeometry::Bodies(&clear_comp)
+                    } else if id == ids[1] {
+                        ComponentGeometry::Bodies(&near_wall)
+                    } else {
+                        ComponentGeometry::Bodies(&near_floor)
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(report.checked_pairs, 4);
+        assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateClear), Some(&2), "{report:?}");
+        assert_eq!(report.counts.get(&PairOutcomeKind::ApproximateViolation), Some(&2), "{report:?}");
+        assert!(
+            matches!(report.findings[0].outcome, PairOutcome::ApproximateClear { horizontal_distance_nm, .. } if horizontal_distance_nm >= 2_990_000),
+            "board inside hollow enclosure must clear: {:?}",
+            report.findings[0].outcome
+        );
+        assert!(
+            matches!(report.findings[1].outcome, PairOutcome::ApproximateClear { .. }),
+            "clear component inside hollow enclosure must clear: {:?}",
+            report.findings[1].outcome
+        );
+        assert!(
+            matches!(
+                report.findings[2].outcome,
+                PairOutcome::ApproximateViolation { horizontal_distance_nm, required_nm: 500_000, .. } if horizontal_distance_nm <= 210_000
+            ),
+            "component 0.2 mm from wall must fail horizontal clearance: {:?}",
+            report.findings[2].outcome
+        );
+        assert!(
+            matches!(
+                report.findings[3].outcome,
+                PairOutcome::ApproximateViolation { horizontal_distance_nm: 0, required_nm: 1_000_000, .. }
+            ),
+            "component 0.4 mm above floor must fail vertical gap: {:?}",
+            report.findings[3].outcome
+        );
+
+        // Component cleanly seated under an overhanging STEP component clears in Finite mode,
+        // and violates in Infinite mode.
+        let overhang = vec![xz_extrusion(&[[0, 0], [2 * MM, 0], [2 * MM, 3 * MM], [10 * MM, 3 * MM], [10 * MM, 5 * MM], [0, 5 * MM]], 5 * MM)];
+        let under = vec![cuboid("under", [5 * MM, MM, 0], [3 * MM, 3 * MM, MM])];
+        let finite = board
+            .check_component_clearance(rule, |_, id| {
+                if id == ids[0] {
+                    ComponentGeometry::Bodies(&overhang)
+                } else if id == ids[1] {
+                    ComponentGeometry::Bodies(&under)
+                } else {
+                    ComponentGeometry::NoBody
+                }
+            })
+            .unwrap();
+        assert!(
+            matches!(finite.findings[0].outcome, PairOutcome::ApproximateClear { horizontal_distance_nm, .. } if horizontal_distance_nm >= 2_990_000),
+            "component cleanly under overhang must clear in finite mode: {:?}",
+            finite.findings[0].outcome
+        );
+        let infinite = board
+            .check_component_clearance(ComponentClearanceRule { vertical: VerticalMode::Infinite, ..rule }, |_, id| {
+                if id == ids[0] {
+                    ComponentGeometry::Bodies(&overhang)
+                } else if id == ids[1] {
+                    ComponentGeometry::Bodies(&under)
+                } else {
+                    ComponentGeometry::NoBody
+                }
+            })
+            .unwrap();
+        assert!(
+            matches!(infinite.findings[0].outcome, PairOutcome::ApproximateViolation { horizontal_distance_nm: 0, .. }),
+            "component under overhang must violate in infinite mode: {:?}",
+            infinite.findings[0].outcome
         );
     }
 }
