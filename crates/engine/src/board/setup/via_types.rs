@@ -19,12 +19,23 @@ mod tests;
 
 pub(crate) const MAX_TYPES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Through,
     Blind,
     Buried,
+}
+
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "through" => Ok(Self::Through),
+            "blind" => Ok(Self::Blind),
+            "buried" => Ok(Self::Buried),
+            value => Err(serde::de::Error::unknown_variant(value, &["through", "blind", "buried"])),
+        }
+    }
 }
 
 /// Portable endpoints use the existing pad selector from the front, or a unique copper role.
@@ -80,7 +91,7 @@ pub(crate) fn schema() -> Value {
     let id = json!({"type":"string","format":"uuid"});
     json!({"type":"array","maxItems":MAX_TYPES,"items":{"type":"object","additionalProperties":false,
         "required":["id","name","kind","start","end","diameter_nm","drill_nm"],"properties":{
-        "id":id,"name":{"type":"string","minLength":1,"maxLength":80},"kind":{"enum":["through","blind","buried"]},
+        "id":id,"name":{"type":"string","minLength":1,"maxLength":80},"kind":{"type":"string","enum":["through","blind","buried"]},
         "start":id,"end":id,"diameter_nm":{"type":"integer","maximum":MAX_VIA_DIAMETER_NM,"minimum":MIN_VIA_DRILL_NM+1},
         "drill_nm":{"type":"integer","minimum":MIN_VIA_DRILL_NM,"maximum":MAX_VIA_DIAMETER_NM-1},"requirements":{"type":"string","maxLength":256}}}})
 }
