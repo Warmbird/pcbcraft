@@ -485,7 +485,6 @@ fn select_scoped(project: &Project, board: BoardView<'_>, rule: ComponentClearan
     Ok(ScopedSelection { components, pairs })
 }
 
-#[derive(Clone, Debug)]
 enum OwnedGeometry {
     Bodies(Vec<Body>),
     NoBody,
@@ -917,7 +916,7 @@ fn capture_component_geometry(
                     Err(reason) => return CapturedGeometry::Missing(reason),
                 };
                 let key = AssetKey { sha256: item.record.geometry.sha256.clone(), size_bytes: item.record.geometry.size_bytes, from_library: false };
-                let source = if item.embedded { AssetSource::Embedded(item.bytes) } else { AssetSource::Linked(item.bytes) };
+                let source = if item.embedded { AssetSource::Embedded(item.bytes.clone()) } else { AssetSource::Linked(item.bytes.clone()) };
                 sources.push(CapturedBodySource { key, source, world_pose });
             }
             CapturedGeometry::Models(sources)
@@ -1056,7 +1055,7 @@ impl Job {
         }
 
         let refs: Vec<ComponentGeometry<'_>> = resolved.iter().map(OwnedGeometry::as_ref).collect();
-        if let Some(board) = self.source.snapshot().board_view(self.source.target()) {
+        if let Some(board) = self.source.snapshot.board_view(self.source.target()) {
             self.report = build_report(board, self.rule, &self.selection, &refs, self.declared_thickness_nm, Some(&self.canceled));
         }
         self.done = true;
@@ -1131,7 +1130,6 @@ mod tests {
         part_groups,
     };
     use pcbcraft_geometry::{HAS_STEP_KERNEL, write_step};
-    use std::collections::BTreeMap;
 
     const MM: i64 = 1_000_000;
 
@@ -1439,12 +1437,11 @@ mod tests {
             json!({"min_clearance_nm":500_000,"vertical_mode":"diagonal"}),
             json!({"min_clearance_nm":500_000,"first":{"unknown":true}}),
             json!({"min_clearance_nm":500_000,"first":{"area":{"min":{"x_nm":10,"y_nm":0},"max":{"x_nm":10,"y_nm":10}}}}),
-            json!({"min_clearance_nm":500_000,"first":{"group":Uuid::new_v4()}}),
+            json!({"min_clearance_nm":500_000,"first":{"group":Uuid::from_u128(1)}}),
         ] {
             assert!(matches!(session.execute(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))), "expected InvalidParams for {bad}");
             assert!(matches!(session.apply(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))), "expected InvalidParams for {bad}");
         }
         assert_eq!(session.inspect(), before);
-        let _unused: BTreeMap<PairOutcomeKind, usize> = BTreeMap::new();
     }
 }
