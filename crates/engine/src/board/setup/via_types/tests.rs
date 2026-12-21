@@ -247,6 +247,34 @@ fn finished_hole_proves_tool_minima_at_or_above_the_limit() {
 }
 
 #[test]
+fn via_kind_requires_a_string_in_commands_boards_and_profiles() {
+    let mut s = board();
+    let types = definitions(&s);
+    let mut p = process();
+    let reply = run(&mut s, json!({"via_types":types})).unwrap();
+    p["via_types"] = reply["portable_via_types"].clone();
+    FabricationProfile::decode(&serde_json::to_vec(&p).unwrap()).unwrap();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
+    let mut saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-board/101");
+    decode_documents(&docs).unwrap();
+
+    let tagged = [json!({"through":null}), json!({"blind":[]}), json!({"buried":null})];
+    for (i, kind) in tagged.into_iter().enumerate() {
+        let mut invalid = types.clone();
+        invalid[i]["kind"] = kind.clone();
+        assert!(run(&mut s, json!({"via_types":invalid})).is_err());
+        saved["setup"]["stackup"]["via_types"] = invalid;
+        docs.insert(path.clone(), serde_json::to_vec(&saved).unwrap());
+        assert!(decode_documents(&docs).is_err());
+        let mut invalid_profile = p.clone();
+        invalid_profile["via_types"][i]["kind"] = kind;
+        assert!(FabricationProfile::decode(&serde_json::to_vec(&invalid_profile).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn named_types_require_their_own_board_header() {
     let mut s = board();
     let types = definitions(&s);

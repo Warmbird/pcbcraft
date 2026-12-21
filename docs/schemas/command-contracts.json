@@ -13607,7 +13607,8 @@
                             "through",
                             "blind",
                             "buried"
-                          ]
+                          ],
+                          "type": "string"
                         },
                         "name": {
                           "maxLength": 80,
@@ -17433,7 +17434,8 @@
                             "through",
                             "blind",
                             "buried"
-                          ]
+                          ],
+                          "type": "string"
                         },
                         "name": {
                           "maxLength": 80,
@@ -20248,7 +20250,8 @@
                             "through",
                             "blind",
                             "buried"
-                          ]
+                          ],
+                          "type": "string"
                         },
                         "name": {
                           "maxLength": 80,
@@ -29454,7 +29457,8 @@
                             "through",
                             "blind",
                             "buried"
-                          ]
+                          ],
+                          "type": "string"
                         },
                         "name": {
                           "maxLength": 80,
@@ -31463,7 +31467,8 @@
                     "through",
                     "blind",
                     "buried"
-                  ]
+                  ],
+                  "type": "string"
                 },
                 "name": {
                   "maxLength": 80,
