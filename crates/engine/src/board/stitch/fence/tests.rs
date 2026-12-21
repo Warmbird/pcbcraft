@@ -751,21 +751,23 @@ fn zoned_board_track_and_pair_nets_resolve_identically_on_cold_and_warm_caches()
             }),
         )
         .unwrap();
-    // Bottom-layer GND reference plane connected to GND via an explicit via at (-6 mm, 0).
+    // Connect the bottom-layer GND reference plane to the top-side GND pads via (-6 mm, 0).
     add_net_via(&mut sig_fx.session, pt(-6_000_000, 0), &sig_fx.gnd_target);
-    sig_fx
-        .session
-        .apply(
-            ADD_ZONE,
-            &json!({
-                "layer": sig_fx.copper[1],
-                "target": sig_fx.gnd_target,
-                "points": rect_mm(-8, -6, 18, 23),
-                "options": ZoneOptions::default(),
-                "expected_revision": sig_fx.session.revision(),
-            }),
-        )
-        .unwrap();
+    for (layer, points) in [(sig_fx.copper[0], rect_mm(-8, -6, -1, 23)), (sig_fx.copper[1], rect_mm(-8, -6, 18, 23))] {
+        sig_fx
+            .session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "layer": layer,
+                    "target": sig_fx.gnd_target,
+                    "points": points,
+                    "options": ZoneOptions::default(),
+                    "expected_revision": sig_fx.session.revision(),
+                }),
+            )
+            .unwrap();
+    }
     // Top-layer SIG_P pour covering SIG_P pads at (2..6 mm, 20 mm) down to y = 10 mm.
     sig_fx
         .session
