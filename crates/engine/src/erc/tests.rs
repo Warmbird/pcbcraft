@@ -1673,7 +1673,8 @@ fn shared_net_waivers_and_check_job_match_run() {
     let job_report = job.take_report().unwrap();
     assert_eq!(serde_json::to_vec(&job_report).unwrap(), serde_json::to_vec(&direct).unwrap());
 
-    // Merging a third pair onto the same net changes the circuit behind the waiver, so it becomes stale.
+    // Merging a third pair onto USB_P retires the waived merged net identity and allocates a new
+    // one, so the old waiver becomes stale and the new shared-net finding counts again.
     s.apply(
         crate::net_labels::SET,
         &json!({"id":c_p_label,"name":"USB_P","style":"local","x_nm":101_600_000,"y_nm":0,"expected_revision":s.revision()}),
@@ -1682,6 +1683,6 @@ fn shared_net_waivers_and_check_job_match_run() {
     let changed = run(s.project().unwrap(), s.revision());
     assert_eq!(changed.waived.len(), 0);
     assert_eq!(changed.stale_waivers.len(), 1);
-    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::Changed);
+    assert_eq!(changed.stale_waivers[0].status, waivers::Stale::NotFound);
     assert_eq!(changed.differential_pair().unwrap().shared_net_findings.len(), 1);
 }
