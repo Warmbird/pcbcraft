@@ -2853,22 +2853,31 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             return Err(CommandError::InvalidParams("name at least one via".into()));
         }
         let (diameter_nm, drill_nm): (i64, i64) = (param(params, "via_diameter_nm")?, param(params, "via_drill_nm")?);
+        let mut mutated = BTreeSet::new();
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
-            (via.diameter_nm, via.drill_nm) = (diameter_nm, drill_nm);
-            reconcile_via_type_after_manual_edit(project, via);
+            if (via.diameter_nm, via.drill_nm) != (diameter_nm, drill_nm) {
+                (via.diameter_nm, via.drill_nm) = (diameter_nm, drill_nm);
+                reconcile_via_type_after_manual_edit(project, via);
+                mutated.insert(via.id);
+            }
         }
-        added.extend(changed);
+        added.extend(mutated);
     } else if command == SET_VIA_SPAN {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
         if changed.is_empty() {
             return Err(CommandError::InvalidParams("name at least one via".into()));
         }
         let span = super::via_span::param(project, params)?;
+        let requested_span = span.as_ref().map(|s| (s.start(), s.end()));
+        let mut mutated = BTreeSet::new();
         for via in vias.iter_mut().filter(|via| changed.contains(&via.id)) {
-            via.span = span.clone();
-            reconcile_via_type_after_manual_edit(project, via);
+            if via.span.as_ref().map(|s| (s.start(), s.end())) != requested_span {
+                via.span = span.clone();
+                reconcile_via_type_after_manual_edit(project, via);
+                mutated.insert(via.id);
+            }
         }
-        added.extend(changed);
+        added.extend(mutated);
     } else if command == APPLY_VIA_TYPE {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
         if changed.is_empty() {
