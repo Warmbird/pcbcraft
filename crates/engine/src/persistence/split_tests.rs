@@ -763,7 +763,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let (mut actual, mut expected, mut kinds) = (Vec::new(), Vec::new(), BTreeSet::new());
     for path in saved.keys() {
         let current = newest(path);
-        let found = format!("{}/100", current.split_once('/').unwrap().0);
+        let found = format!("{}/101", current.split_once('/').unwrap().0);
         let mut raised = saved.clone();
         edit(&mut raised, path, |value| value["format"] = json!(found));
         actual.push(decode_documents(&raised).unwrap_err());
@@ -785,7 +785,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/100");
+        value["format"] = json!("pcbcraft-board/101");
         value["field_from_the_future"] = json!(true);
     });
     assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/101", IMPEDANCE_BOARD_FORMAT));
