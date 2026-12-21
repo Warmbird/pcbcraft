@@ -540,6 +540,13 @@ fn horizontal_distance_sq(m: Measurement) -> i128 {
     dx * dx + dy * dy
 }
 
+fn euclidean_distance_nm(a: [i64; 3], b: [i64; 3]) -> i64 {
+    let dx = (a[0] as f64) - (b[0] as f64);
+    let dy = (a[1] as f64) - (b[1] as f64);
+    let dz = (a[2] as f64) - (b[2] as f64);
+    (dx * dx + dy * dy + dz * dz).sqrt().round() as i64
+}
+
 fn horizontal_clear_analytic(m: Measurement, rel: Relation, min_clearance_nm: i64) -> bool {
     if min_clearance_nm == 0 {
         return rel != Relation::Penetrating;
@@ -673,7 +680,12 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                     // or overhanging components), evaluate horizontal clearance only between feature
                     // pairs within the finite vertical band so vertically clear features do not mask
                     // horizontal clearance.
-                    match distance::horizontal_minimum_within_vertical_gap(Geometry::Placed(a), Geometry::Placed(b), vertical_gap_nm) {
+                    match distance::horizontal_clearance_within_vertical_gap(
+                        Geometry::Placed(a),
+                        Geometry::Placed(b),
+                        rule.min_clearance_nm,
+                        vertical_gap_nm,
+                    ) {
                         Ok(None) => PairOutcome::ApproximateClear {
                             distance_nm: m3d.distance_nm,
                             horizontal_distance_nm: mh.distance_nm,
@@ -693,6 +705,7 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                                 }
                             } else {
                                 let local_v_gap = mhb.on_subject_nm[2].abs_diff(mhb.on_reference_nm[2]).min(i64::MAX as u64) as i64;
+                                let local_3d = euclidean_distance_nm(mhb.on_subject_nm, mhb.on_reference_nm);
                                 let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
                                 let required_nm = if mhb.distance_nm == 0 && (z_disjoint_or_touching || local_v_gap > 0) {
                                     vertical_gap_nm
@@ -700,9 +713,9 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                                     rule.min_clearance_nm
                                 };
                                 PairOutcome::ApproximateViolation {
-                                    distance_nm: m3d.distance_nm,
+                                    distance_nm: local_3d,
                                     horizontal_distance_nm: mhb.distance_nm,
-                                    vertical_gap_nm: if v_gap > 0 { v_gap } else { local_v_gap },
+                                    vertical_gap_nm: local_v_gap,
                                     required_nm,
                                     on_first_nm: mhb.on_subject_nm,
                                     on_second_nm: mhb.on_reference_nm,
@@ -1995,6 +2008,23 @@ mod tests {
             "clear component inside hollow enclosure must clear: {:?}",
             report.findings[1].outcome
         );
+        let assert_violation_witness_consistent = |outcome: &PairOutcome, max_xy_nm: i64, max_z_nm: i64| {
+            let PairOutcome::ApproximateViolation { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm, .. } = *outcome
+            else {
+                panic!("expected ApproximateViolation, got {outcome:?}");
+            };
+            let dx = (on_first_nm[0] - on_second_nm[0]) as f64;
+            let dy = (on_first_nm[1] - on_second_nm[1]) as f64;
+            let dz = on_first_nm[2].abs_diff(on_second_nm[2]) as i64;
+            let xy = dx.hypot(dy).round() as i64;
+            let d3 = (dx * dx + dy * dy + (dz as f64) * (dz as f64)).sqrt().round() as i64;
+            assert_eq!(distance_nm, d3, "distance_nm must match 3D witness distance: {outcome:?}");
+            assert!((horizontal_distance_nm - xy).abs() <= 1, "horizontal_distance_nm must match witness XY: {outcome:?}");
+            assert_eq!(vertical_gap_nm, dz, "vertical_gap_nm must match witness Z gap: {outcome:?}");
+            assert!(xy < max_xy_nm, "witness XY {xy} must violate < {max_xy_nm}: {outcome:?}");
+            assert!(dz < max_z_nm, "witness Z {dz} must be strictly inside < {max_z_nm}: {outcome:?}");
+        };
+
         assert!(
             matches!(
                 report.findings[2].outcome,
@@ -2003,10 +2033,83 @@ mod tests {
             "component 0.2 mm from wall must fail horizontal clearance: {:?}",
             report.findings[2].outcome
         );
+        assert_violation_witness_consistent(&report.findings[2].outcome, 500_000, MM);
         assert!(
             matches!(report.findings[3].outcome, PairOutcome::ApproximateViolation { horizontal_distance_nm: 0, required_nm: 1_000_000, .. }),
             "component 0.4 mm above floor must fail vertical gap: {:?}",
             report.findings[3].outcome
+        );
+        assert_violation_witness_consistent(&report.findings[3].outcome, 500_000, MM);
+
+        // Component 0.6 mm from the wall (clears 0.5 mm XY) and 0.8 mm above the floor
+        // (violates 1.0 mm Z): reported distance_nm and witness points must both describe the
+        // violating 0.8 mm floor gap rather than mixing the 0.6 mm wall distance with floor points.
+        let near_wall_and_floor = vec![cuboid("wall_06_floor_08", [2_600_000, 20 * MM, -2_200_000], [5 * MM, 5 * MM, 2 * MM])];
+        let cavity_report = board
+            .check_reference_clearance(
+                rule,
+                ReferenceIdentity { id: "hollow-enclosure".into(), name: None },
+                ComponentGeometry::Bodies(&enclosure),
+                ComponentGeometry::Bodies(&board_body),
+                |_, id| if id == ids[0] { ComponentGeometry::Bodies(&near_wall_and_floor) } else { ComponentGeometry::NoBody },
+            )
+            .unwrap();
+        let cavity_outcome = &cavity_report.findings[1].outcome;
+        assert_violation_witness_consistent(cavity_outcome, 500_000, MM);
+        assert!(
+            matches!(
+                cavity_outcome,
+                PairOutcome::ApproximateViolation {
+                    distance_nm,
+                    horizontal_distance_nm: 0,
+                    vertical_gap_nm,
+                    required_nm: 1_000_000,
+                    ..
+                } if (distance_nm - 800_000).abs() <= 10_000 && (vertical_gap_nm - 800_000).abs() <= 10_000
+            ),
+            "expected consistent ~0.8 mm floor violation, got {cavity_outcome:?}"
+        );
+
+        // Parallel sloped STEP faces: lower top face z = 0.5x, upper bottom face z = 0.5x + 2 mm.
+        // Under a 1.0 mm vertical rule and 2.1 mm horizontal rule, the closed-slab minimum
+        // (dx = 2.0 mm, dz = 1.0 mm) lies on the excluded Z boundary; the reported witness must
+        // lie strictly inside |dz| < 1.0 mm and strictly below 2.1 mm horizontally.
+        let lower_slope = vec![xz_extrusion(&[[0, -MM], [10 * MM, 4 * MM], [10 * MM, 5 * MM], [0, 0]], 5 * MM)];
+        let upper_slope = vec![xz_extrusion(&[[0, 2 * MM], [10 * MM, 7 * MM], [10 * MM, 8 * MM], [0, 3 * MM]], 5 * MM)];
+        let sloped_viol_rule = ComponentClearanceRule {
+            min_clearance_nm: 2_100_000,
+            vertical: VerticalMode::Finite { vertical_gap_nm: MM },
+            max_height_nm: None,
+            first: ComponentScope::default(),
+            second: None,
+        };
+        let sloped_viol = board
+            .check_component_clearance(sloped_viol_rule, |_, id| {
+                if id == ids[0] {
+                    ComponentGeometry::Bodies(&lower_slope)
+                } else if id == ids[1] {
+                    ComponentGeometry::Bodies(&upper_slope)
+                } else {
+                    ComponentGeometry::NoBody
+                }
+            })
+            .unwrap();
+        assert_violation_witness_consistent(&sloped_viol.findings[0].outcome, 2_100_000, MM);
+        let sloped_clear = board
+            .check_component_clearance(ComponentClearanceRule { min_clearance_nm: 2 * MM, ..sloped_viol_rule }, |_, id| {
+                if id == ids[0] {
+                    ComponentGeometry::Bodies(&lower_slope)
+                } else if id == ids[1] {
+                    ComponentGeometry::Bodies(&upper_slope)
+                } else {
+                    ComponentGeometry::NoBody
+                }
+            })
+            .unwrap();
+        assert!(
+            matches!(sloped_clear.findings[0].outcome, PairOutcome::ApproximateClear { .. }),
+            "sloped faces with 2.0 mm infimum must clear 2.0 mm rule: {:?}",
+            sloped_clear.findings[0].outcome
         );
 
         // Component cleanly seated under an overhanging STEP component clears in Finite mode,
