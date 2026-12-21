@@ -2058,10 +2058,7 @@ fn medial_pair_candidates(s1: MedialSiteKind, s2: MedialSiteKind, out: &mut Vec<
                 out.push((mid, (sd + sign * radius).abs() * 0.5));
             }
         }
-        (
-            MedialSiteKind::Circle { center: c1, radius: r1, arc_span: span1 },
-            MedialSiteKind::Circle { center: c2, radius: r2, arc_span: span2 },
-        ) => {
+        (MedialSiteKind::Circle { center: c1, radius: r1, arc_span: span1 }, MedialSiteKind::Circle { center: c2, radius: r2, arc_span: span2 }) => {
             if r1 <= 0.0 && r2 <= 0.0 {
                 return;
             }
@@ -2378,20 +2375,14 @@ async fn medial_axis_witness(island: &Regions, core: &Regions, required: f64, de
             for edge in GeomEdge::from_boundary_loop(lp) {
                 yield_unit().await;
                 let v = edge.start();
-                sites.push(MedialSite {
-                    kind: MedialSiteKind::Circle { center: v, radius: 0.0, arc_span: None },
-                    bounds: [v[0], v[1], v[0], v[1]],
-                });
+                sites.push(MedialSite { kind: MedialSiteKind::Circle { center: v, radius: 0.0, arc_span: None }, bounds: [v[0], v[1], v[0], v[1]] });
                 match edge {
                     GeomEdge::Line(a, b) => {
                         let d_vec = sub(b, a);
                         let len = hypot(d_vec);
                         if len > 1e-6 {
                             let n = [-d_vec[1] / len, d_vec[0] / len];
-                            sites.push(MedialSite {
-                                kind: MedialSiteKind::Line { a, b, n, d: dot(n, a) },
-                                bounds: edge_bounds_nm(edge),
-                            });
+                            sites.push(MedialSite { kind: MedialSiteKind::Line { a, b, n, d: dot(n, a) }, bounds: edge_bounds_nm(edge) });
                         }
                     }
                     GeomEdge::Arc { center, radius, start_angle, sweep, .. } => {
