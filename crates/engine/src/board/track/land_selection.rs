@@ -9,13 +9,10 @@ use crate::board::{
 };
 use std::sync::Arc;
 
+type ResolvedPours = (Option<Arc<Fill>>, Option<Arc<Fill>>);
+
 /// Resolve before and candidate fills under one captured pour authority without mutating live fill.
-fn resolve_pour(
-    before: BoardView<'_>,
-    after: BoardView<'_>,
-    same_board: bool,
-    fill_authority: &Arc<()>,
-) -> Result<(Option<Arc<Fill>>, Option<Arc<Fill>>), CommandError> {
+fn resolve_pour(before: BoardView<'_>, after: BoardView<'_>, same_board: bool, fill_authority: &Arc<()>) -> Result<ResolvedPours, CommandError> {
     let target = before.target;
     let project = before.project();
     let (observed_authority, observation) = before.observe_zone_fill();
