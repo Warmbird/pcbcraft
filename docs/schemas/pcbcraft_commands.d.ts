@@ -539,6 +539,17 @@ export interface CommandSignatures {
     "class_a"?: string;
     "class_b"?: string;
   }): unknown;
+  "creepage.measure_surface_paths"(options: {
+    "board"?: string;
+    "class_a"?: string;
+    "class_b"?: string;
+    "layer"?: string;
+    "limits"?: Array<{
+      "class_a": string;
+      "class_b": string;
+      "required_creepage_nm": number;
+    }>;
+  }): unknown;
   "creepage.set_requirement"(options: {
     "class_a": string;
     "class_b": string;
