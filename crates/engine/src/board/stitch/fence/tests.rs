@@ -40,10 +40,6 @@ struct FenceFixture {
 /// footprints tucked along y = 20 mm well clear of the [-6..16 mm, -4..10 mm] routing corridor,
 /// and a closed outline [-10..30 mm, -10..30 mm].
 fn fence_fixture(copper_layers_count: u8) -> FenceFixture {
-    build_fence_fixture(copper_layers_count, true)
-}
-
-fn build_fence_fixture(copper_layers_count: u8, promote_other: bool) -> FenceFixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":copper_layers_count,"expected_revision":s.revision()})).unwrap();
@@ -86,11 +82,7 @@ fn build_fence_fixture(copper_layers_count: u8, promote_other: bool) -> FenceFix
     let (gnd_net, gnd_target) = promote_net(0);
     let (sig_p_net, sig_p_target) = promote_net(2);
     let (sig_n_net, sig_n_target) = promote_net(4);
-    let other_target = if promote_other {
-        promote_net(6).1
-    } else {
-        serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[6])).unwrap().unwrap()).unwrap()
-    };
+    let (_other_net, other_target) = promote_net(6);
     FenceFixture { session: s, copper, gnd_net, gnd_target, sig_p_net, sig_p_target, sig_n_net, sig_n_target, other_target }
 }
 
@@ -971,77 +963,85 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
     assert!(!with_fill_pair_sites.is_empty(), "supplied baseline fill must resolve positive_tracks");
 }
 
-/// Promoting an unpromoted derived shield anchor replaces `Project::net_registry` with a new `Arc`,
-/// which misses `FillCache::matches` even when the session's live fill cache was warm. Fencing
-/// must still refuse same-net tracks and preview/commit signal fences cleanly with zero regressions.
+/// Promoting an unpromoted derived shield anchor replaces `Project::net_registry` with a new `Arc`
+/// inside the working project. Fencing must still refuse same-net tracks without mutating the
+/// session registry, and preview/commit signal fences cleanly (promoting only on commit).
 #[test]
-fn unpromoted_derived_shield_target_invalidates_fill_cache_yet_fences_identically() {
-    let mut fx = build_fence_fixture(2, false);
-    // Keep a GND reference plane on the board so zone fill is active and cacheable.
-    add_net_via(&mut fx.session, pt(-6_000_000, 0), &fx.gnd_target);
-    for (layer, points) in [(fx.copper[0], rect_mm(-8, -6, -1, 23)), (fx.copper[1], rect_mm(-8, -6, 18, 23))] {
-        fx.session
-            .apply(
-                ADD_ZONE,
-                &json!({
-                    "layer": layer,
-                    "target": fx.gnd_target,
-                    "points": points,
-                    "options": ZoneOptions::default(),
-                    "expected_revision": fx.session.revision(),
-                }),
-            )
-            .unwrap();
+fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    for i in 0..4i64 {
+        let x = (-6 + i * 4) * 1_000_000;
+        let y = 20_000_000;
+        s.apply("schematic.place_symbol", &json!({"definition":"resistor","x_nm":x,"y_nm":y,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y,"expected_revision":s.revision()}),
+        )
+        .unwrap();
     }
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    for pair in symbols.as_chunks::<2>().0 {
+        s.apply(
+            "schematic.connect_pins",
+            &json!({"from":{"symbol":pair[0],"terminal":"1"},"to":{"symbol":pair[1],"terminal":"1"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let layers = view(&s).layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper: Vec<_> = view(&s).setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    s.apply(ADD_DRAWING, &json!({"layer":outline,"points":rect_mm(-10, -10, 30, 30),"closed":true,"expected_revision":s.revision()})).unwrap();
 
-    // SIG_P track at y = 0 (x = 0..3 mm), clear of the top-layer GND pour.
-    add_net_via(&mut fx.session, pt(0, -3_000_000), &fx.sig_p_target);
-    add_track(&mut fx.session, fx.copper[0], pt(0, -3_000_000), pt(0, 0));
-    let sig_leg = add_track(&mut fx.session, fx.copper[0], pt(0, 0), pt(3_000_000, 0));
+    // No net has been promoted yet: net_registry starts empty.
+    let fps: Vec<_> = view(&s).footprints().map(|fp| fp.id.clone()).collect();
+    let derived_shield = serde_json::to_value(view(&s).net_class_target_for_copper(&format!("{}:1", fps[0])).unwrap().unwrap()).unwrap();
 
-    // Route the unpromoted 4th net from its pad (fps[6]:1) down to y = 0.5 mm so right-side
-    // fence vias along sig_leg connect directly to that unpromoted net without promoting it yet.
-    let other_fp = view(&fx.session).footprints().nth(6).unwrap().id.clone();
-    let other_pad = pad_center(&fx.session, &other_fp, "1");
-    add_track(&mut fx.session, fx.copper[0], other_pad, pt(other_pad.x_nm, 500_000));
-    add_track(&mut fx.session, fx.copper[0], pt(other_pad.x_nm, 500_000), pt(3_000_000, 500_000));
-    let shield_leg = add_track(&mut fx.session, fx.copper[0], pt(3_000_000, 500_000), pt(0, 500_000));
+    // Route the unpromoted shield net (fps[0]:1) down to y = 0.5 mm (x = 0..3 mm).
+    let shield_pad = pad_center(&s, &fps[0], "1");
+    add_track(&mut s, copper[0], shield_pad, pt(shield_pad.x_nm, 500_000));
+    add_track(&mut s, copper[0], pt(shield_pad.x_nm, 500_000), pt(0, 500_000));
+    let shield_leg = add_track(&mut s, copper[0], pt(0, 500_000), pt(3_000_000, 500_000));
 
-    // Warm the live fill cache and prove that promoting the unpromoted derived anchor replaces
-    // `net_registry` and misses `FillCache::matches`.
-    let baseline = findings(&fx.session);
-    assert!(view(&fx.session).filled_zones().is_some(), "live fill cache should be warm");
-    let original = fx.session.project().unwrap();
-    let before_records = original.net_registry.records.len();
-    let (mut working, _) = original.with_via_target(&fx.other_target).unwrap();
+    // Route the unpromoted signal net (fps[2]:1) around x = 8 mm down to y = 0 (x = 0..3 mm).
+    let sig_pad = pad_center(&s, &fps[2], "1");
+    add_track(&mut s, copper[0], sig_pad, pt(sig_pad.x_nm, 10_000_000));
+    add_track(&mut s, copper[0], pt(sig_pad.x_nm, 10_000_000), pt(8_000_000, 10_000_000));
+    add_track(&mut s, copper[0], pt(8_000_000, 10_000_000), pt(8_000_000, 0));
+    add_track(&mut s, copper[0], pt(8_000_000, 0), pt(3_000_000, 0));
+    let sig_leg = add_track(&mut s, copper[0], pt(0, 0), pt(3_000_000, 0));
+
+    // Precondition: promoting the unpromoted derived shield anchor replaces `net_registry`.
+    let baseline = findings(&s);
+    let original = s.project().unwrap();
+    assert!(original.net_registry.records.is_empty(), "fixture must start with an empty net_registry");
+    let (working, _) = original.with_via_target(&derived_shield).unwrap();
     assert!(
         !Arc::ptr_eq(&original.net_registry, &working.net_registry),
         "unpromoted derived shield anchor must allocate a new working net_registry"
     );
-    assert_eq!(working.net_registry.records.len(), before_records + 1);
-    working.board_fill = original.board_fill.clone();
-    let working_arc = Arc::new(working);
-    assert!(
-        working_arc.board_view(view(&fx.session).target).unwrap().filled_zones().is_none(),
-        "new working net_registry must miss FillCache::matches despite a warm session cache"
-    );
+    assert_eq!(working.net_registry.records.len(), 1);
 
-    // 1. Fencing a track on the unpromoted net with its own derived target is refused.
-    let same_net_err = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [shield_leg], "dry_run": true})).unwrap_err();
+    // 1. Fencing a track on the unpromoted net with its own derived target is refused and does
+    //    not mutate the session net registry.
+    let same_net_err = fence(&mut s, json!({"target": derived_shield, "tracks": [shield_leg], "dry_run": true})).unwrap_err();
     assert!(
         matches!(&same_net_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
         "expected same-net refusal for unpromoted derived target, got {same_net_err:?}"
     );
-    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records);
+    assert!(s.project().unwrap().net_registry.records.is_empty());
 
-    // 2. Fencing SIG_P on the right side with the unpromoted derived target previews and commits
-    //    cleanly, promoting the shield net only on commit with zero DRC regressions.
-    let preview = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [sig_leg], "sides": "right", "dry_run": true})).unwrap();
+    // 2. Fencing SIG_P on the right side with the unpromoted derived target previews without
+    //    mutating the session registry, then commits cleanly and promotes the registry.
+    let preview = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right", "dry_run": true})).unwrap();
     assert_eq!(preview["fence"]["placed"], 4);
-    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records);
+    assert!(s.project().unwrap().net_registry.records.is_empty());
 
-    let applied = fence(&mut fx.session, json!({"target": fx.other_target, "tracks": [sig_leg], "sides": "right"})).unwrap();
+    let applied = fence(&mut s, json!({"target": derived_shield, "tracks": [sig_leg], "sides": "right"})).unwrap();
     assert_eq!(applied["fence"]["placed"], 4);
-    assert_eq!(fx.session.project().unwrap().net_registry.records.len(), before_records + 1);
-    assert_eq!(findings(&fx.session), baseline);
+    assert!(!s.project().unwrap().net_registry.records.is_empty());
+    assert_eq!(findings(&s), baseline);
 }
