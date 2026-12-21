@@ -543,12 +543,8 @@ fn merge_preserves_already_saved_object_uuids() {
         let mut session = Session::default();
         session.open_snapshot(project);
         let inspected = session.inspect();
-        let component = inspected["project"]["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|part| part["reference"].as_str() == Some(reference))
-            .unwrap();
+        let component =
+            inspected["project"]["components"].as_array().unwrap().iter().find(|part| part["reference"].as_str() == Some(reference)).unwrap();
         let component_id = component["id"].as_str().unwrap();
         let component_uuid = component["uuid"].as_str().unwrap().to_owned();
         let symbol_uuid = inspected["project"]["sheets"][0]["schematic"]["symbols"]
