@@ -2274,6 +2274,13 @@ export interface CommandSignatures {
     "max_nm": number;
     "side"?: ("front" | "back");
   }): unknown;
+  "pcb.check_impedance_widths"(options: {
+    "bindings": Array<{
+      "copper": string;
+      "profile": string;
+    }>;
+    "board"?: string;
+  }): unknown;
   "pcb.check_reference_copper"(options: ({
     "board": string;
     "expected_revision": number;
