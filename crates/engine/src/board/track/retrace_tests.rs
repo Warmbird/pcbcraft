@@ -83,6 +83,80 @@ fn retrace_width_policies_and_no_fit() {
     }
 }
 
+/// A preserved width is not a blocker for an explicit step, including on a mixed-width run.
+#[test]
+fn retrace_keeps_explicit_steps_independent_of_widen_only() {
+    for scope in ["segment", "whole_track"] {
+        let (mut s, b, l) = fixture(250_000);
+        let mut ids = add(&mut s, b, l, 300_000, &[(0, 0), (3_000_000, 0)]);
+        ids.extend(add(&mut s, b, l, 200_000, &[(3_000_000, 0), (6_000_000, 0)]));
+        let params = json!({"board":b,"tracks":ids,"expected_revision":s.revision(),"widen_scope":scope,
+            "widen":{"steps_nm":{(l.to_string()):[400_000]}}});
+        let report = run(&mut s, &params);
+        for row in report["segments"].as_array().unwrap() {
+            assert_eq!(row["steps_taken_nm"], json!([400_000]));
+            assert_eq!(row["stop"]["reason"], "last_step");
+        }
+        for id in ids {
+            assert_eq!(track(&s, id).width_nm, 400_000);
+        }
+    }
+}
+
+/// Neither matching the rule nor explicit steps may override protected routing.
+fn assert_reserved(s: &mut Session, reason: &str) {
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    let layer = super::tests::copper_layers(s)[0];
+    let params = json!({"board":view(s).target.board,"all_routes":true,"match_preferred":true,"expected_revision":s.revision(),
+        "widen":{"steps_nm":{(layer.to_string()):[400_000]}}});
+    let report = run(s, &params);
+    let rows = report["segments"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows.len(), view(s).tracks().len());
+    for row in rows {
+        assert_eq!(row["stop"]["reason"], reason, "{row}");
+        assert_eq!(row["new_width_nm"], row["old_width_nm"]);
+    }
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+}
+
+/// Both sides of the differential pair retain their original geometry.
+#[test]
+fn retrace_protects_differential_pair() {
+    use super::pair_route::tests::{MM, fixture, p, request, route};
+    let mut f = fixture();
+    let params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(20 * MM, 8 * MM)]);
+    route(&mut f.s, params).unwrap();
+    assert_reserved(&mut f.s, "differential_pair");
+}
+
+/// Matched paths stay untouched; losing an endpoint refuses even a board-wide preview.
+#[test]
+fn retrace_protects_matched_paths_and_refuses_missing_endpoint() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, resistor, route_u};
+    let (mut s, parts) = chain_fixture(&vec![resistor(); 4], &[((0, "2"), (1, "1")), ((2, "2"), (3, "1"))]);
+    let members = [0, 2].map(|i| {
+        let (from, _, a) = netted_pad(&s, &parts[i]);
+        let (to, _, b) = netted_pad(&s, &parts[i + 1]);
+        route_u(&mut s, a, b, 3_000_000);
+        json!({"kind":"path","from":from,"to":to})
+    });
+    let group = json!({"expected_revision":s.revision(),"name":"TX","members":members,"reference":null,
+        "tolerance":{"kind":"absolute","length_nm":1_000_000},"max_pair_skew_nm":150_000});
+    s.execute(crate::board::matching_groups::CREATE, &group).unwrap();
+    assert_reserved(&mut s, "length_matched");
+    let delete = json!({"items":{"footprints":[parts[0]]},"expected_revision":s.revision()});
+    s.execute(crate::board::clipboard::DELETE, &delete).unwrap();
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    let params = json!({"board":view(&s).target.board,"all_routes":true,"dry_run":true,"expected_revision":s.revision()});
+    assert!(matches!(s.execute(RETRACE_TRACKS, &params), Err(CommandError::Unavailable(message)) if message.contains("Matching group TX")));
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+}
+
 /// Reviewed subsets keep the original shared fit; forged and stale changes leave history alone.
 #[test]
 fn retrace_reviewed_routes() {

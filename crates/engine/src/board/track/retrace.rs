@@ -832,9 +832,10 @@ async fn prepare(
             contacts,
             narrowed: None,
             steps_taken_nm: Vec::new(),
-            stop: protected.or_else(|| (!allow_shrink && track.width_nm > preferred).then_some("widen_only")).map(|reason| Stop::new(reason, None)),
+            stop: protected.map(|reason| Stop::new(reason, None)),
         };
-        let target_rule = if row.stop.is_some() {
+        // Skipping a shrink is not a safety stop: a later explicit step may still widen this run.
+        let target_rule = if row.stop.is_some() || (!allow_shrink && track.width_nm > preferred) {
             None
         } else {
             let (capped, pad_stop) = match &row.contacts.land_cap {
@@ -875,9 +876,11 @@ async fn prepare(
     let segments: Vec<_> = rows
         .iter()
         .map(|r| {
+            let kept_wider = !allow_shrink && r.track.width_nm > r.preferred && r.steps_taken_nm.is_empty();
+            let reason = if kept_wider { "widen_only" } else { "last_step" };
             json!({"track":r.track.id,"layer":r.track.layer,"start":r.track.start,"end":r.track.end,
             "old_width_nm":r.track.width_nm,"requested_width_nm":r.preferred,"new_width_nm":r.width_nm,"narrowed":r.width_nm < r.track.width_nm,
-        "steps_taken_nm":r.steps_taken_nm,"stop":r.stop.clone().unwrap_or_else(|| Stop::new("last_step", None))})
+        "steps_taken_nm":r.steps_taken_nm,"stop":r.stop.clone().unwrap_or_else(|| Stop::new(reason, None))})
         })
         .collect();
     let locked: Vec<_> = rows.iter().filter(|r| r.track.locked).map(|r| r.track.id).collect();
