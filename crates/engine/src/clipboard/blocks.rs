@@ -497,9 +497,7 @@ fn partition_bus_group(
 /// declarations or matched parent contacts must wrap onto its own sheet so those names
 /// neither break the cross-sheet bridge nor bind to host contacts.
 fn bus_entry_needs_child(root: &Project, destination: &Project, flat_page: Option<(usize, usize)>) -> bool {
-    if root.sheet_symbols().is_empty()
-        || (root.net_labels().is_empty() && root.symbols().is_empty() && root.hierarchical_labels().is_empty())
-    {
+    if root.sheet_symbols().is_empty() || (root.net_labels().is_empty() && root.symbols().is_empty() && root.hierarchical_labels().is_empty()) {
         return false;
     }
     let bus_anchors = crate::net_labels::bus::sheet_bus_anchors(root, root.sheet_symbols());
