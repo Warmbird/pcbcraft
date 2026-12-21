@@ -133,10 +133,10 @@ fn saved_alternates_need_their_project_format() {
     refused(&saved, |v| v["components"][0]["alternates"][0]["price"] = json!(1), "unknown field");
     // How this version reports a later file that adds a member to an alternate.
     let later = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/82");
+        v["format"] = json!("pcbcraft-project/87");
         v["components"][0]["alternates"][0]["stock"] = json!(3);
     };
-    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/82; this version reads formats up to pcbcraft-project/81");
+    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/87; this version reads formats up to pcbcraft-project/86");
 }
 
 /// Alternates on a project with a saved Simulation setup and no class thermal settings select
@@ -157,6 +157,11 @@ fn alternates_keep_a_saved_simulation_setup() {
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(listed(&mut reopened, &r1), json!([vishay()]));
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
+
+    let mut missing = saved;
+    missing.remove(crate::persistence::SIMULATION_SETUP_PATH).unwrap();
+    let error = decode_documents(&missing).unwrap_err();
+    assert!(error.contains("simulation.json") && error.contains(FORMAT), "{error}");
 }
 
 #[test]
@@ -169,7 +174,7 @@ fn pair_classes_preserve_alternates_and_page_references() {
     let class = json!({"class":uuid::Uuid::from_u128(1),"name":"Wide","priority":1,"gap_nm":250000,"pairs":[],"expected_revision":s.revision()});
     s.apply(crate::net_classes::SET_PAIR_CLASS, &class).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(entry(&saved)["format"], "pcbcraft-project/81");
+    assert_eq!(entry(&saved)["format"], "pcbcraft-project/86");
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(listed(&mut reopened, &r1), json!([vishay(), panasonic()]));

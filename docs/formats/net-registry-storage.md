@@ -92,9 +92,9 @@ they do not change layer connectivity, pair identity or routing.
 
 ## Differential pair classes
 
-A nonempty `net_classes.pair_classes` array requires `pcbcraft-project/81`.
+A nonempty `net_classes.pair_classes` array requires `pcbcraft-project/86`.
 Its catalog uses `pcbcraft-net-classes/5` or, with class-to-class clearances,
-`pcbcraft-net-classes/6`. It may accompany an empty ordinary `definitions` array,
+`pcbcraft-net-classes/6`, or `/7` when drill or slot overrides are present. It may accompany an empty ordinary `definitions` array,
 as well as optional class thermal settings, optional saved Simulation setups
 (`"simulation_setup": true` with `simulation.json`) and optional review comments
 (`"comments": true` with `comments/<id>.json`).

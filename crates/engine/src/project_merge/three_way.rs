@@ -16,6 +16,7 @@ const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 /// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
 const OMITTED_WHEN_EMPTY: &[&str] = &[
     "zones",
+    "waivers",
     "arcs",
     "teardrops",
     "tracks",
@@ -27,6 +28,7 @@ const OMITTED_WHEN_EMPTY: &[&str] = &[
     "bus_entries",
     "assembly_variants",
     "part_group_memberships",
+    "pair_classes",
     TIES,
 ];
 /// The project's decoupling record, which is omitted while it holds no tie and no default distance.
