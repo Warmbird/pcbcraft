@@ -196,10 +196,9 @@ fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_contr
     pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
 
     for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
-        for (kind, kind_name) in [
-            (crate::net_classes::Property::MinViaDrillNm, "min_via_drill_nm"),
-            (crate::net_classes::Property::MaxViaDrillNm, "max_via_drill_nm"),
-        ] {
+        for (kind, kind_name) in
+            [(crate::net_classes::Property::MinViaDrillNm, "min_via_drill_nm"), (crate::net_classes::Property::MaxViaDrillNm, "max_via_drill_nm")]
+        {
             let resolved = session.project().unwrap().resolve_design_limit(board, None, kind, mode).unwrap();
             assert!(resolved.resolution.winner.is_none(), "{mode_name} {kind_name}");
             assert_eq!(resolved.resolution.contributors.len(), 2, "{mode_name} {kind_name}");
