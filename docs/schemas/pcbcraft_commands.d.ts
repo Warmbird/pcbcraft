@@ -4976,6 +4976,41 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "pcb.set_impedance_profiles"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "profiles": Array<({
+      "id": string;
+      "layers": Array<{
+        "dimensions"?: {
+          "width_nm": number;
+        };
+        "signal": string;
+      }>;
+      "name": string;
+      "target": {
+        "mode": "single_ended";
+        "nominal_milliohm": number;
+        "tolerance_milliohm": number;
+      };
+    } | {
+      "id": string;
+      "layers": Array<{
+        "dimensions"?: {
+          "gap_nm": number;
+          "width_nm": number;
+        };
+        "signal": string;
+      }>;
+      "name": string;
+      "target": {
+        "mode": "differential";
+        "nominal_milliohm": number;
+        "tolerance_milliohm": number;
+      };
+    })>;
+  }): unknown;
   "pcb.set_outline_dimension"(options: {
     "anchor"?: ("start" | "end");
     "board"?: string;
