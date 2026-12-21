@@ -310,7 +310,7 @@ fn reordered_keys_and_templates_keep_table_in_canonical_order() {
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
     let template = session.snapshot().unwrap();
-    let copy = crate::persistence::template::start_from_template(&template, "From Template", &Default::default()).unwrap();
+    let copy = crate::persistence::start_from_template(&template, "From Template", &Default::default()).unwrap();
     assert_ne!(copy.id(), template.id());
     assert_eq!(copy.erc_pin_conflicts(), template.erc_pin_conflicts());
     let copy_saved = encode_documents(copy).unwrap();
