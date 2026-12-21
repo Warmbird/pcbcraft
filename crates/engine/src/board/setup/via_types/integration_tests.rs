@@ -12,7 +12,9 @@ use crate::{
         definition::basic_components,
         drc::capability::CHECK_CAPABILITY,
         fabrication::{EXPORT_FABRICATION, ipc2581::EXPORT_IPC2581},
+        fill,
         update::INITIALIZE_BASELINE,
+        view::BoardView,
         zones::ADD_ZONE,
     },
     persistence::{decode_documents, encode_documents},
@@ -25,7 +27,7 @@ fn board_with_layers(copper_layers: usize) -> Session {
     s
 }
 
-fn view(s: &Session) -> crate::board::BoardView<'_> {
+fn view(s: &Session) -> BoardView<'_> {
     let project = s.project().unwrap();
     project.board_view(project.board_target().unwrap()).unwrap()
 }
@@ -188,8 +190,8 @@ fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use
     assert_eq!(typed_via.via_type_id.unwrap().to_string(), blind_type_id);
     assert_eq!(typed_via.diameter_nm, 500_000);
     assert_eq!(typed_via.drill_nm, 200_000);
-    assert_eq!(typed_via.span.as_ref().unwrap().start, ids[0]);
-    assert_eq!(typed_via.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(typed_via.span.as_ref().unwrap().start(), ids[0]);
+    assert_eq!(typed_via.span.as_ref().unwrap().end(), ids[1]);
     assert_eq!(encode_documents(reopened_102).unwrap(), saved_102);
 
     // 5. Older reader formats refuse via_type_id; format 102 refuses missing via_type_id; explicit null/nil/dangling refused.
@@ -293,8 +295,8 @@ fn type_edits_never_mutate_placed_vias_and_removal_requires_explicit_detach() {
     assert_eq!(detached.via_type_id, None);
     assert_eq!(detached.diameter_nm, 500_000);
     assert_eq!(detached.drill_nm, 200_000);
-    assert_eq!(detached.span.as_ref().unwrap().start, ids[0]);
-    assert_eq!(detached.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(detached.span.as_ref().unwrap().start(), ids[0]);
+    assert_eq!(detached.span.as_ref().unwrap().end(), ids[1]);
 
     // Single Undo restores both the type definition and the via's via_type_id.
     s.apply("edit.undo", &json!({})).unwrap();
@@ -339,8 +341,8 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     assert_eq!(via.via_type_id.unwrap().to_string(), blind_id);
     assert_eq!(via.diameter_nm, 500_000);
     assert_eq!(via.drill_nm, 200_000);
-    assert_eq!(via.span.as_ref().unwrap().start, ids[0]);
-    assert_eq!(via.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(via.span.as_ref().unwrap().start(), ids[0]);
+    assert_eq!(via.span.as_ref().unwrap().end(), ids[1]);
 
     // Stale expected_revision is refused cleanly.
     assert!(s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": null, "expected_revision": rev})).is_err());
@@ -361,7 +363,7 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     assert!(detached_locked.locked);
     assert_eq!(detached_locked.via_type_id, None);
     assert_eq!(detached_locked.diameter_nm, 500_000);
-    assert_eq!(detached_locked.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(detached_locked.span.as_ref().unwrap().end(), ids[1]);
 
     // Unknown via_type_id is refused.
     assert!(
@@ -432,7 +434,7 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     s.apply(SET_VIA_SPAN, &json!({"vias": [placed_ids[0]], "span": {"start": ids[0], "end": ids[2]}, "expected_revision": s.revision()})).unwrap();
     let v0 = view(&s).vias().iter().find(|v| v.id == placed_ids[0]).unwrap();
     assert_eq!(v0.via_type_id, None);
-    assert_eq!(v0.span.as_ref().unwrap().end, ids[2]);
+    assert_eq!(v0.span.as_ref().unwrap().end(), ids[2]);
     assert_eq!((v0.diameter_nm, v0.drill_nm), (500_000, 200_000));
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[0]).unwrap().via_type_id, Some(blind_id));
@@ -444,7 +446,7 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     let v1 = view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap();
     assert_eq!(v1.via_type_id, None);
     assert_eq!((v1.diameter_nm, v1.drill_nm), (560_000, 200_000));
-    assert_eq!(v1.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(v1.span.as_ref().unwrap().end(), ids[1]);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap().via_type_id, Some(blind_id));
 
@@ -453,7 +455,7 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     let v2 = view(&s).vias().iter().find(|v| v.id == placed_ids[2]).unwrap();
     assert_eq!(v2.via_type_id, None);
     assert_eq!((v2.diameter_nm, v2.drill_nm), (500_000, 240_000));
-    assert_eq!(v2.span.as_ref().unwrap().end, ids[1]);
+    assert_eq!(v2.span.as_ref().unwrap().end(), ids[1]);
 
     // 4. Matching edit RETAINS via_type_id: edit Blind 1:2 definition to (540k/220k, L1:L3) without mutating v1,
     //    then manually edit v1's span and size to match the updated definition: when matching, via_type_id stays!
@@ -796,7 +798,12 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     let b_drop1 = crate::board::Point { x_nm: 4_000_000, y_nm: 6_000_000 };
     let b_drop2 = crate::board::Point { x_nm: 16_000_000, y_nm: 6_000_000 };
     s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, b_drop1], "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_VIA, &json!({"at": b_drop1, "expected_revision": s.revision()})).unwrap();
+    let b_drop1_id = s
+        .execute(ADD_VIA, &json!({"at": b_drop1, "expected_revision": s.revision()}))
+        .unwrap()["via_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r2_p2, b_drop2], "expected_revision": s.revision()})).unwrap();
     s.apply(ADD_VIA, &json!({"at": b_drop2, "expected_revision": s.revision()})).unwrap();
     s.apply(
@@ -806,17 +813,16 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     .unwrap();
 
     // Add a Net A copper zone on L3 covering via_pt and a Net B copper zone on L4 covering via_pt; refill zones.
-    let net_a = view(&s).ratsnest().unwrap().airwires[0].net;
-    let net_a_uuid = s.project().unwrap().board.baseline.as_ref().unwrap().nets[net_a].id;
-    let net_b_uuid = s.project().unwrap().board.baseline.as_ref().unwrap().nets[1 - net_a].id;
+    let net_a_target = view(&s).net_class_target_for_copper(&blind_via_id.to_string()).unwrap().unwrap();
+    let net_b_target = view(&s).net_class_target_for_copper(&b_drop1_id).unwrap().unwrap();
     let rect = json!([
         {"x_nm": 7_000_000, "y_nm": 7_000_000},
         {"x_nm": 13_000_000, "y_nm": 7_000_000},
         {"x_nm": 13_000_000, "y_nm": 13_000_000},
         {"x_nm": 7_000_000, "y_nm": 13_000_000}
     ]);
-    s.apply(ADD_ZONE, &json!({"layer": ids[2], "net": net_a_uuid, "points": rect, "expected_revision": s.revision()})).unwrap();
-    s.apply(ADD_ZONE, &json!({"layer": ids[3], "net": net_b_uuid, "points": rect, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_ZONE, &json!({"layer": ids[2], "target": net_a_target, "points": rect, "expected_revision": s.revision()})).unwrap();
+    s.apply(ADD_ZONE, &json!({"layer": ids[3], "target": net_b_target, "points": rect, "expected_revision": s.revision()})).unwrap();
     s.execute(REFILL_ZONES, &json!({})).unwrap();
 
     // 1. Resolved construction exposes the shared named blind 1:2 span.
@@ -834,8 +840,8 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
 
     // 3. Zone fill on L3 (Net A) does not connect to the blind via; zone fill on L4 (Net B) pours
     //    through via_pt without clearing around the blind via!
-    let fills = view(&s).zone_fills();
-    let l4_fill = fills.iter().find(|f| f.layer == ids[3]).unwrap();
+    let filled = fill::compute(view(&s)).unwrap();
+    let l4_fill = filled.zones.iter().find(|f| f.layer == ids[3]).unwrap();
     assert!(
         l4_fill.islands.iter().any(|isl| isl.region.contains([via_pt.x_nm, via_pt.y_nm]).unwrap() == Some(true)),
         "L4 zone fill must cover via_pt because blind 1:2 via does not occupy L4"

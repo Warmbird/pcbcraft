@@ -2444,10 +2444,10 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 }
 
 /// Look up a named via type on the board stackup and resolve it on the current copper stack.
-fn resolve_named_via_type<'a>(
-    project: &'a Project,
+fn resolve_named_via_type(
+    project: &Project,
     type_id: Uuid,
-) -> Result<(&'a super::setup::via_types::ViaType, super::setup::via_types::ResolvedViaConstruction), CommandError> {
+) -> Result<(&super::setup::via_types::ViaType, super::setup::via_types::ResolvedViaConstruction), CommandError> {
     let setup = project.board_setup().ok_or_else(|| CommandError::Unavailable("Initialize Board Setup first".into()))?;
     let via_type = setup
         .stackup()
