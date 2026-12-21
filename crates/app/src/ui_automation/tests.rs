@@ -611,10 +611,6 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
-    ("no_connect_check", |h| {
-        h.state_mut().run_erc();
-        crate::tests::settle_erc(h);
-    }),
     ("rating_rules", |h| {
         let app = h.state_mut();
         if let Some(source) = app.views.active.input(&app.session) {
@@ -709,10 +705,9 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
         assert_eq!(named, 1, "{kind}: {handles}");
         let before = document_state(&h);
         click_handle(&mut h, &dismiss);
-        // Both forms open from the ERC dialog and go back to it.
+        // Both forms open from the ERC report and go back to it.
         if matches!(*kind, "rating_rules" | "waive_erc_finding") {
-            assert_eq!(inspected_dialog(&h)["kind"], "no_connect_check");
-            h.state_mut().dialog = crate::Dialog::None;
+            assert!(h.state_mut().erc_report.take().is_some(), "{kind}");
             h.run();
         }
         assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
@@ -4082,7 +4077,7 @@ fn named_erc_ribbon_and_dialog_workflow() {
         "{ribbon}"
     );
     click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     crate::tests::settle_erc(&mut h);
 
     let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
@@ -4106,32 +4101,32 @@ fn named_erc_ribbon_and_dialog_workflow() {
     }
 
     click_handle(&mut h, &format!("erc_report:report:{rev0}:row:0:show"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().erc_report.is_some());
     assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
 
     click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     crate::tests::settle_erc(&mut h);
     click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().erc_report.is_some());
     let rev1 = h.state().session.revision();
     assert_eq!(rev1, rev0 + 1);
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "stale");
 
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
     assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
     click_handle(&mut h, "erc_report:run_again");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     crate::tests::settle_erc(&mut h);
     assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());
 
     click_handle(&mut h, "erc_report:close");
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().erc_report.is_none());
 }
 
 /// Home's recovery entry and the startup recovery modal expose stable targets for listing,

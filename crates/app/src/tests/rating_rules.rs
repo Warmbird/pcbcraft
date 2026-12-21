@@ -88,14 +88,14 @@ fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     assert_eq!(rules(&h), [Rule { category, field: FIELD.into(), percent: 50 }]);
     assert_eq!(h.state().session.revision(), revision + 1);
     // The check ran again: the capacitor's pins are open, so it is listed as not checked.
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     h.run();
     h.get_by_label("Voltage ratings: 0 within limit · 0 over · 1 not checked");
     h.get_by_label_contains("not checked: fewer than two pins are connected");
 
     click(&mut h, "Voltage ratings…");
     click(&mut h, "Cancel");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     assert_eq!(h.state().session.revision(), revision + 1, "Cancel changes nothing");
     h.state_mut().run("edit.undo", &json!({}));
     assert!(rules(&h).is_empty());

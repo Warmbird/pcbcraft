@@ -72,7 +72,7 @@ fn erc_job_cancels_on_escape_discards_on_edit_and_matches_the_command() {
     assert!(h.get_by_label("Run again").accesskit_node().is_disabled(), "one run at a time");
     h.key_press(Key::Escape);
     h.step();
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "the first Escape stops the run and keeps the dialog");
+    assert!(h.state().erc_report.is_some(), "the first Escape stops the run and keeps the dialog");
     assert_eq!(h.state().erc.pending(), None);
     h.run();
     h.get_by_label("Check canceled");
@@ -131,7 +131,7 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert!(h.get_by_label("Show R1 pin 2").accesskit_node().is_disabled(), "row actions wait for the run to finish");
 
     step_click(&mut h, "Close");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Close cancels instead of closing");
+    assert!(h.state().erc_report.is_some(), "first Close cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     h.run();
     h.get_by_label("Check canceled");
@@ -139,10 +139,10 @@ fn close_button_cancels_rerun_keeps_previous_report_and_clears_notice_on_close()
     assert!(!h.get_by_label("Show R1 pin 2").accesskit_node().is_disabled());
 
     click(&mut h, "Close");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_none());
     assert!(h.state().erc.notice().is_none(), "closing clears the one-shot cancel notice");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     assert!(h.query_by_label("Check canceled").is_none());
 }
@@ -156,7 +156,7 @@ fn escape_without_a_run_closes_and_keeps_the_report() {
     let (kept, _) = h.state().session.erc_report().unwrap();
     h.key_press(Key::Escape);
     h.run();
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_none());
     assert!(Arc::ptr_eq(&kept, &h.state().session.erc_report().unwrap().0));
 }
 
@@ -169,18 +169,18 @@ fn opening_sizing_pass_and_first_escape_keep_dialog_and_cancel_once() {
     let revision = h.state().session.revision();
     h.state_mut().run_erc();
     step_escape(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "opening sizing pass keeps the dialog open");
+    assert!(h.state().erc_report.is_some(), "opening sizing pass keeps the dialog open");
     assert_eq!(h.state().erc.pending(), Some(revision), "sizing pass does not poll the job");
 
     step_escape(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "first Escape cancels without closing");
+    assert!(h.state().erc_report.is_some(), "first Escape cancels without closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
     h.run();
     h.get_by_label("Check canceled");
 
     step_escape(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::None), "second Escape closes the dialog");
+    assert!(h.state().erc_report.is_none(), "second Escape closes the dialog");
     assert_eq!(h.state().erc.notice(), None, "closing clears the cancel notice");
 }
 
@@ -212,7 +212,7 @@ fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
     step_click(&mut h, "Run again");
     assert_eq!(h.state().erc.pending(), Some(revision));
     step_escape(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Escape right after Run again cancels instead of closing");
+    assert!(h.state().erc_report.is_some(), "Escape right after Run again cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
     h.run();
@@ -229,7 +229,7 @@ fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
     discard_once.set(true);
     step_click(&mut h, "Close");
     assert!(!discard_once.get(), "test discard pass ran");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Close on discarded pass cancels instead of closing");
+    assert!(h.state().erc_report.is_some(), "Close on discarded pass cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
     h.get_by_label("Check canceled");
@@ -242,22 +242,24 @@ fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
     discard_once.set(true);
     step_click(&mut h, "Close Electrical rules check");
     assert!(!discard_once.get(), "test discard pass ran");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "header close on discarded pass cancels instead of closing");
+    assert!(h.state().erc_report.is_some(), "header close on discarded pass cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
     h.get_by_label("Check canceled");
 
-    // Backdrop click during a discarded pass cancels and keeps the dialog and notice.
+    // A click on the editor beside the report neither closes it nor stops the run, and Escape
+    // then belongs to the editor until the report is used again.
     h.state_mut().run_erc();
     h.step();
     assert_eq!(h.state().erc.pending(), Some(revision));
-    discard_once.set(true);
-    step_click_at(&mut h, egui::pos2(10., 10.));
-    assert!(!discard_once.get(), "test discard pass ran");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "backdrop click on discarded pass cancels instead of closing");
-    assert_eq!(h.state().erc.pending(), None);
-    assert_eq!(h.state().erc.notice(), Some("Check canceled"));
-    h.get_by_label("Check canceled");
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    step_click_at(&mut h, canvas.left_center() + egui::vec2(60., 0.));
+    step_escape(&mut h);
+    assert!(h.state().erc_report.is_some(), "working on the canvas keeps the report open");
+    assert_ne!(h.state().erc.notice(), Some("Check canceled"));
+    settle_erc(&mut h);
+    let header = h.get_by_label("Close Electrical rules check").rect().left_center() - egui::vec2(40., 0.);
+    step_click_at(&mut h, header);
 
     // Escape during a discarded pass cancels and keeps the dialog and notice.
     h.state_mut().run_erc();
@@ -266,14 +268,14 @@ fn dismiss_on_discarded_pass_cancels_without_closing_and_keeps_height_steady() {
     discard_once.set(true);
     step_escape(&mut h);
     assert!(!discard_once.get(), "test discard pass ran");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "Escape on discarded pass cancels instead of closing");
+    assert!(h.state().erc_report.is_some(), "Escape on discarded pass cancels instead of closing");
     assert_eq!(h.state().erc.pending(), None);
     assert_eq!(h.state().erc.notice(), Some("Check canceled"));
     h.get_by_label("Check canceled");
 
     // On a later frame with no run pending, Escape closes the dialog and clears the notice.
     step_escape(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_none());
     assert_eq!(h.state().erc.notice(), None);
 }
 
@@ -350,7 +352,7 @@ fn live_erc_updates_canvas_markers_and_dialog_on_edit_and_undo() {
 
     // Open the Analyze → ERC dialog and Undo while it stays open: rows, header and canvas update live.
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     h.get_by_label_contains(&format!("Revision {wired_rev} · No-connect and unconnected pins"));
     h.get_by_label("wire end · Unterminated wire end");
@@ -360,7 +362,9 @@ fn live_erc_updates_canvas_markers_and_dialog_on_edit_and_undo() {
     h.step();
     h.step();
     h.get_by_label_contains(&format!("Checking revision {undone_wire_rev}"));
-    assert!(h.query_by_label("wire end · Unterminated wire end").is_none(), "stale rows stay hidden while checking");
+    let old_row = h.get_by_label("wire end · Unterminated wire end");
+    assert!(old_row.accesskit_node().is_disabled(), "stale rows stay readable but dead while checking");
+    assert!(h.get_by_label("Show wire end").accesskit_node().is_disabled());
     h.run();
     h.get_by_label_contains(&format!("Revision {undone_wire_rev} · No-connect and unconnected pins"));
     h.get_by_label("R1 pin 1 · Unconnected pin");
@@ -490,7 +494,7 @@ fn live_erc_isolates_markers_by_sheet_and_falls_back_on_global_net() {
 fn live_erc_cancel_suppresses_current_revision_until_next_edit() {
     let mut h = live_editor();
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
 
     let rev = h.state().session.revision();
@@ -502,7 +506,7 @@ fn live_erc_cancel_suppresses_current_revision_until_next_edit() {
     h.key_press(Key::Escape);
     h.step();
     assert_eq!(h.state().erc.pending(), None);
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     h.run();
     h.get_by_label("Check canceled");
     assert_eq!(h.state().erc.pending(), None, "canceled revision does not restart in a loop");

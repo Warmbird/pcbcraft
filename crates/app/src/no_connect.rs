@@ -1284,8 +1284,8 @@ impl PcbApp {
             inspection.focused = shown.pressed.unwrap_or(inspection.focused || (shown.focused && !inspection.had_keyboard));
             inspection.had_keyboard = shown.focused;
         }
-        // Escape before the first painted frame can only stop the run, not close an unseen window.
-        let escape = std::mem::take(&mut inspection.dismiss) && (inspection.painted || pending.is_some());
+        // An Escape from before the window was first painted was not meant for it.
+        let escape = std::mem::take(&mut inspection.dismiss) && inspection.painted;
         inspection.painted |= !shown.sizing;
         let frame = ctx.cumulative_frame_nr();
         if escape || shown.close || request.close {

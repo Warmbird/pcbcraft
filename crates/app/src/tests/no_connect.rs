@@ -987,30 +987,21 @@ fn erc_dialog_current_state_lists_the_session_report() {
     }
     assert_eq!(h.query_all_by_label("Remove marker").count(), 1, "only the intentional marker can be removed");
     h.get_by_label("Run again");
-    h.ctx.global_style_mut(|style| {
-        style.interaction.tooltip_delay = 0.0;
-        style.interaction.show_tooltips_only_when_still = false;
-    });
-    let row_text = "J1 pin 2 · Unconnected pin";
-    let row_rect = h.get_by_label(row_text).rect();
-    h.hover_at(row_rect.center());
-    h.run_steps(3);
-    assert_eq!(
-        h.output().shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == row_text)).count(),
-        2,
-        "hovering a finding row label shows its full tooltip"
-    );
+    h.get_by_label("J1 pin 2 · Unconnected pin");
+    h.get_by_label("Warnings (3)");
+    h.get_by_label("No-connect markers (1)");
+    assert!(h.query_by_label_contains("Errors (").is_none(), "empty groups are left out");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     click(&mut h, "Close");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_none());
     assert!(Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "closing keeps the report in the session");
     open_erc(&mut h);
     assert!(!Arc::ptr_eq(&report, &h.state().session.erc_report().unwrap().0), "the button always runs a fresh check");
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
 
-/// A pair of outputs is visible from Analyze without opening MCP. Editing hides the stale conflict.
+/// A pair of outputs is visible from Analyze without opening MCP. Editing outdates the conflict.
 #[test]
 fn erc_dialog_shows_current_pin_conflicts_only() {
     let mut app = PcbApp::default();
@@ -1042,7 +1033,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     };
     let expected = &appearances[0];
     click(&mut h, "Show pin conflict 1");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_some(), "showing a finding keeps the report open");
     let active = &h.state().views.active;
     assert_eq!(active.target(), Some(crate::editor_view::DocumentTarget::Sheet(expected.sheet)));
     assert!(active.schematic.selection.symbols.contains(&expected.symbol));
@@ -1052,16 +1043,16 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     open_erc(&mut h);
     h.state_mut().run("project.rename", &json!({"name":"Changed"}));
     h.run();
-    assert!(h.query_by_label_contains(&label).is_none());
-    assert!(h.query_by_label("Show pin conflict 1").is_none());
+    assert!(h.get_by_label_contains(&label).accesskit_node().is_disabled());
+    assert!(h.get_by_label("Show pin conflict 1").accesskit_node().is_disabled());
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
 }
 
-/// An edit while the dialog is open makes the report stale: no finding rows, navigation or
-/// removal remain, the dialog says in dim ink that the schematic changed, and Run again stays
-/// the one action, as on the board DRC card.
+/// An edit while the report is open makes it stale: its rows stay readable, but navigation and
+/// removal are disabled, the counts are gone, the report says that the schematic changed, and
+/// Run again stays the one action.
 #[test]
-fn erc_dialog_stale_state_hides_findings_and_offers_rerun() {
+fn erc_dialog_stale_state_disables_findings_and_offers_rerun() {
     let mut h = marked_editor();
     open_erc(&mut h);
     let ran = h.state().session.revision();
@@ -1070,9 +1061,14 @@ fn erc_dialog_stale_state_hides_findings_and_offers_rerun() {
     assert_eq!(h.state().session.erc_report().unwrap().1, pcbcraft_engine::erc::Status::Stale);
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label(&format!("Checked revision {ran} · current revision {}", h.state().session.revision()));
-    for gone in ["Show J1 pin 1", "Show J1 pin 2", "Remove marker", "No-connect markers: 1 · Findings: 3"] {
-        assert!(h.query_by_label(gone).is_none(), "{gone}");
+    assert!(h.query_by_label("No-connect markers: 1 · Findings: 3").is_none());
+    for dead in ["Show J1 pin 1", "Show J1 pin 2", "Remove marker"] {
+        assert!(h.get_by_label(dead).accesskit_node().is_disabled(), "{dead}");
     }
+    let before = h.state().views.active.schematic.selection.clone();
+    h.get_by_label("Show J1 pin 2").click();
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection, before, "an outdated target is not opened");
     assert!(!h.get_by_label("Run again").accesskit_node().is_disabled());
 }
 
@@ -1095,7 +1091,7 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     h.get_by_label("Run again");
     click(&mut h, "Show J1 pin 2");
-    assert!(matches!(h.state().dialog, Dialog::None), "navigation works again on the fresh report");
+    assert!(h.state().erc_report.is_some(), "navigation works again on the fresh report and leaves it open");
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(changed.symbols()[0].id().as_str()));
     open_erc(&mut h);
     h.get_by_label("Run again");
@@ -1216,15 +1212,15 @@ fn capacitor_polarity_dialog_and_live_report_navigate_to_the_part() {
 }
 
 /// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
-/// the check or relaxing other modal refusals. An MCP rerun is what the dialog shows next;
-/// after an MCP edit both say the report is stale. `check_no_connects` is unchanged.
+/// the check, and check and edit beside it. An MCP rerun is what the report shows next; after an
+/// MCP edit both say it is stale. Dialogs still refuse. `check_no_connects` is unchanged.
 #[test]
 fn erc_dialog_and_live_mcp_read_the_same_report() {
     use pcbcraft_engine::erc;
     let mut h = marked_editor();
     open_erc(&mut h);
     h.get_by_label("Electrical rules check");
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     let (shown, _) = h.state().session.erc_report().unwrap();
     let ctx = h.ctx.clone();
     let call = |h: &mut Harness<'static, PcbApp>, command: &str, params: Value| {
@@ -1248,24 +1244,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
         assert_eq!(finding["rule"], "unconnected_pin");
         h.get_by_label(&format!("J1 pin {pin} · Unconnected pin"));
     }
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
-    for (command, params) in [
-        ("project.rename", json!({"name":"Changed"})),
-        ("file.save", json!({})),
-        (erc::RUN, json!({})),
-        (pcbcraft_engine::no_connect::CHECK, json!({})),
-    ] {
-        let error = call(&mut h, command, params).unwrap_err();
-        assert_eq!(error.code(), "unavailable");
-        assert_eq!(
-            error.message(),
-            format!("The Electrical rules check dialog is open in window 0; close it (`erc_report:close`) or finish it before running `{command}`"),
-            "{command}"
-        );
-    }
-    assert_eq!(h.state().session.revision(), shown.revision);
-    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "the modal still prevents a rerun");
-    click(&mut h, "Close");
+    assert!(h.state().erc_report.is_some());
 
     let check = shown.no_connect().unwrap();
     let focused = call(&mut h, pcbcraft_engine::no_connect::CHECK, json!({})).unwrap();
@@ -1277,7 +1256,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(rerun["erc_report"], serde_json::to_value(&*latest).unwrap());
     assert_eq!(rerun["erc_report"], read["erc_report"], "same revision, same bytes");
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(Arc::ptr_eq(&latest, &h.state().session.erc_report().unwrap().0), "showing the dialog reads, it does not rerun");
@@ -1288,11 +1267,11 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
     assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
     h.get_by_label("Run again");
-    assert!(h.query_by_label("Show J1 pin 2").is_none());
+    assert!(h.query_by_label("Show J1 pin 2").is_none(), "a report opened while stale has no rows to keep");
 
     h.state_mut().dialog = Dialog::About;
     let error = call(&mut h, erc::REPORT, json!({})).unwrap_err();
@@ -1307,7 +1286,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
 fn erc_dialog_keeps_a_current_report_when_the_view_releases_input() {
     let mut h = marked_editor();
     open_erc(&mut h);
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let inspection = h.state().erc_report.as_ref().expect("the ERC dialog is open");
     let view = inspection.source.view();
     let (shown, _) = h.state().session.erc_report().unwrap();
     h.state_mut().views.view_mut(view).unwrap().release_input();
@@ -1318,7 +1297,7 @@ fn erc_dialog_keeps_a_current_report_when_the_view_releases_input() {
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(!h.get_by_label("Show J1 pin 2").accesskit_node().is_disabled());
     click(&mut h, "Show J1 pin 2");
-    assert!(matches!(h.state().dialog, Dialog::None), "navigation uses the view's new input");
+    assert!(!h.state().views.view(view).unwrap().schematic.selection.symbols.is_empty(), "navigation uses the view's new input");
 }
 
 /// With no view able to take input, the dialog stays open with its report, says why actions
@@ -1330,7 +1309,7 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     let (shown, _) = h.state().session.erc_report().unwrap();
     h.state_mut().views.active.library = Some(Default::default());
     h.run();
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     h.get_by_label("Open a schematic view to navigate.");
     for disabled in ["Show J1 pin 2", "Remove marker", "Run again"] {
@@ -1338,11 +1317,11 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     }
     h.get_by_label("Run again").click();
     h.run();
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)), "a disabled Run again leaves the dialog open");
+    assert!(h.state().erc_report.is_some(), "a disabled Run again leaves the dialog open");
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again, Voltage ratings and Close; Escape closes the
+/// Tab moves through the finding rows and group headings in order, then Run again, Voltage ratings and Close; Escape closes the
 /// dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
@@ -1353,15 +1332,15 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
     let waive = "Waive…";
-    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"]
-    {
+    let rows = [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "No-connect markers (1)", "Show J1 pin 1", "Remove marker"];
+    for next in rows.into_iter().chain(["Run again", "Voltage ratings…", "Close"]) {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
     }
     h.key_press(Key::Escape);
     h.run();
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_none());
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "Escape keeps the report");
 }
 
@@ -1379,7 +1358,7 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     let revision = h.state().session.revision();
 
     live_click(&mut h, &waive);
-    h.get_by_label("J1 pin 2 · Unconnected pin");
+    assert_eq!(h.get_all_by_label("J1 pin 2 · Unconnected pin").count(), 2, "the form names the finding over the open report");
     assert!(h.get_by_label("Waive").accesskit_node().is_disabled(), "a reason is required");
     live_click(&mut h, "dialog:waive_erc_finding:cancel");
     h.get_by_label("No-connect markers: 1 · Findings: 3");
@@ -1461,7 +1440,7 @@ fn erc_dialog_not_run_state_offers_run_again() {
     let mut h = marked_editor();
     assert!(h.state().session.erc_report().is_none());
     let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
+    h.state_mut().show_erc_report(source);
     h.run();
     h.get_by_label("Not run");
     assert!(h.query_by_label_contains("No-connect markers").is_none());
@@ -1554,7 +1533,7 @@ fn late_target_erc_project(total_components: usize, late_findings: usize) -> Arc
 
 /// With 1,000 components and 256 findings on the last 256 components, the ERC dialog resolves
 /// each finding's label once via keyed lookup and performs zero component lookups on a second
-/// unchanged frame, rebuilding once on Run again and clearing its cache when stale.
+/// unchanged frame, rebuilding once on Run again and keeping its rows while stale.
 #[test]
 fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     let project = late_target_erc_project(1000, 256);
@@ -1607,13 +1586,13 @@ fn erc_dialog_uses_keyed_component_lookups_once_per_report_for_late_targets() {
     crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.set(0);
     h.state_mut().run("project.rename", &json!({"name":"Changed"}));
     h.run();
-    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "stale report drops cached rows without querying components");
+    assert_eq!(crate::no_connect::ERC_ROW_COMPONENT_LOOKUPS.get(), 0, "a stale report keeps its rows without querying components");
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
-    assert!(h.query_by_label("Show U745 pin 1").is_none());
+    assert!(h.get_by_label("Show U745 pin 1").accesskit_node().is_disabled());
 }
 
 /// The ERC dialog resolves component references via keyed lookup and caches the built rows
-/// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
+/// for the current report snapshot: steady-state frames and edits do not rebuild rows,
 /// and Run again rebuilds it once for the new report.
 #[test]
 fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
@@ -1637,7 +1616,7 @@ fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let inspection = h.state().erc_report.as_ref().expect("the ERC dialog is open");
     assert_eq!(inspection.row_builds, 1);
     assert!(inspection.has_cached_rows());
     h.get_by_label("No-connect markers: 0 · Findings: 800");
@@ -1646,36 +1625,32 @@ fn erc_dialog_caches_indexed_rows_across_frames_and_large_schematics() {
     for _ in 0..5 {
         h.run();
     }
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog stays open") };
+    let inspection = h.state().erc_report.as_ref().expect("the ERC dialog stays open");
     assert_eq!(inspection.row_builds, 1, "steady-state frames reuse cached rows without rebuilding");
 
     h.state_mut().run("project.rename", &json!({"name":"Changed"}));
     h.run();
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the stale ERC dialog stays open") };
-    assert!(!inspection.has_cached_rows(), "a stale report drops cached rows");
+    let inspection = h.state().erc_report.as_ref().expect("the stale ERC dialog stays open");
+    assert!(inspection.has_cached_rows(), "a stale report keeps its rows for reading");
     assert_eq!(inspection.row_builds, 1);
 
     click(&mut h, "Run again");
     settle_erc(&mut h);
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    let inspection = h.state().erc_report.as_ref().expect("the refreshed ERC dialog stays open");
     assert!(inspection.has_cached_rows());
     assert_eq!(inspection.row_builds, 2, "Run again rebuilds cached rows once for the fresh report");
 
     for _ in 0..3 {
         h.run();
     }
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the refreshed ERC dialog stays open") };
+    let inspection = h.state().erc_report.as_ref().expect("the refreshed ERC dialog stays open");
     assert_eq!(inspection.row_builds, 2);
 }
 
-/// Long ERC finding summaries that truncate in a narrow dialog reveal their full text on hover.
+/// Long ERC finding summaries wrap to the width of a narrow report instead of being cut short.
 #[test]
-fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
+fn erc_dialog_wraps_long_findings_in_a_narrow_window() {
     let mut h = editor(300., true);
-    h.ctx.global_style_mut(|style| {
-        style.interaction.tooltip_delay = 0.0;
-        style.interaction.show_tooltips_only_when_still = false;
-    });
     let symbol = h.state().session.project().unwrap().symbols()[0].id();
     let revision = h.state().session.revision();
     let long_ref = "CONNECTOR_MAIN_BOARD_HEADER_0001";
@@ -1688,26 +1663,12 @@ fn erc_dialog_truncated_finding_label_shows_full_text_on_hover() {
     settle_erc(&mut h);
 
     let summary = format!("{long_ref} pin 1 · Unconnected pin");
-    let painted_full = |h: &Harness<'_, PcbApp>| {
-        h.output()
-            .shapes
-            .iter()
-            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && !glyphs.galley.elided))
-            .count()
-    };
-    let painted_truncated = |h: &Harness<'_, PcbApp>| {
-        h.output()
-            .shapes
-            .iter()
-            .any(|shape| matches!(&shape.shape, egui::Shape::Text(glyphs) if glyphs.galley.job.text == summary && glyphs.galley.elided))
-    };
-    assert!(painted_truncated(&h), "long finding summary should truncate in the narrow dialog");
-    assert_eq!(painted_full(&h), 0, "full untruncated summary is not painted before hover");
-
-    let row_label = h.get_by_label(summary.as_str()).rect();
-    h.hover_at(row_label.center());
-    h.run_steps(3);
-    assert_eq!(painted_full(&h), 1, "hovering the truncated finding label shows the full summary tooltip");
+    let wrapped = h.output().shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(glyphs)
+            if glyphs.galley.job.text == summary && !glyphs.galley.elided && glyphs.galley.rows.len() > 1)
+    });
+    assert!(wrapped, "the whole summary is painted over several lines");
+    assert!(h.ctx.content_rect().expand(0.5).contains_rect(h.get_by_label(summary.as_str()).rect()));
 }
 
 /// Unmatched hierarchical label findings appear in the ERC dialog with Show navigation and no
@@ -1733,7 +1694,7 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     h.get_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement");
     assert!(h.query_by_label("Remove marker").is_none());
     click(&mut h, "Show CLK (Sub)");
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_some());
     assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(sub)));
 
     let revision = h.state().session.revision();

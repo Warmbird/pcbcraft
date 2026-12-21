@@ -2142,7 +2142,7 @@ fn no_connect_show_focuses_the_detached_source_window() {
     let before = h.state().session.snapshot().unwrap();
     h.get_by_label("Show R1 pin 1").click();
     h.step();
-    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().erc_report.is_some(), "the report stays open in the main window");
     assert!(h.output().viewport_output[&editor_windows::viewport(HostId(1))].commands.contains(&ViewportCommand::Focus));
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
     assert_eq!(h.state().views.view(source).unwrap().schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
@@ -2176,7 +2176,7 @@ fn erc_dialog_uses_another_open_schematic_after_source_closes() {
     assert!(app.views.view(source).is_none());
     assert_eq!(app.views.active.id(), root);
     assert!(app.views.active.sheet_input(&app.session).is_none());
-    let Dialog::NoConnects(inspection) = &app.dialog else { panic!("the report stays open") };
+    let inspection = app.erc_report.as_ref().expect("the report stays open");
     assert_eq!(inspection.source.view(), remaining);
     for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
         assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
@@ -2206,7 +2206,7 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
         app.bind_editor_host(HostId::ROOT);
     }
     settle_erc(&mut h);
-    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let inspection = h.state().erc_report.as_ref().expect("the ERC dialog is open");
     let source = inspection.source.view();
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
     let (shown, status) = h.state().session.erc_report().unwrap();
@@ -2229,7 +2229,7 @@ fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
     }
     let pcb = h.state().views.active.input(&h.state().session).unwrap();
     h.state_mut().set_no_connect(pcb, target.into(), false);
-    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(h.state().erc_report.is_some());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), shown.revision);
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
