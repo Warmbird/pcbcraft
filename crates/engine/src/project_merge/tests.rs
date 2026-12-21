@@ -1016,6 +1016,78 @@ fn a_merge_keeps_and_never_adds_the_claim_on_the_comments_folder() {
     assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], parse(&plain).unwrap()[ENTRY_POINT]["format"]);
 }
 
+/// Project ERC pin-conflict tables merge cell by cell across ASCII-reordered JSON keys,
+/// omit emptied tables and step down their header, merge reset against disjoint edits, and keep
+/// review comments owned when merged with a `/79` branch.
+#[test]
+fn erc_pin_conflict_tables_merge_cell_by_cell_and_keep_comments() {
+    use crate::erc::{ConflictSeverity, ConnectionKind, SET_PIN_CONFLICT};
+    use crate::persistence::project_owns_comments;
+    use crate::schematic::ElectricalType;
+
+    let set_cell = |session: &mut Session, cell: &str, severity: &str| {
+        apply(session, SET_PIN_CONFLICT, json!({"cell":cell,"severity":severity}));
+    };
+    let passive = ConnectionKind::Pin(ElectricalType::Passive);
+    let input = ConnectionKind::Pin(ElectricalType::Input);
+    let output = ConnectionKind::Pin(ElectricalType::Output);
+    let plain = base();
+
+    // 1. Unrelated edits on a project with 2+ overrides whose table order differs from ASCII order.
+    let multi = edited(&plain, |session| {
+        set_cell(session, "passive:input", "warning");
+        set_cell(session, "output:output", "warning");
+    });
+    let ours = edited(&multi, |session| add_track(session, 4_000_000));
+    let theirs = edited(&multi, |session| add_track(session, 8_000_000));
+    let merged = merge(&multi, &ours, &theirs, None).unwrap().documents;
+    let project = decode_documents(&merged).unwrap();
+    assert_eq!(project.erc_pin_conflicts().get(passive, input), ConflictSeverity::Warning);
+    assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
+
+    // 2. Concurrent disjoint cell additions.
+    let ours = edited(&plain, |session| set_cell(session, "output:output", "warning"));
+    let theirs = edited(&plain, |session| set_cell(session, "passive:input", "warning"));
+    let merged = merge(&plain, &ours, &theirs, None).unwrap().documents;
+    let project = decode_documents(&merged).unwrap();
+    assert_eq!(project.erc_pin_conflicts().get(passive, input), ConflictSeverity::Warning);
+    assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
+
+    // 3. Concurrent removals emptying the table omit the field and step down from project/86.
+    let ours = edited(&multi, |session| set_cell(session, "passive:input", "ok"));
+    let theirs = edited(&multi, |session| set_cell(session, "output:output", "error"));
+    let merged = merge(&multi, &ours, &theirs, None).unwrap().documents;
+    let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+    assert!(entry.get("erc_pin_conflicts").is_none());
+    assert_eq!(entry["format"], parse(&plain).unwrap()[ENTRY_POINT]["format"]);
+    assert!(decode_documents(&merged).unwrap().erc_pin_conflicts().is_default());
+
+    // 4. Resetting the table on one side merges cleanly against a disjoint cell edit on the other.
+    let one = edited(&plain, |session| set_cell(session, "passive:input", "warning"));
+    let ours = edited(&one, |session| apply(session, SET_PIN_CONFLICT, json!({"reset":true})));
+    let theirs = edited(&one, |session| set_cell(session, "output:output", "warning"));
+    let merged = merge(&one, &ours, &theirs, None).unwrap().documents;
+    let project = decode_documents(&merged).unwrap();
+    assert_eq!(project.erc_pin_conflicts().get(passive, input), ConflictSeverity::Ok);
+    assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
+
+    // 5. Merging a /79 review-comment branch with a /86 ERC-table branch keeps both and sets comments: true.
+    let ours = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    assert_eq!(parse(&ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/79");
+    let theirs = edited(&plain, |session| set_cell(session, "output:output", "warning"));
+    assert_eq!(parse(&theirs).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+    let merged = merge(&plain, &ours, &theirs, None).unwrap().documents;
+    let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["comments"], json!(true));
+    assert!(project_owns_comments(&merged[ENTRY_POINT]));
+    let project = decode_documents(&merged).unwrap();
+    assert_eq!(project.review_comments().len(), 1);
+    assert_eq!(project.erc_pin_conflicts().get(output, output), ConflictSeverity::Warning);
+}
+
 /// The component IDs of a project's parts, in order.
 fn part_ids(session: &Session) -> Vec<String> {
     session.project().unwrap().components.keys().map(|id| format!("component-{id}")).collect()

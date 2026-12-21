@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Set one cell of the project's pin-type conflict table, or reset the whole table.
 pub const SET_PIN_CONFLICT: &str = "schematic.set_erc_pin_conflict";
 
-/// Read the stored sparse cells: canonical keys in canonical table order, each at most once,
+/// Read the stored sparse cells: canonical keys in any order, each at most once,
 /// never a default value. An empty object is refused because a default table is stored by
 /// omitting the field.
 pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
@@ -34,7 +34,6 @@ pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
         fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             use serde::de::Error;
             let mut cells = BTreeMap::new();
-            let mut previous: Option<ConflictPair> = None;
             while let Some(key) = map.next_key::<String>()? {
                 let pair = ConflictPair::parse_key(&key)
                     .filter(|pair| pair.key() == key)
@@ -46,10 +45,6 @@ pub(crate) fn read_overrides<'de, D: serde::Deserializer<'de>>(
                 if cells.insert(pair, severity).is_some() {
                     return Err(M::Error::custom(format!("duplicate ERC pin-conflict cell `{key}`")));
                 }
-                if previous.is_some_and(|prev| pair < prev) {
-                    return Err(M::Error::custom(format!("ERC pin-conflict cell `{key}` is out of canonical table order")));
-                }
-                previous = Some(pair);
             }
             if cells.is_empty() {
                 return Err(M::Error::custom("an empty ERC pin-conflict table must be omitted"));
