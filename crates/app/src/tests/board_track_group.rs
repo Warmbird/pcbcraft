@@ -10,6 +10,8 @@ use pcbcraft_engine::{
     persistence::{decode_packed, encode_documents, prepare_opened},
     schematic::Point,
 };
+use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// The tool's state in the active view.
 fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
