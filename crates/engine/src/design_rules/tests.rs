@@ -438,6 +438,17 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     assert_eq!(reopened_reply["requires_review"], true);
 
     // Create the physical board, initialize a 2-layer copper stack, and run board update; intent stays explicitly unmapped.
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let components: Vec<_> = s.project().unwrap().components().map(|c| c.id()).collect();
+    for component in components {
+        edit(
+            &mut s,
+            crate::ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        )
+        .unwrap();
+    }
     edit(&mut s, crate::board::identity::CREATE_BOARD, json!({})).unwrap();
     edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
     let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
