@@ -465,6 +465,7 @@ fn needs_screen(kind: RuleKind, project: &Project) -> bool {
 /// Build the shared contact index, then run every registered rule cooperatively in registry
 /// order, pushing one result per rule into `rules`. `severities` reaches only the label-name
 /// rule. Every project-sized loop yields through `meter.visit()`.
+#[allow(clippy::too_many_arguments)]
 async fn collect<'a>(
     project: &'a Project,
     revision: u64,
