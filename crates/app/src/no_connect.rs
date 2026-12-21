@@ -767,11 +767,12 @@ impl<'a> Rows<'a> {
 
     /// A pin finding, or a marker that agrees with the circuit when there is no `issue`.
     fn pin(&self, target: &no_connect::Target, appearances: &[Appearance], issue: Option<&'static str>) -> Row {
-        let label = format!("{} pin {}", self.reference(&target.part), target.terminal);
+        let reference = self.reference(&target.part);
+        let label = format!("{reference} pin {}", target.terminal);
         Row {
             key: format!("marker:{}/{}", target.part, target.terminal),
             section: Section::Markers,
-            subject: Subject { component: Some(self.reference(&target.part).to_owned()), pin: Some(target.terminal.clone()), ..Default::default() },
+            subject: Subject { component: Some(reference.to_owned()), pin: Some(target.terminal.clone()), ..Default::default() },
             target: Some(Attachment::Pin(target.clone())),
             summary: format!("{label} · {}", issue.map_or("Intentionally unconnected", rule_label)),
             label,

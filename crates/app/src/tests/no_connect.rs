@@ -1005,6 +1005,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
 #[test]
 fn erc_dialog_shows_current_pin_conflicts_only() {
     let mut app = PcbApp::default();
+    app.preferences.live_erc = false;
     app.parts.open = false;
     app.properties_open = false;
     app.run("project.new", &json!({}));

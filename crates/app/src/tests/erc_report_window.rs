@@ -44,14 +44,15 @@ fn window(h: &Harness<'_, PcbApp>) -> egui::Rect {
     h.state().erc_report_rect().expect("the report window is open")
 }
 
-/// Drag with the primary button from one point to another.
+/// Drag with the primary button from one point to another. A held window edge or header keeps
+/// repainting, so these frames are counted instead of run until nothing changes.
 fn drag(h: &mut Harness<'_, PcbApp>, from: egui::Pos2, to: egui::Pos2) {
     h.hover_at(from);
     h.run();
     h.drag_at(from);
-    h.run();
+    h.run_steps(2);
     h.hover_at(to);
-    h.run();
+    h.run_steps(2);
     h.drop_at(to);
     h.run();
 }
