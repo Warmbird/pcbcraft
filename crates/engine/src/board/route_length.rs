@@ -764,9 +764,11 @@ impl Session {
     /// between them; a pad off the net is a `NotFound` error and a lone `from` or
     /// `to` is refused. The path lists at most [`MAX_PATH_OBJECTS`] objects, with
     /// `object_total` counting all of them. The result remains available when MCP suppresses
-    /// ordinary project inspection.
-    pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
+    /// ordinary project inspection. `params` hold resolved addresses; the report names the net
+    /// by the target in `request_params`, as the caller sent it.
+    pub(crate) fn measure_routes_query(&self, params: &Value, request_params: &Value) -> Result<Value, CommandError> {
         let mut report = measure_routes(self.open_project()?, params)?;
+        report["net"]["target"] = request_params["target"].clone();
         cap_path_objects(&mut report["path"]);
         Ok(json!({"revision": self.revision(), "route_length": report}))
     }

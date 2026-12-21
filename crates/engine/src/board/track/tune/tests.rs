@@ -1,6 +1,6 @@
 use super::*;
 use crate::board::{
-    power::tests::command::drop_command::net_pads,
+    power::tests::command::drop_command::{CommittedLog, derived_uuid_target, net_pads},
     route_length::MEASURE_ROUTES,
     track::tests::{copper_layers, route, routed_fixture, view},
 };
@@ -110,6 +110,46 @@ fn the_edit_observer_hears_each_tuning_once() {
     let events = log.0.lock().unwrap().clone();
     let replaced = super::super::REPLACE_TRACK_PATH.to_owned();
     assert_eq!(events, [(replaced.clone(), applied), ("edit.undo".to_owned(), undone), (replaced, executed)]);
+}
+
+/// A tuning is reported as the path replacement it becomes, with that command's own parameters:
+/// running the reported edit on the untuned board draws the same copper. The net target may name
+/// its anchor's owner by permanent UUID, also when display handles are not accepted.
+#[test]
+fn the_observer_receives_parameters_that_replay_the_tuning() {
+    use crate::identity::AddressMode;
+    let shape = |s: &Session| {
+        let mut ends: Vec<_> = view(s).tracks().iter().map(|t| (t.start.x_nm, t.start.y_nm, t.end.x_nm, t.end.y_nm)).collect();
+        ends.sort_unstable();
+        ends
+    };
+    for mode in [AddressMode::HandleOrUuid, AddressMode::UuidOnly] {
+        for via_execute in [true, false] {
+            let (mut s, persistent, _, _, middle, away) = tunable();
+            let target = derived_uuid_target(&s, &persistent);
+            let goal = measured(&mut s, &persistent, None) + 2_000_000;
+            s.set_address_mode(mode);
+            let log = std::sync::Arc::new(CommittedLog::default());
+            s.observe_edits(Some(log.clone()));
+            let request = json!({"track":middle,"target_length_nm":goal,"target":target,"amplitude_max_nm":3_000_000,"side":away,"expected_revision":s.revision()});
+            if via_execute {
+                s.execute(TUNE_TRACK_LENGTH, &request).unwrap();
+            } else {
+                s.apply(TUNE_TRACK_LENGTH, &request).unwrap();
+            }
+            let tuned = shape(&s);
+            s.observe_edits(None);
+            let mut events = log.0.lock().unwrap().clone();
+            assert_eq!(events.len(), 1);
+            let (command, mut params) = events.remove(0);
+            assert_eq!(command, super::super::REPLACE_TRACK_PATH);
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_ne!(shape(&s), tuned);
+            params["expected_revision"] = json!(s.revision());
+            s.apply(&command, &params).unwrap();
+            assert_eq!(shape(&s), tuned, "via_execute={via_execute}");
+        }
+    }
 }
 
 /// A pad-to-pad target on a segment that a stub meets partway along is refused, dry run or

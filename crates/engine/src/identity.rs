@@ -322,6 +322,11 @@ impl Project {
         self.object_ids.get((kind, counter))
     }
 
+    /// The permanent UUID of the symbol that owns `terminal`, to report beside its display handle.
+    pub fn terminal_symbol_uuid(&self, terminal: crate::schematic::Terminal) -> Option<Uuid> {
+        self.object_uuid(Kind::Symbol, terminal.symbol)
+    }
+
     /// Whether this is a current project with a schematic ID table, even when it is empty.
     pub fn saves_object_ids(&self) -> bool {
         self.object_ids.initialized

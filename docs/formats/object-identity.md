@@ -157,7 +157,7 @@ These window commands use the same handles with or without the current API pin;
 UUID support for selection is deferred.
 `view.highlight_net` still takes `wire-N`. The separate `cross_probe` and `resolve_counterparts` tools accept a symbol
 UUID (or a canonical `symbol-N` display handle during the compatibility window)
-and return symbol UUIDs; see [pin/pad correspondence](pin-pad-correspondence.md).
+and return display handles with the symbol UUIDs beside them; see [pin/pad correspondence](pin-pad-correspondence.md).
 
 Mixed handle fields that also target objects without permanent IDs (such as
 `text-N` notes) keep their entire display-handle vocabulary. A UUID cannot

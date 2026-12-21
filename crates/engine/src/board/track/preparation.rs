@@ -158,7 +158,7 @@ pub struct PreparedCopperEdit {
     /// size-checked `candidate` (including any teardrop regeneration), so commit only publishes it.
     prepared_highest: Option<u64>,
     command: &'static str,
-    /// The original request, reported with the edit once committed.
+    /// The parameters reported with `command` once committed; see [`CopperEditJob::request`].
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
@@ -285,7 +285,10 @@ pub struct CopperEditJob {
     relation_stage: crate::board::relations::RelationStage,
     capturing_review: bool,
     command: &'static str,
+    /// The parameters with schematic addresses resolved, which the job works from.
     params: Arc<Value>,
+    /// The parameters reported with `command` once committed: the caller's request, or the path
+    /// replacement a length tuning continues as.
     request: Arc<Value>,
     phase: u8,
     candidate: Option<Arc<Project>>,
@@ -1647,6 +1650,7 @@ impl CopperEditJob {
             let plan = super::tune::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
+            self.request = Arc::clone(&self.params);
             self.tune = Some(("tune_track_length", plan.report));
             return Ok(false);
         }
@@ -1654,6 +1658,7 @@ impl CopperEditJob {
             let plan = super::tune_pair::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
+            self.request = Arc::clone(&self.params);
             self.tune = Some(("tune_pair_length", plan.report));
             return Ok(false);
         }

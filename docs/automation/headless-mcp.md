@@ -563,8 +563,8 @@ the project, or `cross_probe` to look up a linked terminal or pad. The additive
 read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
-singular compatibility response; its terminal `symbol` is the symbol's UUID, and a
-display ID such as `symbol-3` is still accepted.
+singular compatibility response: a pad lookup returns the terminal with a display ID
+such as `symbol-3`, plus the symbol's UUID in `symbol_uuid`. Both forms are accepted.
 
 ### Blind and buried vias
 

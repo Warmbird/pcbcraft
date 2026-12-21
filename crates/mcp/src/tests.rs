@@ -339,8 +339,9 @@ fn annotation_preview_survives_suppressed_inspection_in_live_and_headless_mcp() 
     let report = headless.call("engine.execute", request).unwrap();
     assert_eq!(report["annotation_preview"], live["annotation_preview"]);
     assert_eq!(report["annotation_preview"]["rows"][0]["proposed"], "R1");
-    // Rows name the symbol by the same UUID the command above used to address it.
-    assert_eq!(report["annotation_preview"]["rows"][0]["symbol"], symbol);
+    // Rows show the display handle and, beside it, the UUID the command above used as an address.
+    assert_eq!(report["annotation_preview"]["rows"][0]["symbol"], "symbol-2");
+    assert_eq!(report["annotation_preview"]["rows"][0]["symbol_uuid"], symbol);
     assert_eq!(report["revision"], revision);
     assert_eq!(live["revision"], before["revision"]);
     assert!(report.get("project").is_none());
@@ -1607,7 +1608,9 @@ fn multi_sheet_tools_preserve_explicit_ownership_and_cross_probe() {
     let terminal = json!({"symbol":before["project"]["sheets"][1]["schematic"]["symbols"][0]["uuid"],"terminal":"1"});
     let mapping = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(mapping["pad"]["footprint"], "footprint-4");
-    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":mapping["pad"]})))["terminal"], terminal);
+    let reverse = body(&call(&mut server, "cross_probe", json!({"pad":mapping["pad"]})));
+    assert_eq!(reverse["symbol_uuid"], terminal["symbol"]);
+    assert_eq!(reverse["terminal"], json!({"symbol":"symbol-3","terminal":"1"}));
     let foreign = call(
         &mut server,
         "execute",
@@ -3279,8 +3282,13 @@ fn cross_probe_follows_the_explicit_pin_to_pad_mapping() {
     assert_eq!(row["sheet"], inspected["project"]["sheets"][0]["id"]);
     assert_eq!(row["endpoint"], json!({"symbol":placed["project"]["schematic"]["symbols"][0]["id"],"terminal":"1"}));
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":row["endpoint"]}))), json!({"pad":pad}));
-    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":pad}))), json!({"terminal":terminal}));
-    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-3","pad":"2"}}))), json!({"terminal":terminal}));
+    // The reverse reply keeps the display handle, puts the UUID beside it, and its terminal is a valid input.
+    let reverse = json!({"terminal":row["endpoint"],"symbol_uuid":terminal["symbol"]});
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":pad}))), reverse);
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-3","pad":"2"}}))), reverse);
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":reverse["terminal"]}))), json!({"pad":pad}));
+    // A pad with no linked pin has no symbol to name.
+    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":{"footprint":"footprint-9999","pad":"2"}}))), json!({"terminal":null}));
     let bad = call(&mut server, "cross_probe", json!({"pad":{"board":"00000000-0000-0000-0000-000000000001","footprint":"footprint-3","pad":"2"}}));
     assert_eq!(bad["isError"], true);
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), inspected);
@@ -3325,12 +3333,16 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     assert_eq!(result["status"], "resolved");
     assert_eq!(result["pads"].as_array().unwrap().len(), 2);
     assert_eq!(result["source"], source);
-    assert_eq!(result["terminals"], json!([source]));
+    // Terminals keep the display handle, with the symbol UUIDs in a parallel list.
+    let mut listed = source.clone();
+    listed["symbol"] = inspected["project"]["schematic"]["symbols"][0]["id"].clone();
+    assert_eq!(result["terminals"], json!([listed]));
+    assert_eq!(result["symbol_uuids"], json!([source["symbol"]]));
     // During the compatibility window, resolve_counterparts also accepts canonical symbol-N
-    // display handles without a version parameter, echoing the caller's source while returning
-    // canonical UUID endpoints.
+    // display handles without a version parameter, echoing the caller's source with the same
+    // endpoints, so a terminal from a reply is itself a valid source.
     let mut by_handle = params.clone();
-    by_handle["source"]["symbol"] = inspected["project"]["schematic"]["symbols"][0]["id"].clone();
+    by_handle["source"] = result["terminals"][0].clone();
     assert_eq!(by_handle["source"]["symbol"], "symbol-2");
     let mut expected_by_handle = result.clone();
     expected_by_handle["source"] = by_handle["source"].clone();
@@ -3338,7 +3350,10 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     let old = body(&call(&mut server, "cross_probe", json!({"terminal":terminal})));
     assert_eq!(old.as_object().unwrap().len(), 1);
     assert_eq!(old["pad"]["pad"], "1");
-    assert_eq!(body(&call(&mut server, "cross_probe", json!({"pad":old["pad"]}))), json!({"terminal":terminal}));
+    assert_eq!(
+        body(&call(&mut server, "cross_probe", json!({"pad":old["pad"]}))),
+        json!({"terminal":{"symbol":"symbol-2","terminal":"1"},"symbol_uuid":terminal["symbol"]})
+    );
     // Valid absent display handles preserve the same missing/unavailable semantics as unknown UUIDs.
     assert_eq!(body(&call(&mut server, "cross_probe", json!({"terminal":{"symbol":"symbol-9999","terminal":"1"}}))), json!({"pad":null}));
     let mut absent_handle = params.clone();
@@ -3347,6 +3362,7 @@ fn resolve_counterparts_preserves_legacy_cross_probe_and_returns_complete_sets()
     assert_eq!(missing_handle["status"], "missing_target");
     assert_eq!(missing_handle["source"], absent_handle["source"]);
     assert_eq!(missing_handle["terminals"], json!([]));
+    assert_eq!(missing_handle["symbol_uuids"], json!([]));
     assert_eq!(missing_handle["pads"], json!([]));
     let mut stale_handle = absent_handle.clone();
     stale_handle["expected_revision"] = json!(0);
@@ -3488,15 +3504,19 @@ fn resolve_counterparts_agrees_through_headless_and_live_dispatch() {
     let params = json!({"source":source,"expected_revision":before["revision"]});
     let actual = headless.call("project.resolve_counterparts", params.clone()).unwrap();
     assert_eq!(actual["status"], "resolved");
-    assert_eq!(actual["terminals"], json!([source]));
+    let mut listed = source.clone();
+    listed["symbol"] = json!("symbol-2");
+    assert_eq!(actual["terminals"], json!([listed]));
+    assert_eq!(actual["symbol_uuids"], json!([symbol]));
     assert_eq!(call_editor(&mut editor, &json!({"method":"project.resolve_counterparts","params":params})).unwrap(), actual);
     let forward = json!({"terminal":terminal});
     let linked = headless.call("project.cross_probe", forward.clone()).unwrap();
     assert_eq!(linked["pad"]["pad"], "2");
     assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":forward})).unwrap(), linked);
     let back = json!({"pad":linked["pad"]});
-    assert_eq!(headless.call("project.cross_probe", back.clone()).unwrap()["terminal"], terminal);
-    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":back})).unwrap()["terminal"], terminal);
+    let reverse = json!({"terminal":{"symbol":"symbol-2","terminal":"1"},"symbol_uuid":symbol});
+    assert_eq!(headless.call("project.cross_probe", back.clone()).unwrap(), reverse);
+    assert_eq!(call_editor(&mut editor, &json!({"method":"project.cross_probe","params":back})).unwrap(), reverse);
     // During the compatibility window, cross_probe also accepts a canonical symbol display handle.
     let handle = json!({"terminal":{"symbol":"symbol-2","terminal":"1"}});
     assert_eq!(headless.call("project.cross_probe", handle.clone()).unwrap(), linked);

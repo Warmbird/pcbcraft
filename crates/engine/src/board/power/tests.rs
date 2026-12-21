@@ -747,6 +747,28 @@ pub(crate) mod command {
             (membership, pads, target)
         }
 
+        /// The same net addressed through its anchor, whose owner is named by permanent UUID.
+        pub(crate) fn derived_uuid_target(session: &crate::Session, persistent: &Value) -> Value {
+            let project = session.project().unwrap();
+            let record = project.net_registry.records.iter().find(|record| json!(record.id) == persistent["net"]).unwrap();
+            let anchor = record.primary.command_value(project).unwrap();
+            assert!(uuid::Uuid::parse_str(anchor["object"].as_str().unwrap()).is_ok(), "{anchor}");
+            json!({"kind":"derived","anchor":anchor})
+        }
+
+        /// An observer that keeps each committed command with its parameters, in order.
+        #[derive(Debug, Default)]
+        pub(crate) struct CommittedLog(pub(crate) std::sync::Mutex<Vec<(String, Value)>>);
+
+        impl crate::edits::EditObserver for CommittedLog {
+            /// History roots are not part of this log.
+            fn opened(&self, _: std::sync::Arc<crate::Project>) {}
+            /// Keep the command and the parameters exactly as they were reported.
+            fn committed(&self, edit: crate::edits::CommittedEdit) {
+                self.0.lock().unwrap().push((edit.command, edit.params));
+            }
+        }
+
         /// Route a U-shaped 0.2 mm path between the outer pads of the chosen net.
         pub(crate) fn routed_path() -> (crate::Session, Value, Value, Value, Value) {
             let mut session = routed_fixture();

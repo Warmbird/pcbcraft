@@ -10483,7 +10483,7 @@ impl Session {
             let before = self.revision();
             let result = self.adopt_lifecycle(params)?;
             if self.revision() != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(result);
         }
@@ -10500,7 +10500,7 @@ impl Session {
         }
         if matches!(id, kicad_import::IMPORT | altium_import::IMPORT) {
             let report = self.import_schematic(id, params)?;
-            self.report_committed(id, params);
+            self.report_committed(id, request_params);
             return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
         if id == COMPLETE_PACKAGES {
@@ -10705,7 +10705,7 @@ impl Session {
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
-            return self.measure_routes_query(params);
+            return self.measure_routes_query(params, request_params);
         }
         if id == board::matching_groups::report::REPORT {
             self.validate_project_command(id, params)?;
@@ -10729,7 +10729,7 @@ impl Session {
         }
         if id == board::route_quality::ROUTE_QUALITY {
             self.validate_project_command(id, params)?;
-            return self.route_quality_query(params);
+            return self.route_quality_query(params, request_params);
         }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
@@ -10794,7 +10794,7 @@ impl Session {
             let before = self.revision;
             let report = self.edit_matching_group(id, params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
@@ -10824,7 +10824,7 @@ impl Session {
             let before = self.revision;
             let report = self.set_rating_rules(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
@@ -10848,7 +10848,7 @@ impl Session {
             let before = self.revision;
             let report = self.set_outline_dimension(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
@@ -10857,7 +10857,7 @@ impl Session {
             let before = self.revision;
             let report = self.choose_test_points(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
@@ -10866,7 +10866,7 @@ impl Session {
             let before = self.revision;
             let report = self.edit_outline_corners(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
@@ -10875,46 +10875,46 @@ impl Session {
             let before = self.revision;
             let report = self.import_artwork(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(report);
         }
         if id == MERGE_TRACKS {
-            return self.merge_tracks(params);
+            return self.merge_tracks(request_params);
         }
         if id == REPLACE_TRACK_PATH {
-            return self.replace_track_path(params);
+            return self.replace_track_path(request_params);
         }
         if matches!(id, board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE) {
             return self.route_radius(
                 if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
-                params,
+                request_params,
             );
         }
         if id == STRAIGHTEN_TRACKS {
-            return self.straighten_tracks(params);
+            return self.straighten_tracks(request_params);
         }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
-            return self.tune_track_length(params);
+            return self.tune_track_length(request_params);
         }
         if id == TUNE_PAIR_LENGTH {
             self.validate_project_command(id, params)?;
-            return self.tune_pair_length(params);
+            return self.tune_pair_length(request_params);
         }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
-            return self.route_pair(params);
+            return self.route_pair(request_params);
         }
         if id == ROUTE_BUNDLE {
             self.validate_project_command(id, params)?;
-            return self.route_bundle(params);
+            return self.route_bundle(request_params);
         }
         if id == UNROUTE_CONNECTION {
-            return self.unroute_connection(params);
+            return self.unroute_connection(request_params);
         }
         if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
-            return self.plan_pads(id, params);
+            return self.plan_pads(id, request_params);
         }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
@@ -10933,7 +10933,7 @@ impl Session {
         }
         if id == part_instances::PLACE_PART {
             let before = self.newest_part();
-            self.apply(id, params)?;
+            self.apply(id, request_params)?;
             let mut result = self.inspect();
             if let Some(placed) = self.placed_part(before) {
                 result["placed_part"] = placed;
@@ -10965,7 +10965,7 @@ impl Session {
             let before = self.revision;
             let reply = self.apply_plane_zone(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(reply);
         }
@@ -10974,7 +10974,7 @@ impl Session {
             let before = self.revision;
             let result = self.set_outline_from_drawings(params)?;
             if self.revision != before {
-                self.report_committed(id, params);
+                self.report_committed(id, request_params);
             }
             return Ok(result);
         }
@@ -12413,7 +12413,7 @@ impl Session {
                 self.inspect_model_states(params)?;
             }
             board::route_length::MEASURE_ROUTES => {
-                self.measure_routes_query(params)?;
+                self.measure_routes_query(params, params)?;
             }
             board::matching_groups::report::REPORT => {
                 self.matching_group_report(params)?;
@@ -12431,7 +12431,7 @@ impl Session {
                 self.height_check(params)?;
             }
             board::route_quality::ROUTE_QUALITY => {
-                self.route_quality_query(params)?;
+                self.route_quality_query(params, params)?;
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;

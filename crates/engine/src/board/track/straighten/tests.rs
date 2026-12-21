@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     board::{
-        power::tests::command::drop_command::net_pads,
+        power::tests::command::drop_command::{CommittedLog, derived_uuid_target, net_pads},
         track::tests::{copper_layers, routed_fixture, view},
     },
     persistence::{decode_documents, encode_documents},
@@ -201,6 +201,38 @@ fn detoured_net() -> (Session, [Point; 2], Value) {
     let bump = [at(middle - MM, 4), at(middle - MM, 8), at(middle + MM, 8), at(middle + MM, 4)];
     route(&mut s, &[&[a, at(a.x_nm, 4)], bump.as_slice(), &[at(b.x_nm, 4), b]].concat());
     (s, [a, b], target)
+}
+
+/// A net named through the permanent UUID of its anchor's owner is resolved once, with or
+/// without display handles accepted, and the edit observer hears the request as it was sent.
+/// A dry run is not reported.
+#[test]
+fn a_uuid_net_target_is_resolved_once_and_reported_as_sent() {
+    use crate::identity::AddressMode;
+    for mode in [AddressMode::HandleOrUuid, AddressMode::UuidOnly] {
+        for via_execute in [true, false] {
+            let (mut s, _, persistent) = detoured_net();
+            let target = derived_uuid_target(&s, &persistent);
+            s.set_address_mode(mode);
+            let log = std::sync::Arc::new(CommittedLog::default());
+            s.observe_edits(Some(log.clone()));
+            let revision = s.revision();
+            let mut request = json!({"target":target,"dry_run":true,"expected_revision":revision});
+            let mut send = |request: &Value| {
+                if via_execute {
+                    s.execute(STRAIGHTEN_TRACKS, request).unwrap();
+                } else {
+                    s.apply(STRAIGHTEN_TRACKS, request).unwrap();
+                }
+                s.revision()
+            };
+            assert_eq!(send(&request), revision);
+            assert!(log.0.lock().unwrap().is_empty(), "a dry run is not an edit");
+            request["dry_run"] = json!(false);
+            assert_eq!(send(&request), revision + 1);
+            assert_eq!(*log.0.lock().unwrap(), [(STRAIGHTEN_TRACKS.to_owned(), request)], "via_execute={via_execute}");
+        }
+    }
 }
 
 /// A shortcut keeps the edge clearance of its net class, not only the board's own.

@@ -95,12 +95,6 @@ impl CommandTerminal {
     pub fn resolve(self, project: &Project) -> Option<Terminal> {
         Some(Terminal::from_token(self.symbol.resolve(project)?, self.number))
     }
-
-    /// Emit the permanent address from an engine-resolved terminal.
-    pub fn inspect(project: &Project, terminal: Terminal) -> Option<Value> {
-        let symbol = project.object_uuid(Kind::Symbol, terminal.symbol)?;
-        Some(json!({"symbol":symbol,"terminal":terminal.number()}))
-    }
 }
 
 impl Source {
@@ -215,22 +209,13 @@ impl Counterparts {
         value
     }
 
-    /// Reuse the resolved status and pads but serialize every schematic address by UUID.
+    /// The query data with the source as the caller addressed it, plus `symbol_uuids`: the
+    /// permanent UUID of each symbol in `terminals`, in the same order. The terminals keep the
+    /// strict address shape, so each one is a valid `source` again.
     fn inspect_command(&self, project: &Project, source: &Value) -> Value {
         let mut value = self.inspect();
         value["source"] = source.clone();
-        value["terminals"] = json!(
-            self.terminals
-                .iter()
-                .filter_map(|target| {
-                    let mut terminal = CommandTerminal::inspect(project, target.terminal)?;
-                    terminal["kind"] = json!("terminal");
-                    terminal["project"] = json!(target.sheet.project);
-                    terminal["sheet"] = json!(target.sheet.sheet);
-                    Some(terminal)
-                })
-                .collect::<Vec<_>>()
-        );
+        value["symbol_uuids"] = json!(self.terminals.iter().map(|target| project.terminal_symbol_uuid(target.terminal)).collect::<Vec<_>>());
         value
     }
 }

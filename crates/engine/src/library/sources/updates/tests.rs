@@ -116,7 +116,8 @@ fn available_revisions_lists_exactly_two_of_three_without_editing() {
     let catalog_generation = session.libraries().generation();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     let instances = instance_uuids(&before);
-    assert_eq!(report["outdated_instances"], json!(&instances[..2]));
+    assert_eq!(report["outdated_instances"], json!(before.components().take(2).map(|part| part.id()).collect::<Vec<_>>()));
+    assert_eq!(report["outdated_instance_uuids"], json!(&instances[..2]));
     assert_eq!(report["instances"].as_array().unwrap().len(), 3);
     for row in &report["instances"].as_array().unwrap()[..2] {
         assert_eq!(row["items"][0]["status"], "Update available");
@@ -245,8 +246,11 @@ fn available_revisions_finds_newer_candidates_without_the_pinned_source() {
     assert_eq!(missing, format!("Unavailable Symbol {}/{} r1.", key.library, key.id));
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     let instance = instance_uuids(session.project().unwrap())[0];
-    assert_eq!(report["outdated_instances"], json!([instance]));
-    assert_eq!(report["instances"][0]["part_instance"], json!(instance));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance]));
+    assert_eq!(report["instances"][0]["part_instance_uuid"], json!(instance));
+    let handle = session.project().unwrap().components().next().unwrap().id();
+    assert_eq!(report["instances"][0]["part_instance"], json!(handle));
+    assert_eq!(report["outdated_instances"], json!([handle]));
     let row = &report["instances"][0]["items"][0];
     assert_eq!(row["pinned"], json!(key));
     assert_eq!(row["status"], "Update available");
@@ -633,7 +637,7 @@ fn available_revisions_checks_shared_dependency_content_after_source_replacement
     assert_eq!(row["latest"]["revision"], 2);
     assert_eq!(row["latest_digest"].as_str().unwrap().len(), 64);
     assert!(row["diagnostic"].is_null());
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance]));
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(encode_documents(snapshot).unwrap(), saved);
 }
@@ -719,7 +723,7 @@ fn available_revisions_includes_standalone_footprint_choices() {
         )
         .unwrap();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance]));
     let items = report["instances"][0]["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["pinned"], json!(current));
@@ -770,7 +774,7 @@ fn available_revisions_uses_owning_parts_and_surfaces_unresolved_latest() {
     documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance_uuids(&before)[0]]));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance_uuids(&before)[0]]));
     assert_eq!(report["instances"][0]["items"][0]["latest"]["revision"], 2);
     part.revision = 3;
     part.symbol.as_mut().unwrap().revision = 99;
@@ -937,7 +941,8 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     let revisions = |project: &Project| project.components().map(|component| component.definition.revision()).collect::<Vec<_>>();
     assert_eq!(revisions(&session.snapshot().unwrap()), [2, 1]);
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([uuids[1]]));
+    assert_eq!(report["outdated_instances"], json!([ids[1]]));
+    assert_eq!(report["outdated_instance_uuids"], json!([uuids[1]]));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
@@ -963,7 +968,7 @@ fn adoption_advances_a_generic_part_to_its_redrawn_symbol() {
     let instance = first.id();
     let instance_uuid = before.object_uuid(crate::identity::Kind::PartInstance, first.ordinal).unwrap().to_string();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance_uuid]));
     let changes = adopt(&mut session, &[instance]);
     assert_eq!(
         changes[0]["fields"],
@@ -1150,7 +1155,7 @@ fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
     let instance_uuid = before.object_uuid(crate::identity::Kind::PartInstance, instance.ordinal).unwrap().to_string();
     let instance = instance.id();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
+    assert_eq!(report["outdated_instance_uuids"], json!([instance_uuid]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("orderable selection names the old exact generic part revision"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));

@@ -5,7 +5,7 @@ use super::MEASURE_ROUTES;
 use crate::{
     ADD_TRACKS, ADD_VIA, CommandError, SET_FOOTPRINT_TRANSFORM, Session,
     board::{
-        power::tests::command::drop_command::{known_thickness, net_pads, routed_path, zone_fed_net},
+        power::tests::command::drop_command::{derived_uuid_target, known_thickness, net_pads, routed_path, zone_fed_net},
         track::tests::{copper_layers, routed_fixture, view},
     },
     schematic::Point,
@@ -43,6 +43,19 @@ fn route(session: &mut Session, layer: uuid::Uuid, points: &[Point]) {
 /// Read an integer length field.
 fn nm(value: &Value) -> i64 {
     value.as_i64().unwrap_or_else(|| panic!("not a length: {value}"))
+}
+
+/// The reply names the net by the target as it was sent, with the anchor's owner as a permanent
+/// UUID, and measures the same copper as the net's saved identity.
+#[test]
+fn the_report_echoes_a_uuid_net_target() {
+    let (mut session, _, _, _, persistent) = routed_path();
+    let target = derived_uuid_target(&session, &persistent);
+    let expected = measure(&mut session, &persistent, None).unwrap()["route_length"].clone();
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    let report = measure(&mut session, &target, None).unwrap()["route_length"].clone();
+    assert_eq!(report["net"]["target"], target);
+    assert_eq!(report["totals"], expected["totals"]);
 }
 
 /// The issue's repro: three segments on top, a via and one segment on the back

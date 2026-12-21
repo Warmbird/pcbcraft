@@ -250,7 +250,10 @@ This build serves API 4 only. With that pin or without a pin, project commands
 accept permanent schematic `uuid` values alongside display handles and numeric
 net-anchor owners. Discovery marks the legacy `anyOf` arm with
 `"deprecated": true`. Using that form produces no execution warning. Prefer
-the canonical lowercase UUID from inspection. Window selection still uses display
+the canonical lowercase UUID from inspection. Replies keep display handles in their
+existing fields and give the permanent UUID in a field beside them, such as
+`part_instance_uuid` or `symbol_uuid`. Net anchors are the exception: `object` in an
+inspected anchor is the owner's UUID, where earlier builds gave its number. Window selection still uses display
 handles; see [object identity](../formats/object-identity.md#gaps-and-limits).
 
 A known, routable project, window or `ui.` command with a version this build does

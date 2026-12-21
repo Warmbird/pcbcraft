@@ -5,7 +5,7 @@ use super::ROUTE_QUALITY;
 use crate::{
     ADD_TRACKS, ADD_VIA, Session,
     board::{
-        power::resolve_net_membership,
+        power::{resolve_net_membership, tests::command::drop_command::derived_uuid_target},
         track::tests::{copper_layers, routed_fixture, view},
     },
     nets::{ClassTarget, State},
@@ -98,6 +98,23 @@ fn items(finding: &Value) -> Vec<String> {
     let mut ids: Vec<String> = finding["items"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect();
     ids.sort();
     ids
+}
+
+/// The reply repeats the net target as it was sent, with the anchor's owner as a permanent
+/// UUID, and reports the same nets as the saved identity. A whole-board report has no target.
+#[test]
+fn the_report_echoes_a_uuid_net_target() {
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let [_, (persistent, pads)] = nets(&session);
+    route_clean(&mut session, front, &pads);
+    let target = derived_uuid_target(&session, &persistent);
+    let expected = report(&mut session, json!({"target":persistent}));
+    session.set_address_mode(crate::identity::AddressMode::UuidOnly);
+    let reply = report(&mut session, json!({"target":target}));
+    assert_eq!(reply["target"], target);
+    assert_eq!(reply["nets"], expected["nets"]);
+    assert_eq!(report(&mut session, json!({}))["target"], json!(null));
 }
 
 /// One clean net and one net with a dangling stub, a via pair hopping to the

@@ -1378,7 +1378,9 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
             )
             .ok_or_else(|| invalid("invalid board pad"))?
             .on_board(board.board);
-            Ok(json!({"terminal":project.terminal_for_pad(pad).and_then(|terminal| CommandTerminal::inspect(project, terminal))}))
+            let Some(terminal) = project.terminal_for_pad(pad) else { return Ok(json!({"terminal":null})) };
+            // The terminal keeps its strict address shape, so the symbol's UUID stands beside it.
+            Ok(json!({"terminal":terminal.inspect(),"symbol_uuid":project.terminal_symbol_uuid(terminal)}))
         }
         _ => Err(invalid("provide either a terminal or a pad")),
     }

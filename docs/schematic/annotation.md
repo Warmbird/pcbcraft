@@ -45,8 +45,9 @@ Explicit offsets are transformed with symbol rotation and mirroring.
 An automatic anchor is above a horizontal symbol body or to the right of a
 vertical one. Zoom does not change the anchor or the order.
 
-Each row gives the permanent `part_instance` UUID, the representative `symbol` UUID,
-its `sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
+Each row gives the `part_instance` and the representative `symbol` as display
+handles, their permanent UUIDs in `part_instance_uuid` and `symbol_uuid`, its
+`sheet` and `occurrence` UUIDs, `sheets` with every sheet that holds a unit
 of the part in project order (also outside a sheet scope, because Apply renames
 the shared designator of every unit), its selected reference point `at` in
 integer nanometers, `locked`, and the `current` and `proposed` designators. A

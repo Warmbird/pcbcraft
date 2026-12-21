@@ -100,10 +100,11 @@ fn available_revisions_and_where_used_match_live_and_headless() {
     let headless_report = headless.call("engine.execute", query.clone()).unwrap();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
-    // Instances are reported by the permanent UUIDs that inspection shows and commands accept.
+    // Instances are reported by the display handles and permanent UUIDs that inspection shows.
     let components = before["project"]["components"].as_array().unwrap();
-    let ids: Vec<_> = components.iter().take(2).map(|component| component["uuid"].clone()).collect();
-    assert_eq!(live_report["outdated_instances"], json!(ids));
+    let column = |field: &str| components.iter().take(2).map(|component| component[field].clone()).collect::<Vec<_>>();
+    assert_eq!(live_report["outdated_instances"], json!(column("id")));
+    assert_eq!(live_report["outdated_instance_uuids"], json!(column("uuid")));
     assert_eq!(live_report["board"], json!(snapshot.board_target().unwrap().board));
     let command = body(&call(&mut server(), "describe_command", json!({"command":WHERE_USED})));
     assert_eq!(command["params"]["required"], json!(["library", "kind", "definition", "definition_revision"]));
@@ -112,7 +113,7 @@ fn available_revisions_and_where_used_match_live_and_headless() {
         "library":item.library,"kind":"symbol","definition":item.id,"definition_revision":item.revision}});
     let live_uses = call_editor(&mut editor, &json!({"method":"engine.execute","params":where_used})).unwrap();
     assert_eq!(headless.call("engine.execute", where_used).unwrap(), live_uses);
-    // Where-used rows keep naming part instances by display handle; only the revision report moved to UUIDs.
+    // Where-used rows name part instances by the same display handles.
     let handles: Vec<_> = snapshot.components().take(2).map(|instance| instance.id()).collect();
     assert_eq!(live_uses["instances"].as_array().unwrap().iter().map(|row| row["part_instance"].as_str().unwrap()).collect::<Vec<_>>(), handles);
     assert_eq!(live_uses["newest_revision"], false);
@@ -300,7 +301,8 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
     assert_eq!(live_report["delta"]["pads"][0]["center_shift_nm"], 200_000.0);
-    assert_eq!(live_report["part_instance"], component);
+    assert_eq!(live_report["part_instance_uuid"], component);
+    assert_eq!(live_report["part_instance"], snapshot.components().next().unwrap().id());
 
     let mut read_only = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()));
     read_only.install_fixture_source("test", &documents);

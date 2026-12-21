@@ -674,8 +674,9 @@ impl Session {
     /// whose location lies in the box; `limit` (default 100, at most 500) bounds
     /// both the findings and the net rows, with totals and omitted counts
     /// reported. Boards with teardrops are refused as unavailable. The result
-    /// remains available when MCP suppresses ordinary project inspection.
-    pub(crate) fn route_quality_query(&self, params: &Value) -> Result<Value, CommandError> {
+    /// remains available when MCP suppresses ordinary project inspection. `params` hold resolved
+    /// addresses; the report echoes the target in `request_params`, as the caller sent it.
+    pub(crate) fn route_quality_query(&self, params: &Value, request_params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
@@ -755,7 +756,7 @@ impl Session {
             "route_quality": {
                 "version": REPORT_VERSION,
                 "board": board,
-                "target": params.get("target"),
+                "target": request_params.get("target"),
                 "region": params.get("region"),
                 "nets": rows,
                 "net_total": net_total,
