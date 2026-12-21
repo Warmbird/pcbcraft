@@ -499,9 +499,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
-            Self::ComponentClearance => {
-                session.component_clearance_job(params).map(|job| RemoteCheckJob::ComponentClearance(Box::new(job)))
-            }
+            Self::ComponentClearance => session.component_clearance_job(params).map(|job| RemoteCheckJob::ComponentClearance(Box::new(job))),
         }
     }
 }
@@ -802,9 +800,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
-            Self::ComponentClearance(job) => {
-                Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::ComponentClearance))
-            }
+            Self::ComponentClearance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::ComponentClearance)),
         }
     }
 

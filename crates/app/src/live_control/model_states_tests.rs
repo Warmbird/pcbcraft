@@ -20,7 +20,11 @@ fn deferred_component_clearance_check_returns_the_shared_read_only_report() {
     edit(&mut app.session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     edit(&mut app.session, PLACE_RESISTOR, json!({"x_nm":10_000_000,"y_nm":0}));
     let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
-    edit(&mut app.session, PLACE_FOOTPRINT, json!({"symbol":symbols[0],"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    edit(
+        &mut app.session,
+        PLACE_FOOTPRINT,
+        json!({"symbol":symbols[0],"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}),
+    );
     edit(
         &mut app.session,
         PLACE_FOOTPRINT,

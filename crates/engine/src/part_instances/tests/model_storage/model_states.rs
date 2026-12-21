@@ -334,11 +334,9 @@ fn bound_step_component_clearance_distinguishes_modes_heights_and_geometry_state
     if !pcbcraft_geometry::HAS_STEP_KERNEL {
         return;
     }
-    let cube_step = pcbcraft_geometry::write_step(
-        "cube",
-        &[pcbcraft_geometry::Body::cuboid("cube", [0, 0, 0], [1_000_000, 1_000_000, 1_000_000]).unwrap()],
-    )
-    .unwrap();
+    let cube_step =
+        pcbcraft_geometry::write_step("cube", &[pcbcraft_geometry::Body::cuboid("cube", [0, 0, 0], [1_000_000, 1_000_000, 1_000_000]).unwrap()])
+            .unwrap();
     let refused = refused_solid();
     let parts = [
         Part { id: "top-a", model: bound("cube") },

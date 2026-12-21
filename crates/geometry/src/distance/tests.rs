@@ -131,7 +131,10 @@ fn horizontal_minimum_ignores_vertical_separation_for_analytic_and_step_bodies()
     );
     assert_eq!(
         horizontal_minimum(Placed(&lower), Placed(&offset)).unwrap(),
-        Distance::Analytic(Measurement { distance_nm: 500_000, on_subject_nm: [MM, 0, MM], on_reference_nm: [1_500_000, 0, 3 * MM] }, Relation::Separated)
+        Distance::Analytic(
+            Measurement { distance_nm: 500_000, on_subject_nm: [MM, 0, MM], on_reference_nm: [1_500_000, 0, 3 * MM] },
+            Relation::Separated
+        )
     );
     assert_eq!(horizontal_minimum(Placed(&lower), Missing).unwrap(), Distance::Missing);
     assert_eq!(horizontal_minimum(Unsupported, Missing).unwrap(), Distance::Missing);

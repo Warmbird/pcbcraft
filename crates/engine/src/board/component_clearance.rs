@@ -13,8 +13,8 @@
 
 use super::{
     model_pose::{
-        PayloadFault, SelectedFootprintModel, embedded_payload, imported_model_to_footprint_transform,
-        model_to_footprint_transform, placement_world_pose, select_footprint_model,
+        PayloadFault, SelectedFootprintModel, embedded_payload, imported_model_to_footprint_transform, model_to_footprint_transform,
+        placement_world_pose, select_footprint_model,
     },
     setup::Side,
     view::{BoardTarget, BoardView},
@@ -207,13 +207,7 @@ pub enum PairOutcomeKind {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum PairOutcome {
     /// Both components have construction-proven analytic geometry and satisfy the rule.
-    VerifiedClear {
-        distance_nm: i64,
-        horizontal_distance_nm: i64,
-        vertical_gap_nm: i64,
-        on_first_nm: [i64; 3],
-        on_second_nm: [i64; 3],
-    },
+    VerifiedClear { distance_nm: i64, horizontal_distance_nm: i64, vertical_gap_nm: i64, on_first_nm: [i64; 3], on_second_nm: [i64; 3] },
     /// Analytic geometry violates the required clearance or penetrates.
     Violation {
         relation: ContactRelation,
@@ -225,13 +219,7 @@ pub enum PairOutcome {
         on_second_nm: [i64; 3],
     },
     /// Mesh-estimated geometry passes the threshold; explicitly NOT a verified analytic pass.
-    ApproximateClear {
-        distance_nm: i64,
-        horizontal_distance_nm: i64,
-        vertical_gap_nm: i64,
-        on_first_nm: [i64; 3],
-        on_second_nm: [i64; 3],
-    },
+    ApproximateClear { distance_nm: i64, horizontal_distance_nm: i64, vertical_gap_nm: i64, on_first_nm: [i64; 3], on_second_nm: [i64; 3] },
     /// Mesh-estimated geometry falls below the threshold; explicitly approximate.
     ApproximateViolation {
         distance_nm: i64,
@@ -588,8 +576,11 @@ fn evaluate_body_pair(a: &Body, b: &Body, rule: ComponentClearanceRule) -> PairO
                         }
                     } else {
                         let z_disjoint_or_touching = bbox_a.max_nm[2] <= bbox_b.min_nm[2] || bbox_b.max_nm[2] <= bbox_a.min_nm[2];
-                        let required_nm =
-                            if mh.distance_nm == 0 && relh == Relation::Penetrating && z_disjoint_or_touching { vertical_gap_nm } else { rule.min_clearance_nm };
+                        let required_nm = if mh.distance_nm == 0 && relh == Relation::Penetrating && z_disjoint_or_touching {
+                            vertical_gap_nm
+                        } else {
+                            rule.min_clearance_nm
+                        };
                         PairOutcome::Violation {
                             relation: rel3d.into(),
                             distance_nm: m3d.distance_nm,
@@ -710,8 +701,7 @@ fn evaluate_component_pair(
     }
     let mut result = worst?;
     // A multi-body component with any mesh-estimated sub-body must never certify VerifiedClear.
-    if any_approximate
-        && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
+    if any_approximate && let PairOutcome::VerifiedClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm } = result
     {
         result = PairOutcome::ApproximateClear { distance_nm, horizontal_distance_nm, vertical_gap_nm, on_first_nm, on_second_nm };
     }
@@ -827,10 +817,8 @@ impl BoardView<'_> {
         let board = project.board_view(self.target).ok_or("unknown component clearance board")?;
         let selection = select_scoped(project, board, rule)?;
         let declared_thickness_nm = project.board.setup.as_ref().and_then(|setup| setup.stackup().finished_thickness_nm);
-        let geometries: Vec<ComponentGeometry<'a>> =
-            selection.components.iter().map(|c| geometry(board.target, &c.footprint)).collect();
-        build_report(board, rule, &selection, &geometries, declared_thickness_nm, None)
-            .ok_or_else(|| "component clearance check canceled".into())
+        let geometries: Vec<ComponentGeometry<'a>> = selection.components.iter().map(|c| geometry(board.target, &c.footprint)).collect();
+        build_report(board, rule, &selection, &geometries, declared_thickness_nm, None).ok_or_else(|| "component clearance check canceled".into())
     }
 }
 
@@ -887,12 +875,7 @@ fn read_exact_step_bodies(bytes: &[u8]) -> Result<Vec<Body>, AssetLoadError> {
     read.placed_bodies().map_err(|err| AssetLoadError::Unsupported(err.to_string()))
 }
 
-fn capture_component_geometry(
-    project: &Project,
-    catalog: &Catalog,
-    footprint_id: &str,
-    declared_thickness_nm: Option<i64>,
-) -> CapturedGeometry {
+fn capture_component_geometry(project: &Project, catalog: &Catalog, footprint_id: &str, declared_thickness_nm: Option<i64>) -> CapturedGeometry {
     let Some(footprint) = project.board.footprints().iter().find(|f| format!("footprint-{}", f.id) == footprint_id) else {
         return CapturedGeometry::Missing("placement is no longer on the board".into());
     };
@@ -1192,12 +1175,7 @@ mod tests {
         let gap_fail = check_pair(tighter, &gap_half_mm);
         assert!(matches!(
             gap_fail.findings[0].outcome,
-            PairOutcome::Violation {
-                relation: ContactRelation::Separated,
-                distance_nm: 500_000,
-                required_nm: 600_000,
-                ..
-            }
+            PairOutcome::Violation { relation: ContactRelation::Separated, distance_nm: 500_000, required_nm: 600_000, .. }
         ));
 
         // Touching fails for positive clearance, passes for zero clearance; penetrating fails even for zero clearance.
@@ -1225,10 +1203,8 @@ mod tests {
             finite_pass.findings[0].outcome,
             PairOutcome::VerifiedClear { distance_nm: 1_000_000, horizontal_distance_nm: 0, vertical_gap_nm: 1_000_000, .. }
         ));
-        let finite_fail = check_pair(
-            ComponentClearanceRule { vertical: VerticalMode::Finite { vertical_gap_nm: 1_500_000 }, ..rule_half },
-            &stacked_1mm_gap,
-        );
+        let finite_fail =
+            check_pair(ComponentClearanceRule { vertical: VerticalMode::Finite { vertical_gap_nm: 1_500_000 }, ..rule_half }, &stacked_1mm_gap);
         assert!(matches!(
             finite_fail.findings[0].outcome,
             PairOutcome::Violation {
@@ -1412,7 +1388,8 @@ mod tests {
         let mut session = routed_fixture();
         let before = session.inspect();
         let board_id = view(&session).target.board;
-        let params = json!({"board":board_id,"min_clearance_nm":500_000,"vertical_mode":"finite","vertical_gap_nm":1_000_000,"max_height_nm":3_000_000});
+        let params =
+            json!({"board":board_id,"min_clearance_nm":500_000,"vertical_mode":"finite","vertical_gap_nm":1_000_000,"max_height_nm":3_000_000});
         let report = session.execute(CHECK_COMPONENT_CLEARANCE, &params).unwrap();
         assert_eq!(report["revision"], session.revision());
         let cc = &report["component_clearance"];
@@ -1437,8 +1414,14 @@ mod tests {
             json!({"min_clearance_nm":500_000,"first":{"area":{"min":{"x_nm":10,"y_nm":0},"max":{"x_nm":10,"y_nm":10}}}}),
             json!({"min_clearance_nm":500_000,"first":{"group":Uuid::from_u128(1)}}),
         ] {
-            assert!(matches!(session.execute(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))), "expected InvalidParams for {bad}");
-            assert!(matches!(session.apply(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))), "expected InvalidParams for {bad}");
+            assert!(
+                matches!(session.execute(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))),
+                "expected InvalidParams for {bad}"
+            );
+            assert!(
+                matches!(session.apply(CHECK_COMPONENT_CLEARANCE, &bad), Err(CommandError::InvalidParams(_))),
+                "expected InvalidParams for {bad}"
+            );
         }
         assert_eq!(session.inspect(), before);
     }
