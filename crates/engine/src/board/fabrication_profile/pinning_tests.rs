@@ -147,20 +147,15 @@ fn pinned_floor_applies_despite_preference_conflict_in_live_and_full_queries() {
     let (mut session, board) = project_with_board();
     for (name, kind, value_nm) in [("Min width", "min_track_width_nm", 150_000), ("Preferred width", "preferred_track_width_nm", 100_000)] {
         let revision = session.revision();
-        session
-            .apply(
-                crate::design_rules::CREATE,
-                &json!({"expected_revision":revision,"definition":{"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}}),
-            )
-            .unwrap();
+        let definition = json!({"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        session.apply(crate::design_rules::CREATE, &json!({"expected_revision":revision,"definition":definition})).unwrap();
     }
     let id = Uuid::from_u128(0xfab1);
     set_profile(&mut session, id, sample_profile_json(id, 1, "Standard", 200_000)).unwrap();
     pin_profile(&mut session, board, json!({"profile":id,"revision":1})).unwrap();
 
-    let project = session.project().unwrap();
     for (mode, mode_name) in [(crate::design_rules::Mode::Live, "live"), (crate::design_rules::Mode::Full, "full")] {
-        let resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::MinTrackWidthNm, mode).unwrap();
+        let resolved = session.project().unwrap().resolve_design_limit(board, None, crate::net_classes::Property::MinTrackWidthNm, mode).unwrap();
         assert_eq!(resolved.resolution.winner.unwrap().value_nm, 150_000);
         assert_eq!(resolved.resolution.conflicts.len(), 1);
         assert_eq!(resolved.resolution.contributors.len(), 2);
@@ -177,7 +172,8 @@ fn pinned_floor_applies_despite_preference_conflict_in_live_and_full_queries() {
         assert_eq!(result["effective"]["fabrication_profile"]["profile"], json!(id));
         assert_eq!(result["effective"]["fabrication_profile"]["revision"], 1);
 
-        let pref_resolved = project.resolve_design_limit(board, None, crate::net_classes::Property::PreferredTrackWidthNm, mode).unwrap();
+        let pref_resolved =
+            session.project().unwrap().resolve_design_limit(board, None, crate::net_classes::Property::PreferredTrackWidthNm, mode).unwrap();
         assert!(pref_resolved.resolution.winner.is_none());
         assert_eq!(pref_resolved.resolution.conflicts.len(), 1);
         assert_eq!(pref_resolved.value_nm, None);
@@ -190,12 +186,8 @@ fn pinned_minimum_exceeding_scoped_maximum_reports_conflict_and_compatible_contr
     let (mut session, board) = project_with_board();
     for (name, kind, value_nm) in [("Min drill", "min_via_drill_nm", 100_000), ("Max drill", "max_via_drill_nm", 200_000)] {
         let revision = session.revision();
-        session
-            .apply(
-                crate::design_rules::CREATE,
-                &json!({"expected_revision":revision,"definition":{"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}}}),
-            )
-            .unwrap();
+        let definition = json!({"name":name,"kind":kind,"scope":{},"value_nm":value_nm,"priority":0,"enabled":{"live":true,"full":true}});
+        session.apply(crate::design_rules::CREATE, &json!({"expected_revision":revision,"definition":definition})).unwrap();
     }
 
     // Incompatible pinned floor: plated tool drill minimum 250_000 > scoped max_via_drill_nm 200_000.

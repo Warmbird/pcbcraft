@@ -83,7 +83,7 @@ fn combine<'a>(rules: &[&'a Rule]) -> Option<&'a Rule> {
 impl Project {
     /// Resolve one dimension for a board object without changing the authored rule or board defaults.
     pub fn resolve_design_limit(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<LimitResolution<'_>, CommandError> {
-        let (view, groups) = self.matching_groups(board, net, kind, mode)?;
+        let (view, groups) = self.matching_rule_groups(board, net, kind, mode)?;
         let (resolution, unresolved) = resolve_groups(&groups, kind, view.pinned_fabrication_profile());
         if unresolved {
             return Ok(LimitResolution { resolution, value_nm: None, profile: None });
@@ -100,11 +100,17 @@ impl Project {
     /// combining ties and checking related dimensions. A kind outside [`super::RULE_KINDS`]
     /// returns `InvalidParams`; a supported kind with no matching rule gives an empty result.
     pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Resolution<'_>, CommandError> {
-        let (_, groups) = self.matching_groups(board, net, kind, mode)?;
+        let (_, groups) = self.matching_rule_groups(board, net, kind, mode)?;
         Ok(resolve_groups(&groups, kind, None).0)
     }
 
-    fn matching_groups(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<(BoardView<'_>, RuleGroups<'_>), CommandError> {
+    fn matching_rule_groups(
+        &self,
+        board: Uuid,
+        net: Option<Uuid>,
+        kind: Property,
+        mode: Mode,
+    ) -> Result<(BoardView<'_>, RuleGroups<'_>), CommandError> {
         super::validate_kind(kind).map_err(CommandError::InvalidParams)?;
         let view = self.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::NotFound(format!("Unknown board {board}.")))?;
         let mut classes = BTreeSet::new();
