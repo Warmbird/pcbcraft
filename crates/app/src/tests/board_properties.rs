@@ -1,6 +1,6 @@
 //! #281 board Properties length fields: draft ownership across revisions, selections and views,
 //! typed edits against the canonical `_nm` commands, and exact values through real files.
-use super::board_tracks::{add_track, routable, tracks, vias};
+use super::board_tracks::{add_track, routable, routable_four_layer, tracks, vias};
 use super::*;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
@@ -422,4 +422,104 @@ fn backspace_in_a_focused_field_keeps_the_board_selection() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().session.project().unwrap().boards().next().unwrap().footprints().any(|f| f.id == id));
     assert!(h.state().views.active.board.selection.contains(&id));
+}
+
+/// Selecting a named via type in Properties previews before/after endpoints and sizes through
+/// `pcb.apply_via_type` (`dry_run: true`) without mutating the board, supports Cancel, discards
+/// stale previews on a peer edit, and commits at the captured revision in one Undo step.
+#[test]
+fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
+    let mut h = routable_four_layer();
+    h.state_mut().preferences.units = Unit::Mm;
+    let ids: Vec<uuid::Uuid> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    assert_eq!(ids.len(), 4);
+    let blind_id = uuid::Uuid::from_u128(0xE102);
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .execute(
+            pcbcraft_engine::SET_VIA_TYPES,
+            &json!({
+                "via_types": [{
+                    "id": blind_id,
+                    "name": "Blind 1:2",
+                    "kind": "blind",
+                    "start": ids[0],
+                    "end": ids[1],
+                    "diameter_nm": 500_000,
+                    "drill_nm": 200_000
+                }],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":0,"y_nm":-5_080_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev}),
+    );
+    let via_id = vias(&h)[0].id;
+    let before_docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([via_id]);
+    h.run();
+
+    let open_and_pick = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Via type").click();
+        h.run();
+        // Dropdown label includes span endpoints and sizes.
+        let option = h.get_by_label_contains("Blind 1:2");
+        let label = option.accesskit_node().label().or_else(|| option.accesskit_node().value()).unwrap_or_default().to_owned();
+        assert!(label.contains("0.5") && label.contains("0.2") && label.contains("mm"), "dropdown option must include sizes: {label}");
+        assert!(label.contains("–"), "dropdown option must include span endpoints: {label}");
+        option.click();
+        h.run();
+        h.run();
+    };
+
+    // 1. Selecting a type previews without mutating the board, and Cancel discards it cleanly.
+    let rev_before = h.state().session.revision();
+    open_and_pick(&mut h);
+    assert_eq!(h.state().session.revision(), rev_before, "selecting a type must preview, not mutate");
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_some());
+    assert!(h.query_by_label("Apply via type").is_some());
+    assert!(h.query_by_label("Cancel via type").is_some());
+    click(&mut h, "Cancel via type");
+    h.run();
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
+    assert_eq!(h.state().session.revision(), rev_before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // 2. A peer edit bumps revision and automatically discards the stale preview.
+    open_and_pick(&mut h);
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_some());
+    h.state_mut().session.apply("project.rename", &json!({"name":"Peer edit"})).unwrap();
+    h.run();
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none(), "peer edit must discard stale preview");
+    assert!(h.query_by_label("Apply via type").is_none());
+    let via_after_peer = vias(&h)[0].clone();
+    assert_eq!((via_after_peer.via_type_id, via_after_peer.diameter_nm, via_after_peer.drill_nm), (None, 600_000, 300_000));
+
+    // 3. Re-previewing and confirming Apply commits atomically in one Undo step.
+    let rev_apply = h.state().session.revision();
+    let docs_before_apply = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    open_and_pick(&mut h);
+    assert_eq!(h.state().session.revision(), rev_apply);
+    click(&mut h, "Apply via type");
+    for _ in 0..8 {
+        h.run();
+        if h.state().session.revision() > rev_apply {
+            break;
+        }
+    }
+    assert_eq!(h.state().session.revision(), rev_apply + 1);
+    assert!(h.state().views.active.board.tracks.via_type_preview.is_none());
+    let applied = vias(&h).into_iter().find(|v| v.id == via_id).unwrap();
+    assert_eq!(applied.via_type_id, Some(blind_id));
+    assert_eq!((applied.diameter_nm, applied.drill_nm), (500_000, 200_000));
+    assert_eq!(applied.span.as_ref().map(|s| (s.start(), s.end())), Some((ids[0], ids[1])));
+
+    // One Undo restores the exact pre-apply board state.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before_apply);
 }

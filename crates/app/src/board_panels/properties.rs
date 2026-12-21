@@ -134,10 +134,35 @@ fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::
     (commit && degrees != model).then_some(degrees)
 }
 
+/// Revision- and selection-bound `pcb.apply_via_type` dry-run preview shown in Properties.
+#[derive(Clone, Debug)]
+pub(crate) struct ViaTypePreview {
+    pub(crate) board: uuid::Uuid,
+    pub(crate) revision: u64,
+    pub(crate) selection: std::collections::BTreeSet<uuid::Uuid>,
+    pub(crate) vias: Vec<uuid::Uuid>,
+    pub(crate) via_type_id: Option<uuid::Uuid>,
+    pub(crate) target_label: String,
+    pub(crate) report: Result<serde_json::Value, String>,
+}
+
+impl ViaTypePreview {
+    pub(crate) fn matches(&self, board: uuid::Uuid, revision: u64, selection: &std::collections::BTreeSet<uuid::Uuid>) -> bool {
+        self.board == board && self.revision == revision && self.selection == *selection
+    }
+}
+
+/// Confirm or cancel a previewed via-type change using its captured revision and selection.
+pub(super) enum ViaTypePreviewAction {
+    Apply { board: uuid::Uuid, revision: u64, vias: Vec<uuid::Uuid>, via_type_id: Option<uuid::Uuid> },
+    Cancel,
+}
+
 /// Property controls return domain edits or a captured chooser request to their owning view.
 pub(super) enum CopperAction {
     Command(&'static str, serde_json::Value),
     ChooseViaNet(Vec<uuid::Uuid>),
+    PreviewViaType { vias: Vec<uuid::Uuid>, via_type_id: Option<uuid::Uuid>, target_label: String },
 }
 
 /// The selected via when the selection holds nothing else.
@@ -491,10 +516,41 @@ fn via_protection(
     ))
 }
 
-/// Apply a named via type from Board Setup or detach the selected vias to custom geometry through
-/// `pcb.apply_via_type`. Differing type IDs show "Mixed"; an edited type whose placed geometry no
-/// longer matches shows "{name} (modified)". Publishes `{handle}:via_type`, `{handle}:via_type:{id}`
-/// and `{handle}:via_type:detach`.
+fn copper_layer_name(target: pcbcraft_engine::board::view::BoardView<'_>, id: uuid::Uuid) -> String {
+    target.layers().into_iter().find(|l| l.id == id).map_or_else(|| id.to_string(), |l| l.name)
+}
+
+fn span_endpoints_label(target: pcbcraft_engine::board::view::BoardView<'_>, start: Option<uuid::Uuid>, end: Option<uuid::Uuid>) -> String {
+    if let (Some(s), Some(e)) = (start, end) {
+        return format!("{}–{}", copper_layer_name(target, s), copper_layer_name(target, e));
+    }
+    if let Some(setup) = target.setup() {
+        let mut stack = setup.copper_stack();
+        if let Some(first) = stack.next() {
+            let last_layer = stack.last().map_or(first.layer, |c| c.layer);
+            return format!("Through ({}–{})", copper_layer_name(target, first.layer), copper_layer_name(target, last_layer));
+        }
+    }
+    "Through".to_owned()
+}
+
+fn geometry_snapshot_label(target: pcbcraft_engine::board::view::BoardView<'_>, snap: &serde_json::Value, unit: units::Unit) -> String {
+    let span = snap.get("span").and_then(serde_json::Value::as_object).and_then(|obj| {
+        let s = obj.get("start")?.as_str()?.parse::<uuid::Uuid>().ok()?;
+        let e = obj.get("end")?.as_str()?.parse::<uuid::Uuid>().ok()?;
+        Some((s, e))
+    });
+    let span_text = span_endpoints_label(target, span.map(|(s, _)| s), span.map(|(_, e)| e));
+    let diameter = snap.get("diameter_nm").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let drill = snap.get("drill_nm").and_then(serde_json::Value::as_i64).unwrap_or(0);
+    let kind_suffix = if snap.get("via_type_id").and_then(serde_json::Value::as_str).is_some() { "" } else { ", Custom" };
+    format!("{span_text}, {} / {}{kind_suffix}", units::label(diameter, unit), units::label(drill, unit))
+}
+
+/// Preview applying a named via type from Board Setup or detaching the selected vias to custom
+/// geometry through `pcb.apply_via_type` (`dry_run: true`). Differing type IDs show "Mixed"; an
+/// edited type whose placed geometry no longer matches shows "{name} (modified)". Publishes
+/// `{handle}:via_type`, `{handle}:via_type:{id}` and `{handle}:via_type:detach`.
 fn via_type(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -520,25 +576,26 @@ fn via_type(
             if all_match { name.to_owned() } else { format!("{name} (modified)") }
         }
     };
-    let mut chosen: Option<Option<uuid::Uuid>> = None;
+    let mut chosen: Option<(Option<uuid::Uuid>, String)> = None;
     ui.label("Via type");
     let response = ui
         .add_enabled_ui(!any_locked || any_typed, |ui| {
             pcbcraft_chrome::controls::Choice::from_id_salt(("via_type", salt)).selected_text(&shown).show_ui(ui, |ui| {
                 for t in types {
-                    let label = format!("{} ({} / {})", t.name, units::label(t.diameter_nm, unit), units::label(t.drill_nm, unit));
+                    let span_text = span_endpoints_label(target, Some(t.start), Some(t.end));
+                    let label = format!("{} ({}, {} / {})", t.name, span_text, units::label(t.diameter_nm, unit), units::label(t.drill_nm, unit));
                     let selected = common == Some(Some(t.id));
                     let option = ui.add_enabled(!any_locked, egui::Button::selectable(selected, label));
                     automation::publish(ui, &option, format!("{handle}:via_type:{}", t.id));
                     if option.clicked() {
-                        chosen = Some(Some(t.id));
+                        chosen = Some((Some(t.id), format!("{} ({span_text})", t.name)));
                     }
                 }
                 if any_typed {
                     let option = ui.selectable_label(false, "Detach (Custom)");
                     automation::publish(ui, &option, format!("{handle}:via_type:detach"));
                     if option.clicked() {
-                        chosen = Some(None);
+                        chosen = Some((None, "Detach (Custom)".to_owned()));
                     }
                 }
             })
@@ -547,14 +604,80 @@ fn via_type(
     response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via type"));
     automation::publish(ui, &response.response, format!("{handle}:via_type"));
     ui.end_row();
-    let target_type = chosen?;
-    Some(CopperAction::Command(
-        pcbcraft_engine::APPLY_VIA_TYPE,
-        serde_json::json!({
-            "vias": vias.iter().map(|via| via.id).collect::<Vec<_>>(),
-            "via_type_id": target_type,
-        }),
-    ))
+    let (target_type, target_label) = chosen?;
+    Some(CopperAction::PreviewViaType { vias: vias.iter().map(|via| via.id).collect(), via_type_id: target_type, target_label })
+}
+
+/// Show the revision-bound before/after geometry preview produced by `pcb.apply_via_type`
+/// (`dry_run: true`) and let the user explicitly apply or cancel at the captured revision.
+pub(super) fn via_type_preview_panel(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    preview: &ViaTypePreview,
+    unit: units::Unit,
+    view: crate::editor_view::ViewId,
+    selected: &std::collections::BTreeSet<uuid::Uuid>,
+) -> Option<ViaTypePreviewAction> {
+    super::mark_property_edit(ui);
+    let selection = egui::Id::unique((target.target, selected)).value();
+    let handle = format!("copper_properties:{}:{selection:016x}", view.0);
+    let mut action = None;
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add(egui::Label::new(format!("Via type preview: {}", preview.target_label)).wrap());
+    match &preview.report {
+        Ok(report) => {
+            let allowed = report["allowed"].as_bool().unwrap_or(false);
+            let changed = report["changed"].as_bool().unwrap_or(false);
+            if let Some(rows) = report["affected_vias"].as_array() {
+                for row in rows.iter().take(8) {
+                    let before = geometry_snapshot_label(target, &row["before"], unit);
+                    let after = geometry_snapshot_label(target, &row["after"], unit);
+                    ui.add(egui::Label::new(format!("{before} -> {after}")).wrap());
+                }
+                if rows.len() > 8 {
+                    ui.label(format!("and {} more via(s)", rows.len() - 8));
+                }
+            }
+            if !changed {
+                ui.label("Selected vias already match this via type.");
+            }
+            if !allowed {
+                for key in ["errors", "conflicts"] {
+                    if let Some(list) = report["review"][key].as_array() {
+                        for item in list {
+                            if let Some(text) = item.as_str() {
+                                ui.colored_label(ui.visuals().error_fg_color, text);
+                            }
+                        }
+                    }
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if pcbcraft_chrome::controls::named_button(ui, allowed && changed, "Apply via type", format!("{handle}:via_type:apply")).clicked() {
+                    action = Some(ViaTypePreviewAction::Apply {
+                        board: preview.board,
+                        revision: preview.revision,
+                        vias: preview.vias.clone(),
+                        via_type_id: preview.via_type_id,
+                    });
+                }
+                if pcbcraft_chrome::controls::named_button(ui, true, "Cancel via type", format!("{handle}:via_type:cancel")).clicked() {
+                    action = Some(ViaTypePreviewAction::Cancel);
+                }
+            });
+        }
+        Err(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.horizontal_wrapped(|ui| {
+                let _ = pcbcraft_chrome::controls::named_button(ui, false, "Apply via type", format!("{handle}:via_type:apply"));
+                if pcbcraft_chrome::controls::named_button(ui, true, "Cancel via type", format!("{handle}:via_type:cancel")).clicked() {
+                    action = Some(ViaTypePreviewAction::Cancel);
+                }
+            });
+        }
+    }
+    action
 }
 
 /// An in-progress length edit, tied to the model value, display unit and project revision it
