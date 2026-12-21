@@ -923,7 +923,7 @@ fn board_annotation_review_shows_bounded_overlaps_and_where_to_fix_them() {
     h.get_by_label("Edit the listed sheets’ saved ranges in Schematic → Analyze → Annotate.");
     h.get_by_label("More range overlaps are not shown. Fix the listed ranges and preview again.");
     h.get_by_label("Saved ranges overlap: First (C 100–110) and Peer 1 (C 100–110).");
-    h.get_by_label("Total warnings: 0, errors: 129.");
+    h.get_by_label("Resolve 129 errors to continue.");
     h.get_by_label("Top · R42 → R1 · First");
     h.get_by_label("First: R2 is not on the board (unchanged).");
     assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
