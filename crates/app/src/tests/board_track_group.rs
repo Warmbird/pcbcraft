@@ -4,7 +4,14 @@ use super::board_pair_route::{BYSTANDER, PITCH, click_board, crowded_board, foot
 use super::board_tracks::{at, tracks};
 use super::*;
 use crate::board_tracks::bundle::{BundleTool, Size};
-use pcbcraft_engine::{ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
+use pcbcraft_chrome::units::Unit;
+use pcbcraft_engine::{
+    DELETE_TRACKS, ROUTE_BUNDLE,
+    persistence::{decode_packed, encode_documents, prepare_opened},
+    schematic::Point,
+};
+use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// The tool's state in the active view.
 fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
@@ -13,7 +20,12 @@ fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
 
 /// Two parts whose pads share two nets, with the tool armed from its key.
 fn armed<'a>() -> Harness<'a, PcbApp> {
-    let mut h = pair_board(false);
+    armed_on(false)
+}
+
+/// [`armed`], with the two nets saved as a differential pair when `pair`.
+fn armed_on<'a>(pair: bool) -> Harness<'a, PcbApp> {
+    let mut h = pair_board(pair);
     h.key_press_modifiers(Modifiers::SHIFT, Key::X);
     h.run();
     assert!(group(&h).tool && !h.state().views.active.board.tracks.tool, "Shift+X arms the group tool only");
@@ -107,6 +119,62 @@ fn a_group_routes_like_the_command_in_one_step() {
     });
     h.state_mut().session.execute(ROUTE_BUNDLE, &params).unwrap();
     assert_eq!(geometry(&tracks(&h)), routed);
+}
+
+#[test]
+fn group_spacing_and_backspace_hatch_only_the_tentative_leg() {
+    let mut h = armed();
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    pick_left(&mut h);
+    let (above, across) = (p(0, -2_540_000), p(PITCH, -2_540_000));
+    choose(&mut h, above, "Keep pad spacing");
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
+    let copper = pcbcraft_chrome::canvas_scheme::active().copper_front;
+    let stripes =
+        |h: &Harness<'_, PcbApp>, a, b| super::preview_style::hatch_strokes_in(h, egui::Rect::from_two_pos(at(h, a), at(h, b)), Some(copper));
+    // Sample the straight runs away from the corner that changes as the route turns.
+    let rise = |h: &Harness<'_, PcbApp>| stripes(h, p(-1_000_000, -400_000), p(1_000_000, -1_400_000));
+    let run = |h: &Harness<'_, PcbApp>| stripes(h, p(PITCH / 3, -1_500_000), p(2 * PITCH / 3, -3_500_000));
+    assert!(rise(&h) > 0);
+    for point in [above, across] {
+        click_board(&mut h, point);
+        settled(&mut h);
+    }
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, across);
+    assert!(group(&h).fixed_tracks().is_some());
+    assert_eq!(rise(&h), 0, "the retained run stays solid");
+    assert!(run(&h) > 0, "the undone leg is tentative again");
+}
+
+#[test]
+fn undo_rebuilds_group_preview_ink_before_rehover() {
+    let mut h = armed();
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    pick_left(&mut h);
+    let first = p(0, -2_540_000);
+    let second = p(PITCH, -2_540_000);
+    let owned = |paths: Vec<&[Point]>| paths.into_iter().map(<[Point]>::to_vec).collect::<Vec<_>>();
+    previewed(&mut h, first);
+    click_board(&mut h, first);
+    settled(&mut h);
+    let prefix = owned(group(&h).fixed_tracks().unwrap());
+    previewed(&mut h, second);
+    click_board(&mut h, second);
+    settled(&mut h);
+    let extended = owned(group(&h).fixed_tracks().unwrap());
+    assert_ne!(extended, prefix);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, second);
+    assert_eq!(owned(group(&h).fixed_tracks().unwrap()), prefix);
+    assert_eq!(owned(group(&h).preview_tracks().unwrap()), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, first);
+    assert_eq!(group(&h).fixed_tracks(), None, "picked pads alone must not make the first run solid");
 }
 
 /// A box picks the pads in it, a click on a picked pad takes it out, and Backspace takes back vertices
@@ -257,6 +325,195 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     assert!((up + 5_080_000).abs() <= 2, "the tracks end beside the last vertex, to whole nanometres: {up}");
 }
 
+/// The gap keys and the wheel with Alt and Shift change the gap of the live preview without moving
+/// the pointer, dropping the draft, zooming or changing the radius. Steps down stop at the clearance.
+#[test]
+fn the_track_gap_steps_while_the_preview_is_live() {
+    let mut h = armed();
+    pick_left(&mut h);
+    previewed(&mut h, p(0, -2_540_000));
+    let gap = |h: &Harness<'_, PcbApp>| {
+        let tool = group(h);
+        assert_eq!(tool.progress().0, 2);
+        (tool.label(Size::Gap, Unit::Mm), tool.requested().unwrap()["gap_nm"].as_i64().unwrap())
+    };
+    let first = gap(&h);
+    h.key_press_modifiers(Modifiers::ALT, Key::Period);
+    h.run();
+    let larger = gap(&h);
+    assert!(larger.1 > first.1 && larger.0 != first.0, "{first:?} {larger:?}");
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::CTRL, Key::Period);
+    h.run();
+    assert!(gap(&h).1 > larger.1, "Ctrl held to leave the grid does not block the key");
+    h.key_press_modifiers(Modifiers::ALT | Modifiers::CTRL, Key::Comma);
+    h.run();
+    assert_eq!(gap(&h), larger);
+    let (zoom, radius) = (h.state().views.active.camera.zoom(), group(&h).label(Size::Radius, Unit::Mm));
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 2.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::ALT | Modifiers::SHIFT,
+    });
+    h.run();
+    assert!(gap(&h).1 > larger.1);
+    assert_eq!((h.state().views.active.camera.zoom(), group(&h).label(Size::Radius, Unit::Mm)), (zoom, radius));
+    for _ in 0..5 {
+        h.key_press_modifiers(Modifiers::ALT, Key::Comma);
+        h.run();
+    }
+    assert_eq!(gap(&h), first, "steps down stop at the clearance");
+}
+
+/// The gap within a pair has a field and a request parameter of its own while both nets of the pair are
+/// picked, starts at their clearance, and stays where it is when the track gap steps.
+#[test]
+fn stepping_the_track_gap_keeps_the_gap_within_pairs() {
+    const FIELD: &str = "Gap within each differential pair";
+    let mut h = crowded_board(true);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let [left, other] = [0, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    // The gap and the pair gap of the request for a point beside the pads.
+    let gaps = |h: &mut Harness<'_, PcbApp>| {
+        let pos = at(h, p(4_000_000, -4_000_000));
+        h.hover_at(pos);
+        h.run();
+        let request = group(h).requested().expect("a request for the pointer");
+        (request["gap_nm"].as_i64().unwrap(), request.get("pair_gap_nm").map(|gap| gap.as_i64().unwrap()))
+    };
+    for footprint in [&left, &other] {
+        let pad = pad_center(&h, footprint, "1");
+        click_board(&mut h, pad);
+    }
+    assert_eq!(group(&h).progress(), (2, false), "{:?}", h.state().message);
+    assert_eq!(gaps(&mut h).1, None, "one net of a pair is an ordinary track");
+    assert!(h.query_by_label(FIELD).is_none());
+
+    let partner = pad_center(&h, &left, "2");
+    click_board(&mut h, partner);
+    assert_eq!(group(&h).progress(), (3, false), "{:?}", h.state().message);
+    let clearance = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
+    };
+    assert_eq!(gaps(&mut h), (clearance, Some(clearance)));
+    assert!(h.query_by_label(FIELD).is_some());
+    let mut before = clearance;
+    for pair_gap in [clearance, clearance + 50_000] {
+        h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, pair_gap).unwrap();
+        h.key_press_modifiers(Modifiers::ALT, Key::Period);
+        h.run();
+        let (gap, within) = gaps(&mut h);
+        assert!(gap > before && within == Some(pair_gap), "{gap} {within:?}");
+        before = gap;
+    }
+    click_board(&mut h, partner);
+    assert_eq!(gaps(&mut h), (before, None), "the pair is no longer complete");
+    assert!(h.query_by_label(FIELD).is_none());
+}
+
+/// Choose `label` in the canvas menu opened with a right click on `point`.
+fn choose(h: &mut Harness<'_, PcbApp>, point: Point, label: &str) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    click(h, label);
+}
+
+/// With the pads' spacing kept, the tracks of a group leave their pads straight, as far apart as those lie, and
+/// close up to the end pads. The choice stays for the next group until it is taken back.
+#[test]
+fn a_group_keeps_the_spacing_of_its_pads() {
+    const CHOICE: &str = "Keep pad spacing";
+    let mut h = armed();
+    let revision = h.state().session.revision();
+    pick_left(&mut h);
+    let (above, across) = (p(0, -2_540_000), p(PITCH, -2_540_000));
+    let kept = |h: &mut Harness<'_, PcbApp>| {
+        previewed(h, above);
+        let ends: Vec<Point> = group(h).preview_tracks().unwrap().iter().map(|track| track[track.len() - 1]).collect();
+        (group(h).requested().unwrap().get("keep_start_spacing").cloned(), (ends[0].x_nm - ends[1].x_nm).abs())
+    };
+    let [first, second] = ["1", "2"].map(|number| pad_center(&h, &footprint_at(&h, 0), number));
+    let pads = (first.x_nm - second.x_nm).abs();
+    let (asked, apart) = kept(&mut h);
+    assert!(asked.is_none() && apart < pads, "{asked:?} {apart}");
+    choose(&mut h, above, CHOICE);
+    assert_eq!(kept(&mut h), (Some(json!(true)), pads));
+    for at in [above, across] {
+        click_board(&mut h, at);
+        settled(&mut h);
+    }
+    let end = pad_center(&h, &footprint_at(&h, PITCH), "2");
+    previewed(&mut h, end);
+    click_board(&mut h, end);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+
+    pick_left(&mut h);
+    assert_eq!(kept(&mut h), (Some(json!(true)), pads));
+    choose(&mut h, above, CHOICE);
+    assert_eq!(kept(&mut h), (None, apart));
+}
+
+/// A net chosen on its pad gets a gap of its own, twice the track gap until one is entered and never below
+/// it. A pair is chosen as a whole on either of its pads, and the field goes with the last such net.
+#[test]
+fn a_net_of_a_group_gets_a_wider_gap() {
+    const CHOICE: &str = "Wider gap around this net";
+    const FIELD: &str = "Gap on both sides of the nets with a wider gap";
+    let mut h = crowded_board(true);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let [left, other] = [0, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    let [first, second, clock] = [(&left, "1"), (&left, "2"), (&other, "1")].map(|(footprint, number)| pad_center(&h, footprint, number));
+    for pad in [first, clock, second] {
+        click_board(&mut h, pad);
+    }
+    assert_eq!(group(&h).progress(), (3, false), "{:?}", h.state().message);
+    // The gap, the wide gap and the nets that have it, in the request for a point beside the pads.
+    let request = |h: &mut Harness<'_, PcbApp>| {
+        let pos = at(h, p(4_000_000, -4_000_000));
+        h.hover_at(pos);
+        h.run();
+        let request = group(h).requested().expect("a request for the pointer");
+        (request["gap_nm"].as_i64().unwrap(), request["wide_gap_nm"].as_i64(), request["wide_starts"].clone())
+    };
+    let (gap, none, nets) = request(&mut h);
+    assert_eq!((none, nets), (None, json!(null)));
+    assert!(h.query_by_label(FIELD).is_none());
+
+    choose(&mut h, clock, CHOICE);
+    assert_eq!(request(&mut h), (gap, Some(2 * gap), json!([1])));
+    assert!(h.query_by_label(FIELD).is_some());
+    h.key_press_modifiers(Modifiers::ALT, Key::Period);
+    h.run();
+    let (larger, wide, _) = request(&mut h);
+    assert!(larger > gap && wide == Some(2 * larger), "{larger} {wide:?}");
+    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+    assert!(tool.select(Size::WideGap, larger - 1).unwrap_err().contains("at least the track gap"));
+    tool.select(Size::WideGap, 3 * larger).unwrap();
+    h.key_press_modifiers(Modifiers::ALT, Key::Comma);
+    h.run();
+    assert_eq!(request(&mut h), (gap, Some(3 * larger), json!([1])), "an entered gap stays");
+
+    choose(&mut h, first, CHOICE);
+    assert_eq!(request(&mut h).2, json!([0, 1, 2]), "the whole pair");
+    choose(&mut h, second, CHOICE);
+    assert_eq!(request(&mut h).2, json!([1]));
+    choose(&mut h, clock, CHOICE);
+    assert_eq!(request(&mut h), (gap, None, json!(null)));
+    assert!(h.query_by_label(FIELD).is_none());
+}
+
 /// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked
 /// nets are marked as ends, and the other pad is refused with the name of its net.
 #[test]
@@ -304,6 +561,43 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert!(ends.len() == 2 && ends.contains(&(other, "2".to_owned())), "{ends:?}");
 }
 
+/// Near the line through the middle of the end pads a vertex moves onto it, so the group then runs straight
+/// into them. Ctrl turns that off, and farther away the grid counts.
+#[test]
+fn a_vertex_lines_up_with_the_row_of_end_pads() {
+    let mut h = armed();
+    // No grid point lies on the line.
+    assert!(h.state_mut().views.active.camera.set_snap_nm(150_000));
+    pick_left(&mut h);
+    let up = -2_550_000;
+    click_board(&mut h, p(0, up));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
+    let last = |h: &mut Harness<'_, PcbApp>, beside_px: f32| {
+        let pos = at(h, p(PITCH, up)) + egui::vec2(beside_px, 0.);
+        h.hover_at(pos);
+        h.run();
+        let line: Vec<Point> = serde_json::from_value(group(h).requested().unwrap()["centerline"].clone()).unwrap();
+        line[line.len() - 1]
+    };
+    assert_ne!(last(&mut h, -30.).x_nm, PITCH, "too far from the line");
+    assert_eq!(last(&mut h, -5.), p(PITCH, up));
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    assert_ne!(last(&mut h, -5.).x_nm, PITCH, "Ctrl takes the pointer's own position");
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(last(&mut h, -5.), p(PITCH, up));
+
+    let pos = at(&h, p(PITCH, up)) + egui::vec2(-5., 0.);
+    click_canvas_at(&mut h, pos);
+    h.run_steps(20);
+    settled(&mut h);
+    assert_eq!(group(&h).fixed_centerline().0.last(), Some(&p(PITCH, up)));
+    let end = pad_center(&h, &footprint_at(&h, PITCH), "2");
+    previewed(&mut h, end);
+    let line: Vec<Point> = serde_json::from_value(group(&h).requested().unwrap()["centerline"].clone()).unwrap();
+    assert_eq!(line[line.len() - 2..], [p(PITCH, up), p(PITCH, 0)], "straight into the row");
+}
+
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
 #[test]
 fn an_open_chooser_keeps_the_group() {
@@ -323,18 +617,33 @@ fn an_open_chooser_keeps_the_group() {
 /// into the open ends of the first half, and others spread to them and end exactly on them.
 #[test]
 fn a_group_routed_from_both_sides_meets_in_the_middle() {
-    let mut h = armed();
+    meet_in_the_middle(false);
+}
+
+/// A differential pair in a group meets its other half at the gap within pairs, not at the track gap.
+#[test]
+fn a_pair_in_a_group_meets_in_the_middle_at_its_own_gap() {
+    meet_in_the_middle(true);
+}
+
+/// Route the two nets halfway from the left with the command, then the rest with the tool from the
+/// right, at the same gap and at another one, with sharp and with rounded bends.
+fn meet_in_the_middle(pair: bool) {
+    let mut h = armed_on(pair);
     let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
     let (middle, line) = (PITCH / 2, -2_547_300);
     let gap = {
         let project = h.state().session.project().unwrap();
         project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
     };
-    let half = json!({
+    let mut half = json!({
         "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(middle, line)], "gap_nm": gap,
         "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
         "expected_revision": h.state().session.revision(),
     });
+    if pair {
+        (half["gap_nm"], half["pair_gap_nm"]) = (json!(gap * 3), json!(gap));
+    }
     h.state_mut().run(ROUTE_BUNDLE, &half);
     assert_eq!(h.state().message, None);
     h.run();
@@ -346,7 +655,7 @@ fn a_group_routed_from_both_sides_meets_in_the_middle() {
         let case = format!("gap {gap_nm}, radius {radius_nm}");
         let revision = h.state().session.revision();
         let tool = &mut h.state_mut().views.active.board.tracks.bundle;
-        tool.select(Size::Gap, gap_nm).unwrap();
+        tool.select(if pair { Size::PairGap } else { Size::Gap }, gap_nm).unwrap();
         tool.select(Size::Radius, radius_nm).unwrap();
         for number in ["1", "2"] {
             let pad = pad_center(&h, &right, number);
@@ -370,4 +679,307 @@ fn a_group_routed_from_both_sides_meets_in_the_middle() {
         h.run();
         assert_eq!(ends(&h).len(), 2, "{case}");
     }
+}
+
+/// With the pads' spacing kept, a group finishes on arcs that end exactly as far apart as the pads lie,
+/// whatever gap is asked for.
+/// An arc only takes a track that runs straight on, so nothing may be left for a fan.
+#[test]
+fn a_group_with_kept_spacing_finishes_on_matching_arc_ends() {
+    let mut h = armed();
+    let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
+    let line = -2_540_000;
+    let [first, second] = ["1", "2"].map(|number| pad_center(&h, &left, number));
+    let gap_nm = {
+        let project = h.state().session.project().unwrap();
+        let rules = project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values;
+        (first.x_nm - second.x_nm).abs() - rules.preferred_track_width_nm
+    };
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(PITCH / 2, line)], "gap_nm": gap_nm,
+        "corner_radius_nm": 500_000, "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    // Without the straight runs behind the bend, the old half ends on its two arcs.
+    let level: Vec<_> = tracks(&h).iter().filter(|track| track.start.x_nm.max(track.end.x_nm) > PITCH / 4).map(|track| track.id).collect();
+    assert_eq!(level.len(), 2);
+    let delete = json!({"tracks": level, "expected_revision": h.state().session.revision()});
+    h.state_mut().run(DELETE_TRACKS, &delete);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    let open: Vec<Point> = arcs.iter().map(|arc| if arc.start.x_nm > arc.end.x_nm { arc.start } else { arc.end }).collect();
+    assert_eq!(open.len(), 2);
+
+    // The pads decide where the tracks lie, also with a much smaller gap asked for. The choice stays on.
+    for asked_nm in [gap_nm, 200_000] {
+        let revision = h.state().session.revision();
+        let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+        tool.select(Size::Gap, asked_nm).unwrap();
+        tool.select(Size::Radius, 0).unwrap();
+        for number in ["1", "2"] {
+            let pad = pad_center(&h, &right, number);
+            click_board(&mut h, pad);
+            assert_eq!(h.state().message, None);
+        }
+        let above = p(PITCH, line);
+        if asked_nm == gap_nm {
+            choose(&mut h, above, "Keep pad spacing");
+        }
+        click_board(&mut h, above);
+        settled(&mut h);
+        let beside = p((open[0].x_nm + open[1].x_nm) / 2 + 50_000, line + 40_000);
+        previewed(&mut h, beside);
+        assert_eq!(group(&h).requested().unwrap()["keep_start_spacing"], json!(true));
+        click_board(&mut h, beside);
+        published(&mut h, revision);
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+        for end in &open {
+            let near = |at: Point| (at.x_nm - end.x_nm).abs() <= 3 && (at.y_nm - end.y_nm).abs() <= 3;
+            let met = tracks(&h).iter().filter(|track| near(track.start) || near(track.end)).count();
+            assert_eq!(met, 1, "gap {asked_nm}: a new track ends on the arc at {end:?}");
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+    }
+}
+
+/// A pair at the edge of a group with kept spacing closes up about its own middle, which moves the middle
+/// of the group. Routed from both sides, every track still ends on the one that comes from the other side.
+#[test]
+fn a_pair_at_the_edge_meets_its_other_half_with_kept_spacing() {
+    // Three rows 2 mm apart from x = 5 mm to x = 25 mm; the nets of the upper two are a pair.
+    let bytes = include_bytes!("../../../../examples/track-group-spacing.pc");
+    let mut h = pair_board(false);
+    let board = decode_packed(bytes).and_then(|packed| prepare_opened(packed.project)).unwrap();
+    h.state_mut().session.open_snapshot(board);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+    let rows = [5_000_000, 7_000_000, 9_000_000];
+    let parts = |h: &Harness<'_, PcbApp>, x_nm: i64| -> Vec<String> {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        rows.map(|y_nm| board.footprints().find(|footprint| footprint.position == Point { x_nm, y_nm }).unwrap().id).to_vec()
+    };
+    let (left, right) = (parts(&h, 5_000_000), parts(&h, 25_000_000));
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(5_525_000, rows[1]), p(15_000_000, rows[1])],
+        "gap_nm": 200_000, "pair_gap_nm": 200_000, "keep_start_spacing": true,
+        "starts": left.iter().map(|part| json!({"footprint":part,"pad":"2"})).collect::<Vec<_>>(),
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let ends = |h: &Harness<'_, PcbApp>| -> Vec<Point> {
+        tracks(h).iter().flat_map(|track| [track.start, track.end]).filter(|end| (end.x_nm - 15_000_000).abs() < 10).collect()
+    };
+    assert_eq!(ends(&h).len(), 3);
+    let revision = h.state().session.revision();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    assert!(group(&h).tool);
+    let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+    tool.select(Size::Gap, 200_000).unwrap();
+    tool.select(Size::PairGap, 200_000).unwrap();
+    for part in &right {
+        let pad = pad_center(&h, part, "1");
+        click_board(&mut h, pad);
+        assert_eq!(h.state().message, None);
+    }
+    assert_eq!(group(&h).progress(), (3, false));
+    choose(&mut h, p(20_000_000, rows[1]), "Keep pad spacing");
+    let between = p(15_050_000, rows[1]);
+    previewed(&mut h, between);
+    let request = group(&h).requested().unwrap().clone();
+    assert!(request.get("ends").is_none() && request["keep_start_spacing"] == json!(true), "they run straight on: {request}");
+    click_board(&mut h, between);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let met = ends(&h);
+    assert_eq!(met.len(), 6);
+    for end in &met {
+        let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= 3 && (other.y_nm - end.y_nm).abs() <= 3);
+        assert_eq!(near.count(), 2, "each new track ends on an old one: {met:?}");
+    }
+}
+
+/// Create a net class with empty rules and return its UUID.
+fn create_empty_class(h: &mut Harness<'_, PcbApp>, name: &str) -> Uuid {
+    let previous: BTreeSet<_> = h.state().session.project().unwrap().net_classes().definitions.iter().map(|class| class.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":revision}));
+    assert_eq!(h.state().message, None, "create class {name}");
+    h.state().session.project().unwrap().net_classes().definitions.iter().find(|class| !previous.contains(&class.id)).unwrap().id
+}
+
+/// Assign `classes` to the `index`-th promoted net in the project's net registry.
+fn assign_net_classes(h: &mut Harness<'_, PcbApp>, index: usize, classes: &[Uuid]) {
+    let report = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = report["nets"][index]["anchor"].clone();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::nets::SET_CLASSES,
+        &json!({"target":{"kind":"derived","anchor":anchor},"classes":classes,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None, "assign classes to net {index}");
+}
+
+/// A differential impedance profile bound to a picked pair supplies both its layer track width and
+/// its `pair_gap_nm` in Track Group, while an explicit Pair gap overrides it.
+#[test]
+fn impedance_profile_supplies_group_pair_width_and_gap() {
+    let mut h = pair_board(true);
+    let class = create_empty_class(&mut h, "USB");
+    assign_net_classes(&mut h, 0, &[class]);
+    assign_net_classes(&mut h, 1, &[class]);
+    let layers: Vec<_> = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[{"id":"00000000-0000-0000-0000-000000000044","name":"USB","classes":[class],
+            "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+            "layers":[{"signal":layers[1],"dimensions":{"width_nm":150000,"gap_nm":240000}},
+                      {"signal":layers[0],"dimensions":{"width_nm":170000,"gap_nm":320000}}]}],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    pick_left(&mut h);
+    assert_eq!(group(&h).label(Size::PairGap, Unit::Mm), pcbcraft_chrome::units::edit_label(320_000, Unit::Mm));
+    let above = p(0, -2_540_000);
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["pair_gap_nm"], json!(320_000));
+
+    let revision = h.state().session.revision();
+    click_board(&mut h, above);
+    settled(&mut h);
+    h.key_press(Key::End);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let routed = tracks(&h);
+    assert!(!routed.is_empty() && routed.iter().all(|track| track.width_nm == 170_000), "{routed:?}");
+
+    // Undo and confirm an explicit Pair gap overrides the bound profile's gap.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    pick_left(&mut h);
+    h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, 260_000).unwrap();
+    previewed(&mut h, above);
+    assert_eq!(group(&h).requested().unwrap()["pair_gap_nm"], json!(260_000));
+}
+
+/// Conflicting differential impedance profile gaps (or multi-profile bindings with an explicit
+/// track width) refuse Track Group routing until an explicit Pair gap is chosen or confirmed.
+#[test]
+fn conflicting_impedance_pair_gaps_require_explicit_pair_gap() {
+    let mut h = pair_board(true);
+    let class_a = create_empty_class(&mut h, "USB_A");
+    let class_b = create_empty_class(&mut h, "USB_B");
+    assign_net_classes(&mut h, 0, &[class_a]);
+    assign_net_classes(&mut h, 1, &[class_b]);
+    let top = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[
+            {"id":"00000000-0000-0000-0000-000000000045","name":"USB_A","classes":[class_a],
+             "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":240000}}]},
+            {"id":"00000000-0000-0000-0000-000000000046","name":"USB_B","classes":[class_b],
+             "target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":10000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":320000}}]}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let left = footprint_at(&h, 0);
+    let pad1 = pad_center(&h, &left, "1");
+    let pad2 = pad_center(&h, &left, "2");
+    click_board(&mut h, pad1);
+    assert_eq!(h.state().message, None);
+    click_board(&mut h, pad2);
+    assert!(
+        h.state().message.as_deref().is_some_and(|msg| msg.contains("conflicting impedance gaps") && msg.contains("Pair gap")),
+        "{:?}",
+        h.state().message
+    );
+    assert_eq!(group(&h).progress(), (2, false));
+    assert!(group(&h).has_pairs());
+
+    let above = p(0, -2_540_000);
+    h.hover_at(at(&h, above));
+    h.run();
+    assert_eq!(group(&h).requested(), None, "no dry-run preview while pair gap conflicts");
+    click_board(&mut h, above);
+    assert!(group(&h).fixed_centerline().0.is_empty());
+
+    // Confirming the displayed Pair gap via Enter locks it in as an explicit choice and unblocks routing.
+    h.get_by_label("Gap within each differential pair").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    previewed(&mut h, above);
+    assert!(group(&h).requested().unwrap().get("pair_gap_nm").and_then(Value::as_i64).is_some());
+}
+
+/// Multi-profile binding on a paired net with an explicit track width still refuses Track Group
+/// routing until an explicit Pair gap is chosen.
+#[test]
+fn multi_profile_pair_with_explicit_width_requires_explicit_pair_gap() {
+    let mut h = pair_board(true);
+    let class_a = create_empty_class(&mut h, "USB_A");
+    let class_b = create_empty_class(&mut h, "USB_B");
+    assign_net_classes(&mut h, 0, &[class_a, class_b]);
+    assign_net_classes(&mut h, 1, &[class_b]);
+    let top = h.state().session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::impedance::SET,
+        &json!({"profiles":[
+            {"id":"00000000-0000-0000-0000-000000000045","name":"USB_A","classes":[class_a],
+             "target":{"mode":"differential","nominal_milliohm":90000,"tolerance_milliohm":9000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":240000}}]},
+            {"id":"00000000-0000-0000-0000-000000000046","name":"USB_B","classes":[class_b],
+             "target":{"mode":"differential","nominal_milliohm":100000,"tolerance_milliohm":10000},
+             "layers":[{"signal":top,"dimensions":{"width_nm":170000,"gap_nm":320000}}]}
+        ],"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    h.state_mut().views.active.board.tracks.bundle.select(Size::Width, 200_000).unwrap();
+    let left = footprint_at(&h, 0);
+    let pad1 = pad_center(&h, &left, "1");
+    let pad2 = pad_center(&h, &left, "2");
+    let above = p(0, -2_540_000);
+    click_board(&mut h, pad1);
+    assert_eq!(h.state().message, None);
+    click_board(&mut h, pad2);
+    assert!(
+        h.state().message.as_deref().is_some_and(|msg| msg.contains("multiple impedance profiles") && msg.contains("Pair gap")),
+        "{:?}",
+        h.state().message
+    );
+    h.hover_at(at(&h, above));
+    h.run();
+    assert_eq!(group(&h).requested(), None);
+    h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, 280_000).unwrap();
+    previewed(&mut h, above);
+    let request = group(&h).requested().unwrap();
+    assert_eq!((request["width_nm"].as_i64(), request["pair_gap_nm"].as_i64()), (Some(200_000), Some(280_000)));
 }
