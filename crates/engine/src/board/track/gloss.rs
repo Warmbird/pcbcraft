@@ -9,7 +9,7 @@
 //! length with fewer corners), stays in the same homotopy class (encloses no other copper or
 //! mechanical obstacle), avoids self-intersection, respects footprint track rule areas
 //! (`Restriction::Tracks`), and passes the shared overlay clearance probe and board-outline
-//! edge clearance checks (for example IPC-2221A §6.3 Table 6-1 conductor spacing when
+//! edge clearance and hole-to-copper checks (for example IPC-2221A §6.3 Table 6-1 conductor spacing when
 //! configured on the board).
 //!
 //! Three strength levels are supported: `off` performs collinear and stacked-duplicate
@@ -22,9 +22,10 @@
 //! policy), and published as one undo step; `dry_run` returns the same diff without changing
 //! revision or history.
 use super::{
+    design_gate::DesignGate,
+    fanout::Drills,
     host_fill::HostFill,
     merge::{Obstacles, report_fits, selected_ids},
-    straighten::{ZoneConnectivity, has_active_zones, zones_preserve_connectivity},
     *,
 };
 use crate::board::{
@@ -184,6 +185,8 @@ struct GlossContext<'a> {
     query: &'a ClearanceQuery,
     overlay: Overlay<'a>,
     outline: drc::Outline,
+    /// Drilled holes, when the board has a hole spacing rule.
+    drills: Option<Drills>,
     track_to_src: BTreeMap<Uuid, usize>,
     added_islands: BTreeMap<Uuid, usize>,
     source_points: BTreeMap<Uuid, Vec<(i64, Point, usize, bool)>>,
@@ -611,6 +614,7 @@ impl<'a> GlossContext<'a> {
             query,
             overlay: query.overlay(),
             outline: view.outline_edges(),
+            drills: Drills::new(view, query),
             track_to_src,
             added_islands: BTreeMap::new(),
             source_points,
@@ -713,7 +717,8 @@ impl<'a> GlossContext<'a> {
     }
 
     /// Whether a single posture leg `a`–`b` satisfies footprint rule areas (`Restriction::Tracks`),
-    /// clearance, net isolation, and board outline edge clearance against the current overlay.
+    /// clearance, hole-to-copper spacing, net isolation, and board outline edge clearance against
+    /// the current overlay.
     async fn leg_clear(&self, layer: Uuid, width_nm: i64, first_src: usize, chain_island: usize, a: Point, b: Point) -> Result<bool, CommandError> {
         if !Posture::Diagonal.allows(a, b) {
             return Ok(false);
@@ -721,6 +726,9 @@ impl<'a> GlossContext<'a> {
         let contour = Contour::capsule(a, b, width_nm as f64 / 2.);
         let nets = &self.query.objects()[first_src].intended_nets;
         if self.query.authority().restricted_area(&contour, &[layer], Restriction::Tracks, nets)?.is_some() {
+            return Ok(false);
+        }
+        if self.drills.as_ref().is_some_and(|drills| drills.blocking_hole(self.query, first_src, &contour, &[layer]).is_some()) {
             return Ok(false);
         }
         let results = self.overlay.probe(&contour, &[layer], Some(ObstacleId::Added(OVERLAY_ANCHOR_ID)))?;
@@ -1356,18 +1364,10 @@ async fn prepare(
     if !report_fits(&report, report_budget) {
         return Err(CommandError::CapExceeded(format!("the gloss report would exceed {report_budget} bytes; gloss fewer tracks at a time")));
     }
-    if changed && has_active_zones(&source.snapshot, target) {
-        let mut before_fill = None;
-        let connectivity =
-            zones_preserve_connectivity(&source.snapshot, target, &current, &mut before_fill, &canceled, &host, "Glossing was canceled.").await?;
-        let message = match connectivity {
-            ZoneConnectivity::Unchanged => None,
-            ZoneConnectivity::Split => Some("Glossing would disconnect copper joined by a filled zone."),
-            ZoneConnectivity::Joined => Some("Glossing would connect previously separate copper through a filled zone."),
-            ZoneConnectivity::Changed => Some("Glossing would change copper connectivity through a filled zone."),
-        };
-        if let Some(message) = message {
-            return Err(CommandError::InvalidParams(message.into()));
+    if changed {
+        let mut gate = DesignGate::new(&source, &canceled, &host, "Glossing was canceled.");
+        if let Some(finding) = gate.new_findings(&current, "Glossing").await?.first() {
+            return Err(CommandError::InvalidParams(format!("Glossing would add a design check finding: {}", finding.message)));
         }
     }
     let envelope = json!({"revision": revision, "gloss_tracks": report});

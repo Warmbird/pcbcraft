@@ -95,6 +95,7 @@ impl DraggedTracks {
 
 mod arrays;
 pub(crate) mod chains;
+mod design_gate;
 pub mod fanout;
 mod host_fill;
 pub use fanout::{ESCAPE_PADS, FANOUT_PADS};

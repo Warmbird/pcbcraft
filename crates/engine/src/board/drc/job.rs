@@ -100,21 +100,29 @@ impl Session {
         snapshot: std::sync::Arc<crate::Project>,
         fill: super::super::fill::CheckerFill,
     ) -> CheckJob {
-        let found = match snapshot.board_view(target) {
+        let source = CheckSource {
+            fill_authority: fill.authority.clone(),
+            fill_slot_stamp: fill.stamp.clone(),
+            snapshot,
+            session: self.clearance_identity.clone(),
+            opening: self.history_root_revision(),
+            revision: self.revision(),
+            target,
+            effective,
+        };
+        CheckJob::from_source(source, page, fill)
+    }
+}
+
+impl CheckJob {
+    /// An unstarted job over exactly this source and fill.
+    fn from_source(source: CheckSource, page: Page, fill: super::super::fill::CheckerFill) -> Self {
+        let found = match source.snapshot.board_view(source.target) {
             Some(view) => Findings::with_waivers(page, view),
             None => Findings::new(page),
         };
-        CheckJob {
-            source: CheckSource {
-                fill_authority: fill.authority,
-                fill_slot_stamp: fill.stamp,
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-                target,
-                effective,
-            },
+        Self {
+            source,
             phase: 0,
             lands: Vec::new(),
             builder: None,
@@ -149,6 +157,14 @@ impl Session {
 }
 
 impl CheckJob {
+    /// Check a planned board that no session holds, or the snapshot it was planned from. `fill` is
+    /// the material already calculated for that board; without it active zones count as unfilled.
+    pub(in crate::board) fn planned(source: CheckSource, fill: Option<std::sync::Arc<super::super::fill::Fill>>) -> Self {
+        let zone_problems = fill.as_ref().map(|fill| fill.problems.clone());
+        let checker = super::super::fill::CheckerFill { authority: source.fill_authority.clone(), stamp: None, ready: fill, worker: None };
+        Self { zone_problems, ..Self::from_source(source, Page::default(), checker) }
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {

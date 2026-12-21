@@ -873,7 +873,7 @@ pub(super) async fn zones_still_join(
 
 /// Whether refilling zones around `next` preserves the exact combined pad and via connectivity
 /// groups of `project` in both directions on the same two fills. A board whose zones cannot be
-/// filled reports [`ZoneConnectivity::Changed`].
+/// filled reports [`ZoneConnectivity::Changed`]. The fill around `next` is returned for further checks.
 ///
 /// # Errors
 /// `Unavailable` when the job is canceled, which the fill samples while it runs.
@@ -885,9 +885,13 @@ pub(super) async fn zones_preserve_connectivity(
     canceled: &AtomicBool,
     host: &HostFill,
     canceled_message: &str,
-) -> Result<ZoneConnectivity, CommandError> {
+) -> Result<(ZoneConnectivity, Option<Arc<Fill>>), CommandError> {
     let after = fill_before_and_after(project, target, next, before, canceled, host, canceled_message).await?;
-    Ok(before.as_ref().zip(after.as_ref()).map_or(ZoneConnectivity::Changed, |(before, after)| compare_pad_via_groups(&before.copper, &after.copper)))
+    let connectivity = before
+        .as_ref()
+        .zip(after.as_ref())
+        .map_or(ZoneConnectivity::Changed, |(before, after)| compare_pad_via_groups(&before.copper, &after.copper));
+    Ok((connectivity, after))
 }
 
 /// Plan the straightening of the addressed tracks on one board snapshot and, unless nothing
