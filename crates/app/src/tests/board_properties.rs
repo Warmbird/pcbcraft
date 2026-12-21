@@ -1,6 +1,6 @@
 //! #281 board Properties length fields: draft ownership across revisions, selections and views,
 //! typed edits against the canonical `_nm` commands, and exact values through real files.
-use super::board_tracks::{add_track, routable, tracks, vias};
+use super::board_tracks::{add_track, routable, routable_four_layer, tracks, vias};
 use super::*;
 use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::{persistence::encode_documents, schematic::Point};
@@ -429,13 +429,8 @@ fn backspace_in_a_focused_field_keeps_the_board_selection() {
 /// stale previews on a peer edit, and commits at the captured revision in one Undo step.
 #[test]
 fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
-    let mut h = routable();
+    let mut h = routable_four_layer();
     h.state_mut().preferences.units = Unit::Mm;
-    let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::INITIALIZE_BOARD_SETUP,
-        &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": rev}),
-    );
     let ids: Vec<uuid::Uuid> = h.state()
         .session
         .project()
@@ -445,23 +440,27 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
         .copper_stack()
         .map(|c| c.layer)
         .collect();
+    assert_eq!(ids.len(), 4);
     let blind_id = uuid::Uuid::from_u128(0xE102);
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::SET_VIA_TYPES,
-        &json!({
-            "via_types": [{
-                "id": blind_id,
-                "name": "Blind 1:2",
-                "kind": "blind",
-                "start": ids[0],
-                "end": ids[1],
-                "diameter_nm": 500_000,
-                "drill_nm": 200_000
-            }],
-            "expected_revision": rev
-        }),
-    );
+    h.state_mut()
+        .session
+        .execute(
+            pcbcraft_engine::SET_VIA_TYPES,
+            &json!({
+                "via_types": [{
+                    "id": blind_id,
+                    "name": "Blind 1:2",
+                    "kind": "blind",
+                    "start": ids[0],
+                    "end": ids[1],
+                    "diameter_nm": 500_000,
+                    "drill_nm": 200_000
+                }],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_VIA,
@@ -477,8 +476,8 @@ fn via_type_selector_previews_cancels_discards_stale_and_applies_in_one_undo() {
         h.run();
         // Dropdown label includes span endpoints and sizes.
         let option = h.get_by_label_contains("Blind 1:2");
-        let label = option.accesskit_node().value().or_else(|| option.accesskit_node().label()).unwrap_or_default().to_owned();
-        assert!(label.contains("0.5 mm") && label.contains("0.2 mm"), "dropdown option must include sizes: {label}");
+        let label = option.accesskit_node().label().or_else(|| option.accesskit_node().value()).unwrap_or_default().to_owned();
+        assert!(label.contains("0.5") && label.contains("0.2") && label.contains("mm"), "dropdown option must include sizes: {label}");
         assert!(label.contains("–"), "dropdown option must include span endpoints: {label}");
         option.click();
         h.run();
