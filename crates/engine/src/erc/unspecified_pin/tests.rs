@@ -588,7 +588,7 @@ fn unspecified_pin_warning_can_be_waived_until_its_net_changes() {
     let digest = load_typed_symbol(&mut session, "waive-uns", &[("1", "unspecified")]);
     let sym = place_typed_symbol(&mut session, sheet, "waive-uns", &digest, 0, 0);
     let pin = pin_of(&session, sheet, sym, "1");
-    let at = pin_pos(&session, sheet, sym, "1");
+    let at = session.project().unwrap().for_sheet(sheet).unwrap().symbols()[sym].pins()[0];
     apply(
         &mut session,
         DRAW_WIRE,
@@ -606,7 +606,11 @@ fn unspecified_pin_warning_can_be_waived_until_its_net_changes() {
     assert_eq!(session.project().unwrap().check_unspecified_pins(session.revision()).total_findings, 1, "focused check ignores waivers");
 
     // Naming the net changes the circuit fingerprint, so the waiver becomes stale and the warning returns.
-    apply(&mut session, ADD_NET_LABEL, json!({"sheet": sheet.id(), "name": "SIG_A", "style": "local", "x_nm": at.x_nm + 5_080_000, "y_nm": at.y_nm}));
+    apply(
+        &mut session,
+        ADD_NET_LABEL,
+        json!({"sheet": sheet.id(), "name": "SIG_A", "style": "local", "x_nm": at.x_nm + 5_080_000, "y_nm": at.y_nm}),
+    );
     let changed = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(changed.unspecified_pin().unwrap().total_findings, 1);
     assert!(changed.waived.is_empty());
