@@ -775,9 +775,8 @@ fn net_rules_ui_inspects_routing_layers_and_agrees_with_mcp() {
     h.run();
 
     let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
-    let mcp_unmapped = headless
-        .call("engine.execute", json!({"command":layers::INSPECT,"params":{"project":project_id,"net":net_id},"inspect":false}))
-        .unwrap();
+    let mcp_unmapped =
+        headless.call("engine.execute", json!({"command":layers::INSPECT,"params":{"project":project_id,"net":net_id},"inspect":false})).unwrap();
     assert!(mcp_unmapped["allowed_layers"].is_null());
     assert_eq!(mcp_unmapped["requires_review"], true);
     assert_eq!(mcp_unmapped["evaluation"], "not_evaluated");

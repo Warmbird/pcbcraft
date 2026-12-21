@@ -1193,7 +1193,9 @@ impl ParamKind {
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::LayerPolicyKind => json!({"enum":["net","net_class","region"]}),
             Self::PolicyIds => json!({"type":"array","items":{"type":"string","format":"uuid"},"maxItems":64,"uniqueItems":true}),
-            Self::PolicyLogicalLayers => json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"maxItems":64,"uniqueItems":true}),
+            Self::PolicyLogicalLayers => {
+                json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"maxItems":64,"uniqueItems":true})
+            }
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),

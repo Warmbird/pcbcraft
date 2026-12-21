@@ -775,10 +775,7 @@ fn routing_layers_inspection(ui: &mut egui::Ui, edit: &mut Edit, scope: &str, pr
     edit.layer_regions.retain(|id| areas.iter().any(|(area_id, _)| area_id == id));
     let layer_names: BTreeMap<Uuid, String> = board_view.into_iter().flat_map(|view| view.layers()).map(|layer| (layer.id, layer.name)).collect();
     let format_layers = |ids: &[Uuid]| {
-        ids.iter()
-            .map(|id| layer_names.get(id).cloned().unwrap_or_else(|| id.to_string()[..8].to_owned()))
-            .collect::<Vec<_>>()
-            .join(", ")
+        ids.iter().map(|id| layer_names.get(id).cloned().unwrap_or_else(|| id.to_string()[..8].to_owned())).collect::<Vec<_>>().join(", ")
     };
 
     form::section(ui, "Allowed routing layers", |ui| {

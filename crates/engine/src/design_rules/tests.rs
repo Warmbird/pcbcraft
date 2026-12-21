@@ -421,9 +421,13 @@ fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mappi
     assert_eq!(before_board["requires_review"], true);
     assert_eq!(before_board["conflict"], false);
     assert_eq!(before_board["sources"].as_array().unwrap().len(), 2);
-    assert!(before_board["sources"].as_array().unwrap().iter().all(|src| {
-        src["applies"] == true && src["mapped"] == false && src["requires_review"] == true && src["layers"] == json!([])
-    }));
+    assert!(
+        before_board["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|src| { src["applies"] == true && src["mapped"] == false && src["requires_review"] == true && src["layers"] == json!([]) })
+    );
 
     // Deterministic split-document and packed save/reopen preserve unmapped logical intent.
     let docs = encode_documents(s.snapshot().unwrap()).unwrap();
