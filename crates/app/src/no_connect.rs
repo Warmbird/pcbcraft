@@ -858,13 +858,8 @@ impl PcbApp {
                             // A stale waiver or non-locatable finding has no schematic target to show.
                             let show = input.is_some() && !positions.is_empty();
                             if !label.is_empty()
-                                && controls::named_button(
-                                    ui,
-                                    show,
-                                    format!("Show {label}"),
-                                    format!("erc_report:report:{revision}:row:{index}:show"),
-                                )
-                                .clicked()
+                                && controls::named_button(ui, show, format!("Show {label}"), format!("erc_report:report:{revision}:row:{index}:show"))
+                                    .clicked()
                             {
                                 navigate = positions.first().cloned();
                             }

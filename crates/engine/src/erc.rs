@@ -476,8 +476,7 @@ impl CheckJob {
                 false
             }
             2 => {
-                let finished =
-                    self.differential_pair.as_mut().is_none_or(|state| state.step(&self.source.snapshot, budget.max(1), &mut self.screen));
+                let finished = self.differential_pair.as_mut().is_none_or(|state| state.step(&self.source.snapshot, budget.max(1), &mut self.screen));
                 if finished {
                     let dp_report = self
                         .differential_pair
@@ -507,7 +506,8 @@ impl CheckJob {
             self.phase = 0;
             return false;
         }
-        self.report = Some(finish_report(&self.source.snapshot, self.source.revision, std::mem::take(&mut self.runs), std::mem::take(&mut self.screen)));
+        self.report =
+            Some(finish_report(&self.source.snapshot, self.source.revision, std::mem::take(&mut self.runs), std::mem::take(&mut self.screen)));
         self.phase = 3;
         true
     }

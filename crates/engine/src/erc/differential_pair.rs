@@ -211,9 +211,8 @@ impl CheckState {
                     present_net_name.clone().unwrap_or_default(),
                 ]
             };
-            if screen.covers(&key, None, circuit, || {
-                waivers::Finding::DifferentialPair(build(key.clone(), (present_net, present_net_name.clone())))
-            }) {
+            if screen.covers(&key, None, circuit, || waivers::Finding::DifferentialPair(build(key.clone(), (present_net, present_net_name.clone()))))
+            {
                 return;
             }
             if self.report.findings.len() >= MAX_FINDINGS {

@@ -992,11 +992,7 @@ fn differential_pair_waivers_and_check_job_match_run() {
     let (mut s, pair, pos_label, neg_label) = usb_pair_fixture();
     s.apply(crate::net_labels::DELETE, &json!({"id":neg_label,"expected_revision":s.revision()})).unwrap();
     let key = format!("missing_negative_net/{}", pair.id);
-    s.apply(
-        waivers::WAIVE,
-        &json!({"finding":{"key":key},"reason":"Single-ended test fixture","expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Single-ended test fixture","expected_revision":s.revision()})).unwrap();
 
     let direct = run(s.project().unwrap(), s.revision());
     assert_eq!(direct.total_findings, 0);
