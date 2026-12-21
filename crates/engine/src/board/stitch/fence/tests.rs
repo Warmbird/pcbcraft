@@ -697,34 +697,45 @@ fn fence_route_schema_enforces_non_nil_uuids_and_mode_exclusivity() {
     let _ = BTreeMap::<String, Value>::new();
 }
 
-/// Tracks that receive their net solely through a copper zone pour resolve identically on cold
-/// and warm fill caches: fencing a GND-pour-connected track with GND is always refused, while
-/// fencing a pour-connected signal or differential-pair track with GND succeeds identically.
+/// Zoned boards resolve fenced track and differential-pair nets against the baseline fill
+/// identically on cold and warm fill caches (and with derived targets): fencing a GND track inside
+/// a GND pour with GND is always refused, while fencing a signal or differential-pair track on a
+/// zoned board with GND succeeds identically.
 #[test]
-fn zone_pour_connected_tracks_resolve_identically_on_cold_and_warm_caches() {
-    // 1. Track inside a GND pour (touching no pad or via): fencing with GND must be refused on
-    //    both cold and warm fill caches.
+fn zoned_board_track_and_pair_nets_resolve_identically_on_cold_and_warm_caches() {
+    // 1. GND track inside a GND pour: fencing with GND must be refused on cold and warm fill
+    //    caches, and when targeting GND via a derived target.
     let mut gnd_fx = fence_fixture(2);
     reference_plane(&mut gnd_fx);
-    let gnd_pour_track = add_track(&mut gnd_fx.session, gnd_fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+    add_net_via(&mut gnd_fx.session, pt(-4_000_000, 0), &gnd_fx.gnd_target);
+    add_track(&mut gnd_fx.session, gnd_fx.copper[0], pt(-4_000_000, 0), pt(0, 0));
+    let gnd_track = add_track(&mut gnd_fx.session, gnd_fx.copper[0], pt(0, 0), pt(4_000_000, 0));
+    let vias_before = view(&gnd_fx.session).vias().len();
     assert!(view(&gnd_fx.session).filled_zones().is_none(), "fill cache should start cold after track edit");
-    let cold_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_pour_track], "dry_run": true})).unwrap_err();
+    let cold_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_track], "dry_run": true})).unwrap_err();
     assert!(
         matches!(&cold_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
         "expected same-net refusal on cold cache, got {cold_err:?}"
     );
     view(&gnd_fx.session).fill_for_check().unwrap();
     assert!(view(&gnd_fx.session).filled_zones().is_some(), "fill cache should now be warm");
-    let warm_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_pour_track]})).unwrap_err();
+    let warm_err = fence(&mut gnd_fx.session, json!({"target": gnd_fx.gnd_target, "tracks": [gnd_track]})).unwrap_err();
     assert!(
         matches!(&warm_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
         "expected same-net refusal on warm cache, got {warm_err:?}"
     );
-    assert!(view(&gnd_fx.session).vias().is_empty());
+    let gnd_fp = view(&gnd_fx.session).footprints().next().unwrap().id.clone();
+    let derived_gnd = serde_json::to_value(view(&gnd_fx.session).net_class_target_for_copper(&format!("{gnd_fp}:1")).unwrap().unwrap()).unwrap();
+    let derived_err = fence(&mut gnd_fx.session, json!({"target": derived_gnd, "tracks": [gnd_track], "dry_run": true})).unwrap_err();
+    assert!(
+        matches!(&derived_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
+        "expected same-net refusal with derived target, got {derived_err:?}"
+    );
+    assert_eq!(view(&gnd_fx.session).vias().len(), vias_before);
 
-    // 2. Signal & differential-pair track connected to SIG_P solely through a top-layer SIG_P
-    //    copper zone pour, fenced with GND over a bottom-layer GND reference plane: cold and
-    //    warm fill caches must produce identical previews and apply cleanly.
+    // 2. Signal & differential-pair track connected through a top-layer SIG_P copper zone pour,
+    //    fenced with GND over a bottom-layer GND reference plane: cold and warm fill caches must
+    //    produce identical previews and apply cleanly.
     let mut sig_fx = fence_fixture(2);
     let pair_id = Uuid::from_u128(0x00da_00f1);
     sig_fx
@@ -769,7 +780,8 @@ fn zone_pour_connected_tracks_resolve_identically_on_cold_and_warm_caches() {
             }),
         )
         .unwrap();
-    // SIG_P track starts inside the SIG_P pour at (2 mm, 12 mm), touching no pad or via.
+    // SIG_P track fed from inside the SIG_P pour at (2 mm, 12 mm) out to (8 mm, 0).
+    add_net_via(&mut sig_fx.session, pt(2_000_000, 12_000_000), &sig_fx.sig_p_target);
     add_track(&mut sig_fx.session, sig_fx.copper[0], pt(2_000_000, 12_000_000), pt(2_000_000, 0));
     let pos_leg = add_track(&mut sig_fx.session, sig_fx.copper[0], pt(2_000_000, 0), pt(8_000_000, 0));
     // SIG_N partner track at y = -1 mm fed from a SIG_N via at (0, -1 mm), clear of the SIG_P feed.
