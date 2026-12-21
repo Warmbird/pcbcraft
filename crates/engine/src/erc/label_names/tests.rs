@@ -445,16 +445,27 @@ fn only_a_global_name_used_once_is_lone() {
 /// refused call keeps the previous report.
 #[test]
 fn unknown_severities_are_refused() {
-    let (mut s, _, _) = session();
+    let (mut s, main, _) = session();
+    label(&mut s, main, "SPARE", "global", 0);
     s.execute(RUN, &json!({})).unwrap();
     let kept = s.erc_report().unwrap().0;
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
     let inspected = s.inspect();
-    for bad in [json!({"lone_global_label":"loud"}), json!({"case_only_names":"error"}), json!(["warning"]), json!(null)] {
-        let error = s.execute(RUN, &json!({"severities":bad})).unwrap_err();
+    for bad in [
+        json!({"lone_global_label":"loud"}),
+        json!({"lone_global_label":{"error":null}}),
+        json!({"lone_global_label":null}),
+        json!({"case_only_names":"error"}),
+        json!(["warning"]),
+        json!(null),
+    ] {
+        let params = json!({"severities":bad});
         let expected = "`severities` must map lone_global_label to ignore, warning or error";
+        let error = s.execute(RUN, &params).unwrap_err();
         assert!(matches!(&error, crate::CommandError::InvalidParams(message) if message == expected), "{bad}: {error}");
+        let prep_error = s.prepare_erc(&params).err().expect("prepare_erc must refuse invalid severities");
+        assert!(matches!(&prep_error, crate::CommandError::InvalidParams(message) if message == expected), "{bad}: {prep_error}");
         assert!(std::sync::Arc::ptr_eq(&kept, &s.erc_report().unwrap().0));
         assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);

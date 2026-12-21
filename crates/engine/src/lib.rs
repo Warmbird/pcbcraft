@@ -1502,7 +1502,7 @@ impl ParamKind {
             Self::ReferencePolicy if matches!(value.as_str(), Some("renumber" | "preserve")) => Ok(()),
             Self::ClipboardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ReferencePolicy => Err("must be renumber or preserve"),
-            Self::ErcSeverities if value.is_object() && serde_json::from_value::<erc::Severities>(value.clone()).is_ok() => Ok(()),
+            Self::ErcSeverities if erc::Severities::from_value(value).is_ok() => Ok(()),
             Self::ErcSeverities => Err("must map lone_global_label to ignore, warning or error"),
             Self::CreateBoard if value.is_boolean() => Ok(()),
             Self::CreateBoard => Err("must be a boolean"),

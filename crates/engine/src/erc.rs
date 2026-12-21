@@ -58,6 +58,15 @@ impl Severity {
             Self::Error => Some("error"),
         }
     }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "ignore" => Some(Self::Ignore),
+            "warning" => Some(Self::Warning),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
 }
 
 /// Severities for the configurable finding rules, given to `schematic.run_erc` as
@@ -71,13 +80,33 @@ pub struct Severities {
 }
 
 impl Severities {
+    /// Validate and decode a `severities` JSON object: every entry must name a known configurable
+    /// rule and map it to the string `"ignore"`, `"warning"` or `"error"`. Omitted rules keep
+    /// their default.
+    pub(crate) fn from_value(value: &Value) -> Result<Self, CommandError> {
+        const ERROR: &str = "`severities` must map lone_global_label to ignore, warning or error";
+        let Some(map) = value.as_object() else {
+            return Err(CommandError::InvalidParams(ERROR.into()));
+        };
+        let mut severities = Self::default();
+        for (key, level) in map {
+            match key.as_str() {
+                "lone_global_label" => {
+                    severities.lone_global_label =
+                        level.as_str().and_then(Severity::parse).ok_or_else(|| CommandError::InvalidParams(ERROR.into()))?;
+                }
+                _ => return Err(CommandError::InvalidParams(ERROR.into())),
+            }
+        }
+        Ok(severities)
+    }
+
     /// Read the optional `severities` parameter: absent means the defaults (every configurable
     /// rule ignored); a present value must name only known rules with `ignore`, `warning` or
     /// `error`, otherwise the call fails with `InvalidParams`.
     fn from_params(params: &Value) -> Result<Self, CommandError> {
         match params.get("severities") {
-            Some(value) => Self::deserialize(value)
-                .map_err(|_| CommandError::InvalidParams("`severities` must map lone_global_label to ignore, warning or error".into())),
+            Some(value) => Self::from_value(value),
             None => Ok(Self::default()),
         }
     }
