@@ -314,10 +314,7 @@ impl Via {
     /// Resolve this via's authoritative construction on `setup`'s current copper stackup.
     /// Placed geometry (`span`, `diameter_nm`, `drill_nm`) is always authoritative; `matches_type`
     /// reports whether the placed geometry still agrees with the referenced named type.
-    pub fn resolved_construction(
-        &self,
-        setup: &super::setup::BoardSetup,
-    ) -> Result<super::setup::via_types::ResolvedViaConstruction, String> {
+    pub fn resolved_construction(&self, setup: &super::setup::BoardSetup) -> Result<super::setup::via_types::ResolvedViaConstruction, String> {
         let stack: Vec<Uuid> = setup.copper_stack().map(|copper| copper.layer).collect();
         self.resolved_construction_on_stack(&stack, &setup.stackup().via_types)
     }
@@ -351,10 +348,8 @@ impl Via {
         let (matches_type, requirements) = match self.via_type_id {
             None => (false, String::new()),
             Some(type_id) => {
-                let via_type = via_types
-                    .iter()
-                    .find(|t| t.id == type_id)
-                    .ok_or_else(|| format!("via {} references unknown via type {type_id}", self.id))?;
+                let via_type =
+                    via_types.iter().find(|t| t.id == type_id).ok_or_else(|| format!("via {} references unknown via type {type_id}", self.id))?;
                 let matches = via_type.matches_geometry(self.span.as_ref(), self.diameter_nm, self.drill_nm, stack);
                 let req = if matches { via_type.requirements.clone() } else { String::new() };
                 (matches, req)
@@ -424,8 +419,7 @@ pub(crate) fn validate(project: &Project, tracks: &mut [Track], vias: &mut [Via]
     }
     check_via_layers(!vias.is_empty(), &copper)?;
     super::via_span::resolve(&copper_stack(project), vias)?;
-    let via_type_ids: BTreeSet<Uuid> =
-        project.board.setup.iter().flat_map(|setup| setup.stackup().via_types.iter().map(|t| t.id)).collect();
+    let via_type_ids: BTreeSet<Uuid> = project.board.setup.iter().flat_map(|setup| setup.stackup().via_types.iter().map(|t| t.id)).collect();
     for via in vias.iter() {
         check_via(via, &mut ids)?;
         if let Some(type_id) = via.via_type_id
@@ -621,8 +615,7 @@ impl<'a> BoardView<'a> {
         if let Some(setup) = self.setup() {
             return via.resolved_construction(setup);
         }
-        let stack: Vec<Uuid> =
-            self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let stack: Vec<Uuid> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         via.resolved_construction_on_stack(&stack, &[])
     }
 
@@ -2258,9 +2251,7 @@ impl Session {
         let mut job = self.prepare_copper_edit(APPLY_VIA_TYPE, params)?;
         while !job.step(usize::MAX) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Via type application returned no result.".into()))?;
-        self.commit_copper_edit_with_report(prepared)?
-            .1
-            .ok_or_else(|| CommandError::Unavailable("Via type application returned no report.".into()))
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Via type application returned no report.".into()))
     }
 
     /// Run `pcb.add_via` or `pcb.add_via_array` through the shared copper-preparation pipeline and
@@ -2476,9 +2467,7 @@ fn reconcile_via_type_after_manual_edit(project: &Project, via: &mut Via) {
 }
 
 /// Parse optional `profile` and `enforce` parameters for via placement or type application.
-fn parse_via_profile_options(
-    params: &Value,
-) -> Result<(Option<super::fabrication_profile::FabricationProfile>, bool), CommandError> {
+fn parse_via_profile_options(params: &Value) -> Result<(Option<super::fabrication_profile::FabricationProfile>, bool), CommandError> {
     let enforce = params["enforce"] == true;
     let active = params.get("profile").map(super::drc::capability::profile).transpose().map_err(CommandError::InvalidParams)?;
     if enforce && active.is_none() {
@@ -2659,10 +2648,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             if params.get("span").is_some() {
                 let explicit_span = super::via_span::param(project, params)?;
                 if explicit_span != resolved.span {
-                    return Err(CommandError::InvalidParams(format!(
-                        "explicit span does not match via type {} ({})",
-                        via_type.name, via_type.id
-                    )));
+                    return Err(CommandError::InvalidParams(format!("explicit span does not match via type {} ({})", via_type.name, via_type.id)));
                 }
             }
             if let Some(d) = explicit_diameter
@@ -2685,10 +2671,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         } else {
             let (diameter_nm, drill_nm) = match &policy {
                 Some(policy) => policy.via_sizes(explicit_diameter, explicit_drill)?,
-                None => (
-                    explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm),
-                    explicit_drill.unwrap_or(effective.preferred_via_drill_nm),
-                ),
+                None => {
+                    (explicit_diameter.unwrap_or(effective.preferred_via_diameter_nm), explicit_drill.unwrap_or(effective.preferred_via_drill_nm))
+                }
             };
             (super::via_span::param(project, params)?, None, diameter_nm, drill_nm, "custom via".to_owned())
         };
@@ -2753,10 +2738,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             if params.get("span").is_some() {
                 let explicit_span = super::via_span::param(project, params)?;
                 if explicit_span != resolved.span {
-                    return Err(CommandError::InvalidParams(format!(
-                        "explicit span does not match via type {} ({})",
-                        via_type.name, via_type.id
-                    )));
+                    return Err(CommandError::InvalidParams(format!("explicit span does not match via type {} ({})", via_type.name, via_type.id)));
                 }
             }
             if explicit_diameter != resolved.diameter_nm {

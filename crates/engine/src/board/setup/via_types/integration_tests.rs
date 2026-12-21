@@ -128,16 +128,7 @@ fn four_layer_two_net_board() -> Session {
     )
     .unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": s.revision()})).unwrap();
-    let outline_layer = s
-        .project()
-        .unwrap()
-        .board_setup()
-        .unwrap()
-        .layers()
-        .iter()
-        .find(|l| l.purpose == LayerPurpose::Outline)
-        .unwrap()
-        .id;
+    let outline_layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     s.apply(
         ADD_DRAWING,
         &json!({
@@ -203,10 +194,7 @@ fn through_custom_and_definitions_only_save_identical_bytes_while_typed_vias_use
 
     // 4. Placing a via referencing via_type_id upgrades to pcbcraft-board/102 and round-trips byte-identically.
     let typed_reply = s
-        .execute(
-            ADD_VIA,
-            &json!({"at": {"x_nm": 10_000_000, "y_nm": 2_000_000}, "via_type_id": blind_type_id, "expected_revision": s.revision()}),
-        )
+        .execute(ADD_VIA, &json!({"at": {"x_nm": 10_000_000, "y_nm": 2_000_000}, "via_type_id": blind_type_id, "expected_revision": s.revision()}))
         .unwrap();
     let typed_id = typed_reply["via_id"].as_str().unwrap().to_owned();
     assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/102");
@@ -318,7 +306,9 @@ fn type_edits_never_mutate_placed_vias_and_removal_requires_explicit_detach() {
     assert_eq!(detach_preview["affected_vias"][0]["before"]["diameter_nm"], detach_preview["affected_vias"][0]["after"]["diameter_nm"]);
     assert_eq!(detach_preview["affected_vias"][0]["before"]["drill_nm"], detach_preview["affected_vias"][0]["after"]["drill_nm"]);
     assert_eq!(s.revision(), rev);
-    assert!(s.execute(SET_VIA_TYPES, &json!({"via_types": without_blind, "detach_in_use": true, "expected_revision": rev.saturating_sub(1)})).is_err());
+    assert!(
+        s.execute(SET_VIA_TYPES, &json!({"via_types": without_blind, "detach_in_use": true, "expected_revision": rev.saturating_sub(1)})).is_err()
+    );
 
     // Apply removal + detach atomically in one Undo step while preserving exact blind geometry.
     set_types(&mut s, json!({"via_types": without_blind, "detach_in_use": true})).unwrap();
@@ -349,16 +339,12 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     set_types(&mut s, json!({"via_types": types})).unwrap();
 
     // Place a custom through via away from pads.
-    let placed = s
-        .execute(ADD_VIA, &json!({"at": {"x_nm": 10_000_000, "y_nm": 16_000_000}, "expected_revision": s.revision()}))
-        .unwrap();
+    let placed = s.execute(ADD_VIA, &json!({"at": {"x_nm": 10_000_000, "y_nm": 16_000_000}, "expected_revision": s.revision()})).unwrap();
     let via_id: Uuid = serde_json::from_value(placed["via_id"].clone()).unwrap();
 
     // Dry-run preview shows before/after geometry without mutating revision.
     let rev = s.revision();
-    let preview = s
-        .execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": blind_id, "dry_run": true, "expected_revision": rev}))
-        .unwrap();
+    let preview = s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": blind_id, "dry_run": true, "expected_revision": rev})).unwrap();
     assert_eq!(s.revision(), rev);
     assert_eq!(preview["allowed"], true);
     assert_eq!(preview["affected_vias"][0]["before"]["span"], json!(null));
@@ -401,11 +387,7 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
 
     // Unknown via_type_id is refused.
     assert!(
-        s.execute(
-            APPLY_VIA_TYPE,
-            &json!({"vias": [via_id], "via_type_id": Uuid::from_u128(0x9999), "expected_revision": s.revision()})
-        )
-        .is_err()
+        s.execute(APPLY_VIA_TYPE, &json!({"vias": [via_id], "via_type_id": Uuid::from_u128(0x9999), "expected_revision": s.revision()})).is_err()
     );
 
     // Applying a through type to a blind 1:2 via sitting over an opposite-net track on L4 is refused as a short!
@@ -427,11 +409,7 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
     // Net B track on L4 passing straight through `cross` (drop via below R1.2 so it clears R1.1).
     let b_drop = json!({"x_nm": r1_p2.x_nm, "y_nm": 6_000_000});
     s.apply(ADD_VIA, &json!({"at": b_drop, "expected_revision": s.revision()})).unwrap();
-    s.apply(
-        ADD_TRACKS,
-        &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, b_drop], "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_TRACKS, &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, b_drop], "expected_revision": s.revision()})).unwrap();
     s.apply(
         ADD_TRACKS,
         &json!({
@@ -442,9 +420,7 @@ fn apply_via_type_preview_stale_reject_apply_detach_undo_locked_and_short_refusa
         }),
     )
     .unwrap();
-    let blind_over_l4 = s
-        .execute(ADD_VIA, &json!({"at": cross, "via_type_id": blind_id, "expected_revision": s.revision()}))
-        .unwrap();
+    let blind_over_l4 = s.execute(ADD_VIA, &json!({"at": cross, "via_type_id": blind_id, "expected_revision": s.revision()})).unwrap();
     let blind_via_id: Uuid = serde_json::from_value(blind_over_l4["via_id"].clone()).unwrap();
     let rev_short = s.revision();
     assert!(s.execute(APPLY_VIA_TYPE, &json!({"vias": [blind_via_id], "via_type_id": thru_id, "expected_revision": rev_short})).is_err());
@@ -462,9 +438,8 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     // Place 3 typed blind 1:2 vias to test span, diameter, and drill mismatches separately.
     let mut placed_ids = Vec::new();
     for x in [2_000_000_i64, 6_000_000, 10_000_000] {
-        let r = s
-            .execute(ADD_VIA, &json!({"at": {"x_nm": x, "y_nm": 4_000_000}, "via_type_id": blind_id, "expected_revision": s.revision()}))
-            .unwrap();
+        let r =
+            s.execute(ADD_VIA, &json!({"at": {"x_nm": x, "y_nm": 4_000_000}, "via_type_id": blind_id, "expected_revision": s.revision()})).unwrap();
         placed_ids.push(serde_json::from_value::<Uuid>(r["via_id"].clone()).unwrap());
     }
 
@@ -480,7 +455,8 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[0]).unwrap().via_type_id, None);
 
     // 2. Diameter-only mismatch clears via_type_id while preserving blind span & drill.
-    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[1]], "via_diameter_nm": 560_000, "via_drill_nm": 200_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[1]], "via_diameter_nm": 560_000, "via_drill_nm": 200_000, "expected_revision": s.revision()}))
+        .unwrap();
     let v1 = view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap();
     assert_eq!(v1.via_type_id, None);
     assert_eq!((v1.diameter_nm, v1.drill_nm), (560_000, 200_000));
@@ -489,7 +465,8 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap().via_type_id, Some(blind_id));
 
     // 3. Drill-only mismatch clears via_type_id while preserving blind span & diameter.
-    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[2]], "via_diameter_nm": 500_000, "via_drill_nm": 240_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[2]], "via_diameter_nm": 500_000, "via_drill_nm": 240_000, "expected_revision": s.revision()}))
+        .unwrap();
     let v2 = view(&s).vias().iter().find(|v| v.id == placed_ids[2]).unwrap();
     assert_eq!(v2.via_type_id, None);
     assert_eq!((v2.diameter_nm, v2.drill_nm), (500_000, 240_000));
@@ -501,7 +478,8 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     types[1]["diameter_nm"] = json!(540_000);
     types[1]["drill_nm"] = json!(220_000);
     set_types(&mut s, json!({"via_types": types})).unwrap();
-    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[1]], "via_diameter_nm": 540_000, "via_drill_nm": 220_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(SET_VIA_SIZE, &json!({"vias": [placed_ids[1]], "via_diameter_nm": 540_000, "via_drill_nm": 220_000, "expected_revision": s.revision()}))
+        .unwrap();
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap().via_type_id, Some(blind_id));
 
     //    Now test span-only match (updated span L1:L3, same size 540k/220k):
@@ -511,12 +489,11 @@ fn manual_span_and_size_edits_clear_via_type_on_mismatch_retain_on_match_and_nev
     assert_eq!(view(&s).vias().iter().find(|v| v.id == placed_ids[1]).unwrap().via_type_id, Some(blind_id));
 
     // 5. Custom via manually edited to exact type geometry NEVER infers via_type_id.
-    let custom_r = s
-        .execute(ADD_VIA, &json!({"at": {"x_nm": 14_000_000, "y_nm": 4_000_000}, "expected_revision": s.revision()}))
-        .unwrap();
+    let custom_r = s.execute(ADD_VIA, &json!({"at": {"x_nm": 14_000_000, "y_nm": 4_000_000}, "expected_revision": s.revision()})).unwrap();
     let custom_id: Uuid = serde_json::from_value(custom_r["via_id"].clone()).unwrap();
     s.apply(SET_VIA_SPAN, &json!({"vias": [custom_id], "span": {"start": ids[0], "end": ids[2]}, "expected_revision": s.revision()})).unwrap();
-    s.apply(SET_VIA_SIZE, &json!({"vias": [custom_id], "via_diameter_nm": 540_000, "via_drill_nm": 220_000, "expected_revision": s.revision()})).unwrap();
+    s.apply(SET_VIA_SIZE, &json!({"vias": [custom_id], "via_diameter_nm": 540_000, "via_drill_nm": 220_000, "expected_revision": s.revision()}))
+        .unwrap();
     let custom_v = view(&s).vias().iter().find(|v| v.id == custom_id).unwrap();
     assert_eq!(custom_v.via_type_id, None);
     assert_eq!((custom_v.diameter_nm, custom_v.drill_nm), (540_000, 220_000));
@@ -757,9 +734,7 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
     )
     .unwrap();
     let untyped_thru = serde_json::from_value::<Uuid>(
-        s.execute(ADD_VIA, &json!({"at": {"x_nm": 6_000_000, "y_nm": 2_000_000}, "expected_revision": s.revision()}))
-            .unwrap()["via_id"]
-            .clone(),
+        s.execute(ADD_VIA, &json!({"at": {"x_nm": 6_000_000, "y_nm": 2_000_000}, "expected_revision": s.revision()})).unwrap()["via_id"].clone(),
     )
     .unwrap();
     let typed_blind = serde_json::from_value::<Uuid>(
@@ -789,7 +764,9 @@ fn clipboard_copy_paste_preserves_and_detaches_via_type_and_refuses_blind() {
 
     // Pasting onto a different board that does NOT define thru_id detaches via_type_id while preserving geometry!
     let mut other = board_with_layers(4);
-    other.execute(PASTE, &json!({"text": clip_text, "x_nm": 4_000_000, "y_nm": 4_000_000, "rotation": 0, "expected_revision": other.revision()})).unwrap();
+    other
+        .execute(PASTE, &json!({"text": clip_text, "x_nm": 4_000_000, "y_nm": 4_000_000, "rotation": 0, "expected_revision": other.revision()}))
+        .unwrap();
     let pasted_other = view(&other).vias().last().unwrap();
     assert_eq!(pasted_other.via_type_id, None);
     assert_eq!((pasted_other.diameter_nm, pasted_other.drill_nm), (600_000, 300_000));
@@ -823,9 +800,7 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
         }),
     )
     .unwrap();
-    let v_reply = s
-        .execute(ADD_VIA, &json!({"at": via_pt, "via_type_id": blind_id, "expected_revision": s.revision()}))
-        .unwrap();
+    let v_reply = s.execute(ADD_VIA, &json!({"at": via_pt, "via_type_id": blind_id, "expected_revision": s.revision()})).unwrap();
     let blind_via_id: Uuid = serde_json::from_value(v_reply["via_id"].clone()).unwrap();
 
     // Also route a Net A stub on L2 starting at via_pt (this SHOULD connect to the blind 1:2 via!).
@@ -849,11 +824,7 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
     )
     .unwrap();
     s.apply(ADD_VIA, &json!({"at": r2_drop, "expected_revision": s.revision()})).unwrap();
-    s.apply(
-        ADD_TRACKS,
-        &json!({"layer": ids[2], "width_nm": 200_000, "points": [r2_drop, via_pt], "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_TRACKS, &json!({"layer": ids[2], "width_nm": 200_000, "points": [r2_drop, via_pt], "expected_revision": s.revision()})).unwrap();
 
     // Route Net B from R1.2 DOWN to y=6mm (clearing R1.1) through a through via at (4mm, 6mm) onto L4 straight through via_pt to R2.2!
     // Because the blind 1:2 via does NOT reach L4, this MUST NOT short or violate clearance in DRC!
@@ -864,23 +835,15 @@ fn done_test_blind_1_2_via_from_named_type_isolates_l3_l4_across_islands_ratsnes
         &json!({"layer": ids[0], "width_nm": 200_000, "points": [r1_p2, {"x_nm": r1_p2.x_nm, "y_nm": 6_000_000}, b_drop1], "expected_revision": s.revision()}),
     )
     .unwrap();
-    let b_drop1_id = s
-        .execute(ADD_VIA, &json!({"at": b_drop1, "expected_revision": s.revision()}))
-        .unwrap()["via_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let b_drop1_id = s.execute(ADD_VIA, &json!({"at": b_drop1, "expected_revision": s.revision()})).unwrap()["via_id"].as_str().unwrap().to_owned();
     s.apply(
         ADD_TRACKS,
         &json!({"layer": ids[0], "width_nm": 200_000, "points": [r2_p2, {"x_nm": r2_p2.x_nm, "y_nm": 6_000_000}, b_drop2], "expected_revision": s.revision()}),
     )
     .unwrap();
     s.apply(ADD_VIA, &json!({"at": b_drop2, "expected_revision": s.revision()})).unwrap();
-    s.apply(
-        ADD_TRACKS,
-        &json!({"layer": ids[3], "width_nm": 200_000, "points": [b_drop1, via_pt, b_drop2], "expected_revision": s.revision()}),
-    )
-    .unwrap();
+    s.apply(ADD_TRACKS, &json!({"layer": ids[3], "width_nm": 200_000, "points": [b_drop1, via_pt, b_drop2], "expected_revision": s.revision()}))
+        .unwrap();
 
     // Add a Net A copper zone on L3 covering via_pt and a Net B copper zone on L4 covering via_pt; refill zones.
     let net_a_target = view(&s).net_class_target_for_copper(&blind_via_id.to_string()).unwrap().unwrap();

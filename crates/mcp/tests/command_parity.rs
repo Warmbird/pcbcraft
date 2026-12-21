@@ -927,11 +927,7 @@ fn board_cases(coverage: &mut Coverage) {
     );
     coverage.run(
         &multilayer,
-        &[(
-            "pcb.apply_via_type",
-            Payload("affected_vias"),
-            json!({"vias":[via],"via_type_id":blind_type,"dry_run":true,"expected_revision":null}),
-        )],
+        &[("pcb.apply_via_type", Payload("affected_vias"), json!({"vias":[via],"via_type_id":blind_type,"dry_run":true,"expected_revision":null}))],
     );
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(

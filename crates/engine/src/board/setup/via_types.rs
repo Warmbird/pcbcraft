@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
+#[cfg(test)]
+mod integration_tests;
 mod process;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod integration_tests;
 
 pub(crate) const MAX_TYPES: usize = 64;
 
@@ -238,11 +238,7 @@ impl ViaType {
     /// Resolve this named via type to the explicit `Option<ViaSpan>` stored on placed vias (`None` for through).
     pub fn resolve_span(&self, layers: &[Uuid]) -> Result<Option<ViaSpan>, String> {
         let _ = self.endpoints(layers)?;
-        if self.kind == Kind::Through {
-            Ok(None)
-        } else {
-            ViaSpan::between(self.start, self.end, layers)
-        }
+        if self.kind == Kind::Through { Ok(None) } else { ViaSpan::between(self.start, self.end, layers) }
     }
 
     /// Resolve this named via type to a concrete construction on `layers`.
@@ -441,11 +437,7 @@ impl Session {
                 }));
             } else if let Some(updated_type) = edited_by_id.get(&type_id) {
                 let via_geom = via_geometry_json(via);
-                let type_span = updated_type
-                    .resolve_span(&layers)
-                    .ok()
-                    .flatten()
-                    .map(|span| json!({"start": span.start(), "end": span.end()}));
+                let type_span = updated_type.resolve_span(&layers).ok().flatten().map(|span| json!({"start": span.start(), "end": span.end()}));
                 affected_vias.push(json!({
                     "via_id": via.id,
                     "via_type_id": type_id,
