@@ -1254,6 +1254,8 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Format 98 accepts format 97 records optionally and requires a drill limit or drill waiver.
 /// Format 99 accepts format 98 records optionally and requires a via span.
 /// Format 100 accepts those records optionally and requires a jumper waiver.
+/// Format 101 accepts format 100 records optionally and requires a board setup and nonempty
+/// `impedance_profiles`.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     decode_documents_with_relation_policy(documents, READ_EARLY_RELATION_HEADERS)
 }
@@ -2434,7 +2436,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
     let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
     // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
-    // reference formats 83 and 84 and formats 85 to 100 carry the group vocabulary with the
+    // reference formats 83 and 84 and formats 85 to 101 carry the group vocabulary with the
     // groups optional.
     if (matching_group_format && board.matching_groups.is_none())
         || (!matching_group_format
@@ -2478,16 +2480,16 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 .into(),
         );
     }
-    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 100 also
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 101 also
     // accept one, and every other format refuses one.
     let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
     let supports_zone_min_width = zone_min_width_format || supports_relations;
     // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 to
-    // 100 also accept one.
+    // 101 also accept one.
     let multi_layer_zone_format =
         matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
     let supports_multi_layer_zones = multi_layer_zone_format || min_width_format || supports_relations;
-    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 100
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 101
     // also accept one, and every other format refuses one.
     let supports_island_area = island_area_format || curved_vocabulary || reference_format || relations_format;
     let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
