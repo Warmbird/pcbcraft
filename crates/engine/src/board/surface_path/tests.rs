@@ -157,8 +157,8 @@ fn oversized_groups_are_refused_before_pairing() {
 #[test]
 fn reported_distances_round_down() {
     assert_eq!(reported_nm(3_999_999.6), 3_999_999);
-    assert_eq!(reported_nm(3_999_999.9999), 3_999_999);
-    assert_eq!(reported_nm(3_999_999.9999995), 4_000_000);
+    assert_eq!(reported_nm(4_000_000.0 - 1e-4), 3_999_999);
+    assert_eq!(reported_nm(4_000_000.0 - 5e-7), 4_000_000);
     assert_eq!(reported_nm(3_000_000.0), 3_000_000);
     assert_eq!(reported_nm(0.0), 0);
 }
