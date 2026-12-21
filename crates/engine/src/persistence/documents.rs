@@ -589,7 +589,7 @@ fn has_variable_net_names(project: &Project) -> bool {
     project.components.values().any(|part| part.definition.power_terminal().is_some() && part.value().contains("${"))
         || project.sheets.iter().any(|sheet| {
             sheet.net_labels.iter().any(|label| label.style.contact() && label.name.contains("${"))
-                || sheet.labels.iter().any(|label| label.name.contains("${"))
+                || sheet.labels.iter().any(|label| !label.bus && label.name.contains("${"))
         })
 }
 
@@ -4187,7 +4187,7 @@ impl DocumentsEncoder {
                             self.header.has_variable_names |= label.style.contact() && label.name.contains("${");
                             self.cursor += 1;
                         } else if let Some(label) = sheet.labels.get(index - sheet.net_labels.len()) {
-                            self.header.has_variable_names |= label.name.contains("${");
+                            self.header.has_variable_names |= !label.bus && label.name.contains("${");
                             self.cursor += 1;
                         } else {
                             self.sheet_cursor += 1;

@@ -237,7 +237,7 @@ impl Project {
 
         let attached = self.attached_pins(symbol);
         let mut obstacles = Obstacles::new(self);
-        let mut interfaces: BTreeSet<_> = self.hierarchical_labels().iter().map(|label| label.name.clone()).collect();
+        let mut interfaces: BTreeMap<_, _> = self.hierarchical_labels().iter().map(|label| (label.name.clone(), label.bus)).collect();
         let (terminals, positions) = (symbol.terminals(), symbol.pins());
         let (mut additions, mut skipped, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
         for Pin { pin: number, name } in requested {
@@ -289,7 +289,15 @@ impl Project {
             obstacles.paths.push(vec![from, at]);
             // The label connects whatever passes through it, so later wires keep clear of it.
             obstacles.contacts.push((WireEndpoint::Terminal(terminal), at));
-            let kind = if kind == Kind::Hierarchical && !interfaces.insert(name.clone()) { Kind::Local } else { kind };
+            let kind = if kind == Kind::Hierarchical {
+                match interfaces.insert(name.clone(), false) {
+                    Some(true) => return Err(invalid(format!("pin {number}: a bus hierarchical label already uses the name {name}"))),
+                    Some(false) => Kind::Local,
+                    None => Kind::Hierarchical,
+                }
+            } else {
+                kind
+            };
             additions.push(Addition { terminal, kind, name, direction: direction(electrical_type), from, at, rotation });
         }
         let (repeated, existing) = self.joined_names(kind, &additions);
@@ -345,7 +353,7 @@ impl Project {
             }
             let Some(sheet) = self.for_sheet(info.target) else { continue };
             let labels = sheet.net_labels().iter().filter(|label| label.style.contact() && (own || label.style.global()));
-            let ports = sheet.hierarchical_labels().iter().filter(|_| own);
+            let ports = sheet.hierarchical_labels().iter().filter(|label| own && !label.bus);
             let names = labels.map(|label| label.name.as_str()).chain(ports.map(|label| label.name.as_str()));
             taken.extend(names.chain(sheet.power_terminals().map(|(_, name, _)| name)).map(|name| sheet.resolved_net_name(name).into_owned()));
         }

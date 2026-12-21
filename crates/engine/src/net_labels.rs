@@ -143,7 +143,7 @@ impl Project {
                 .iter()
                 .filter(|label| label.style.contact())
                 .map(|label| label.name.as_str())
-                .chain(sheet.labels.iter().map(|label| label.name.as_str()))
+                .chain(sheet.labels.iter().filter(|label| !label.bus).map(|label| label.name.as_str()))
                 .chain(
                     sheet
                         .symbols

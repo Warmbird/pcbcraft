@@ -64,6 +64,29 @@ fn saved_block(source: &mut Session, sheet: SheetTarget) -> String {
     text.to_owned()
 }
 
+#[test]
+fn bus_interface_prefixes_stay_literal_on_rename_and_block_insertion() {
+    let (mut source, sheet) = fixture();
+    let text = saved_block(&mut source, sheet);
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    let root = target.project().unwrap().sheet_target();
+    for (i, name) in ["${SHEETNAME}[0..1]", "${PROJECTNAME}[0..1]", "${R1:REFERENCE}[0..1]"].into_iter().enumerate() {
+        apply(
+            &mut target,
+            hierarchy::ADD_LABEL,
+            json!({"sheet":root.id(),"name":name,"direction":"input","bus":true,"x_nm":0,"y_nm":i as i64 * GRID_NM}),
+        );
+    }
+    let before = target.snapshot().unwrap();
+    apply(&mut target, crate::sheets::RENAME_SHEET, json!({"sheet":root.id(),"name":"Panel"}));
+    target.apply("project.rename", &json!({"name":"Renamed"})).unwrap();
+    assert!(!before.electrical_names_change(target.project().unwrap()));
+    let renamed = target.snapshot().unwrap();
+    apply(&mut target, INSERT, json!({"sheet":root.id(),"text":text,"x_nm":80 * GRID_NM,"y_nm":0}));
+    assert!(!renamed.electrical_names_change(target.project().unwrap()));
+}
+
 /// Insert a saved five-part block twice. Prove local networks stay separate while both exposed
 /// pins retain VIN and can connect through explicit parent wiring; verify dry-run parity and undo.
 #[test]

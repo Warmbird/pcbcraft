@@ -109,6 +109,26 @@ fn a_controller_with_four_connected_pins_gets_36_labels_in_one_undo_step() {
     assert_eq!((undone.net_labels(), undone.wires(), undone.symbols()), (before.net_labels(), before.wires(), before.symbols()));
 }
 
+#[test]
+fn bus_interface_is_not_a_scalar_pin_label_join() {
+    let (mut s, id) = controller();
+    let name = "USB{DP DM}";
+    run(&mut s, hierarchy::ADD_LABEL, json!({"name":name,"direction":"input","bus":true,"x_nm":50 * GRID_NM,"y_nm":0}));
+    let revision = s.revision();
+    for style in ["local", "global", "hierarchical"] {
+        let params = json!({"symbol":id,"style":style,"pins":[{"pin":"5","name":name}],"expected_revision":revision,"dry_run":true});
+        let result = s.execute(LABEL_PINS, &params);
+        if style == "hierarchical" {
+            assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("bus hierarchical label")));
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report["pin_labels"]["labels"][0]["name"], name);
+            assert_eq!(report["pin_labels"]["existing"], json!([]));
+        }
+    }
+    assert_eq!(s.revision(), revision);
+}
+
 /// Given names, a prefix and a suffix apply to the listed pins only. A name that is already on
 /// the sheet is reported, and a global name on another sheet only for global labels.
 #[test]
