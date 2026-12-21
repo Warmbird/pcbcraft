@@ -35,7 +35,15 @@ fn named_constructions_round_trip_and_undo_without_touching_custom_vias() {
     let mut s = board();
     s.apply(ADD_VIA, &json!({"at":{"x_nm":3000000,"y_nm":2000000},"via_diameter_nm":740000,"via_drill_nm":340000,"expected_revision":s.revision()}))
         .unwrap();
+    let layers = order(setup(&s).stackup());
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":9000000,"y_nm":2000000},"via_diameter_nm":710000,"via_drill_nm":320000,
+        "span":{"start":layers[0],"end":layers[1]},"expected_revision":s.revision()}),
+    )
+    .unwrap();
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/99");
     let mut types = definitions(&s);
     let rev = s.revision();
     let preview = run(&mut s, json!({"via_types":types,"dry_run":true})).unwrap();
@@ -141,10 +149,106 @@ fn portable_selectors_resolve_on_each_board_and_fail_closed() {
         let r = run(&mut a, json!({"import_profile":bad,"dry_run":true})).unwrap();
         assert_eq!(r["allowed"], false);
         assert!(r["review"]["errors"].to_string().contains(reason));
+        for field in ["added", "edited", "removed", "via_types"] {
+            assert_eq!(r[field], json!([]), "{r}");
+        }
         assert!(run(&mut a, json!({"import_profile":bad})).is_err());
         assert_eq!(encode_documents(a.snapshot().unwrap()).unwrap(), before);
     }
 }
+#[test]
+fn missing_state_reports_the_required_action() {
+    let mut s = Session::default();
+    assert!(run(&mut s, json!({"via_types":[]})).unwrap_err().to_string().contains("no project is open"));
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    assert!(run(&mut s, json!({"via_types":[]})).unwrap_err().to_string().contains("Initialize Board Setup first"));
+}
+
+#[test]
+fn bad_mapping_does_not_make_comparison_blocking() {
+    let mut s = board();
+    let mut p = portable();
+    let mut reversed = p["via_types"][0].clone();
+    reversed["id"] = json!(Uuid::from_u128(5));
+    reversed["name"] = json!("Reversed");
+    reversed["start"] = json!({"side":"opposite"});
+    p["via_types"].as_array_mut().unwrap().push(reversed);
+    p["constraints"] = json!({"holes":{"min_via_land_diameter_nm":700000}});
+    let preview = run(&mut s, json!({"import_profile":p,"dry_run":true})).unwrap();
+    assert_eq!(preview["added"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["via_types"], preview["added"]);
+    assert_eq!(preview["review"]["conflicts"].as_array().unwrap().len(), 1);
+    for enforce in [false, true] {
+        let err = run(&mut s, json!({"import_profile":p,"enforce":enforce})).unwrap_err().to_string();
+        assert!(err.contains("Reversed"));
+        assert_eq!(err.contains("700000"), enforce);
+    }
+}
+
+#[test]
+fn portable_records_require_keyed_selectors_and_exclude_board_definitions() {
+    let decode = |p: &Value| FabricationProfile::decode(&serde_json::to_vec(p).unwrap());
+    let mut p = portable();
+    p["via_types"][0]["start"] = json!(["signal"]);
+    assert!(decode(&p).is_err());
+    p["via_types"][0]["start"] = json!({"role":"signal"});
+    decode(&p).unwrap();
+    let s = board();
+    p["offered_stackups"] = json!([{"id":Uuid::from_u128(10),"name":"Four","setup":setup(&s)}]);
+    p["offered_stackups"][0]["setup"]["stackup"]["via_types"] = definitions(&s);
+    assert!(decode(&p).unwrap_err().contains("portable selectors"));
+    p["offered_stackups"][0]["setup"]["stackup"]["via_types"] = json!([]);
+    assert!(decode(&p).unwrap_err().contains("omitted when empty"));
+    use super::super::profile::SetupProfile;
+    let mut physical = json!(SetupProfile::new("Four".into(), setup(&s).clone(), Default::default()).unwrap());
+    physical["setup"]["stackup"]["via_types"] = json!([]);
+    assert!(SetupProfile::decode(&serde_json::to_vec(&physical).unwrap()).is_err());
+}
+
+#[test]
+fn finished_hole_proves_tool_minima_at_or_above_the_limit() {
+    let mut s = board();
+    let types = definitions(&s);
+    for (min, unresolved) in [(299999, 0), (300000, 0), (300001, 6)] {
+        let mut p = process();
+        p["constraints"] = json!({"holes":{"min_tool_drill_plated_nm":min},"via_capabilities":{
+            "through":{"supported":true,"min_drill_nm":min,"min_land_diameter_nm":500000},
+            "blind_buried":{"supported":true,"min_drill_nm":min,"min_land_diameter_nm":500000,
+                "permitted_spans":[{"start_copper_index":1,"end_copper_index":2},{"start_copper_index":2,"end_copper_index":3}]}
+        }});
+        let reply = run(&mut s, json!({"via_types":types,"profile":p,"enforce":true})).unwrap();
+        assert_eq!(reply["review"]["unverified"].as_array().unwrap().len(), unresolved);
+    }
+}
+
+#[test]
+fn named_types_require_their_own_board_header() {
+    let mut s = board();
+    let types = definitions(&s);
+    let old = s.project().unwrap().board_write_format();
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = docs.keys().find(|k| k.ends_with("/board.json")).unwrap().clone();
+    let saved: Value = serde_json::from_slice(&docs[&path]).unwrap();
+    assert_eq!(saved["format"], "pcbcraft-board/101");
+    for format in [old, "pcbcraft-board/101"] {
+        for list in [Some(types.clone()), Some(json!([])), None] {
+            let mut value = saved.clone();
+            value["format"] = json!(format);
+            let stack = value["setup"]["stackup"].as_object_mut().unwrap();
+            stack.remove("via_types");
+            if let Some(rows) = &list {
+                stack.insert("via_types".into(), rows.clone());
+            }
+            docs.insert(path.clone(), serde_json::to_vec(&value).unwrap());
+            let valid = if format == old { list.is_none() } else { list.as_ref() == Some(&types) };
+            assert_eq!(decode_documents(&docs).is_ok(), valid, "{format} {list:?}");
+        }
+    }
+    run(&mut s, json!({"via_types":[]})).unwrap();
+    assert_eq!(s.project().unwrap().board_write_format(), old);
+}
+
 #[test]
 fn compare_enforce_and_unknown_are_distinct() {
     let mut s = board();

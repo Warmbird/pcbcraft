@@ -20,7 +20,9 @@ impl Review {
             minimum("finished plated hole", t.drill_nm, h.min_finished_plated_hole_nm);
             minimum("via land", t.diameter_nm, h.min_via_land_diameter_nm);
             minimum("annular ring", ring, h.min_annular_ring_nm);
-            if let Some(tool) = h.min_tool_drill_plated_nm {
+            if let Some(tool) = h.min_tool_drill_plated_nm
+                && t.drill_nm < tool
+            {
                 self.unverified.push(format!("{label}: tool drill minimum {tool} nm; only finished hole specified"));
             }
         }
@@ -46,7 +48,9 @@ impl Review {
         minimum("finished via hole", t.drill_nm, hole);
         minimum("via land", t.diameter_nm, land);
         minimum("via annular ring", ring, annular);
-        if let Some(min) = tool {
+        if let Some(min) = tool
+            && t.drill_nm < min
+        {
             self.unverified.push(format!("{label}: via tool drill minimum {min} nm; only finished hole specified"));
         }
         if !through && let Some(c) = caps.and_then(|c| c.blind_buried.as_ref()) {

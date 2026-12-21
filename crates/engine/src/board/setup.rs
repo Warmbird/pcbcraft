@@ -203,7 +203,7 @@ pub struct Stackup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer_groups: Vec<groups::UserLayerGroup>,
     /// Named construction presets; placed vias keep their own geometry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "via_types::stored", skip_serializing_if = "Vec::is_empty")]
     pub via_types: Vec<via_types::ViaType>,
     /// Nominal finished board thickness.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -968,8 +968,12 @@ impl Session {
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;
             }
-            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut project.board.vias.clone())
-                .map_err(CommandError::InvalidParams)?;
+            let mut vias = project.board.vias.clone();
+            crate::board::track::validate(&project, &mut project.board.tracks.clone(), &mut vias).map_err(CommandError::InvalidParams)?;
+            // Blind and buried vias follow the layers between their ends.
+            if vias.iter().chain(&project.board.vias).any(|via| via.span.is_some()) {
+                Arc::make_mut(&mut project.board).vias = vias;
+            }
             crate::board::arc::validate(&project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
             return Ok(Some((project, reference_only)));
         }

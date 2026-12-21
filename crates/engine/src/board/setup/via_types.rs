@@ -28,11 +28,26 @@ pub enum Kind {
 }
 
 /// Portable endpoints use the existing pad selector from the front, or a unique copper role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum Selector {
     Physical(CopperSelector),
     Role { role: CopperRole },
+}
+
+impl<'de> Deserialize<'de> for Selector {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Endpoint {
+            Physical(CopperSelector),
+            Role { role: CopperRole },
+        }
+        Ok(match crate::board::fabrication_profile::keyed(deserializer)? {
+            Endpoint::Physical(selector) => Self::Physical(selector),
+            Endpoint::Role { role } => Self::Role { role },
+        })
+    }
 }
 
 /// Diameter and finished hole are in nanometers. Requirements are manufacturing notes,
@@ -52,6 +67,14 @@ pub struct Construction<L> {
 }
 pub type ViaType = Construction<Uuid>;
 pub type PortableViaType = Construction<Selector>;
+
+pub(super) fn stored<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ViaType>, D::Error> {
+    let types: Vec<ViaType> = crate::board::fabrication_profile::keyed_list(deserializer)?;
+    if types.is_empty() {
+        return Err(serde::de::Error::custom("via_types must be omitted when empty"));
+    }
+    Ok(types)
+}
 
 pub(crate) fn schema() -> Value {
     let id = json!({"type":"string","format":"uuid"});
@@ -255,14 +278,21 @@ impl Session {
         if source.is_none() {
             common(&types).map_err(invalid)?;
         }
+        let requested: BTreeSet<_> = match &source {
+            Some(p) => p.via_types.iter().map(|t| t.id).collect(),
+            None => types.iter().map(|t| t.id).collect(),
+        };
         let mut portable = Vec::new();
-        for t in &types {
+        let candidates = types;
+        let mut types = Vec::new();
+        for t in candidates {
             match t.endpoints(&layers) {
                 Ok((start, end)) => {
                     portable.push(t.with_endpoints(Selector::physical(start, layers.len()), Selector::physical(end, layers.len())));
                     for p in source.iter().chain(active.iter()) {
-                        review.check(t, p, setup, start, end);
+                        review.check(&t, p, setup, start, end);
                     }
+                    types.push(t);
                 }
                 Err(reason) if source.is_some() => review.errors.push(reason),
                 Err(reason) => return Err(invalid(reason)),
@@ -270,7 +300,10 @@ impl Session {
         }
         let allowed = review.errors.is_empty() && (!enforce || review.conflicts.is_empty());
         if !allowed && !dry {
-            return Err(invalid(review.errors.iter().chain(&review.conflicts).cloned().collect::<Vec<_>>().join("; ")));
+            if enforce {
+                review.errors.extend(review.conflicts);
+            }
+            return Err(invalid(review.errors.join("; ")));
         }
         let mut added = Vec::new();
         let mut edited = Vec::new();
@@ -281,7 +314,7 @@ impl Session {
                 _ => {}
             }
         }
-        let removed: Vec<_> = before.iter().filter(|old| !types.iter().any(|t| t.id == old.id)).collect();
+        let removed: Vec<_> = before.iter().filter(|old| !requested.contains(&old.id)).collect();
         let mut result = json!({"dry_run":dry,"allowed":allowed,"review":review,"added":added,"edited":edited,"removed":removed,"via_types":types});
         if review.errors.is_empty() {
             result["portable_via_types"] = json!(portable);
