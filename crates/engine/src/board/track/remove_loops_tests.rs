@@ -1098,3 +1098,151 @@ fn completed_unsafe_local_net_track_during_contraction_is_reported_in_kept_locke
     assert_eq!(rerun["loops"], json!([]));
     assert_eq!(rerun["kept_locked"], json!([]));
 }
+
+/// Applying one selected loop from a multi-block board leaves unselected eligible blocks
+/// untouched and does not mislabel their tracks as `"ring or protected cycle without a removable path"`.
+#[test]
+fn subset_apply_does_not_mislabel_unselected_blocks_as_protected_rings() {
+    let (mut s, front) = blank_two_layer_board();
+    let (a1, b1) = (at(0, 0), at(10 * MM, 0));
+    let _left1 = add(&mut s, front, &[at(-5 * MM, 0), a1]);
+    let _right1 = add(&mut s, front, &[b1, at(15 * MM, 0)]);
+    let upper1 = add(&mut s, front, &detour(a1, b1, 8 * MM));
+    let lower1 = add(&mut s, front, &detour(a1, b1, -4 * MM));
+
+    let (a2, b2) = (at(0, 40 * MM), at(10 * MM, 40 * MM));
+    let _left2 = add(&mut s, front, &[at(-5 * MM, 40 * MM), a2]);
+    let _right2 = add(&mut s, front, &[b2, at(15 * MM, 40 * MM)]);
+    let upper2 = add(&mut s, front, &detour(a2, b2, 48 * MM));
+    let lower2 = add(&mut s, front, &detour(a2, b2, 36 * MM));
+
+    let keep = &lower1 | &lower2;
+    let mut params = json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": keep});
+    let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+    let rows = loops(&preview["loop_removal"]);
+    assert_eq!(rows.len(), 2, "{preview}");
+    assert_eq!(preview["loop_removal"]["exclusions"], json!({}), "{preview}");
+    let chosen = rows.iter().find(|row| ids(&row["tracks"]) == upper1).unwrap();
+    params["selected"] = json!([chosen["selection"]]);
+
+    let applied = s.execute(REMOVE_LOOPS, &params).unwrap();
+    assert_eq!(loops(&applied["loop_removal"]).len(), 1, "{applied}");
+    assert_eq!(applied["loop_removal"]["exclusions"], json!({}), "{applied}");
+    let remaining = all_tracks(&s);
+    assert!(upper1.is_disjoint(&remaining), "selected loop should be removed");
+    assert!(upper2.is_subset(&remaining), "unselected loop should remain untouched");
+    assert!(lower2.is_subset(&remaining), "unselected keep_tracks should remain untouched");
+
+    let again = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": keep})).unwrap();
+    let again_rows = loops(&again["loop_removal"]);
+    assert_eq!(again_rows.len(), 1, "{again}");
+    assert_eq!(ids(&again_rows[0]["tracks"]), upper2);
+}
+
+/// Keeping the outer path of a nested loop coalesces dependent peeled chains into one
+/// selectable candidate bound to the outer surviving endpoints, applies atomically in one
+/// Undo/Redo step, and is idempotent on re-preview.
+#[test]
+fn keeping_outer_path_of_nested_loops_coalesces_and_applies_atomically() {
+    // 1) Nested loops between two pads with keep_tracks = lower (outer route).
+    {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b) = (pads[0], pads[1]);
+        let (p1, p2) = (at(a.x_nm, 6 * MM), at(b.x_nm, 6 * MM));
+        let middle = add(&mut s, front, &[a, p1, p2, b]);
+        let lower = add(&mut s, front, &detour(a, b, -4 * MM));
+        let outer = add(&mut s, front, &[p1, at(p1.x_nm, 10 * MM), at(p2.x_nm, 10 * MM), p2]);
+        let groups = pad_groups(&s);
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+
+        let mut params = json!({"board": board(&s), "expected_revision": revision, "keep_tracks": lower});
+        let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+        let rows = loops(&preview["loop_removal"]);
+        assert_eq!(rows.len(), 1, "{preview}");
+        assert!(rows[0]["selection"].is_string(), "{preview}");
+        assert!(rows[0]["exclusion"].is_null(), "{preview}");
+        assert_eq!(ids(&rows[0]["tracks"]), &middle | &outer, "{preview}");
+        assert_eq!(ids(&rows[0]["retained"]["tracks"]), lower, "{preview}");
+        assert_length(&rows[0], 36 * MM);
+
+        params["selected"] = json!([rows[0]["selection"]]);
+        let applied = s.execute(REMOVE_LOOPS, &params).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(all_tracks(&s), lower);
+        assert_eq!(pad_groups(&s), groups);
+        assert_eq!(loops(&applied["loop_removal"]).len(), 1, "{applied}");
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+
+        let again = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": lower})).unwrap();
+        assert!(loops(&again["loop_removal"]).is_empty(), "{again}");
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    }
+
+    // 2) Nested branch at an unpinned junction W on A-W-B with keep_tracks = T_2, applied as
+    //    a reviewed subset alongside a second independent loop.
+    {
+        let (mut s, front) = blank_two_layer_board();
+        let (a, w, b) = (at(0, 0), at(10 * MM, 0), at(20 * MM, 0));
+        let spur_l = add(&mut s, front, &[at(-5 * MM, 0), a]);
+        let spur_r = add(&mut s, front, &[b, at(25 * MM, 0)]);
+        let t_a1 = add(&mut s, front, &[a, at(0, 8 * MM), at(10 * MM, 8 * MM), w]);
+        let t_a2 = add(&mut s, front, &[a, w]);
+        let t_b = add(&mut s, front, &[w, b]);
+        let t_2 = add(&mut s, front, &detour(a, b, -6 * MM));
+
+        let (c, d) = (at(0, 40 * MM), at(10 * MM, 40 * MM));
+        let _c_l = add(&mut s, front, &[at(-5 * MM, 40 * MM), c]);
+        let _d_r = add(&mut s, front, &[d, at(15 * MM, 40 * MM)]);
+        let upper2 = add(&mut s, front, &detour(c, d, 48 * MM));
+        let lower2 = add(&mut s, front, &detour(c, d, 36 * MM));
+
+        let keep = &t_2 | &lower2;
+        let nested_tracks = &(&t_a1 | &t_a2) | &t_b;
+        let mut params = json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": keep});
+        let preview = s.execute(REMOVE_LOOPS, &params).unwrap();
+        let rows = loops(&preview["loop_removal"]);
+        assert_eq!(rows.len(), 2, "{preview}");
+        let nested_row = rows.iter().find(|row| ids(&row["tracks"]) == nested_tracks).expect("coalesced nested candidate");
+        assert!(nested_row["selection"].is_string(), "{preview}");
+        assert_eq!(ids(&nested_row["retained"]["tracks"]), t_2, "{preview}");
+
+        params["selected"] = json!([nested_row["selection"]]);
+        let applied = s.execute(REMOVE_LOOPS, &params).unwrap();
+        assert_eq!(loops(&applied["loop_removal"]).len(), 1, "{applied}");
+        assert_eq!(applied["loop_removal"]["exclusions"], json!({}), "{applied}");
+        let remaining = all_tracks(&s);
+        assert!(nested_tracks.is_disjoint(&remaining), "nested branch should be removed");
+        assert!(t_2.is_subset(&remaining) && spur_l.is_subset(&remaining) && spur_r.is_subset(&remaining));
+        assert!(upper2.is_subset(&remaining) && lower2.is_subset(&remaining));
+    }
+}
+
+/// An unlocked corner stub retained solely by `keep_tracks` triggers the connectivity veto
+/// without being reported in `kept_locked` or misclassified as `"locked track"`.
+#[test]
+fn unlocked_corner_stub_in_keep_tracks_is_not_reported_as_locked() {
+    let (mut s, front) = blank_two_layer_board();
+    let step = DEFAULT_WIDTH_NM / 4;
+    let _leg1 = *add(&mut s, front, &[at(0, 0), at(20 * MM - step, 0)]).iter().next().unwrap();
+    let stub = *add(&mut s, front, &[at(20 * MM - step, 0), at(20 * MM, step)]).iter().next().unwrap();
+    let _leg2 = *add(&mut s, front, &[at(20 * MM, step), at(20 * MM, 20 * MM)]).iter().next().unwrap();
+    let alt = add(&mut s, front, &[at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)]);
+    let alt_vec: Vec<Uuid> = alt.iter().copied().collect();
+    s.apply(SET_COPPER_LOCKED, &json!({"board": board(&s), "tracks": alt_vec, "locked": true, "expected_revision": s.revision()})).unwrap();
+
+    let mut keep = alt;
+    keep.insert(stub);
+    let preview = s.execute(REMOVE_LOOPS, &json!({"board": board(&s), "expected_revision": s.revision(), "keep_tracks": keep})).unwrap();
+    let report = &preview["loop_removal"];
+    assert!(loops(report).is_empty(), "{report}");
+    assert!(!ids(&report["kept_locked"]).contains(&stub), "unlocked stub must not appear in kept_locked: {report}");
+    assert_eq!(report["exclusions"][stub.to_string()], "kept by keep_tracks", "{report}");
+    assert!(all_tracks(&s).contains(&stub));
+}

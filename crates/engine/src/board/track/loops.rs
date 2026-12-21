@@ -82,7 +82,9 @@ pub struct RemovedLoop {
     /// Surviving path through the same junctions.
     pub retained: review::Path,
     #[serde(skip)]
-    ends: (usize, usize),
+    end_pairs: Vec<(usize, usize)>,
+    #[serde(skip)]
+    absorbed_verts: Vec<usize>,
     #[serde(skip)]
     spans: Vec<(Uuid, usize)>,
     #[serde(skip)]
@@ -783,6 +785,8 @@ async fn sorted_loops_async(mut loops: Vec<RemovedLoop>, removed_arcs: &[Uuid]) 
         found.tracks.dedup();
         found.arcs.dedup();
         found.vias.dedup();
+        found.spans.sort_unstable();
+        found.spans.dedup();
     }
     loops.sort_by(|a, b| {
         let first = |found: &RemovedLoop| found.tracks.first().or(found.arcs.first()).or(found.vias.first()).copied();
@@ -985,6 +989,7 @@ impl<'a> Strand<'a> {
 struct KeptStubs {
     locked: Vec<Uuid>,
     wider: Vec<Uuid>,
+    review: Vec<(Uuid, &'static str)>,
 }
 
 /// One topological junction vertex after merging touching ports.
@@ -1027,6 +1032,8 @@ struct CompEdge {
     /// Number of non-splittable tracks in `track_sub_edges` missing at least one sub-edge.
     incomplete_tracks: usize,
     via_locals: BTreeSet<usize>,
+    /// Original vertex indices absorbed by degree-2 contractions into this chain.
+    absorbed_verts: Vec<usize>,
     max_width_nm: i64,
     length_nm: u128,
     min_id: Uuid,
@@ -1053,6 +1060,7 @@ impl CompEdge {
             sub_edge_total: 0,
             incomplete_tracks: 0,
             via_locals: BTreeSet::new(),
+            absorbed_verts: Vec::new(),
             max_width_nm: 0,
             length_nm: 0,
             min_id: Uuid::from_u128(u128::MAX),
@@ -1887,7 +1895,7 @@ impl IslandContext<'_> {
                     &mut removed_sub_edges,
                 )
                 .await;
-            if self.sweep && before == outcome.loops.len() {
+            if self.sweep && before == outcome.loops.len() && self.review.is_none_or(|review| review.allowed.is_none()) {
                 scoped.explain_block(&block, &edges, &mut outcome).await;
             }
         }
@@ -2047,6 +2055,12 @@ impl IslandContext<'_> {
                 };
                 extend_set_async(&mut outcome.kept_locked, kept_stubs.locked).await;
                 extend_set_async(&mut outcome.kept_narrower, kept_stubs.wider).await;
+                for (step, (id, reason)) in kept_stubs.review.into_iter().enumerate() {
+                    if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    outcome.exclusions.insert(id, reason);
+                }
             }
         }
 
@@ -2140,8 +2154,13 @@ impl IslandContext<'_> {
                 let Some(stub) = strand(local) else {
                     continue;
                 };
-                if self.is_protected_track(stub, false) || self.review.is_some_and(|review| !review.permits(stub.id())) {
+                if self.is_protected_track(stub, false) {
                     kept.locked.push(stub.id());
+                } else if let Some(review) = self.review
+                    && !review.permits(stub.id())
+                {
+                    let reason = if review.keep.contains(&stub.id()) { "kept by keep_tracks" } else { "unselected" };
+                    kept.review.push((stub.id(), reason));
                 } else if stub.width_nm() > self.new_width_nm {
                     kept.wider.push(stub.id());
                 } else {
@@ -2231,6 +2250,7 @@ impl IslandContext<'_> {
                     sub_edge_total: 0,
                     incomplete_tracks: 0,
                     via_locals: BTreeSet::new(),
+                    absorbed_verts: Vec::new(),
                     max_width_nm: 0,
                     length_nm: 0,
                     min_id: Uuid::from_u128(u128::MAX),
@@ -2720,7 +2740,7 @@ impl IslandContext<'_> {
                     if let Some(ce) = comp_edges.get(remove_ci) {
                         self.record_removed_edge_async(ce, outcome, removed_sub_edges).await;
                         if let (Some(found), Some(&start), Some(&end)) = (outcome.loops.last_mut(), orig_v.get(u), orig_v.get(v)) {
-                            found.ends = (start, end);
+                            found.end_pairs.push((start, end));
                         }
                     }
                     any_removed = true;
@@ -2982,6 +3002,7 @@ impl IslandContext<'_> {
                 }
                 if let Some(&ov) = orig_v.get(cv) {
                     self.absorb_vertex_vias_async(&mut acc, ov, verts).await;
+                    acc.absorbed_verts.push(ov);
                 }
             }
             acc.u = end_u;
@@ -3086,8 +3107,10 @@ impl IslandContext<'_> {
                 dst.locked_ids.push(via.id);
             }
         }
+        extend_vec_async(&mut dst.absorbed_verts, src.absorbed_verts).await;
         if mid_ov != usize::MAX {
             self.absorb_vertex_vias_async(&mut dst, mid_ov, verts).await;
+            dst.absorbed_verts.push(mid_ov);
         }
 
         dst.u = new_u;
@@ -3216,6 +3239,7 @@ impl IslandContext<'_> {
             sub_edge_total,
             incomplete_tracks,
             via_locals,
+            absorbed_verts: Vec::new(),
             max_width_nm,
             length_nm,
             min_id,
@@ -3290,7 +3314,8 @@ impl IslandContext<'_> {
             selection: None,
             exclusion: None,
             retained: review::Path::default(),
-            ends: (0, 0),
+            end_pairs: Vec::new(),
+            absorbed_verts: ce.absorbed_verts.clone(),
             spans: Vec::new(),
             width_nm: ce.max_width_nm,
             net: None,

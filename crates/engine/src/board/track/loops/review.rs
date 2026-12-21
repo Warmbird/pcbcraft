@@ -156,15 +156,16 @@ impl IslandContext<'_> {
             };
             outcome.exclusions.insert(id, reason);
         }
+        coalesce_dependent_loops_async(&mut outcome.loops).await;
         for row in &mut outcome.loops {
             yield_unit().await;
             let graph = Surviving { context: self, verts, edges, adj, removed };
-            let resolved = if review.keep.is_empty() { None } else { graph.path(row.ends, Some(&review.keep)).await };
+            let resolved = if review.keep.is_empty() { None } else { graph.paths(&row.end_pairs, Some(&review.keep)).await };
             let path = match resolved {
                 Some(path) => Some(path),
                 None => {
                     row.exclusion = Some("ambiguous: identify the complete retained path with keep_tracks");
-                    graph.path(row.ends, None).await
+                    graph.paths(&row.end_pairs, None).await
                 }
             };
             if let Some((path, width)) = path {
@@ -184,6 +185,95 @@ impl IslandContext<'_> {
     }
 }
 
+/// Fold peeled chains whose removed unpinned endpoints were absorbed by a later
+/// contracted peel into one atomic reviewable candidate bound to surviving ends.
+async fn coalesce_dependent_loops_async(loops: &mut Vec<RemovedLoop>) {
+    let n = loops.len();
+    if n <= 1 {
+        return;
+    }
+    let mut absorbed_by: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut steps = 0usize;
+    for (idx, row) in loops.iter().enumerate() {
+        for &vert in &row.absorbed_verts {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            absorbed_by.insert(vert, idx);
+        }
+    }
+    if absorbed_by.is_empty() {
+        return;
+    }
+    let mut uf = UnionFind::new_async(n).await;
+    let mut any_merged = false;
+    for (idx, row) in loops.iter().enumerate() {
+        for &(u, v) in &row.end_pairs {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(&owner) = absorbed_by.get(&u)
+                && uf.find(idx) != uf.find(owner)
+            {
+                uf.union(idx, owner);
+                any_merged = true;
+            }
+            if let Some(&owner) = absorbed_by.get(&v)
+                && uf.find(idx) != uf.find(owner)
+            {
+                uf.union(idx, owner);
+                any_merged = true;
+            }
+        }
+    }
+    if !any_merged {
+        return;
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for idx in 0..n {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        groups.entry(uf.find(idx)).or_default().push(idx);
+    }
+    let mut old: Vec<Option<RemovedLoop>> = loops.drain(..).map(Some).collect();
+    for members in groups.into_values() {
+        let mut iter = members.into_iter();
+        let Some(first_idx) = iter.next() else { continue };
+        let Some(mut acc) = old.get_mut(first_idx).and_then(Option::take) else { continue };
+        let mut group_absorbed: BTreeSet<usize> = acc.absorbed_verts.iter().copied().collect();
+        let mut raw_ends = std::mem::take(&mut acc.end_pairs);
+        for idx in iter {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let Some(other) = old.get_mut(idx).and_then(Option::take) else { continue };
+            acc.width_nm = acc.width_nm.max(other.width_nm);
+            acc.length_nm = acc.length_nm.saturating_add(other.length_nm);
+            extend_vec_async(&mut acc.tracks, other.tracks).await;
+            extend_vec_async(&mut acc.arcs, other.arcs).await;
+            extend_vec_async(&mut acc.vias, other.vias).await;
+            extend_vec_async(&mut acc.spans, other.spans).await;
+            group_absorbed.extend(other.absorbed_verts.iter().copied());
+            extend_vec_async(&mut acc.absorbed_verts, other.absorbed_verts).await;
+            raw_ends.extend(other.end_pairs);
+        }
+        let mut surviving_ends = BTreeSet::new();
+        for (u, v) in raw_ends {
+            if !group_absorbed.contains(&u) && !group_absorbed.contains(&v) {
+                let pair = if u <= v { (u, v) } else { (v, u) };
+                surviving_ends.insert(pair);
+            }
+        }
+        acc.end_pairs = surviving_ends.into_iter().collect();
+        loops.push(acc);
+    }
+}
+
 /// Trace actual surviving sub-edges, not the entire island or an intermediate
 /// route that another proposed removal will peel away.
 struct Surviving<'a, 'b> {
@@ -194,7 +284,27 @@ struct Surviving<'a, 'b> {
     removed: &'a Removed,
 }
 impl Surviving<'_, '_> {
-    async fn path(&self, (start, end): (usize, usize), keep: Option<&BTreeSet<Uuid>>) -> Option<(Path, i64)> {
+    async fn paths(&self, end_pairs: &[(usize, usize)], keep: Option<&BTreeSet<Uuid>>) -> Option<(Path, i64)> {
+        if end_pairs.is_empty() {
+            return None;
+        }
+        let mut combined = Path::default();
+        let mut width = i64::MAX;
+        let mut seen_edges = BTreeSet::new();
+        for &pair in end_pairs {
+            let pair_width = self.trace_into(pair, keep, &mut combined, &mut seen_edges).await?;
+            width = width.min(pair_width);
+        }
+        Some((combined, width))
+    }
+
+    async fn trace_into(
+        &self,
+        (start, end): (usize, usize),
+        keep: Option<&BTreeSet<Uuid>>,
+        path: &mut Path,
+        seen_edges: &mut BTreeSet<usize>,
+    ) -> Option<i64> {
         if start == end {
             return None;
         }
@@ -225,7 +335,6 @@ impl Surviving<'_, '_> {
                 queue.push_back(next);
             }
         }
-        let mut path = Path::default();
         let mut width = i64::MAX;
         let mut v = end;
         loop {
@@ -243,13 +352,15 @@ impl Surviving<'_, '_> {
             let edge = self.edges.get(i)?;
             let track = self.context.strand(edge.track_local)?;
             width = width.min(track.width_nm());
-            match track {
-                Strand::Straight(_) => path.tracks.insert(track.id()),
-                Strand::Circular(..) => path.arcs.insert(track.id()),
-            };
-            path.length_nm = path.length_nm.saturating_add(edge.span_nm);
+            if seen_edges.insert(i) {
+                match track {
+                    Strand::Straight(_) => path.tracks.insert(track.id()),
+                    Strand::Circular(..) => path.arcs.insert(track.id()),
+                };
+                path.length_nm = path.length_nm.saturating_add(edge.span_nm);
+            }
             v = prev;
         }
-        Some((path, width))
+        Some(width)
     }
 }
