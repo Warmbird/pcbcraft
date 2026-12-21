@@ -3972,8 +3972,7 @@ fn isolated_same_net_zone_connection_none_stabilizes_for_zone_net_class_and_pad(
     // Case 1: `connection: none` set on the zone itself.
     {
         let (mut s, in1, fp_id, pad1_center, pad1_net) = build_base();
-        let mut opts = ZoneOptions::default();
-        opts.connection = ZoneConnection::None;
+        let opts = ZoneOptions { connection: ZoneConnection::None, ..ZoneOptions::default() };
         s.apply(
             ADD_ZONE,
             &json!({"layer": in1, "target": pad1_net, "options": opts, "points": zone_points(pad1_center), "expected_revision": s.revision()}),
@@ -4134,8 +4133,7 @@ fn thermal_pad_with_no_spokes_stabilizes_in_land_fill_loop() {
     // Place four pour keepouts along the cardinal spoke axes (+X, -X, +Y, -Y) just outside the
     // barrel clearance so spokes to the restored 2.4 mm land are completely blocked while the
     // surrounding pour still fills on the diagonals.
-    let mut opts = ZoneOptions::default();
-    opts.connection = ZoneConnection::Thermal;
+    let opts = ZoneOptions { connection: ZoneConnection::Thermal, ..ZoneOptions::default() };
     s.apply(
         ADD_ZONE,
         &json!({
