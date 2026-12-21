@@ -1169,9 +1169,9 @@ fn castellated_tie_bridge_does_not_approve_a_detached_lobe() {
         board::{
             clearance::BoardGeometry,
             compound_pad::{Anchor, CompoundPad, Primitive},
-            definition::{Artwork, USER_ARTWORK_FORMAT},
+            definition::USER_ARTWORK_FORMAT,
             pad_groups::Group,
-            user_artwork::{CopperOwner, LayerRef, LocalSide},
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
         },
         library_graphics::{Fill, Geometry, Graphic},
     };

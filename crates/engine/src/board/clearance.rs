@@ -1074,7 +1074,7 @@ mod tie_clearance_tests {
             let a = object("a", ObjectKind::Pad, detached, 0);
             assert_eq!(policy.approves_bridge_contact(&policy.bridges["bridge"], &a), !detached);
             for other in [&bridge, &b] {
-                let mut hit = decision(None, 0, 0., true, &[], false, 0);
+                let mut hit = decision(None, 0, 0., &[], &[], false, 0);
                 (hit.clearance_violation, hit.conflicting_nets) = (true, true);
                 policy.apply(&mut hit, &a, other);
                 assert_eq!((hit.clearance_violation, hit.conflicting_nets), (detached, detached), "{}", other.name);
