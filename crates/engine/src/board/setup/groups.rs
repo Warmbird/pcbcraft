@@ -141,6 +141,10 @@ fn prune_removed_members(layers: &mut Vec<Uuid>, removed: &BTreeSet<Uuid>) -> Re
 /// treat an explicit `[]` as clearing them, and validate submitted memberships before pruning
 /// removed copper. The separate pruning list includes submitted memberships of new groups as well.
 pub(super) fn candidate(project: &crate::Project, value: &Value) -> Result<(BoardSetup, Vec<PrunedGroupMembership>), crate::CommandError> {
+    // Positional struct decoding would bypass preservation of omitted fields below.
+    if !value["stackup"].is_object() {
+        return Err(crate::CommandError::InvalidParams("setup.stackup must be an object".into()));
+    }
     let mut value = value.clone();
     let mut pruned = Vec::new();
     if let Some(before) = project.board_setup() {

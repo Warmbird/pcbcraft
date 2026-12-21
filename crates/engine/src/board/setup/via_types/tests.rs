@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ADD_VIA, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP,
+    ADD_VIA, INITIALIZE_BOARD_SETUP, PREVIEW_BOARD_SETUP, SET_BOARD_SETUP,
     persistence::{decode_documents, encode_documents},
 };
 
@@ -95,6 +95,31 @@ fn invalid_definitions_and_endpoint_removal_are_atomic() {
     s.apply(SET_BOARD_SETUP, &json!({"setup":more,"expected_revision":s.revision()})).unwrap();
     assert_eq!(json!(setup(&s).stackup().via_types), types);
 }
+
+#[test]
+fn positional_stackups_cannot_clear_or_replace_named_constructions() {
+    let mut s = board();
+    let types = definitions(&s);
+    run(&mut s, json!({"via_types":types})).unwrap();
+    let revision = s.revision();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut proposed = json!(setup(&s));
+    let stack = proposed["stackup"].take();
+    let omitted = json!([stack["id"], stack["strata"]]);
+    let replaced = json!([stack["id"], stack["strata"], [], [types[0]]]);
+    for positional in [omitted, replaced] {
+        proposed["stackup"] = positional;
+        let params = json!({"setup":proposed,"expected_revision":revision});
+        for command in [PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+            let error = s.execute(command, &params).unwrap_err();
+            assert!(error.to_string().contains("setup.stackup must be an object"), "{error}");
+            assert_eq!(s.revision(), revision);
+            assert_eq!(json!(setup(&s).stackup().via_types), types);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+        }
+    }
+}
+
 #[test]
 fn portable_copy_rebinds_to_a_different_stack_and_keeps_active_limits() {
     let mut source = board();
