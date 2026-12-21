@@ -342,11 +342,7 @@ fn multi_unit_summary(finding: &erc::multi_unit::Finding) -> (String, String) {
         erc::multi_unit::UNIT_VALUE_MISMATCH => {
             let values =
                 finding.values.iter().map(|value| if value.is_empty() { "(empty)" } else { value.as_str() }).collect::<Vec<_>>().join(" vs ");
-            if finding.units.is_empty() {
-                format!("{name} ({values})")
-            } else {
-                format!("{name} units {} ({values})", finding.units.join("/"))
-            }
+            if finding.units.is_empty() { format!("{name} ({values})") } else { format!("{name} units {} ({values})", finding.units.join("/")) }
         }
         erc::multi_unit::UNIT_FOOTPRINT_MISMATCH => {
             if finding.units.is_empty() {

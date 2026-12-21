@@ -1931,11 +1931,9 @@ fn multi_unit_consistency_waivers_accept_rerun_and_stale_on_relevant_change() {
     assert_eq!(pin_finding.key, format!("{}/{part_id}/3", multi_unit::SHARED_PIN_NET_CONFLICT));
     assert!(!pin_finding.key.contains(&other_id));
 
-    for (key, reason) in [
-        (&part_finding.key, "Mixed symbol accepted"),
-        (&value_finding.key, "Value difference accepted"),
-        (&pin_finding.key, "Split rail accepted"),
-    ] {
+    for (key, reason) in
+        [(&part_finding.key, "Mixed symbol accepted"), (&value_finding.key, "Value difference accepted"), (&pin_finding.key, "Split rail accepted")]
+    {
         s.apply(waivers::WAIVE, &json!({"finding":{"key":key},"reason":reason,"expected_revision":s.revision()})).unwrap();
     }
 
