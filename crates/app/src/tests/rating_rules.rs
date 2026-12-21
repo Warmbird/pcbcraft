@@ -39,7 +39,7 @@ fn open<'a>() -> Harness<'a, PcbApp> {
     (place["x_nm"], place["y_nm"], place["expected_revision"]) = (json!(0), json!(0), json!(app.session.revision()));
     app.run(PLACE_PART, &place);
     assert_eq!(app.message, None);
-    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     click(&mut h, "Analyze");
     click(&mut h, "Run electrical rules check");
