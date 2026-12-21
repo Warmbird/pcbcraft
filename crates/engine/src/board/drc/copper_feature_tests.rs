@@ -16,13 +16,13 @@ use serde_json::json;
 
 const MM: i64 = 1_000_000;
 
-/// A four-layer board with a closed 40 mm × 40 mm outline and one net target for zones.
-fn board_with_net() -> (Session, serde_json::Value) {
+/// A four-layer board with a closed `width_nm × height_nm` outline and one net target for zones.
+fn board_with_net_sized(width_nm: i64, height_nm: i64) -> (Session, serde_json::Value) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-    let pts = [[0, 0], [40 * MM, 0], [40 * MM, 40 * MM], [0, 40 * MM]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let pts = [[0, 0], [width_nm, 0], [width_nm, height_nm], [0, height_nm]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":pts,"closed":true,"expected_revision":s.revision()})).unwrap();
     // Place two resistors on the far side of the board and connect their pin 1 so they share a net.
     s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
@@ -50,7 +50,7 @@ fn board_with_net() -> (Session, serde_json::Value) {
         .unwrap();
         s.apply(
             crate::PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component":component,"x_nm":32 * MM,"y_nm":(32 + idx as i64 * 4) * MM,"expected_revision":s.revision()}),
+            &json!({"component":component,"x_nm":width_nm - 8 * MM,"y_nm":(height_nm - 8 * MM) + idx as i64 * 4 * MM,"expected_revision":s.revision()}),
         )
         .unwrap();
     }
@@ -59,6 +59,11 @@ fn board_with_net() -> (Session, serde_json::Value) {
     let pad_name = format!("{fp}:1");
     let target = view(&s).net_class_target_for_copper(&pad_name).unwrap().unwrap();
     (s, json!(target))
+}
+
+/// A four-layer board with a closed 40 mm × 40 mm outline and one net target for zones.
+fn board_with_net() -> (Session, serde_json::Value) {
+    board_with_net_sized(40 * MM, 40 * MM)
 }
 
 /// Add a copper zone polygon on `layer` and pour zones.
@@ -1254,4 +1259,90 @@ fn copper_feature_findings_carry_measure_and_can_be_waived() {
     let mut job = s.design_check_job(&params).unwrap();
     while !job.step(1) {}
     assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), after);
+}
+
+/// Six-vertex 160 mm long, 80 µm wide retained L-strip with 120 µm return extent
+/// (`min_width_nm = 0`, `min_island_area_nm2 = 0`, `min_copper_sliver_nm = 100_000`)
+/// exhausts the primary spatial split cap; the bounded eroded-core fallback must still
+/// report one `copper_sliver` finding in both `check_design` and budget-1 `CheckJob`,
+/// while legal equality controls (both exact corner-disk equality at 85,356 nm arm width
+/// and 100 µm arm width) emit zero findings.
+#[test]
+fn long_bent_l_strip_reports_once_and_legal_equality_passes() {
+    let ox = 5 * MM;
+    let oy = 5 * MM;
+    // Arm widths: 80 um (max disk 93.73 um < 100 um -> 1 finding),
+    // 85,356 nm (max corner disk 100.0008 um >= 100 um, still < 2 * opening_radius -> 0 findings),
+    // and 100 um (full-arm equality -> 0 findings).
+    for (arm_w_nm, expected) in [(80_000_i64, 1_usize), (85_356_i64, 0_usize), (100_000_i64, 0_usize)] {
+        let (mut s, target) = board_with_net_sized(200 * MM, 40 * MM);
+        let top = copper_layers(&s)[0];
+        let pts = [
+            [ox, oy],
+            [ox + 160 * MM, oy],
+            [ox + 160 * MM, oy + arm_w_nm],
+            [ox + arm_w_nm, oy + arm_w_nm],
+            [ox + arm_w_nm, oy + 120_000],
+            [ox, oy + 120_000],
+        ];
+        add_zone(
+            &mut s,
+            top,
+            &target,
+            &pts,
+            &[],
+            Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+        );
+        let params = json!({"min_copper_sliver_nm":100_000});
+        let report = check(&s, params.clone());
+        let found = findings(&report, "copper_sliver");
+        assert_eq!(found.len(), expected, "arm_w_nm={arm_w_nm}: {report:#}");
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(1) {}
+        assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
+    }
+}
+
+/// A many-edge isolated polygonal island must process at most one slab-normal candidate
+/// (heap push or pop) per budget-1 `CheckJob` poll, with zero bulk sorting stalls.
+#[test]
+fn many_edge_isolated_island_budget_one_bounds_slab_candidates() {
+    let (mut s, target) = board_with_net();
+    let top = copper_layers(&s)[0];
+    let n = 128_usize;
+    let cx = 20 * MM;
+    let cy = 20 * MM;
+    let rx = 5.0 * MM as f64;
+    let ry = 40_000.0_f64;
+    let pts: Vec<[i64; 2]> = (0..n)
+        .map(|i| {
+            let theta = std::f64::consts::TAU * (i as f64) / (n as f64);
+            [cx + (rx * theta.cos()).round() as i64, cy + (ry * theta.sin()).round() as i64]
+        })
+        .collect();
+    add_zone(
+        &mut s,
+        top,
+        &target,
+        &pts,
+        &[],
+        Options { connection: Connection::Solid, min_island_area_nm2: 0, min_width_nm: 0, ..Options::default() },
+    );
+    let params = json!({"min_copper_sliver_nm":100_000});
+    let report = check(&s, params.clone());
+    assert_eq!(findings(&report, "copper_sliver").len(), 1, "{report:#}");
+    super::copper_features::reset_slab_candidate_steps();
+    let mut job = s.design_check_job(&params).unwrap();
+    loop {
+        let before = super::copper_features::slab_candidate_steps();
+        let done = job.step(1);
+        let delta = super::copper_features::slab_candidate_steps() - before;
+        assert!(delta <= 1, "slab_below_limit processed {delta} candidates in one budget-1 poll");
+        if done {
+            break;
+        }
+    }
+    let total = super::copper_features::slab_candidate_steps();
+    assert!(total >= n + 32, "expected at least {} candidate steps, got {total}", n + 32);
+    assert_eq!(serde_json::to_value(job.take_report().unwrap()).unwrap(), report);
 }

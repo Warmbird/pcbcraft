@@ -60,6 +60,10 @@ const WIDTH_TOL_NM: f64 = 0.5;
 const ISOLATED_SLAB_DIRS: usize = 32;
 /// Maximum cell splits in [`isolated_below_limit`] so spatial search is strictly bounded.
 const ISOLATED_SEARCH_CAP: usize = 2048;
+/// Maximum cell splits in the eroded-core fallback of [`isolated_below_limit`].
+const ISOLATED_FALLBACK_CAP: usize = 512;
+/// Maximum eroded-core boundary/interior sample probes in [`isolated_below_limit`].
+const ISOLATED_FALLBACK_SAMPLES: usize = 256;
 
 /// Source identity of one copper piece on a layer.
 enum PieceSource {
@@ -1767,15 +1771,59 @@ impl Ord for SearchCell {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLAB_CANDIDATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn slab_candidate_steps() -> usize {
+    SLAB_CANDIDATE_STEPS.get()
+}
+
+#[cfg(test)]
+pub(super) fn reset_slab_candidate_steps() {
+    SLAB_CANDIDATE_STEPS.set(0);
+}
+
+#[derive(Clone, Copy)]
+struct SlabCandidate {
+    len: f64,
+    index: usize,
+    normal: [f64; 2],
+}
+
+impl PartialEq for SlabCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.len.to_bits() == other.len.to_bits() && self.index == other.index
+    }
+}
+
+impl Eq for SlabCandidate {}
+
+impl PartialOrd for SlabCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlabCandidate {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.len.total_cmp(&other.len).then_with(|| other.index.cmp(&self.index))
+    }
+}
+
 /// Exact directional slab-width pre-check: if a disk of diameter `limit_nm - WIDTH_TOL_NM`
 /// fits anywhere inside `island`, then the projection of `island` onto every unit direction
 /// must span at least that diameter. Testing up to `ISOLATED_SLAB_DIRS` distinct straight-edge
-/// normals resolves straight, rotated, and stadium-capped strips in a single bounded pass.
+/// normals (selected deterministically via a resumable max-heap yielding per candidate) resolves
+/// straight, rotated, and stadium-capped strips in a single bounded pass.
 async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     yield_unit().await;
     let boundaries = island.boundaries().ok()?;
     let mut edges = Vec::new();
-    let mut candidates: Vec<(f64, [f64; 2])> = Vec::new();
+    let mut candidates: BinaryHeap<SlabCandidate> = BinaryHeap::new();
+    let mut candidate_index = 0_usize;
     for boundary in &boundaries {
         yield_unit().await;
         for edge in GeomEdge::from_boundary_loop(&boundary.outer) {
@@ -1785,7 +1833,10 @@ async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
                 let d = sub(b, a);
                 let len = hypot(d);
                 if len > 1e-3 {
-                    candidates.push((len, [-d[1] / len, d[0] / len]));
+                    #[cfg(test)]
+                    SLAB_CANDIDATE_STEPS.update(|n| n + 1);
+                    candidates.push(SlabCandidate { len, index: candidate_index, normal: [-d[1] / len, d[0] / len] });
+                    candidate_index += 1;
                 }
             }
         }
@@ -1794,15 +1845,14 @@ async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     if edges.is_empty() || candidates.is_empty() {
         return Some(false);
     }
-    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut dirs: Vec<[f64; 2]> = Vec::new();
-    for &(_, n) in &candidates {
+    while dirs.len() < ISOLATED_SLAB_DIRS {
         yield_unit().await;
-        if dirs.len() >= ISOLATED_SLAB_DIRS {
-            break;
-        }
-        if dirs.iter().all(|&prev| cross(prev, n).abs() > 1e-4) {
-            dirs.push(n);
+        let Some(cand) = candidates.pop() else { break };
+        #[cfg(test)]
+        SLAB_CANDIDATE_STEPS.update(|n| n + 1);
+        if dirs.iter().all(|&prev| cross(prev, cand.normal).abs() > 1e-4) {
+            dirs.push(cand.normal);
         }
     }
     let threshold = limit_nm as f64 - WIDTH_TOL_NM;
@@ -1842,11 +1892,143 @@ async fn slab_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     Some(false)
 }
 
+/// Bounded geometric fallback when [`isolated_below_limit`] reaches [`ISOLATED_SEARCH_CAP`]
+/// with unresolved cells remaining. Unresolved cells are never treated as a legal-disk
+/// witness: this routine proves thinness via strictly-inside-limit exact erosion or searches
+/// the eroded core for a genuine fitting-disk witness.
+async fn isolated_fallback_below_limit(island: &Regions, required: f64) -> Option<bool> {
+    // Eroding by `r <= required - margin` (with `margin >= 10 nm = 100 * TOLERANCE_NM`)
+    // preserves at least a 10 nm radius disk around every qualifying disk center.
+    // Therefore an empty eroded core proves no disk of radius `required` fits.
+    let mut core: Option<Regions> = None;
+    let mut prev_r = 0_i64;
+    for margin in [50.0_f64, 10.0_f64] {
+        let r = (required - margin).floor() as i64;
+        if r < 1 || r <= prev_r {
+            continue;
+        }
+        prev_r = r;
+        yield_unit().await;
+        match island.offset_line_arc(-r) {
+            Ok(eroded) if eroded.is_empty() => return Some(true),
+            Ok(eroded) => core = Some(eroded),
+            Err(_) => {}
+        }
+    }
+    let Some(core) = core else {
+        return Some(true);
+    };
+
+    let eval = |radius: f64, rect: [f64; 4]| {
+        let reach = (rect[2] - rect[0]).hypot(rect[3] - rect[1]) * 0.5;
+        (radius, reach, radius + reach)
+    };
+
+    let mut fallback_heap = BinaryHeap::new();
+    let mut samples = 0_usize;
+    yield_unit().await;
+    let mut parts = core.islands();
+    let mut found_witness = false;
+    for part in &parts {
+        yield_unit().await;
+        if samples < ISOLATED_FALLBACK_SAMPLES
+            && let Some(pt) = interior_point(part).await
+        {
+            samples += 1;
+            yield_unit().await;
+            if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
+                found_witness = true;
+                break;
+            }
+        }
+        if fallback_heap.len() < ISOLATED_FALLBACK_CAP {
+            yield_unit().await;
+            if let Some(rect) = part.bounds_nm() {
+                let center = [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5];
+                yield_unit().await;
+                let (radius, reach, upper) = eval(-island.signed_point_margin_nm(center).ok().flatten()?, rect);
+                if radius >= required || (upper >= required && reach <= 0.001) {
+                    found_witness = true;
+                    break;
+                }
+                if upper >= required {
+                    fallback_heap.push(SearchCell { upper, rect });
+                }
+            }
+        }
+    }
+    while parts.pop().is_some() {
+        yield_unit().await;
+    }
+    if found_witness {
+        return Some(false);
+    }
+
+    if samples < ISOLATED_FALLBACK_SAMPLES {
+        yield_unit().await;
+        if let Ok(boundaries) = core.boundaries() {
+            'sample_core: for boundary in &boundaries {
+                yield_unit().await;
+                for edge in GeomEdge::from_boundary_loop(&boundary.outer) {
+                    yield_unit().await;
+                    for pt in [edge.start(), edge.sample(0.5)] {
+                        if samples >= ISOLATED_FALLBACK_SAMPLES {
+                            break 'sample_core;
+                        }
+                        samples += 1;
+                        yield_unit().await;
+                        if -island.signed_point_margin_nm(pt).ok().flatten()? >= required {
+                            found_witness = true;
+                            break 'sample_core;
+                        }
+                    }
+                }
+            }
+            release_boundaries(boundaries).await;
+        }
+    }
+    if found_witness {
+        return Some(false);
+    }
+
+    for _ in 0..ISOLATED_FALLBACK_CAP {
+        let Some(SearchCell { rect: [left, bottom, right, top], .. }) = fallback_heap.pop() else {
+            return Some(true);
+        };
+        let dx = right - left;
+        let dy = top - bottom;
+        let x = (left + right) * 0.5;
+        let y = (bottom + top) * 0.5;
+        let children = if dx >= dy && left < x && x < right {
+            [[left, bottom, x, top], [x, bottom, right, top]]
+        } else if bottom < y && y < top {
+            [[left, bottom, right, y], [left, y, right, top]]
+        } else {
+            return Some(false);
+        };
+        for child in children {
+            yield_unit().await;
+            let center = [(child[0] + child[2]) * 0.5, (child[1] + child[3]) * 0.5];
+            let (radius, reach, upper) = eval(-island.signed_point_margin_nm(center).ok().flatten()?, child);
+            if upper < required {
+                continue;
+            }
+            if radius >= required || reach <= 0.001 {
+                return Some(false);
+            }
+            fallback_heap.push(SearchCell { upper, rect: child });
+        }
+    }
+    // Unresolved cells after bounded fallback are not a legal-disk witness.
+    Some(true)
+}
+
 /// An eroded core can collapse to a point or split before the final integer offset.
 /// Check the whole island, not just the component containing the initial sample.
 /// First test exact directional slab widths along straight-edge normals (catching rotated
 /// strips immediately), then run a strictly bounded best-first branch-and-bound search
-/// (at most `ISOLATED_SEARCH_CAP` splits, using 1-Lipschitz clearance bounds).
+/// (at most `ISOLATED_SEARCH_CAP` splits, using 1-Lipschitz clearance bounds), falling back
+/// to [`isolated_fallback_below_limit`] if unresolved cells remain at the split cap.
 async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
     if slab_below_limit(island, limit_nm).await? {
         return Some(true);
@@ -1902,7 +2084,10 @@ async fn isolated_below_limit(island: &Regions, limit_nm: i64) -> Option<bool> {
             heap.push(SearchCell { upper, rect: child });
         }
     }
-    Some(heap.is_empty())
+    if heap.is_empty() {
+        return Some(true);
+    }
+    isolated_fallback_below_limit(island, required).await
 }
 
 /// Search for a medial core, suspending before each kernel invocation.

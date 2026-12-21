@@ -2233,6 +2233,8 @@ export interface CommandSignatures {
     "max_via_diameter_nm"?: number;
     "max_via_drill_nm"?: number;
     "min_annular_ring_nm"?: number;
+    "min_connection_width_nm"?: number;
+    "min_copper_sliver_nm"?: number;
     "min_mask_sliver_nm"?: number;
     "min_non_plated_drill_nm"?: number;
     "min_non_plated_slot_width_nm"?: number;
@@ -5061,6 +5063,10 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.set_rules"(options: {
     "board": string;
+    "copper_features"?: {
+      "min_connection_width_nm"?: number;
+      "min_copper_sliver_nm"?: number;
+    };
     "expected_revision": number;
     "hole_spacing"?: {
       "hole_to_copper_nm"?: number;
@@ -5508,7 +5514,7 @@ export interface CommandSignatures {
         "y_nm": number;
       };
       "items": Array<string>;
-      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area" | "jumper_nets");
+      "kind": ("zone_disconnected" | "thermal_spokes" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "connection_width" | "copper_sliver" | "unconnected" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "solder_mask_bridge" | "mask_sliver" | "parallel_run" | "decoupling_distance" | "rule_area" | "jumper_nets");
       "measure"?: {
         "crosses"?: boolean;
         "gap_limit"?: number;
