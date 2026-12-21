@@ -1124,10 +1124,12 @@ fn floating_copper_artwork_pour_does_not_block_reference_check() {
     assert_eq!(row["status"], "continuous", "{row}");
 
     // Adding a zone whose net is later retired must still report unresolved.
+    let vcc_points = [[2_500_000, 1_500_000], [3_200_000, 1_500_000], [3_200_000, 2_500_000], [2_500_000, 2_500_000]]
+        .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
     edit(
         &mut s,
         ADD_ZONE,
-        json!({"layers":[layers[0]],"net":vcc,"points":[[2_500_000,1_500_000],[3_200_000,1_500_000],[3_200_000,2_500_000],[2_500_000,2_500_000]].map(|[x_nm,y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm})),"options":Options::new_zone()}),
+        json!({"layers":[layers[0]],"net":vcc,"points":vcc_points,"options":Options::new_zone()}),
     );
     let symbols = pins(&s);
     let selection = crate::selection::Selection {
