@@ -97,7 +97,9 @@ impl Preparation {
             at,
             message: String::new(),
             items: Vec::with_capacity(items),
+            clearance: None,
             nets: Vec::with_capacity(nets),
+            measure: None,
         });
         let remaining = items + contacts.terminal_count + nets * if finding.is_some() { 3 } else { 2 };
         let digest_units = if finding.is_some() { items + contacts.terminal_count + 2 * nets + 1 } else { 0 };
@@ -220,7 +222,7 @@ impl Preparation {
                 0
             };
             self.active = Some(NetRow {
-                row: ShortNet { net, name: String::new(), terminals: Vec::with_capacity(terminal_slots) },
+                row: ShortNet { net, name: String::new(), terminals: Vec::with_capacity(terminal_slots), pads: Vec::new(), network: None },
                 pending,
                 legacy: NameSearch::default(),
             });

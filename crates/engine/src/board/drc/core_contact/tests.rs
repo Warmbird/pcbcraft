@@ -171,7 +171,15 @@ fn core_contact_short_survives_report_cap() -> Result<(), Box<dyn std::error::Er
     let core_short = report.violations.into_iter().find(|finding| finding.kind == Kind::CoreShort).ok_or("missing typed core short")?;
     let mut listed = Findings::default();
     for _ in 0..=MAX_LISTED {
-        listed.push(Violation { kind: Kind::Clearance, message: "Clearance".into(), at: core_short.at, items: vec![], nets: vec![] });
+        listed.push(Violation {
+            kind: Kind::Clearance,
+            message: "Clearance".into(),
+            at: core_short.at,
+            items: vec![],
+            clearance: None,
+            nets: vec![],
+            measure: None,
+        });
     }
     listed.push(core_short);
     let result = listed.finish(view(&s), view(&s).effective_rules(), None);
@@ -307,11 +315,16 @@ fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error:
     mark(&mut s, true)?;
     let saved = s.snapshot().encode()?;
     let mut value: Value = serde_json::from_slice(&saved)?;
-    assert_eq!(value["format"], "pcbcraft-library-item/19");
+    assert_eq!(value["format"], "pcbcraft-library-item/21");
     assert_eq!(Item::decode(&saved)?.encode()?, saved);
-    for legacy in
-        ["pcbcraft-library-item/1", "pcbcraft-library-item/7", "pcbcraft-library-item/10", "pcbcraft-library-item/13", "pcbcraft-library-item/18"]
-    {
+    for legacy in [
+        "pcbcraft-library-item/1",
+        "pcbcraft-library-item/7",
+        "pcbcraft-library-item/10",
+        "pcbcraft-library-item/13",
+        "pcbcraft-library-item/18",
+        "pcbcraft-library-item/19",
+    ] {
         value["format"] = json!(legacy);
         assert_eq!(Item::decode(&serde_json::to_vec(&value)?).err().as_deref(), Some("Invalid or oversized native library item."));
     }
@@ -325,7 +338,7 @@ fn core_contact_authoring_format_is_undoable() -> Result<(), Box<dyn std::error:
     let revision = |allocation: &Value| allocation["revision"].as_u64().ok_or("missing allocation revision");
     assert!(revision(&undone_allocation)? >= revision(&original_allocation)?);
     s.execute(s.revision(), Action::Redo)?;
-    assert_eq!(s.snapshot().footprint()?.format, "pcbcraft-footprint/26");
+    assert_eq!(s.snapshot().footprint()?.format, "pcbcraft-footprint/27");
     mark(&mut s, false)?;
     let after: Value = serde_json::from_slice(&s.snapshot().encode()?)?;
     let before: Value = serde_json::from_slice(&before)?;
@@ -371,12 +384,12 @@ fn core_contact_footprint_roundtrip_preserves_published_formats() -> Result<(), 
 
     oriented["format"] = json!("pcbcraft-footprint/22");
     roundtrip(&oriented)?;
-    let mut without_contact_v26 = oriented.clone();
-    without_contact_v26["format"] = json!("pcbcraft-footprint/26");
-    assert!(read(&without_contact_v26).err().is_some_and(|error| error.contains("requires a pad with metal-base core contact")));
+    let mut without_contact_v27 = oriented.clone();
+    without_contact_v27["format"] = json!("pcbcraft-footprint/27");
+    assert!(read(&without_contact_v27).err().is_some_and(|error| error.contains("requires a pad with metal-base core contact")));
     oriented["pads"][0]["core_contact"] = json!(true);
     assert!(read(&oriented).err().is_some_and(|error| error.contains("metal-base pad contacts")));
-    oriented["format"] = json!("pcbcraft-footprint/26");
+    oriented["format"] = json!("pcbcraft-footprint/27");
     roundtrip(&oriented)?;
     for (value, diagnostic) in [(json!(false), "core_contact must be true or omitted"), (Value::Null, "expected a boolean")] {
         oriented["pads"][0]["core_contact"] = value;

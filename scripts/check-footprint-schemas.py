@@ -49,6 +49,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
             "footprint-v24.schema.json",
             "footprint-v25.schema.json",
             "footprint-v26.schema.json",
+            "footprint-v27.schema.json",
             f"footprint-placement-v{placement_version}.schema.json",
             "library-common-v1.schema.json",
         )
@@ -85,6 +86,7 @@ def validate(definitions: list[Path], placements: list[Path], placement_version:
                 "pcbcraft-footprint/24",
                 "pcbcraft-footprint/25",
                 "pcbcraft-footprint/26",
+                "pcbcraft-footprint/27",
             ):
                 validate_candidate(value)
         except (OSError, ValueError, ValidationError) as error:
@@ -105,7 +107,7 @@ def unique_ids(document: dict, field: str) -> dict:
 
 
 def validate_candidate(document: dict) -> None:
-    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22, format-23, format-24, format-25 or format-26 definition."""
+    """Check cross-references and dimensional relationships in a format-14, format-15, format-21, format-22, format-23, format-24, format-25, format-26 or format-27 definition."""
     layers = unique_ids(document, "user_layers")
     fields = unique_ids(document, "fields")
     assets = unique_ids(document, "assets")

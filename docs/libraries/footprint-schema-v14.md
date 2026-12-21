@@ -163,7 +163,7 @@ requires a list. Historical `pcbcraft-footprint/21` and newly written
 [`pcbcraft-footprint/22`](footprint-schema.md) through `/26` definitions carry the lists optionally;
 existing files keep their format and bytes. The reader refuses a list under
 format 14 or earlier, and refuses format 15 without one. Editor drafts with a list use
-`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, and `/16` with filled silkscreen artwork). A board-local **Pad Properties** override carries
+`pcbcraft-library-item/11` (or `/13` when they also carry courtyard height metadata, `/16` with filled silkscreen, `/17` with pad-net areas, `/18` with finished-hole metadata or `/19` with castellated pads). A board-local **Pad Properties** override carries
 its own copy of the pad stack, openings included; a board with such an
 override is saved as `pcbcraft-board/67` (see
 [native project storage](../formats/native-project-storage.md#current-board-records)).
@@ -255,9 +255,11 @@ Internally connected pads share a net when their group has one accepted net
 assignment. That proof extends to unassigned pads, including pads reached
 through overlapping jumper groups. The ratsnest uses the internal connection
 while the physical copper islands retain their separate geometry. Geometry
-checks and fabrication use the same net proof. A group with conflicting
-assignments or no accepted net requires resolution before those checks and
-outputs can proceed.
+checks and fabrication use the same net proof. Design checks report each
+connected jumper group whose pads span distinct intended nets as a structured
+`jumper_nets` finding (using the accepted baseline when present, or project
+connectivity otherwise), while routing/clearance, zone fill, and fabrication
+still require one accepted net per connected group before proceeding.
 
 Rule areas belong to the footprint and resolve their local polygons and
 copper selectors after placement. Footprint rule areas with a pour
@@ -308,7 +310,8 @@ pours on those nets may enter; everything else stays out.
 A footprint with such an area uses
 [`pcbcraft-footprint/24`](../schemas/footprint-v24.schema.json): format 22 plus
 `allow_pad_nets`, with [filled silkscreen](footprint-schema.md#filled-silkscreen-artwork)
-optional. Its editable draft uses `pcbcraft-library-item/17`. Other footprints
+optional. Its editable draft uses `pcbcraft-library-item/17`. With castellated pads,
+the definition uses `/26` and the draft `/19` instead. Other footprints
 keep their format and bytes. KiCad keepouts have no such exception, so an
 imported area starts without one.
 
@@ -340,11 +343,12 @@ Holes of one size with different requirements become
 A pad changed on one board keeps the requirements of its footprint, and
 `pcb.set_pad_properties` refuses to change them there.
 
-A footprint with such a hole uses
+A footprint with such a hole and no castellations uses
 [`pcbcraft-footprint/25`](../schemas/footprint-v25.schema.json): format 24 plus
 `finished_hole`, with filled silkscreen and
 [rule areas that allow pad nets](#allow-the-nets-of-some-pads) optional. Its
-editable draft uses `pcbcraft-library-item/18`. Other footprints keep their
+editable draft uses `pcbcraft-library-item/18`. With [castellated pads](footprint-schema.md#castellated-pads),
+the definition uses `/26` and the draft `/19`, preserving the hole requirements. Other footprints keep their
 format and bytes.
 
 ## Reference assets

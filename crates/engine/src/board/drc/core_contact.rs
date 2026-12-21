@@ -201,6 +201,8 @@ fn net_rows(terminals: BTreeMap<usize, BTreeSet<TerminalKey>>, view: BoardView<'
                 .or_else(|| graph.map(|graph| graph.net_name(net)))
                 .unwrap_or_default(),
             terminals: terminals.into_iter().collect(),
+            pads: Vec::new(),
+            network: None,
         })
         .collect()
 }
