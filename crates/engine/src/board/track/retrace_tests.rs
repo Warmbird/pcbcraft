@@ -1238,9 +1238,9 @@ fn retrace_refuses_widening_that_severs_zone_bridge_until_alternate_path_exists(
 /// the widening and excludes the shrink severs the neck and must be refused without edits.
 #[test]
 fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
-    let (mut s, b, front, _back, vias) = zone_bridge_fixture(600_000);
-    let shrink = add(&mut s, b, front, 1_200_000, &[(10_000_000, 45_000_000), (10_000_000, 41_100_000)])[0];
-    let widen = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_000_000)])[0];
+    let (mut s, b, front, _back, vias) = zone_bridge_fixture(700_000);
+    let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+    let widen = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
     let joined = |s: &Session| {
         let fill = crate::board::fill::compute(view(s)).unwrap();
         fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
@@ -1254,8 +1254,8 @@ fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
     assert_eq!(preview["changed"], true, "{preview}");
     let changes = preview["changes"].as_object().unwrap();
     assert_eq!(changes.len(), 2, "{preview}");
-    assert_eq!(changes[&shrink.to_string()]["new_width_nm"], 600_000);
-    assert_eq!(changes[&widen.to_string()]["new_width_nm"], 600_000);
+    assert_eq!(changes[&shrink.to_string()]["new_width_nm"], 700_000);
+    assert_eq!(changes[&widen.to_string()]["new_width_nm"], 700_000);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(history, (s.revision(), s.undo.len()));
 
@@ -1282,7 +1282,7 @@ fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
     let applied = s.execute(RETRACE_TRACKS, &safe_apply).unwrap()["retrace_tracks"].clone();
     assert_eq!(applied["changed"], true, "{applied}");
     assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
-    assert_eq!(track(&s, shrink).width_nm, 600_000);
-    assert_eq!(track(&s, widen).width_nm, 600_000);
+    assert_eq!(track(&s, shrink).width_nm, 700_000);
+    assert_eq!(track(&s, widen).width_nm, 700_000);
     assert!(joined(&s));
 }

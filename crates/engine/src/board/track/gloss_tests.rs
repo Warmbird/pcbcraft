@@ -992,10 +992,26 @@ fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() 
         vias.extend(tests::view(&s).vias().iter().filter(|via| !before.contains(&via.id)).map(|via| via.id));
     }
     s.apply(crate::SET_VIA_NET, &json!({"vias":vias,"target":target,"expected_revision":s.revision()})).unwrap();
-    let outline = [at(-2 * MM, 38 * MM), at(22 * MM, 38 * MM), at(22 * MM, 42 * MM), at(-2 * MM, 42 * MM)];
+    // Arch-shaped pour joining the two vias at y=40 mm via a bridge at y=46..48 mm.
+    // A U-detour going over the arch at y=45..51 mm encloses neither via, so homotopy allows
+    // the horizontal shortcut at y=45 mm across both stems of the arch, severing the pour.
+    let outline = [
+        at(-2 * MM, 38 * MM),
+        at(6 * MM, 38 * MM),
+        at(6 * MM, 46 * MM),
+        at(14 * MM, 46 * MM),
+        at(14 * MM, 38 * MM),
+        at(22 * MM, 38 * MM),
+        at(22 * MM, 42 * MM),
+        at(16 * MM, 42 * MM),
+        at(16 * MM, 48 * MM),
+        at(4 * MM, 48 * MM),
+        at(4 * MM, 42 * MM),
+        at(-2 * MM, 42 * MM),
+    ];
     s.apply(crate::board::zones::ADD_ZONE, &json!({"layer":front,"target":target,"points":outline,"expected_revision":s.revision()})).unwrap();
     let before_tracks: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
-    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(10 * MM, 34 * MM), at(26 * MM, 34 * MM), at(26 * MM, 46 * MM), at(10 * MM, 46 * MM)]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(1 * MM, 45 * MM), at(1 * MM, 51 * MM), at(19 * MM, 51 * MM), at(19 * MM, 45 * MM)]);
     let detour: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_tracks.contains(id)).collect();
     assert_eq!(detour.len(), 3);
     let joined = |s: &Session| {
@@ -1059,7 +1075,7 @@ fn gloss_refuses_shortcut_that_severs_zone_bridge_until_alternate_path_exists() 
     assert_eq!((s.revision(), s.undo.len()), (rev_before + 1, undo_before + 1));
     assert!(tests::view(&s).tracks().iter().any(|t| {
         let ends = [t.start, t.end];
-        ends == [at(10 * MM, 34 * MM), at(10 * MM, 46 * MM)] || ends == [at(10 * MM, 46 * MM), at(10 * MM, 34 * MM)]
+        ends == [at(1 * MM, 45 * MM), at(19 * MM, 45 * MM)] || ends == [at(19 * MM, 45 * MM), at(1 * MM, 45 * MM)]
     }));
     assert!(joined(&s));
 
