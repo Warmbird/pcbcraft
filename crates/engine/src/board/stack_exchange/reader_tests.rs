@@ -427,3 +427,39 @@ fn foreign_dielectrics_do_not_inherit_legacy_material_or_glass_construction() {
         }
     }
 }
+
+/// Authored front and back solder mask entries survive an unchanged own round-trip, but are
+/// cleared when importing a changed/foreign stack or an XML containing a skipped coating layer.
+#[test]
+fn solder_mask_is_preserved_on_own_round_trip_and_cleared_on_changed_or_coated_import() {
+    let mut session = fixture();
+    let mut setup_json = json!(session.project().unwrap().board_setup().unwrap());
+    setup_json["stackup"]["front_solder_mask"] =
+        json!({"thickness_nm": 25_000, "dk_millionths": 3_800_000, "df_millionths": 20_000, "material": "Front Mask"});
+    setup_json["stackup"]["back_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_600_000, "material": "Back Mask"});
+    session.apply(crate::SET_BOARD_SETUP, &json!({"setup": setup_json, "expected_revision": session.revision()})).unwrap();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    assert!(setup.stackup().front_solder_mask.is_some());
+    assert!(setup.stackup().back_solder_mask.is_some());
+
+    // Unchanged own round-trip preserves both solder mask entries.
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    let own = import(setup, &xml, None).unwrap();
+    assert_eq!(own.setup, *setup);
+
+    // Changed laminate stack clears both solder mask entries rather than carrying old coating data.
+    let changed_xml = xml.replacen("thickness=\"0.035001\"", "thickness=\"0.036001\"", 1);
+    let changed = import(setup, &changed_xml, None).unwrap();
+    assert_eq!(changed.setup.stackup().front_solder_mask, None);
+    assert_eq!(changed.setup.stackup().back_solder_mask, None);
+
+    // Skipped surface coating entry clears existing solder mask even when laminate strata match,
+    // and emits the accurate warning.
+    let coated_xml = xml
+        .replacen("<Stackup ", "<Layer name=\"F.Mask\" layerFunction=\"SOLDERMASK\" side=\"TOP\" polarity=\"POSITIVE\"/><Stackup ", 1)
+        .replacen("<StackupLayer ", "<StackupLayer layerOrGroupRef=\"F.Mask\" thickness=\"0.020\" sequence=\"0\"/><StackupLayer ", 1);
+    let coated = import(setup, &coated_xml, None).unwrap();
+    assert_eq!(coated.setup.stackup().front_solder_mask, None);
+    assert_eq!(coated.setup.stackup().back_solder_mask, None);
+    assert!(coated.warnings.iter().any(|w| w == "surface coating data is not imported by IPC-2581 stackup exchange"));
+}

@@ -174,6 +174,12 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
     if stack.declared_minimum_thickness_nm.is_some() {
         omitted.insert("stackup.declared_minimum_thickness_nm".into());
     }
+    if stack.front_solder_mask.is_some() {
+        omitted.insert("stackup.front_solder_mask".into());
+    }
+    if stack.back_solder_mask.is_some() {
+        omitted.insert("stackup.back_solder_mask".into());
+    }
     if setup.layers().len() != stack.strata.len().div_ceil(2) {
         omitted.insert("non_stack_layer_catalog".into());
     }

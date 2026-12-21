@@ -242,3 +242,31 @@ fn malformed_or_unsafe_input_is_not_a_stack_candidate() {
         matches!(import(setup, &xml, Some("absent-stack")).unwrap_err(), CommandError::InvalidParams(message) if message.contains("select exactly one"))
     );
 }
+
+/// Authored front and back solder mask entries are reported in `unmapped_fields` when set and
+/// omitted from `unmapped_fields` when absent.
+#[test]
+fn export_reports_solder_mask_entries_as_unmapped_only_when_set() {
+    let mut session = fixture();
+    let baseline = export(session.project().unwrap().board_setup().unwrap(), "2026-01-01T00:00:00Z").unwrap();
+    assert!(!baseline.unmapped_fields.iter().any(|f| f == "stackup.front_solder_mask"));
+    assert!(!baseline.unmapped_fields.iter().any(|f| f == "stackup.back_solder_mask"));
+
+    let mask = json!({"thickness_nm": 25_000, "dk_millionths": 3_800_000, "df_millionths": 20_000, "material": "PSR-4000"});
+    for (front, back) in [(true, false), (false, true), (true, true)] {
+        let mut setup = json!(session.project().unwrap().board_setup().unwrap());
+        let stackup = setup["stackup"].as_object_mut().unwrap();
+        stackup.remove("front_solder_mask");
+        stackup.remove("back_solder_mask");
+        if front {
+            stackup.insert("front_solder_mask".into(), mask.clone());
+        }
+        if back {
+            stackup.insert("back_solder_mask".into(), mask.clone());
+        }
+        session.apply(SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": session.revision()})).unwrap();
+        let exported = export(session.project().unwrap().board_setup().unwrap(), "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(exported.unmapped_fields.iter().any(|f| f == "stackup.front_solder_mask"), front);
+        assert_eq!(exported.unmapped_fields.iter().any(|f| f == "stackup.back_solder_mask"), back);
+    }
+}

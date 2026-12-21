@@ -96,6 +96,7 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     }
     let mut physical = Vec::new();
     let mut used = BTreeSet::new();
+    let mut skipped_surface_coating = false;
     for entry in entries {
         let name = entry.attribute("layerOrGroupRef").ok_or_else(|| invalid("IPC-2581 stack layer reference is missing"))?;
         let layer = *catalog.get(name).ok_or_else(|| invalid("IPC-2581 stack layer reference is unresolved"))?;
@@ -108,7 +109,8 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                 physical.push((entry, layer, function));
             }
             "SOLDERMASK" | "COATINGNONCOND" => {
-                warnings.insert("surface coating data is not represented by this native stack");
+                skipped_surface_coating = true;
+                warnings.insert("surface coating data is not imported by IPC-2581 stackup exchange");
             }
             _ => {
                 warnings.insert("unsupported non-laminate stack layer omitted");
@@ -280,10 +282,15 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     } else if stack_tolerance.is_some() {
         warnings.insert("tolerance without a known thickness is not stored");
     }
-    if candidate["stackup"]["finished_thickness_nm"] != json!(current.stackup().finished_thickness_nm)
-        || candidate["stackup"]["finished_thickness_tolerance_nm"] != json!(current.stackup().finished_thickness_tolerance_nm)
-    {
+    let finished_changed = candidate["stackup"]["finished_thickness_nm"] != json!(current.stackup().finished_thickness_nm)
+        || candidate["stackup"]["finished_thickness_tolerance_nm"] != json!(current.stackup().finished_thickness_tolerance_nm);
+    if finished_changed {
         candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?.remove("declared_minimum_thickness_nm");
+    }
+    if finished_changed || strata != current.stackup().strata || skipped_surface_coating {
+        let stackup = candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?;
+        stackup.remove("front_solder_mask");
+        stackup.remove("back_solder_mask");
     }
     let (setup, pruned) = candidate_from_setup(Some(current), candidate)
         .map_err(|_| invalid("IPC-2581 candidate cannot be represented by the validated native stack"))?;

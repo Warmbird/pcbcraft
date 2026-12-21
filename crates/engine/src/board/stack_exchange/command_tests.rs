@@ -377,3 +377,67 @@ fn ipc2581_preview_commit_gate_only_publishes_authorized_previews() {
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(session.inspect(), inspection);
 }
+
+/// Read-only IPC-2581 stackup export succeeds on boards with active teardrops, while previewing a
+/// stackup replacement remains gated by the copper-geometry teardrop guard.
+#[test]
+fn export_stackup_runs_on_teardrop_board_while_preview_stays_gated() {
+    use crate::{
+        ADD_TRACKS, ADD_VIA,
+        board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED, ViaTeardrop},
+        schematic::Point,
+    };
+
+    let mut session = fixture();
+    let target = session.project().unwrap().board_target().unwrap();
+    let front = session
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    crate::board::drc::tests::outline_square(&mut session, -5, -5, 50);
+    let via_at = Point { x_nm: 0, y_nm: 20_000_000 };
+    let track_end = Point { x_nm: 600_000, y_nm: 20_000_000 };
+    session
+        .apply(
+            ADD_VIA,
+            &json!({"board": target.board, "at": via_at, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"board": target.board, "layer": front, "width_nm": 100_000, "points": [via_at, track_end], "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let (via, track) = {
+        let view = session.project().unwrap().board_view(target).unwrap();
+        (view.vias()[0].id, view.tracks()[0].id)
+    };
+    let intent = ViaTeardrop {
+        id: uuid::Uuid::from_u128(0x7ea1),
+        board: target,
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    session
+        .execute(
+            EDIT_TEARDROPS,
+            &json!({"board": target.board, "expected_revision": session.revision(), "edits": {"add": [Record::from(intent)], "remove": []}}),
+        )
+        .unwrap();
+    assert_eq!(session.project().unwrap().board_view(target).unwrap().teardrops().len(), 1);
+
+    let xml = exported(&mut session);
+    assert!(xml.contains("<IPC-2581"));
+    let preview_err = session
+        .execute(PREVIEW_STACKUP_IPC2581, &json!({"board": target.board, "xml": xml, "expected_revision": session.revision()}))
+        .unwrap_err();
+    assert_eq!(preview_err, CommandError::Unavailable(UNSUPPORTED.into()));
+}

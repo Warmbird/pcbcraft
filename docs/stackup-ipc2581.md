@@ -42,8 +42,8 @@ role, finished copper thickness, base copper weight, dielectric construction kin
 material name, Dk/Df with frequency and Tg with method have mappings. Fields with
 no lossless mapping are named in `unmapped_fields`; there is no private XML extension.
 These include native identities, native revision history and report provenance/conditions,
-plus applicable foil thickness, mixed copper role, ply recipes, user groups and
-additional thermal/electrical material reports. Exported XML is limited to 16 MiB,
+plus applicable foil thickness, mixed copper role, ply recipes, user groups, front/back
+solder mask entries and additional thermal/electrical material reports. Exported XML is limited to 16 MiB,
 including escaped attributes and closing markup.
 
 ## Review and apply

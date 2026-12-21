@@ -11309,8 +11309,9 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
-    /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
+    /// or changing the session. Layer-group inspection, IPC-2581 stackup export, output-recipe edits
+    /// and reference-rename previews read or store only metadata, stackup and identity, the assembly
+    /// check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), block matching reads
     /// only accepted parts, pins, nets and baseline references, and the impedance query uses only
@@ -11335,6 +11336,7 @@ impl Session {
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
+                    | EXPORT_STACKUP_IPC2581
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
                     | CHECK_HEIGHTS
