@@ -887,6 +887,35 @@ fn read_only_export_pours_a_missing_fill_in_memory() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// A checked drill-only handoff needs current copper even without copper files or a test netlist.
+#[test]
+fn read_only_drill_maps_pour_for_inline_and_saved_drill_only_selections() {
+    use crate::{SessionScope, board::output_recipe::SET_OUTPUT_RECIPE};
+    const RECIPE: Uuid = Uuid::from_u128(0x525b);
+
+    for saved in [false, true] {
+        let mut author = notched_board();
+        add_pours(&mut author, Connection::Solid, false);
+        let mut content = full_recipe(&author, "kit");
+        content["gerber_layers"] = json!([]);
+        content["test_netlist"] = json!(false);
+        let params = if saved {
+            author.apply(SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": author.revision(), "content": content})).unwrap();
+            json!({"recipe": RECIPE, "drill_maps": true})
+        } else {
+            json!({"configuration": content, "drill_maps": true})
+        };
+        let mut reader = Session::with_scope(SessionScope::ReadOnly);
+        reader.open_snapshot(author.snapshot().unwrap());
+        let revision = reader.revision();
+        assert!(view(&reader).filled_zones().is_none());
+        let report = reader.execute(EXPORT_FABRICATION, &params).unwrap();
+        assert!(report["fabrication"]["drill_map_chart"].is_object());
+        assert!(view(&reader).filled_zones().unwrap().is_ok());
+        assert_eq!(reader.revision(), revision);
+    }
+}
+
 /// A saved output recipe takes the same read-only command path: the command pours a missing fill
 /// in memory before it captures the run, so the captured run writes the pour. The archive entry
 /// interactive hosts call still refuses the pending fill and starts no pour.
@@ -911,6 +940,8 @@ fn read_only_recipe_export_pours_a_missing_fill_in_memory() {
 
     let refused = reader.export_fabrication_archive(&params).map(|_| ()).unwrap_err().to_string();
     assert!(refused.contains("Copper zones are not poured for the current board yet."), "{refused}");
+    let refused_run = reader.export_fabrication_recipe(&params).map(|_| ()).unwrap_err().to_string();
+    assert!(refused_run.contains("Copper zones are not poured for the current board yet."), "{refused_run}");
     assert_eq!(state(&mut reader), "pending");
 
     let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));

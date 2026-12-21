@@ -244,6 +244,18 @@ impl Package {
         let mut layers = Vec::with_capacity(members.len());
         let mut assembly = Vec::new();
         let mut tables = BTreeSet::new();
+        let mut placement_header = String::new();
+        if let Some(source) = &manifest.handoff {
+            use crate::board::assembly;
+            if source.variant != manifest.variant {
+                return Err("Drill-map handoff and manifest select different assembly variants.".into());
+            }
+            let columns = source.configuration.as_ref().and_then(|config| config.placement_columns.as_deref());
+            let defaults = assembly::PlacementColumn::defaults();
+            let columns = columns.unwrap_or(&defaults);
+            assembly::validate_placement_columns(columns)?;
+            placement_header = assembly::placement_header(columns) + "\r\n";
+        }
         let mut frame = None;
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
@@ -256,13 +268,10 @@ impl Package {
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: expected UTF-8 fabrication data"))?;
             if manifest.handoff.is_some()
-                && let Some((suffix, header)) = [
-                    ("-BOM.csv", "Reference,"),
-                    ("-BOM_Grouped.csv", "References,"),
-                    ("-Placement.csv", "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID\r\n"),
-                ]
-                .into_iter()
-                .find(|(suffix, _)| name.ends_with(suffix))
+                && let Some((suffix, header)) =
+                    [("-BOM.csv", "Reference,"), ("-BOM_Grouped.csv", "References,"), ("-Placement.csv", placement_header.as_str())]
+                        .into_iter()
+                        .find(|(suffix, _)| name.ends_with(suffix))
             {
                 if !tables.insert(suffix) || !text.starts_with(header) {
                     return Err(format!("{name}: duplicate or invalid assembly table"));

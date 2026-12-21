@@ -306,7 +306,8 @@ fn compact_symbol(gerber: &mut Gerber, symbol: &str, center: Point, height: i64)
 
 /// Left-align generated lettering. Gerber D01 strokes preserve the distinction from D03 hits.
 fn label(gerber: &mut Gerber, text: &str, left: i64, top: i64, height: i64) {
-    let style = silkscreen::Settings { text_height_nm: height, stroke_width_nm: height / 8, pad_clearance_nm: 0, ..Default::default() };
+    let style =
+        silkscreen::Settings { text_height_nm: height, stroke_width_nm: height / 8, pad_clearance_nm: 0, text_readability: Default::default() };
     let mut paths = silkscreen::lettering(text, top, style);
     if let Some(min_x) = paths.iter().flatten().map(|p| p.x_nm).min() {
         for path in paths.iter_mut().filter(|path| path.len() >= 2) {
