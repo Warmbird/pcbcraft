@@ -822,8 +822,7 @@ fn newer_document_formats_are_refused_as_newer() {
     assert!(refused.contains("sheet format 13 is not a PCBCraft sheet format") && !refused.contains("newer"), "{refused}");
     // Project format 86 is reserved for BOM-only parts; this build refuses it explicitly, even when
     // it carries unknown BOM-only fields, and never claims its optional folders or documents.
-    let expected_reserved =
-        "project.json: project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version.";
+    let expected_reserved = "project.json: project format pcbcraft-project/86 is reserved for BOM-only parts and is not supported by this version.";
     for with_bom_parts in [false, true] {
         let mut reserved = saved.clone();
         edit(&mut reserved, ENTRY_POINT, |value| {
