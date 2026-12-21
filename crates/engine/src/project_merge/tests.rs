@@ -1077,3 +1077,61 @@ fn decoupling_ties_merge_one_by_one() {
     let merged = merge(&added, &edit(&added, json!({"remove":[ids[0]]})), &edit(&added, json!({"remove":[ids[1]]})), None).unwrap();
     assert!(decode_documents(&merged.documents).unwrap().decoupling().is_empty());
 }
+
+/// Sheet `annotation_ranges` bounds are designator numbers, not object IDs: renumbering the second
+/// copy's new objects skips them even when `start` and `end` fall inside `(after..=last)`.
+#[test]
+fn sheet_annotation_ranges_survive_object_renumbering_merge() {
+    let plain = base();
+    let mut session = open(&plain);
+    let sheet = session.project().unwrap().sheet_target().id();
+    let from = parse(&plain).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    let (start, end) = ((from + 1) as usize, (from + 2) as usize);
+    apply(&mut session, crate::annotation::ranges::SET, json!({"sheet":sheet,"ranges":[{"prefix":"R","start":start,"end":end}]}));
+    let ranged = save(&session);
+    let add = |name: &'static str, column: i64| {
+        edited(&ranged, move |session| {
+            let part = resistor(session, column);
+            rename(session, &part, name);
+            update_board(session);
+        })
+    };
+    let (ours, theirs) = (add("R50", 3), add("R60", 4));
+    let their_last = parse(&theirs).unwrap()[ENTRY_POINT]["numeric_id_high_water"].as_u64().unwrap();
+    assert!(their_last >= end as u64, "expected range bounds {start}..={end} inside ({from}..={their_last})");
+    let merged = merge(&ranged, &ours, &theirs, None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(references(&project), ["R1", "R2", "R50", "R60"]);
+    let (_, range) = project.annotation_range(project.sheet_target(), "R").unwrap();
+    assert_eq!((range.prefix.as_deref(), range.start, range.end), (Some("R"), start, end));
+}
+
+/// Merging concurrent unranged additions alongside a ranged part at `MAX_REFERENCE_NUMBER` reuses
+/// a free lower internal reference number instead of overflowing `MAX_REFERENCE_NUMBER`.
+#[test]
+fn colliding_reference_numbers_reuse_lower_slots_at_max_reference_number() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let root = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Top"}));
+    let ranged_sheet = session.project().unwrap().sheets().last().unwrap().target.id();
+    let max = crate::MAX_REFERENCE_NUMBER;
+    apply(&mut session, crate::annotation::ranges::SET, json!({"sheet":ranged_sheet,"ranges":[{"prefix":"R","start":max,"end":max}]}));
+    apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet":ranged_sheet,"x_nm":0,"y_nm":0}));
+    assert_eq!(session.project().unwrap().components().next().unwrap().reference_number, max);
+    let base = save(&session);
+    let add = |name: &'static str, x: i64| {
+        edited(&base, move |session| {
+            apply(session, crate::PLACE_RESISTOR, json!({"sheet":root,"x_nm":x,"y_nm":0}));
+            let sym = session.project().unwrap().symbols().last().unwrap().id();
+            rename(session, &sym, name);
+        })
+    };
+    let merged = merge(&base, &add("R50", 0), &add("R60", 12_700_000), None).unwrap();
+    assert!(merged.renumbered > 0 && merged.settled.is_empty());
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(references(&project), [format!("R{max}"), "R50".to_owned(), "R60".to_owned()]);
+    let numbers: BTreeSet<usize> = project.components().map(|part| part.reference_number).collect();
+    assert_eq!(numbers, BTreeSet::from([1, 2, max]));
+}

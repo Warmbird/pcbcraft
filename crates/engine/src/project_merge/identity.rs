@@ -154,6 +154,8 @@ impl Renumber {
                 }
                 self.fields(fields)
             }
+            // Sheet designator ranges hold `{prefix?, start, end}` designator bounds, never object numbers.
+            Value::Array(_) if key == "annotation_ranges" => Ok(()),
             Value::Array(items) => {
                 for item in items {
                     // Rows of this table number nets, not objects; only `footprint` is an object.

@@ -493,7 +493,8 @@ fn designators(entry: &mut Value, ours: &Parsed, prefer: Option<Side>, merger: &
 
 /// Each part also has an automatic number that is unique among the parts with its prefix, whatever
 /// reference it shows. Both copies gave their new parts the same ones. The first copy keeps its
-/// numbers and the other parts move past the highest, so the next new part continues from there.
+/// numbers and the other parts move past the highest, or into the lowest free slot when the
+/// highest is already at `MAX_REFERENCE_NUMBER`.
 fn reference_numbers(merged: &mut Parsed, ours: &Parsed) {
     let prefixes: BTreeMap<String, String> = merged
         .iter()
@@ -516,7 +517,15 @@ fn reference_numbers(merged: &mut Parsed, ours: &Parsed) {
         let (Some(prefix), Some(number)) = (prefix(part), part["reference_number"].as_u64()) else { continue };
         let used = used.entry(prefix).or_default();
         if !used.insert(number) {
-            let next = used.last().map_or(1, |last| last + 1);
+            let max = crate::MAX_REFERENCE_NUMBER as u64;
+            let next = match used.last().copied() {
+                Some(last) if last < max => last + 1,
+                None => 1,
+                Some(_) => {
+                    let Some(free) = (1..=max).find(|candidate| !used.contains(candidate)) else { continue };
+                    free
+                }
+            };
             used.insert(next);
             part["reference_number"] = json!(next);
         }
