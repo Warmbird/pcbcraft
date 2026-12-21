@@ -1186,7 +1186,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     assert_eq!(report.revision, revision);
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
-    let titles = report.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+    let titles = report.rules.iter().filter(|rule| rule.result.voltage_rating().is_none()).map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {revision} · {titles}"));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1238,7 +1238,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     let conflicts = ran.pin_conflict().unwrap();
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
-    let titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+    let titles = ran.rules.iter().filter(|rule| rule.result.voltage_rating().is_none()).map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {revision} · {titles}"));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);

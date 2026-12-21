@@ -657,7 +657,7 @@ fn reference_designator_report_truncates_at_max_findings_with_exact_total() {
         parts.insert(i, part);
     }
     let report = run(&project, s.revision());
-    let rule_run = &report.rules[6];
+    let rule_run = &report.rules[7];
     assert_eq!(rule_run.rule, REFERENCE_DESIGNATORS.id);
     assert_eq!(rule_run.total_findings, count);
     assert!(rule_run.truncated);

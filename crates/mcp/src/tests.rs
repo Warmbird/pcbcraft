@@ -7794,7 +7794,7 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
         crate::backend::call_session(s, "engine.execute", &json!({"command":command,"params":{},"inspect":false})).unwrap()
     };
     let ran = call(&mut s, erc::RUN);
-    let rule = &ran["erc_report"]["rules"][6];
+    let rule = &ran["erc_report"]["rules"][7];
     assert_eq!(rule["rule"], erc::REFERENCE_DESIGNATORS.id);
     assert_eq!(rule["total_findings"], 1);
     let finding = &rule["result"]["reference_designators"]["findings"][0];
@@ -7809,5 +7809,5 @@ fn erc_reference_designators_rule_is_shared_with_mcp() {
     s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol_id,"reference":"R1","value":"R","expected_revision":s.revision()})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT)["status"], "stale");
     let rerun = call(&mut s, erc::RUN);
-    assert_eq!(rerun["erc_report"]["rules"][6]["total_findings"], 0);
+    assert_eq!(rerun["erc_report"]["rules"][7]["total_findings"], 0);
 }
