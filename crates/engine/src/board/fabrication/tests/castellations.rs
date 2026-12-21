@@ -490,7 +490,8 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
     s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[0].1,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":15_000_000,"y_nm":10_000_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":symbols[1].1,"x_nm":15_000_000,"y_nm":10_000_000,"expected_revision":s.revision()}))
+        .unwrap();
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     s.apply(
         crate::ADD_DRAWING,
@@ -542,11 +543,7 @@ fn castellated_offset_crossing_routes_on_retained_piece_with_edge_clearance() {
     };
     let (pos_net, neg_net) = (net_of(&s, "1"), net_of(&s, "2"));
     let pair = new_pair_id().unwrap();
-    s.apply(
-        CREATE_PAIR,
-        &json!({"pair":pair,"name":"CAST_D","positive":pos_net,"negative":neg_net,"expected_revision":s.revision()}),
-    )
-    .unwrap();
+    s.apply(CREATE_PAIR, &json!({"pair":pair,"name":"CAST_D","positive":pos_net,"negative":neg_net,"expected_revision":s.revision()})).unwrap();
 
     let start_pos = json!({"footprint":fp_id,"pad":"1"});
     let start_neg = json!({"footprint":fp_id,"pad":"2"});
