@@ -10,7 +10,9 @@ use crate::board::{
 };
 use crate::nets::{Anchor, AnchorKind, CREATE_PAIR, ClassTarget, PROMOTE, SET_CLASSES, new_pair_id};
 use crate::persistence::{decode_documents, encode_documents};
-use crate::{ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_RULES, net_classes};
+use crate::{
+    ADD_TRACKS, ADD_VIA, CONNECT_PINS, CommandError, GLOSS_TRACKS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, RETRACE_TRACKS, SET_RULES, net_classes,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -485,4 +487,140 @@ fn limits_round_trip_and_clear() {
     assert!(s.apply(SET_RULES, &params).is_err(), "limits need board defaults");
     apply(&mut s, SET_RULES, json!({"board":board,"rules":Values::default(),"parallel_runs":[]}));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+}
+
+/// Save a preferred track width and one limit on tracks closer than 0.15 mm for over 20 mm.
+fn width_limits(s: &mut Session, preferred_nm: i64) {
+    let board = view(s).target.board;
+    let rules = Values { clearance_nm: 90_000, preferred_track_width_nm: preferred_nm, ..Values::default() };
+    apply(s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":[limit([None, None], "same", 150, 20)]}));
+}
+
+/// The two 30 mm tracks of [`side_by_side`], upper one first.
+fn long_tracks(s: &Session) -> [Uuid; 2] {
+    let find = |y| view(s).tracks().iter().find(|track| track.start.y_nm == y && track.end.y_nm == y).unwrap().id;
+    [find(9_800_000), find(10_250_000)]
+}
+
+/// Set the width of one track in place.
+fn set_width(s: &mut Session, id: Uuid, width_nm: i64) {
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let board = std::sync::Arc::make_mut(&mut project.board);
+    board.tracks.iter_mut().find(|track| track.id == id).unwrap().width_nm = width_nm;
+    s.open_snapshot(std::sync::Arc::new(project));
+}
+
+/// Run a retrace; apply when `reviewed` is given, preview otherwise.
+fn retrace(s: &mut Session, mut params: Value, reviewed: Option<&Value>) -> Result<Value, CommandError> {
+    params["board"] = json!(view(s).target.board);
+    params["expected_revision"] = json!(s.revision());
+    params["dry_run"] = json!(reviewed.is_none());
+    if let Some(reviewed) = reviewed {
+        params["reviewed"] = reviewed.clone();
+    }
+    s.execute(RETRACE_TRACKS, &params).map(|result| result["retrace_tracks"].clone())
+}
+
+/// The width of one track now.
+fn width(s: &Session, id: Uuid) -> i64 {
+    view(s).tracks().iter().find(|track| track.id == id).unwrap().width_nm
+}
+
+/// Two tracks 0.2 mm apart may each grow to 0.30 mm before they run closer than a 0.15 mm limit
+/// allows, though plain clearance has room for more. Exact retracing leaves both alone; a partial
+/// fit stops there, names the other net's track, adds no finding and has nothing left to do.
+#[test]
+fn retracing_stops_before_a_run_gets_too_long() {
+    let mut s = side_by_side();
+    width_limits(&mut s, 320_000);
+    let ids = long_tracks(&s);
+    let before = s.check_design(&json!({})).unwrap()["counts"].clone();
+    for (largest_fit, expected) in [(false, WIDTH), (true, 300_000)] {
+        let params = json!({"tracks":ids,"largest_fit":largest_fit});
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        for row in shown["segments"].as_array().unwrap() {
+            let own = if row["track"] == json!(ids[0]) { 0 } else { 1 };
+            assert_eq!(row["new_width_nm"], expected, "{shown}");
+            assert_eq!(row["stop"], json!({"reason":"parallel_run","blocker":ids[1 - own]}), "{shown}");
+        }
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!(ids.map(|id| width(&s, id)), [expected; 2]);
+        assert!(findings(&s).is_empty());
+        assert_eq!(s.check_design(&json!({})).unwrap()["counts"], before);
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changed"], false);
+    }
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(ids.map(|id| width(&s, id)), [WIDTH; 2]);
+}
+
+/// An explicit widening step that would make a run too long is not taken; the preferred width
+/// below it still is.
+#[test]
+fn a_widening_step_stops_before_a_run_gets_too_long() {
+    let mut s = side_by_side();
+    width_limits(&mut s, 280_000);
+    let ids = long_tracks(&s);
+    let layer = copper_layers(&s)[0];
+    let params = json!({"tracks":ids,"widen":{"steps_nm":{(layer.to_string()):[320_000]}}});
+    let shown = retrace(&mut s, params.clone(), None).unwrap();
+    for row in shown["segments"].as_array().unwrap() {
+        assert_eq!((&row["new_width_nm"], &row["stop"]["reason"]), (&json!(280_000), &json!("parallel_run")), "{shown}");
+    }
+    retrace(&mut s, params, Some(&shown["changes"])).unwrap();
+    assert!(findings(&s).is_empty());
+}
+
+/// Narrowing one track makes room for its neighbour. Leaving the narrowing out of the reviewed
+/// changes would bring them too close for too long, so that subset is refused.
+#[test]
+fn a_reviewed_subset_that_makes_a_run_too_long_is_refused() {
+    let mut s = side_by_side();
+    let [wide, thin] = long_tracks(&s);
+    set_width(&mut s, wide, 400_000);
+    set_width(&mut s, thin, 200_000);
+    width_limits(&mut s, 300_000);
+    assert!(findings(&s).is_empty());
+    let params = json!({"tracks":[wide, thin],"match_preferred":true});
+    let shown = retrace(&mut s, params.clone(), None).unwrap();
+    assert_eq!(shown["changes"].as_object().unwrap().len(), 2, "{shown}");
+    let before = s.snapshot().unwrap();
+    let subset = json!({(thin.to_string()):shown["changes"][thin.to_string()]});
+    let refused = retrace(&mut s, params.clone(), Some(&subset));
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains("run side by side")), "{refused:?}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    retrace(&mut s, params, Some(&shown["changes"])).unwrap();
+    assert_eq!([width(&s, wide), width(&s, thin)], [300_000; 2]);
+    assert!(findings(&s).is_empty());
+}
+
+/// Glossing a detour away would lay 30 mm beside the other net; that is refused without edits.
+#[test]
+fn glossing_that_makes_a_run_too_long_is_refused() {
+    let mut s = fixture(2);
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (38 * MM, 9_800_000)]);
+    route(
+        &mut s,
+        15,
+        &[(8 * MM, 10_250_000), (12 * MM, 10_250_000), (12 * MM, 13 * MM), (36 * MM, 13 * MM), (36 * MM, 10_250_000), (38 * MM, 10_250_000)],
+    );
+    let detour: Vec<_> = view(&s)
+        .tracks()
+        .iter()
+        .filter(|track| track.start.y_nm.max(track.end.y_nm) == 13 * MM && track.start.x_nm.min(track.end.x_nm) >= 12 * MM)
+        .map(|track| track.id)
+        .collect();
+    assert_eq!(detour.len(), 3);
+    let board = view(&s).target.board;
+    let gloss = |s: &mut Session, dry_run: bool| {
+        s.execute(GLOSS_TRACKS, &json!({"board":board,"tracks":detour,"strength":"strong","dry_run":dry_run,"expected_revision":s.revision()}))
+    };
+    assert_eq!(gloss(&mut s, true).unwrap()["gloss_tracks"]["length_after_nm"], 24 * MM);
+    limits(&mut s, &[limit([None, None], "same", 300, 20)]);
+    assert!(findings(&s).is_empty());
+    let before = s.snapshot().unwrap();
+    for dry_run in [true, false] {
+        let refused = gloss(&mut s, dry_run);
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(message)) if message.contains("run side by side")), "{refused:?}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
 }

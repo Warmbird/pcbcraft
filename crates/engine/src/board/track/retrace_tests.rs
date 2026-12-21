@@ -1,8 +1,8 @@
 //! Rule retrace and widening on authored geometry through the production command.
 use super::{Track, retrace::MAX_SELECTION, tests::view};
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CommandError, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, RETRACE_TRACKS, SET_COPPER_LOCKED,
-    SET_RULES, Session,
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CHECK_DESIGN, CommandError, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL, RETRACE_TRACKS,
+    SET_COPPER_LOCKED, SET_RULES, Session,
     board::{
         compound_pad::{Anchor, CompoundPad, Primitive},
         definition::{CURRENT_FORMAT, PadShape},
@@ -898,58 +898,188 @@ fn retrace_and_widen_stop_at_board_outline() {
     assert_eq!(track(&s, chosen[0]).width_nm, 400_000);
 }
 
-/// Retracing refuses when narrowing would disconnect an original copper contact, when even the
-/// minimum width violates clearance, or when a joined land cap lies below the minimum width;
-/// every refusal leaves revision and snapshot unchanged.
+/// Design check totals by kind.
+fn counts(s: &mut Session, board: Uuid) -> Value {
+    s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap()["design_check"]["counts"].clone()
+}
+
+/// The proposal for `params`, which must leave the board and history alone.
+fn preview(s: &mut Session, params: &Value) -> Value {
+    let (before, history) = (s.snapshot().unwrap(), (s.revision(), s.undo.len()));
+    let mut params = params.clone();
+    params["dry_run"] = json!(true);
+    params["expected_revision"] = json!(s.revision());
+    let shown = s.execute(RETRACE_TRACKS, &params).unwrap()["retrace_tracks"].clone();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+    shown
+}
+
+/// Apply exactly these reviewed changes.
+fn apply(s: &mut Session, params: &Value, reviewed: &Value) -> Result<Value, CommandError> {
+    let mut params = params.clone();
+    params["dry_run"] = json!(false);
+    params["expected_revision"] = json!(s.revision());
+    params["reviewed"] = reviewed.clone();
+    s.execute(RETRACE_TRACKS, &params).map(|result| result["retrace_tracks"].clone())
+}
+
+/// The report row of one track.
+fn segment(report: &Value, id: Uuid) -> &Value {
+    report["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap()
+}
+
+/// Apply the whole proposal and check what every retrace promises: no new finding, nothing left
+/// to do on a repeat, and one Undo step.
+fn apply_and_undo(s: &mut Session, board: Uuid, params: &Value) -> Value {
+    let (before, findings) = (view(s).tracks().to_vec(), counts(s, board));
+    let shown = preview(s, params);
+    let undo = s.undo.len();
+    assert_eq!(apply(s, params, &shown["changes"]).unwrap(), shown);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(counts(s, board), findings, "{shown}");
+    let repeat = preview(s, params);
+    assert_eq!(repeat["changed"], false, "{repeat}");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(s).tracks(), before);
+    shown
+}
+
+/// A track that no width suits keeps its original one and names what blocks it, while another
+/// selected track is still retraced: a contact a narrowing would lose, spacing that is already
+/// too small, and a joined land below the minimum width.
 #[test]
-fn retrace_refuses_contact_disconnect_and_unmeetable_minimum_width() {
-    // Shrinking a 0.60 mm track to 0.25 mm disconnects a branch touching at y = 0.35 mm.
+fn retrace_holds_tracks_without_a_legal_width_and_continues_with_the_others() {
+    // Shrinking a 0.60 mm track to 0.25 mm would lose a branch touching at y = 0.35 mm.
     let (mut s, b, l) = fixture(250_000);
-    let chosen = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)]);
-    let _branch = add(&mut s, b, l, 200_000, &[(2_000_000, 350_000), (2_000_000, 2_000_000)]);
-    let before = s.snapshot().unwrap();
-    let rev = s.revision();
-    for dry_run in [true, false] {
-        let mut p = basic(&s, b, &chosen);
-        p["dry_run"] = json!(dry_run);
-        let result = s.execute(RETRACE_TRACKS, &p);
-        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("disconnect")), "{result:?}");
-        assert_eq!(s.revision(), rev);
-        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
-    }
+    let held = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
+    let branch = add(&mut s, b, l, 200_000, &[(2_000_000, 350_000), (2_000_000, 2_000_000)])[0];
+    let free = add(&mut s, b, l, 600_000, &[(0, 10_000_000), (5_000_000, 10_000_000)])[0];
+    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, free]));
+    assert_eq!(segment(&shown, held)["new_width_nm"], 600_000);
+    assert_eq!(segment(&shown, held)["stop"], json!({"reason":"attachment","blocker":branch}));
+    assert_eq!(segment(&shown, free)["new_width_nm"], 250_000);
 
-    // Two 0.20 mm tracks at 0.30 mm pitch (0.10 mm gap < 0.13 mm rule) cannot meet minimum width.
+    // Two 0.20 mm tracks at 0.30 mm pitch are 0.10 mm apart, under the 0.13 mm rule.
     let (mut s, b, l) = fixture(300_000);
-    let chosen = add(&mut s, b, l, 200_000, &[(0, 0), (5_000_000, 0)]);
-    let _blocker = add(&mut s, b, l, 200_000, &[(0, 300_000), (5_000_000, 300_000)]);
-    let before = s.snapshot().unwrap();
-    let rev = s.revision();
-    for dry_run in [true, false] {
-        let mut p = basic(&s, b, &chosen);
-        p["dry_run"] = json!(dry_run);
-        let result = s.execute(RETRACE_TRACKS, &p);
-        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("minimum width")), "{result:?}");
-        assert_eq!(s.revision(), rev);
-        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    let held = add(&mut s, b, l, 200_000, &[(0, 0), (5_000_000, 0)])[0];
+    let blocker = add(&mut s, b, l, 200_000, &[(0, 300_000), (5_000_000, 300_000)])[0];
+    let free = add(&mut s, b, l, 200_000, &[(0, 10_000_000), (5_000_000, 10_000_000)])[0];
+    for (match_preferred, largest_fit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let params = json!({"board":b,"tracks":[held, free],"match_preferred":match_preferred,"largest_fit":largest_fit});
+        let shown = apply_and_undo(&mut s, b, &params);
+        let stop = json!({"reason":"clearance","blocker":blocker});
+        assert_eq!(segment(&shown, held)["old_width_nm"], 200_000);
+        assert_eq!(segment(&shown, held)["requested_width_nm"], 300_000);
+        assert_eq!(segment(&shown, held)["new_width_nm"], 200_000);
+        assert_eq!(segment(&shown, held)["stop"], stop, "{shown}");
+        assert_eq!(segment(&shown, free)["new_width_nm"], 300_000);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1);
+        let limited = if largest_fit { json!([{"track":held,"preferred_nm":300_000,"retrace_width_nm":200_000,"stop":stop}]) } else { json!([]) };
+        assert_eq!(shown["narrowed"], limited);
     }
 
-    // A joined 0.50 mm via land caps width below a 0.60 mm minimum-width rule.
+    // A joined 0.50 mm via land is below a 0.60 mm minimum width.
     let (mut s, b, l) = fixture(500_000);
-    let chosen = add(&mut s, b, l, 250_000, &[(0, 0), (5_000_000, 0)]);
+    let held = add(&mut s, b, l, 250_000, &[(0, 0), (5_000_000, 0)])[0];
+    let free = add(&mut s, b, l, 250_000, &[(0, 10_000_000), (5_000_000, 10_000_000)])[0];
     s.apply(ADD_VIA, &json!({"board":b,"at":{"x_nm":0,"y_nm":0},"via_diameter_nm":500_000,"via_drill_nm":250_000,"expected_revision":s.revision()}))
         .unwrap();
+    let via = view(&s).vias()[0].id;
     let stricter = RuleValues { min_track_width_nm: 600_000, preferred_track_width_nm: 700_000, clearance_nm: 130_000, ..RuleValues::default() };
     s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":stricter})).unwrap();
-    let before = s.snapshot().unwrap();
-    let rev = s.revision();
-    for dry_run in [true, false] {
-        let mut p = basic(&s, b, &chosen);
-        p["dry_run"] = json!(dry_run);
-        let result = s.execute(RETRACE_TRACKS, &p);
-        assert!(matches!(&result, Err(CommandError::InvalidParams(msg)) if msg.contains("joined pad limit")), "{result:?}");
-        assert_eq!(s.revision(), rev);
-        assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &before));
+    for largest_fit in [false, true] {
+        let params = json!({"board":b,"tracks":[held, free],"largest_fit":largest_fit});
+        let shown = preview(&mut s, &params);
+        assert_eq!(segment(&shown, held)["new_width_nm"], 250_000);
+        assert_eq!(segment(&shown, held)["stop"], json!({"reason":"pad_limit","blocker":via}));
+        assert_eq!(segment(&shown, free)["new_width_nm"], 700_000);
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!((track(&s, held).width_nm, track(&s, free).width_nm), (250_000, 700_000));
+        s.apply("edit.undo", &json!({})).unwrap();
     }
+}
+
+/// Two selected neighbours: the one that cannot narrow keeps its width, and the other is planned
+/// against that width rather than against the narrower one first tried.
+#[test]
+fn retrace_plans_neighbours_again_around_a_held_track() {
+    let (mut s, b, l) = fixture(400_000);
+    let held = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
+    add(&mut s, b, l, 200_000, &[(2_000_000, -350_000), (2_000_000, -2_000_000)]);
+    // 0.63 mm pitch: 0.20 mm beside 0.60 mm copper leaves 0.23 mm.
+    let near = add(&mut s, b, l, 200_000, &[(0, 630_000), (5_000_000, 630_000)])[0];
+    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, near]));
+    assert_eq!(segment(&shown, held)["stop"]["reason"], "attachment");
+    assert_eq!(segment(&shown, near)["new_width_nm"], 400_000);
+
+    let (mut s, b, l) = fixture(400_000);
+    let held = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
+    add(&mut s, b, l, 200_000, &[(2_000_000, -350_000), (2_000_000, -2_000_000)]);
+    let near = add(&mut s, b, l, 200_000, &[(0, 580_000), (5_000_000, 580_000)])[0];
+    let shown = apply_and_undo(&mut s, b, &basic(&s, b, &[held, near]));
+    assert_eq!(segment(&shown, held)["new_width_nm"], 600_000);
+    assert_eq!(segment(&shown, near)["new_width_nm"], 300_000, "0.58 - 0.30 - 0.13 mm leaves a 0.15 mm half width");
+    assert_eq!(segment(&shown, near)["stop"], json!({"reason":"clearance","blocker":held}));
+}
+
+/// Save a hole-to-copper minimum beside the fixture's rules.
+fn hole_rule(s: &mut Session, board: Uuid, hole_to_copper_nm: i64) {
+    let rules = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+    let params = json!({"board":board,"expected_revision":s.revision(),"rules":rules,"hole_spacing":{"hole_to_copper_nm":hole_to_copper_nm}});
+    s.apply(SET_RULES, &params).unwrap();
+}
+
+/// Retrace `near`, which the hole `hole` limits to `fits`, together with a free track, in the
+/// exact and the partial mode, as a whole and as a reviewed subset.
+fn assert_hole_limits(s: &mut Session, b: Uuid, near: Uuid, free: Uuid, hole: &str, fits: i64) {
+    let stop = json!({"reason":"hole_to_copper","blocker":hole});
+    for (largest_fit, width) in [(false, 200_000), (true, fits)] {
+        let params = json!({"board":b,"tracks":[near, free],"largest_fit":largest_fit});
+        let shown = apply_and_undo(s, b, &params);
+        assert_eq!(segment(&shown, near)["new_width_nm"], width, "{shown}");
+        assert_eq!(segment(&shown, near)["stop"], stop, "{shown}");
+        assert_eq!(segment(&shown, free)["new_width_nm"], 300_000, "{shown}");
+    }
+    // Only the limited track, as a reviewed subset.
+    let findings = counts(s, b);
+    let params = json!({"board":b,"tracks":[near, free],"largest_fit":true});
+    let mut subset = preview(s, &params)["changes"].clone();
+    subset.as_object_mut().unwrap().remove(&free.to_string()).unwrap();
+    let applied = apply(s, &params, &subset).unwrap();
+    assert_eq!(segment(&applied, free)["stop"]["reason"], "excluded");
+    assert_eq!((track(s, near).width_nm, track(s, free).width_nm), (fits, 200_000));
+    assert_eq!(counts(s, b), findings);
+}
+
+/// A foreign via 0.60/0.30 mm whose center is 0.59 mm from the track: 0.30 mm of copper keeps
+/// the 0.13 mm clearance to the land but comes within 0.29 mm of the hole, under a 0.30 mm rule.
+#[test]
+fn retrace_stops_at_the_hole_to_copper_rule_of_a_via() {
+    let (mut s, b, l) = fixture(300_000);
+    let near = add(&mut s, b, l, 200_000, &[(0, 0), (5_000_000, 0)])[0];
+    let free = add(&mut s, b, l, 200_000, &[(0, 10_000_000), (5_000_000, 10_000_000)])[0];
+    let at = json!({"x_nm":2_500_000,"y_nm":590_000});
+    s.apply(ADD_VIA, &json!({"board":b,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id.to_string();
+    let params = json!({"board":b,"tracks":[near, free]});
+    assert_eq!(segment(&preview(&mut s, &params), near)["new_width_nm"], 300_000, "no hole rule yet");
+    hole_rule(&mut s, b, 300_000);
+    assert_hole_limits(&mut s, b, near, free, &via, 280_000);
+}
+
+/// The rule holds for a non-plated hole too, which the report names by its opening.
+#[test]
+fn retrace_stops_at_the_hole_to_copper_rule_of_a_non_plated_hole() {
+    let mut s = crate::board::drc::tests::mixed_holes_board(true);
+    let b = view(&s).target.board;
+    let l = super::tests::copper_layers(&s)[0];
+    // The 0.40 mm hole has its center at (7, 8) mm.
+    let near = add(&mut s, b, l, 200_000, &[(6_700_000, 8_610_000), (7_300_000, 8_610_000)])[0];
+    let free = add(&mut s, b, l, 200_000, &[(0, 30_000_000), (5_000_000, 30_000_000)])[0];
+    hole_rule(&mut s, b, 300_000);
+    let hole = format!("{}:npth:1", view(&s).footprints().next().unwrap().id);
+    assert_hole_limits(&mut s, b, near, free, &hole, 220_000);
 }
 
 /// Build a board with one footprint whose pad 1 sits at `(0, 0)` with the requested shape, size,

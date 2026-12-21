@@ -312,7 +312,9 @@ lost reference would be refused with `remap_required` or `would_lose` and
 `pcb.gloss_tracks` takes explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs). `scope` defaults to `selected`; `strength` is `off` (merge only), `weak`
 (local shortcuts), or `strong` (longer shortcuts, the default). Shortcuts keep
-45° postures and respect outline and copper clearance rules. A chain with a
+45° postures and respect outline, copper clearance and hole-to-copper rules. The
+result must also pass the full design check without a new finding, such as a parallel
+run over its limit; otherwise gloss is refused with the finding and makes no edits. A chain with a
 physical attachment away from its retained ends is not shortened, even when
 that attachment touches the middle of a segment. Locked tracks, differential
 pairs, length-matched nets or paths and chains with conflicting board-local nets
@@ -351,8 +353,19 @@ adjusting it. An empty map commits nothing. Cancel by discarding the preview.
 Both retracing and
 stepped widening stop at footprint track restrictions and name the blocking area in
 `stop.blocker` with `stop.reason: "rule_area"`.
-With partial fits enabled, it reports the largest legal width and the blocker;
-a width edit that would detach copper or cannot meet the minimum is refused. Every selected
+With partial fits enabled, it reports the largest legal width and the blocker.
+A track that no width suits keeps its original width and says why, and the others are
+planned around it: `clearance`, `outline`, `rule_area` or `hole_to_copper` when the narrowest
+allowed width is already blocked, `attachment` when the new width would lose a contact,
+`pad_limit` when a joined land is narrower than the minimum, and `minimum_width` when the
+preferred width is. With `largest_fit` it is listed in `narrowed` too.
+
+The result must also pass the full design check without a new finding. Tracks that would run
+beside another net for longer than a parallel run limit allows stop at the largest width that
+keeps the limit, with `parallel_run` and a track of the other net. All widened tracks of such a run
+give up the same growth. A track named by any other new finding returns to its last width without
+it, with `solder_mask_bridge` or `design_rule`. A finding that names no changed track, or copper
+that refilled zones would join or cut, refuses the request. Every selected
 track is planned against the same state (tracks that must narrow are narrowed first), so the
 result does not depend on selection or UUID order; when two selected tracks would both grow
 into the same gap, they share the available growth and report the limiting clearance.

@@ -1311,3 +1311,29 @@ fn gloss_refuses_shortcut_that_joins_separate_zone_islands_until_alternate_path_
     assert_eq!(tests::view(&s).tracks().iter().filter(|t| detour.contains(&t.id)).count(), 3);
     assert!(joined(&s.snapshot().unwrap()));
 }
+
+/// A shortcut that keeps copper clearance to a via land but comes too close to its hole is not
+/// taken. The via lies below the detour, so the straight line is the same path otherwise.
+#[test]
+fn gloss_keeps_the_hole_to_copper_rule() {
+    let mut s = tests::routed_fixture();
+    set_clearance(&mut s, IPC_2221A_B4_50V_SPACING_NM);
+    let front = tests::copper_layers(&s)[0];
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 10 * MM), at(0, 14 * MM), at(6 * MM, 14 * MM), at(6 * MM, 10 * MM)]);
+    let detour = all_tracks(&s);
+    // 0.165 mm from the land and 0.315 mm from the hole to a 0.25 mm track along y = 10 mm.
+    let via = json!({"board": board(&s), "at": at(3 * MM, 10 * MM - 590_000), "via_diameter_nm": 600_000, "via_drill_nm": 300_000,
+        "expected_revision": s.revision()});
+    s.apply(crate::ADD_VIA, &via).unwrap();
+    assert_eq!(gloss(&mut s, &detour, "strong", true)["length_after_nm"], 6 * MM);
+
+    let rules = crate::board::rules::Values { clearance_nm: IPC_2221A_B4_50V_SPACING_NM, ..Default::default() };
+    let params = json!({"board": board(&s), "rules": rules, "hole_spacing": {"hole_to_copper_nm": 350_000}, "expected_revision": s.revision()});
+    s.apply(SET_RULES, &params).unwrap();
+    let counts = |s: &mut Session| s.execute(CHECK_DESIGN, &json!({"board": board(s)})).unwrap()["design_check"]["counts"].clone();
+    let before = counts(&mut s);
+    let report = gloss(&mut s, &detour, "strong", false);
+    assert!(report["length_after_nm"].as_i64().unwrap() > 6 * MM, "{report}");
+    assert_eq!(counts(&mut s), before);
+    assert!(before.get("hole_to_copper").is_none_or(|count| count == 0), "{before}");
+}
