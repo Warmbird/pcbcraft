@@ -4278,6 +4278,39 @@ export interface CommandSignatures {
   "pcb.relations"(options: {
     "board"?: string;
   }): unknown;
+  "pcb.remove_loops"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "keep_tracks"?: Array<string>;
+    "nets"?: Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
+    "selected"?: Array<string>;
+  }): unknown;
   "pcb.remove_stitch_group"(options: {
     "board": string;
     "expected_revision": number;
