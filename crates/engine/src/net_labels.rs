@@ -363,7 +363,8 @@ impl Project {
             if let (Some(&parent_end), Some(&child_end)) = (
                 sheet_locals.get(&bridge.parent_sheet).and_then(|anchors| anchors.get(&bridge.parent_name)),
                 sheet_locals.get(&bridge.child_sheet).and_then(|anchors| anchors.get(&bridge.child_name)),
-            ) {
+            ) && filter.as_deref_mut().is_none_or(|allow| allow(parent_end, child_end))
+            {
                 links.push([parent_end, child_end]);
                 if bridge.parent_name != bridge.child_name {
                     bridged_aliases.push((child_end, bridge.child_name));

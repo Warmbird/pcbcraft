@@ -3289,63 +3289,121 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
 }
 
 /// Capturing and placing a reusable block with plain group buses, nested-vector group buses,
-/// and a child bus hierarchical label isolates group prefixes and local members without panicking
-/// or treating bus ports as scalar contacts.
+/// and a live cross-sheet bus entry preserves parent/child bus connectivity and member separation
+/// while isolating unrelated buses and separating copied nets from the originals, for both
+/// implicit pairing and off-pin same-prefix parent declarations as well as flat selection capture.
 #[test]
 fn group_bus_and_nested_vector_group_bus_block_capture_and_place() {
-    let mut source = Session::default();
-    source.apply("project.new", &json!({"name":"GroupBusBlock"})).unwrap();
-    let root = source.project().unwrap().sheet_target();
+    let assert_spi_connectivity = |project: &Project, orig_root, orig_child, copy_root, copy_child| {
+        let graph = project.electrical_connectivity();
+        let net_of = |sheet: SheetTarget, symbol_index: usize| {
+            let pin = project.for_sheet(sheet).unwrap().symbols()[symbol_index].terminals()[0];
+            graph.net_index_for(pin).unwrap()
+        };
+        let orig_parent_sck = net_of(orig_root, 5);
+        let orig_parent_mosi = net_of(orig_root, 6);
+        let orig_child_sck = net_of(orig_child, 0);
+        let orig_child_mosi = net_of(orig_child, 1);
+        let copy_parent_sck = net_of(copy_root, 5);
+        let copy_parent_mosi = net_of(copy_root, 6);
+        let copy_child_sck = net_of(copy_child, 0);
+        let copy_child_mosi = net_of(copy_child, 1);
 
-    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"USB{DP DM}","style":"bus","x_nm":0,"y_nm":0}));
-    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G{ABCDEFGH[0..1] X}","style":"bus","x_nm":0,"y_nm":8*GRID_NM}));
+        assert_eq!(orig_parent_sck, orig_child_sck);
+        assert_eq!(orig_parent_mosi, orig_child_mosi);
+        assert_eq!(copy_parent_sck, copy_child_sck);
+        assert_eq!(copy_parent_mosi, copy_child_mosi);
+        assert_eq!(BTreeSet::from([orig_parent_sck, orig_parent_mosi, copy_parent_sck, copy_parent_mosi]).len(), 4);
+    };
 
-    let local_names = ["USB.DP", "USB.DM", "G.ABCDEFGH0", "G.ABCDEFGH1", "G.X"];
-    for (idx, name) in local_names.iter().enumerate() {
-        let x = (idx as i64 + 1) * 16 * GRID_NM;
-        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
-        let pin = source.project().unwrap().symbols().last().unwrap().terminals()[0];
-        apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
-        let lbl = source.project().unwrap().net_labels().last().unwrap().id;
-        connect(&mut source, root, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
+    for (off_pin_decl, flat_selection) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut source = Session::default();
+        source.apply("project.new", &json!({"name":"GroupBusBlock"})).unwrap();
+        let root = source.project().unwrap().sheet_target();
+
+        apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"USB{DP DM}","style":"bus","x_nm":0,"y_nm":0}));
+        apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G{ABCDEFGH[0..1] X}","style":"bus","x_nm":0,"y_nm":8*GRID_NM}));
+        if off_pin_decl {
+            // Place off-pin (far from the child sheet symbol at (0, 24*GRID_NM)) so pairing relies on prefix match.
+            apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"SPI{SCK MOSI}","style":"bus","x_nm":120*GRID_NM,"y_nm":16*GRID_NM}));
+        }
+
+        let local_names = ["USB.DP", "USB.DM", "G.ABCDEFGH0", "G.ABCDEFGH1", "G.X", "SPI.SCK", "SPI.MOSI"];
+        for (idx, name) in local_names.iter().enumerate() {
+            let x = (idx as i64 + 1) * 16 * GRID_NM;
+            apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+            let pin = source.project().unwrap().symbols().last().unwrap().terminals()[0];
+            apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
+            let lbl = source.project().unwrap().net_labels().last().unwrap().id;
+            connect(&mut source, root, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
+        }
+
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Sub","x_nm":0,"y_nm":24*GRID_NM}));
+        let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+        apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SPI{SCK MOSI}","direction":"input","bus":true,"x_nm":0,"y_nm":0}));
+        for (idx, name) in ["SCK", "MOSI"].iter().enumerate() {
+            let x = (idx as i64 + 1) * 16 * GRID_NM;
+            apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+            let pin = source.project().unwrap().for_sheet(child).unwrap().symbols().last().unwrap().terminals()[0];
+            apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
+            let lbl = source.project().unwrap().for_sheet(child).unwrap().net_labels().last().unwrap().id;
+            connect(&mut source, child, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
+        }
+
+        let text = if flat_selection {
+            let view = source.project().unwrap().for_sheet(root).unwrap();
+            let capture = json!({
+                "name":"FlatBusBlock",
+                "sheet":root.id(),
+                "expected_revision":source.revision(),
+                "objects":view.sheet_symbols().iter().map(|s| format!("sheet-symbol-{}", s.id)).collect::<Vec<_>>(),
+                "items":{
+                    "symbols":view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+                    "wires":view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+                    "net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()
+                }
+            });
+            source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+        } else {
+            saved_block(&mut source, root)
+        };
+
+        for dry_run in [true, false] {
+            let args = json!({"sheet":root.id(),"text":text,"x_nm":0,"y_nm":80*GRID_NM,"expected_revision":source.revision(),"dry_run":dry_run});
+            source.execute(INSERT, &args).unwrap();
+        }
+
+        let project = source.project().unwrap();
+        let copied_root = project.sheets().find(|sheet| sheet.name.starts_with("Main") && sheet.target != root).unwrap().target;
+        let copied_root_view = project.for_sheet(copied_root).unwrap();
+        let bus_names: BTreeSet<&str> =
+            copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
+        let mut expected_buses = BTreeSet::from(["USB~1_{DP DM}", "G~1_{ABCDEFGH[0..1] X}"]);
+        if off_pin_decl {
+            expected_buses.insert("SPI{SCK MOSI}");
+        }
+        assert_eq!(bus_names, expected_buses, "off_pin_decl={off_pin_decl} flat_selection={flat_selection}");
+        for name in &bus_names {
+            assert!(net_labels::bus::parse(name).is_ok(), "{name}");
+        }
+        let locals: BTreeSet<&str> =
+            copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            locals,
+            BTreeSet::from(["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X", "SPI.SCK", "SPI.MOSI"]),
+            "off_pin_decl={off_pin_decl} flat_selection={flat_selection}"
+        );
+        let copied_child = project.sheets().find(|sheet| sheet.name.starts_with("Sub") && sheet.target != child).unwrap().target;
+        let copied_child_view = project.for_sheet(copied_child).unwrap();
+        assert!(copied_child_view.hierarchical_labels().iter().any(|l| l.bus && l.name == "SPI{SCK MOSI}"));
+        let child_locals: BTreeSet<&str> = copied_child_view.net_labels().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(child_locals, BTreeSet::from(["SCK", "MOSI"]));
+
+        assert_spi_connectivity(&project, root, child, copied_root, copied_child);
+
+        let docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+        let reopened = crate::persistence::decode_documents(&docs).unwrap();
+        assert_spi_connectivity(&reopened, root, child, copied_root, copied_child);
+        assert_eq!(crate::persistence::encode_documents(reopened).unwrap(), docs);
     }
-
-    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Sub","x_nm":0,"y_nm":24*GRID_NM}));
-    let child = source.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
-    apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"SPI{SCK MOSI}","direction":"input","bus":true,"x_nm":0,"y_nm":0}));
-    for (idx, name) in ["SCK", "MOSI"].iter().enumerate() {
-        let x = (idx as i64 + 1) * 16 * GRID_NM;
-        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
-        let pin = source.project().unwrap().for_sheet(child).unwrap().symbols().last().unwrap().terminals()[0];
-        apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
-        let lbl = source.project().unwrap().for_sheet(child).unwrap().net_labels().last().unwrap().id;
-        connect(&mut source, child, WireEndpoint::Terminal(pin), WireEndpoint::NetLabel(lbl));
-    }
-
-    let text = saved_block(&mut source, root);
-    for dry_run in [true, false] {
-        let args = json!({"sheet":root.id(),"text":text,"x_nm":0,"y_nm":80*GRID_NM,"expected_revision":source.revision(),"dry_run":dry_run});
-        source.execute(INSERT, &args).unwrap();
-    }
-
-    let project = source.project().unwrap();
-    let copied_root = project.sheets().find(|sheet| sheet.name.starts_with("Main") && sheet.target != root).unwrap().target;
-    let copied_root_view = project.for_sheet(copied_root).unwrap();
-    let bus_names: BTreeSet<&str> =
-        copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus).map(|l| l.name.as_str()).collect();
-    assert_eq!(bus_names, BTreeSet::from(["USB~1_{DP DM}", "G~1_{ABCDEFGH[0..1] X}"]));
-    for name in &bus_names {
-        assert!(net_labels::bus::parse(name).is_ok(), "{name}");
-    }
-    let locals: BTreeSet<&str> =
-        copied_root_view.net_labels().iter().filter(|l| l.style == net_labels::Style::Local).map(|l| l.name.as_str()).collect();
-    assert_eq!(locals, BTreeSet::from(["USB~1_.DP", "USB~1_.DM", "G~1_.ABCDEFGH0", "G~1_.ABCDEFGH1", "G~1_.X"]));
-    let copied_child = project.sheets().find(|sheet| sheet.name.starts_with("Sub") && sheet.target != child).unwrap().target;
-    let copied_child_view = project.for_sheet(copied_child).unwrap();
-    assert!(copied_child_view.hierarchical_labels().iter().any(|l| l.bus && l.name == "SPI{SCK MOSI}"));
-    let child_locals: BTreeSet<&str> = copied_child_view.net_labels().iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(child_locals, BTreeSet::from(["SCK", "MOSI"]));
-
-    let docs = crate::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
-    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
 }

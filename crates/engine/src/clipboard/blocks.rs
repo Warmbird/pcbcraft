@@ -421,12 +421,14 @@ fn reserved_electrical_names(context: &Project) -> HashSet<String> {
 }
 
 /// Collect the resolved electrical names of copied same-sheet anchors (global labels,
-/// hierarchical labels and power terminals) added after `original` on `view`'s sheet.
-fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&SchematicSheet>) -> HashSet<String> {
+/// hierarchical labels, power terminals, and on fresh sheets parent-side bus sheet entry
+/// targets) added after `original` on `view`'s sheet, plus paired bus declaration IDs.
+fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&SchematicSheet>) -> (HashSet<String>, BTreeSet<u64>) {
     let old_net_labels = original.map_or(0, |sheet| sheet.net_labels.len());
     let old_labels = original.map_or(0, |sheet| sheet.labels.len());
     let old_symbols = original.map_or(0, |sheet| sheet.symbols.len());
-    view.net_labels()
+    let mut names: HashSet<String> = view
+        .net_labels()
         .get(old_net_labels..)
         .unwrap_or_default()
         .iter()
@@ -447,15 +449,24 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
             let component = context.components.get(&symbol.component)?;
             Some(view.resolved_net_name(component.value()).into_owned())
         }))
-        .collect()
+        .collect();
+    let paired_bus_ids = if original.is_none() {
+        let bus_anchors = crate::net_labels::bus::sheet_bus_anchors(view, view.sheet_symbols());
+        names.extend(bus_anchors.parent_names);
+        bus_anchors.paired_label_ids
+    } else {
+        BTreeSet::new()
+    };
+    (names, paired_bus_ids)
 }
 
-/// Partition one prefix's copied vector buses into connected components that share at least one
-/// expanded member name, returning `(expanded_members, union_find_parents, anchored_roots)`.
+/// Partition one prefix's copied vector or group buses into connected components that share at
+/// least one expanded member name, returning `(expanded_members, union_find_parents, anchored_roots)`.
 fn partition_bus_group(
     labels: &[crate::net_labels::Label],
     indices: &[usize],
     anchors: &HashSet<String>,
+    paired_bus_ids: &BTreeSet<u64>,
 ) -> (Vec<Vec<String>>, Vec<usize>, HashSet<usize>) {
     let expanded: Vec<Vec<String>> = indices.iter().map(|&index| crate::net_labels::bus::members(&labels[index].name).unwrap_or_default()).collect();
     let mut parents: Vec<usize> = (0..indices.len()).collect();
@@ -474,12 +485,36 @@ fn partition_bus_group(
         }
     }
     let mut anchored_roots: HashSet<usize> = HashSet::new();
-    for (slot, members) in expanded.iter().enumerate() {
-        if members.iter().any(|member| anchors.contains(member)) {
+    for (slot, (&index, members)) in indices.iter().zip(expanded.iter()).enumerate() {
+        if paired_bus_ids.contains(&labels[index].id) || members.iter().any(|member| anchors.contains(member)) {
             anchored_roots.insert(find_root(&mut parents, slot));
         }
     }
     (expanded, parents, anchored_roots)
+}
+
+/// A flat selection carrying a copied child bus entry together with copied parent bus
+/// declarations or matched parent contacts must wrap onto its own sheet so those names
+/// neither break the cross-sheet bridge nor bind to host contacts.
+fn bus_entry_needs_child(root: &Project, destination: &Project, flat_page: Option<(usize, usize)>) -> bool {
+    if root.sheet_symbols().is_empty()
+        || (root.net_labels().is_empty() && root.symbols().is_empty() && root.hierarchical_labels().is_empty())
+    {
+        return false;
+    }
+    let bus_anchors = crate::net_labels::bus::sheet_bus_anchors(root, root.sheet_symbols());
+    if !bus_anchors.paired_label_ids.is_empty() {
+        return true;
+    }
+    if bus_anchors.parent_names.is_empty() {
+        return false;
+    }
+    root.net_labels()
+        .iter()
+        .filter(|label| label.style.contact())
+        .map(|label| label.name.as_str())
+        .chain(root.power_terminals().map(|(_, value, _)| value))
+        .any(|name| bus_anchors.parent_names.contains(destination.resolved_net_name_on_page(name, flat_page).as_ref()))
 }
 
 /// Only copied anchors count. Resolve them on the destination with fresh references
@@ -602,15 +637,16 @@ fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u
     let root = &fragment.project;
     let mut next = match flat {
         Ok((candidate, _)) => {
-            if !mixed_bus_needs_child(root, &candidate, None) {
+            if !mixed_bus_needs_child(root, &candidate, None) && !bus_entry_needs_child(root, &candidate, None) {
                 return Ok(candidate);
             }
             place_wrapped(fragment, destination, at, first_id)?
         }
         Err(error) => {
-            if !root.net_labels().iter().any(|label| label.style == crate::net_labels::Style::Bus)
-                || !(root.net_labels().iter().any(|label| label.style.global()) || root.power_terminals().next().is_some())
-            {
+            let maybe_mixed = root.net_labels().iter().any(|label| label.style == crate::net_labels::Style::Bus)
+                && (root.net_labels().iter().any(|label| label.style.global()) || root.power_terminals().next().is_some());
+            let maybe_bus_entry = root.sheet_symbols().iter().any(|block| root.sheet_pins(block).any(|pin| pin.label.bus));
+            if !maybe_mixed && !maybe_bus_entry {
                 return Err(error);
             }
             // A new subtree follows its parent in Browser order. Only the number of
@@ -620,7 +656,7 @@ fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u
             let page = (number, order.len() + root.sheets.len() - 1);
             let root = Arc::clone(root);
             let Ok(candidate) = place_wrapped(fragment, destination, at, first_id) else { return Err(error) };
-            if !mixed_bus_needs_child(&root, &candidate, Some(page)) {
+            if !mixed_bus_needs_child(&root, &candidate, Some(page)) && !bus_entry_needs_child(&root, &candidate, Some(page)) {
                 return Err(error);
             }
             candidate
@@ -653,7 +689,7 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
         let Some(view) = context.for_sheet(SheetTarget { project: context.id(), sheet: sheet.sheet_id }) else {
             continue;
         };
-        let mut anchors = copied_sheet_anchors(&context, &view, original);
+        let (mut anchors, paired_bus_ids) = copied_sheet_anchors(&context, &view, original);
         let mut renamed: HashMap<String, String> = HashMap::new();
         let mut bus_groups: BTreeMap<(bool, String), Vec<usize>> = BTreeMap::new();
         for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
@@ -670,7 +706,7 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
         }
         let labels = Arc::make_mut(&mut sheet.net_labels);
         for ((_, prefix), indices) in bus_groups {
-            let (expanded, mut parents, anchored_roots) = partition_bus_group(labels, &indices, &anchors);
+            let (expanded, mut parents, anchored_roots) = partition_bus_group(labels, &indices, &anchors, &paired_bus_ids);
             let mut local_indices = Vec::new();
             let mut local_members = BTreeSet::new();
             let mut max_range_chars = 0usize;
@@ -811,6 +847,7 @@ struct ElectricalPartition {
     groups: Vec<usize>,
     globals: HashMap<String, usize>,
     local: HashMap<String, usize>,
+    sheets: HashMap<Uuid, HashMap<String, usize>>,
 }
 
 impl ElectricalPartition {
@@ -900,7 +937,7 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
         for (_, value, _) in copy.power_terminals() {
             marker(value, true)?;
         }
-        // Literal vector members are not contacts, but must keep their anchors.
+        // Literal bus members and bus-entry targets are not contacts, but must keep their anchors.
         for label in copy.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus) {
             for member in crate::net_labels::bus::members(&label.name).map_err(|_| missing())? {
                 partition.member(&member);
@@ -908,6 +945,33 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
                     local.record(&member, &member)?;
                 }
             }
+        }
+        for port in copy.hierarchical_labels().iter().filter(|port| port.bus) {
+            for member in crate::net_labels::bus::parse(&port.name).map_err(|_| missing())?.members {
+                if local.forward.contains_key(&member.local) || local.reverse.contains_key(&member.local) {
+                    local.record(&member.local, &member.local)?;
+                }
+            }
+        }
+        for (_, _, parent_name) in crate::net_labels::bus::sheet_bus_links(&copy, copy.sheet_symbols()) {
+            if let Some(name) = parent_name
+                && (local.forward.contains_key(&name) || local.reverse.contains_key(&name))
+            {
+                local.record(&name, &name)?;
+            }
+        }
+        partition.sheets.insert(target.id(), partition.local.clone());
+    }
+    for &target in &order {
+        if wrapped && target == envelope.sheet_target() {
+            continue;
+        }
+        let copy = envelope.for_sheet(target).ok_or_else(missing)?;
+        for (child_sheet, child_local, parent_name) in crate::net_labels::bus::sheet_bus_links(&copy, copy.sheet_symbols()) {
+            let parent_group = parent_name.as_deref().and_then(|name| partition.sheets.get(&target.id())?.get(name)).copied().unwrap_or_default();
+            let child_group = partition.sheets.get(&child_sheet).and_then(|sheet| sheet.get(&child_local)).copied().unwrap_or_default();
+            partition.groups.push(parent_group);
+            partition.groups.push(child_group);
         }
     }
     pages.groups = partition.groups;
@@ -1011,6 +1075,7 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut partition = ElectricalPartition::default();
     let mut host = None;
+    let mut placed_sheets = Vec::new();
     for (slot, &target) in envelope_order.iter().enumerate() {
         let before = template.for_sheet(target).ok_or_else(mismatch)?;
         let offset = sources.iter().position(|&i| i == before.sheet_index).ok_or_else(mismatch)?;
@@ -1065,6 +1130,21 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
             for member in crate::net_labels::bus::members(&label.name).map_err(|_| mismatch())? {
                 partition.member(&member);
             }
+        }
+        partition.sheets.insert(after.sheet_target().id(), partition.local.clone());
+        placed_sheets.push((after.sheet_index, on_parent));
+    }
+    for (sheet_index, on_parent) in placed_sheets {
+        let mut after = next.clone();
+        after.sheet_index = sheet_index;
+        let first_subsheet = if on_parent { destination.sheet_symbols().len() } else { 0 };
+        let blocks = after.sheet_symbols().get(first_subsheet..).ok_or_else(mismatch)?;
+        let parent_id = after.sheet_target().id();
+        for (child_sheet, child_local, parent_name) in crate::net_labels::bus::sheet_bus_links(&after, blocks) {
+            let parent_group = parent_name.as_deref().and_then(|name| partition.sheets.get(&parent_id)?.get(name)).copied().unwrap_or_default();
+            let child_group = partition.sheets.get(&child_sheet).and_then(|sheet| sheet.get(&child_local)).copied().unwrap_or_default();
+            partition.groups.push(parent_group);
+            partition.groups.push(child_group);
         }
     }
     if partition.groups != source_pages.groups {

@@ -297,6 +297,55 @@ pub(crate) fn mismatched_ports(project: &Project, record_circuits: bool) -> BTre
     mismatched
 }
 
+/// Parent-side bus declarations and unique bridged member names for bus sheet entries on one sheet.
+#[derive(Default)]
+pub(crate) struct SheetBusAnchors {
+    pub paired_label_ids: BTreeSet<u64>,
+    pub parent_names: BTreeSet<String>,
+}
+
+/// Collect parent bus label IDs and bridged parent member names paired with `blocks` on `parent`.
+pub(crate) fn sheet_bus_anchors(parent: &Project, blocks: &[hierarchy::SheetSymbol]) -> SheetBusAnchors {
+    let mut anchors = SheetBusAnchors::default();
+    let index = std::cell::OnceCell::new();
+    for block in blocks {
+        for pin in parent.sheet_pins(block).filter(|pin| pin.label.bus) {
+            let Ok(child_bus) = parse(&pin.label.name) else {
+                continue;
+            };
+            let paired = index.get_or_init(|| ParentBuses::new(parent)).paired(pin.at, &child_bus);
+            anchors.paired_label_ids.extend(paired.iter().map(|(label, _)| label.id));
+            for candidates in parent_members(&paired, &child_bus).into_values() {
+                if let Some(parent_name) = unique_parent(&candidates) {
+                    anchors.parent_names.insert(parent_name.to_owned());
+                }
+            }
+        }
+    }
+    anchors
+}
+
+/// Collect `(child_sheet_id, child_local_name, unique_parent_name)` for each bus sheet pin on
+/// `blocks` in deterministic sheet-symbol, pin and written member order.
+pub(crate) fn sheet_bus_links(parent: &Project, blocks: &[hierarchy::SheetSymbol]) -> Vec<(uuid::Uuid, String, Option<String>)> {
+    let mut links = Vec::new();
+    let index = std::cell::OnceCell::new();
+    for block in blocks {
+        for pin in parent.sheet_pins(block).filter(|pin| pin.label.bus) {
+            let Ok(child_bus) = parse(&pin.label.name) else {
+                continue;
+            };
+            let paired = index.get_or_init(|| ParentBuses::new(parent)).paired(pin.at, &child_bus);
+            let candidates = parent_members(&paired, &child_bus);
+            for member in child_bus.members {
+                let parent_name = candidates.get(&member.local).and_then(unique_parent).map(str::to_owned);
+                links.push((block.child, member.local, parent_name));
+            }
+        }
+    }
+    links
+}
+
 /// Collect every active cross-sheet member link across all bus hierarchical labels in the project.
 pub(crate) fn interface_bridges(project: &Project) -> Vec<BusBridge> {
     let mut bridges = Vec::new();
