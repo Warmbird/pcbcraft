@@ -508,15 +508,26 @@ impl BoardView<'_> {
         }
         let order = self.copper_order();
         for via in self.vias() {
-            let covered = [self.via_solder_mask_diameter_nm(via, Side::Front).is_none(), self.via_solder_mask_diameter_nm(via, Side::Back).is_none()];
+            let via_faces = [self.via_on_face(via, false), self.via_on_face(via, true)];
+            // A blind via is a land on the one face it reaches, with no hole through the board; a
+            // buried via has nothing on either face to probe.
+            let access = match via_faces {
+                [true, true] => Access::Both,
+                [true, false] => Access::Front,
+                [false, true] => Access::Back,
+                [false, false] => continue,
+            };
+            let covered = [
+                !(via_faces[0] && self.via_solder_mask_diameter_nm(via, Side::Front).is_some()),
+                !(via_faces[1] && self.via_solder_mask_diameter_nm(via, Side::Back).is_some()),
+            ];
             let front_land = faces[0].and_then(|layer| via.copper_diameter_on(&order, layer));
             let back_land = faces[1].and_then(|layer| via.copper_diameter_on(&order, layer));
-            let access = match (front_land, back_land) {
-                (Some(_), None) => Access::Front,
-                (None, Some(_)) => Access::Back,
-                _ => Access::Both,
+            let diameter_nm = match access {
+                Access::Front => front_land.unwrap_or(via.drill_nm),
+                Access::Back => back_land.unwrap_or(via.drill_nm),
+                Access::Both => front_land.or(back_land).unwrap_or(via.drill_nm),
             };
-            let diameter_nm = front_land.or(back_land).unwrap_or(via.drill_nm);
             probes.push((
                 nets.via(via.id)?,
                 Probe {
@@ -524,8 +535,8 @@ impl BoardView<'_> {
                     reference: String::new(),
                     pin: String::new(),
                     at: (via.at.x_nm, via.at.y_nm),
+                    hole: (access == Access::Both).then_some(Hole { diameter_nm: via.drill_nm, plated: true }),
                     access,
-                    hole: Some(Hole { diameter_nm: via.drill_nm, plated: true }),
                     size_nm: (diameter_nm, 0),
                     rotation: 0,
                     covered: Some(covered),
