@@ -243,8 +243,11 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     type_field(&mut h, "Second ID", "2");
     assert!(h.get_by_label("Apply swap").accesskit_node().is_disabled());
     click(&mut h, "Preview swap");
-    for _ in 0..12 {
+    for _ in 0..64 {
         h.run();
+        if h.query_all_by_label("Preparing swap review…").next().is_none() {
+            break;
+        }
     }
     assert!(h.state().views.active.has_pending_input(&h.state().session));
     h.get_by_label("U1 pin: 1 ↔ 2");
@@ -276,7 +279,7 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
         assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
         let (queued, reply, _) = crate::live_control::test_editor_request(app, &ctx, request);
         app.start_remote_copper(&ctx, queued, false);
-        let response = (0..32)
+        let response = (0..64)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
                 reply.try_recv().ok()
@@ -335,8 +338,11 @@ fn pcb_properties_and_live_mcp_preview_the_same_pin_swap() {
     type_field(&mut h, "First ID", "1");
     type_field(&mut h, "Second ID", "2");
     click(&mut h, "Preview swap");
-    for _ in 0..12 {
+    for _ in 0..64 {
         h.run();
+        if h.query_all_by_label("Preparing swap review…").next().is_none() {
+            break;
+        }
     }
     h.get_by_label("U1 pin: 1 ↔ 2");
     assert!(!h.get_by_label("Apply swap").accesskit_node().is_disabled());

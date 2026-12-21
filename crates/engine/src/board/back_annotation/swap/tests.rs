@@ -914,16 +914,21 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
         ADD_TRACKS, INITIALIZE_BOARD_SETUP,
         board::{
             arc::{self, ArcTrack, Direction},
-            setup::LayerPurpose,
+            setup::{LayerPurpose, Side},
             zones::ADD_ZONE,
         },
         schematic::Point,
     };
 
+    let front_copper = |s: &Session| {
+        let layers = s.project().unwrap().board_setup().unwrap().layers();
+        layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id
+    };
+
     // 1. Unrelated track does not block preview or apply and is preserved unchanged.
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
-    let layer = s.project().unwrap().board_setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let layer = front_copper(&s);
     run(
         &mut s,
         ADD_TRACKS,
@@ -939,9 +944,9 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     // 2. Track touching an exchanged pad is refused by default and allowed with allow_routed: true.
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = front_copper(&s);
     let p = s.project().unwrap();
     let board_view = p.board_view(p.board_target().unwrap()).unwrap();
-    let layer = board_view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     let pad2 = board_view.footprints().next().unwrap().pads.iter().find(|pad| pad.number == "2").unwrap().center;
     let stub = Point { x_nm: pad2.x_nm, y_nm: pad2.y_nm + 3_000_000 };
     run(&mut s, ADD_TRACKS, json!({"board":params["board"],"layer":layer,"points":[pad2, stub]}));
@@ -958,9 +963,9 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     // 3. Circular arc touching an exchanged pad is refused by default and allowed with allow_routed: true.
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = front_copper(&s);
     let p = s.project().unwrap();
     let board_view = p.board_view(p.board_target().unwrap()).unwrap();
-    let layer = board_view.setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     let pad2 = board_view.footprints().next().unwrap().pads.iter().find(|pad| pad.number == "2").unwrap().center;
     let arc = ArcTrack {
         id: Uuid::from_u128(0xa11c),
@@ -981,9 +986,8 @@ fn swap_respects_unrelated_routing_and_requires_opt_in_for_routed_connections() 
     // 4. Copper zone on an exchanged net is refused by default and allowed with allow_routed: true.
     let (mut s, params) = fixture(true, true);
     run(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":params["board"],"copper_layers":2,"resolve_existing_footprints":true}));
+    let layer = front_copper(&s);
     let p = s.project().unwrap();
-    let layer =
-        p.board_view(p.board_target().unwrap()).unwrap().setup().unwrap().layers().iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     let nets = p.inspect_net_registry().unwrap();
     let zone_points = [
         Point { x_nm: 0, y_nm: 20_000_000 },
