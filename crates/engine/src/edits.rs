@@ -367,11 +367,8 @@ mod tests {
                 s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":id,"value":"100nF","expected_revision":s.revision()})).unwrap();
             }
             let project = s.snapshot().unwrap();
-            let uuids: Vec<String> = project
-                .symbols()
-                .iter()
-                .map(|sym| project.object_uuid(crate::identity::Kind::Symbol, sym.ordinal).unwrap().to_string())
-                .collect();
+            let uuids: Vec<String> =
+                project.symbols().iter().map(|sym| project.object_uuid(crate::identity::Kind::Symbol, sym.ordinal).unwrap().to_string()).collect();
             (s, json!({"symbols": uuids}))
         };
 
@@ -390,7 +387,8 @@ mod tests {
             s.apply("project.new", &json!({"name":"Observed Route Wire"})).unwrap();
             s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"rotation":0,"expected_revision":s.revision()})).unwrap();
             s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":20 * grid,"y_nm":0,"rotation":0,"expected_revision":s.revision()})).unwrap();
-            s.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":10 * grid,"y_nm":0,"rotation":90,"expected_revision":s.revision()})).unwrap();
+            s.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":10 * grid,"y_nm":0,"rotation":90,"expected_revision":s.revision()}))
+                .unwrap();
             let project = s.snapshot().unwrap();
             let left = &project.symbols()[0];
             let right = &project.symbols()[1];
