@@ -1235,8 +1235,13 @@ fn apply_via_type_metadata_only_detach_and_rebind_succeed_inside_footprint_rule_
     let mut project = (*s.snapshot().unwrap()).clone();
     for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
         let definition = Arc::make_mut(definition);
-        definition.format =
-            crate::board::definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &[rule_area.clone()]).into();
+        definition.format = crate::board::definition::write_format(
+            &definition.pads,
+            &definition.non_plated_holes,
+            &definition.artwork,
+            std::slice::from_ref(&rule_area),
+        )
+        .into();
         definition.rule_areas = vec![rule_area.clone()];
         definition.validate().unwrap();
     }
