@@ -536,8 +536,8 @@ pub(super) struct Reserved {
 }
 
 impl Reserved {
-    /// Protect the same pair and length constraints during fixed-centerline width edits.
-    pub(super) fn for_retrace(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
+    /// Protect the same pair and length constraints during track cleanup edits.
+    pub(super) fn for_cleanup(project: &Project, view: BoardView<'_>, query: &ClearanceQuery) -> Result<Self, CommandError> {
         if project.differential_pairs().is_empty() && project.board.matching_groups.is_empty() {
             return Ok(Self::default());
         }

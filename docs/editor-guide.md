@@ -1733,7 +1733,8 @@ To tidy existing routes without crossing obstacles, `pcb.gloss_tracks` pulls
 selected unlocked chains tight in the same homotopy class (`scope: "selected"`,
 `strength`: `"off"`, `"weak"`, or `"strong"`, optional `dry_run`). Each shortcut
 keeps 45° postures and board/copper clearances, leaves locked segments,
-junctions, vias and pads in place, and applies in one undo step. There is no
+differential pairs, length-matched nets, junctions, vias and pads in place,
+and applies in one undo step. There is no
 menu item for it yet.
 
 When parts have moved, a route can keep corners and detours it no longer needs.

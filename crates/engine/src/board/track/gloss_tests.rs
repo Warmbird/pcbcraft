@@ -202,6 +202,7 @@ fn gloss_preserves_locked_tracks_and_junctions() {
     let locked = tests::view(&s).tracks().iter().find(|track| track.id == middle).unwrap().clone();
     let report = gloss(&mut s, &tracks, "strong", false);
     assert_eq!(report["locked"], json!([middle]));
+    assert_eq!(report["skipped"], json!([{"reason": "locked", "tracks": [middle]}]));
     assert_eq!(report["changed"], false);
     assert_eq!(all_tracks(&s), tracks);
     assert_eq!(tests::view(&s).tracks().iter().find(|track| track.id == middle), Some(&locked));
@@ -817,4 +818,158 @@ fn gloss_preserves_parametric_relations_and_runs_outer_stage_once() {
         assert!(!err_ops.iter().any(|op| matches!(op, Op::Publish(_))), "{err_ops:?}");
         assert_eq!(bytes(&shorted), saved);
     }
+}
+
+/// Regression (F1): `pcb.gloss_tracks` excludes length-matched paths (even when only one
+/// matched path's U-detour is selected), preserves constrained copper and undo history on
+/// both preview and apply, still glosses unconstrained tracks selected alongside it, and
+/// refuses boards whose matching-group path endpoint is missing.
+#[test]
+fn gloss_protects_matched_paths_and_refuses_missing_endpoint() {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, resistor, route_u};
+    let (mut s, parts) = chain_fixture(&vec![resistor(); 4], &[((0, "2"), (1, "1")), ((2, "2"), (3, "1"))]);
+    let mut path_tracks = Vec::new();
+    let members = [0, 2].map(|i| {
+        let before_ids: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+        let (from, _, a) = netted_pad(&s, &parts[i]);
+        let (to, _, b) = netted_pad(&s, &parts[i + 1]);
+        route_u(&mut s, a, b, 4 * MM);
+        let added_ids: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_ids.contains(id)).collect();
+        assert_eq!(added_ids.len(), 3);
+        path_tracks.push(added_ids);
+        json!({"kind": "path", "from": from, "to": to})
+    });
+    let group = json!({
+        "expected_revision": s.revision(),
+        "name": "TX",
+        "members": members,
+        "reference": null,
+        "tolerance": {"kind": "absolute", "length_nm": 1_000_000},
+        "max_pair_skew_nm": 150_000,
+    });
+    s.execute(crate::board::matching_groups::CREATE, &group).unwrap();
+
+    // Also place an unconstrained U-detour well clear of the matched paths.
+    let front = tests::copper_layers(&s)[0];
+    let before_free: BTreeSet<Uuid> = all_tracks(&s).into_iter().collect();
+    add(&mut s, front, DEFAULT_WIDTH_NM, &[at(6 * MM, 12 * MM), at(6 * MM, 16 * MM), at(12 * MM, 16 * MM), at(12 * MM, 12 * MM)]);
+    let free_tracks: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_free.contains(id)).collect();
+    assert_eq!(free_tracks.len(), 3);
+
+    // 1) Selecting only the U-detour on ONE matched path must leave copper and history untouched
+    // across preview and apply (and across every gloss strength).
+    let first_path = &path_tracks[0];
+    let before = s.snapshot().unwrap();
+    let history = (s.revision(), s.undo.len());
+    for strength in ["off", "weak", "strong"] {
+        for dry_run in [true, false] {
+            let report = gloss(&mut s, first_path, strength, dry_run);
+            assert_eq!(report["changed"], false, "strength={strength} dry_run={dry_run}: {report}");
+            assert_eq!(report["before"], json!([]));
+            assert_eq!(report["after"], json!([]));
+            assert_eq!(report["removed"], json!([]));
+            assert_eq!(report["reshaped"], json!([]));
+            assert_eq!(report["skipped"], json!([{"reason": "length_matched", "tracks": first_path}]));
+            assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!(history, (s.revision(), s.undo.len()));
+        }
+    }
+
+    // 2) Selecting both the matched U and an unconstrained U glosses only the unconstrained U.
+    let first_path_before: Vec<Track> = tests::view(&s).tracks().iter().filter(|t| first_path.contains(&t.id)).cloned().collect();
+    let mut mixed = first_path.clone();
+    mixed.extend(&free_tracks);
+    let preview = gloss(&mut s, &mixed, "strong", true);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["skipped"], json!([{"reason": "length_matched", "tracks": first_path}]));
+    assert_eq!(preview["length_before_nm"], 14 * MM as u64);
+    assert_eq!(preview["length_after_nm"], 6 * MM as u64);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(history, (s.revision(), s.undo.len()));
+
+    let applied = gloss(&mut s, &mixed, "strong", false);
+    assert_eq!(applied["changed"], true);
+    assert_eq!(applied["skipped"], json!([{"reason": "length_matched", "tracks": first_path}]));
+    assert_eq!(s.revision(), history.0 + 1);
+    assert_eq!(s.undo.len(), history.1 + 1);
+    let first_path_after: Vec<Track> = tests::view(&s).tracks().iter().filter(|t| first_path.contains(&t.id)).cloned().collect();
+    assert_eq!(first_path_after, first_path_before, "matched path tracks must remain untouched");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(tests::view(&s).tracks().len(), 9);
+
+    // 3) Deleting an endpoint footprint makes the matching group unresolvable: refuse preview and apply.
+    let delete = json!({"items": {"footprints": [parts[0]]}, "expected_revision": s.revision()});
+    s.execute(crate::board::clipboard::DELETE, &delete).unwrap();
+    let broken_before = s.snapshot().unwrap();
+    let broken_history = (s.revision(), s.undo.len());
+    for dry_run in [true, false] {
+        let params = json!({
+            "board": board(&s),
+            "tracks": free_tracks,
+            "strength": "strong",
+            "dry_run": dry_run,
+            "expected_revision": s.revision(),
+        });
+        assert!(
+            matches!(s.execute(GLOSS_TRACKS, &params), Err(CommandError::Unavailable(message)) if message.contains("Matching group TX")),
+            "expected Unavailable naming Matching group TX for dry_run={dry_run}"
+        );
+        assert!(std::sync::Arc::ptr_eq(&broken_before, &s.snapshot().unwrap()));
+        assert_eq!(broken_history, (s.revision(), s.undo.len()));
+    }
+}
+
+/// Regression (F1): `pcb.gloss_tracks` excludes a differential-pair member (including a
+/// selected U-detour on just one side of the pair), preserving copper and undo history on
+/// both preview and apply while still allowing unconstrained tracks to gloss.
+#[test]
+fn gloss_protects_differential_pair_member() {
+    use super::pair_route::tests::fixture;
+    let mut f = fixture();
+    let pos_start_fp = f.start[0]["footprint"].as_str().unwrap().to_owned();
+    let pos_start_pad = f.start[0]["pad"].as_str().unwrap().to_owned();
+    let pos_end_fp = f.end[0]["footprint"].as_str().unwrap().to_owned();
+    let pos_end_pad = f.end[0]["pad"].as_str().unwrap().to_owned();
+    let pad_center = |s: &Session, fp: &str, pad: &str| {
+        tests::view(s).footprints().find(|item| item.id == fp).unwrap().pads.iter().find(|item| item.number == pad).unwrap().center
+    };
+    let a = pad_center(&f.s, &pos_start_fp, &pos_start_pad);
+    let b = pad_center(&f.s, &pos_end_fp, &pos_end_pad);
+
+    // Route a clear 3 mm U-detour on only the positive side of the differential pair.
+    add(&mut f.s, f.layer, DEFAULT_WIDTH_NM, &[a, at(a.x_nm, a.y_nm - 3 * MM), at(b.x_nm, a.y_nm - 3 * MM), b]);
+    let pair_tracks = all_tracks(&f.s);
+    assert_eq!(pair_tracks.len(), 3);
+
+    // Also route an unconstrained U-detour well away from the pair.
+    let before_free: BTreeSet<Uuid> = pair_tracks.iter().copied().collect();
+    add(&mut f.s, f.layer, DEFAULT_WIDTH_NM, &[at(6 * MM, 22 * MM), at(6 * MM, 26 * MM), at(12 * MM, 26 * MM), at(12 * MM, 22 * MM)]);
+    let free_tracks: Vec<Uuid> = all_tracks(&f.s).into_iter().filter(|id| !before_free.contains(id)).collect();
+    assert_eq!(free_tracks.len(), 3);
+
+    let before = f.s.snapshot().unwrap();
+    let history = (f.s.revision(), f.s.undo.len());
+    for strength in ["off", "weak", "strong"] {
+        for dry_run in [true, false] {
+            let report = gloss(&mut f.s, &pair_tracks, strength, dry_run);
+            assert_eq!(report["changed"], false, "strength={strength} dry_run={dry_run}: {report}");
+            assert_eq!(report["before"], json!([]));
+            assert_eq!(report["after"], json!([]));
+            assert_eq!(report["removed"], json!([]));
+            assert_eq!(report["reshaped"], json!([]));
+            assert_eq!(report["skipped"], json!([{"reason": "differential_pair", "tracks": pair_tracks}]));
+            assert!(std::sync::Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+            assert_eq!(history, (f.s.revision(), f.s.undo.len()));
+        }
+    }
+
+    let pair_before: Vec<Track> = tests::view(&f.s).tracks().iter().filter(|t| pair_tracks.contains(&t.id)).cloned().collect();
+    let mut mixed = pair_tracks.clone();
+    mixed.extend(&free_tracks);
+    let applied = gloss(&mut f.s, &mixed, "strong", false);
+    assert_eq!(applied["changed"], true);
+    assert_eq!(applied["skipped"], json!([{"reason": "differential_pair", "tracks": pair_tracks}]));
+    assert_eq!(f.s.revision(), history.0 + 1);
+    let pair_after: Vec<Track> = tests::view(&f.s).tracks().iter().filter(|t| pair_tracks.contains(&t.id)).cloned().collect();
+    assert_eq!(pair_after, pair_before, "differential pair member must remain untouched");
 }

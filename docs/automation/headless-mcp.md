@@ -314,13 +314,16 @@ UUIDs). `scope` defaults to `selected`; `strength` is `off` (merge only), `weak`
 (local shortcuts), or `strong` (longer shortcuts, the default). Shortcuts keep
 45° postures and respect outline and copper clearance rules. A chain with a
 physical attachment away from its retained ends is not shortened, even when
-that attachment touches the middle of a segment. Locked tracks are left alone.
+that attachment touches the middle of a segment. Locked tracks, differential
+pairs and length-matched nets or paths are excluded and reported in `skipped`;
+an unresolvable matching-group path refuses with `unavailable` without edits.
 Strong gloss revisits chains until a full sweep makes no changes, so repeating it
 on the surviving selection is a no-op. Boards containing circular arc tracks or
 teardrops are refused with `unavailable` without edits.
 
 The result is `revision` plus `gloss_tracks`: `before` and `after` track records,
-`removed`, `reshaped` and `locked` UUIDs, lengths in nm and corner counts before
+`removed`, `reshaped` and `locked` UUIDs, `skipped` exclusions (`reason` and
+`tracks`), lengths in nm and corner counts before
 and after, `scope`, `strength`, `changed` and `dry_run`. A dry run or a no-op
 leaves revision and history unchanged; an applied gloss is one undo step. The
 15 MiB report cap and the 8,192-entry clearance working overlay are independent.

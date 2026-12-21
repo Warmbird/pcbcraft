@@ -772,7 +772,7 @@ async fn prepare(
     };
     let allow_shrink = params["match_preferred"] == true;
     let partial = params["largest_fit"] == true;
-    let reserved = super::straighten::Reserved::for_retrace(snapshot, view, query)?;
+    let reserved = super::straighten::Reserved::for_cleanup(snapshot, view, query)?;
     let mut spec: Option<Widen> = params.get("widen").map(parse_widen).transpose().map_err(CommandError::InvalidParams)?;
     let mut sorted = false;
     if let Some(spec) = &mut spec {

@@ -6350,7 +6350,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: GLOSS_TRACKS,
         title: "Gloss Tracks",
-        summary: "Pull-tight gloss addressed tracks in one undo step. Keeps homotopy class, 45° postures and clearance; locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        summary: "Pull-tight gloss addressed tracks in one undo step. Keeps homotopy class, 45° postures and clearance; locked, differential-pair, length-matched segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,

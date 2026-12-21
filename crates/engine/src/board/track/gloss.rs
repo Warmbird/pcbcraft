@@ -1,8 +1,9 @@
 //! Pull-tight gloss of existing copper track chains in the same homotopy class.
 //!
-//! Only the addressed, unlocked segments take part (`scope: "selected"`). Locked segments,
-//! junctions (degree != 2), and track ends touching a via or pad stay pinned so deliberate
-//! geometry and connectivity are preserved. Within each unlocked chain of equal layer and
+//! Only the addressed, unlocked, unconstrained segments take part (`scope: "selected"`).
+//! Locked segments, differential pairs, length-matched nets/paths, junctions (degree != 2),
+//! and track ends touching a via or pad stay pinned so deliberate geometry, length/skew
+//! constraints, and connectivity are preserved. Within each unlocked chain of equal layer and
 //! width, iterative corner cutting tries shorter 45° posture shortcuts (direct or two-leg
 //! 45° elbows) and accepts a replacement only when it strictly reduces length (or preserves
 //! length with fewer corners), stays in the same homotopy class (encloses no other copper or
@@ -25,7 +26,7 @@ use super::{
     *,
 };
 use crate::board::{
-    clearance::{ClearanceQuery, ObstacleId, Overlay},
+    clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
     drc,
     footprint_rule_area::Restriction,
     geometry::{Contour, continues_straight},
@@ -1098,13 +1099,48 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
     let strength = Strength::parse(params.get("strength").and_then(Value::as_str))?;
     let dry_run = params["dry_run"].as_bool().unwrap_or(false);
 
-    let (selected, locked, original_tracks, length_before_nm, corners_before) = {
+    let (selected, locked, skipped, original_tracks, length_before_nm, corners_before) = {
         let view = source.snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let selected = selected_ids(params, view.tracks()).await?;
         if selected.is_empty() {
             return Err(CommandError::InvalidParams("name at least one track to gloss".into()));
         }
+        let mut protected_reasons: BTreeMap<Uuid, &'static str> = BTreeMap::new();
+        if !source.snapshot.differential_pairs().is_empty() || !source.snapshot.board.matching_groups.is_empty() {
+            let mut prep = crate::board::clearance::preparation::Preparation::new(source.clone());
+            let query = loop {
+                if let Some(query) = prep.step(WORK_CHUNK)? {
+                    break query;
+                }
+                yield_unit().await;
+            };
+            let reserved = super::straighten::Reserved::for_cleanup(&source.snapshot, view, &query)?;
+            let mut sources = BTreeMap::new();
+            for (index, item) in query.objects().iter().enumerate() {
+                if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if item.kind == ObjectKind::Track
+                    && let Ok(id) = Uuid::parse_str(&item.name)
+                    && selected.contains(&id)
+                {
+                    sources.insert(id, index);
+                }
+            }
+            for (index, &id) in selected.iter().enumerate() {
+                if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let Some(&src) = sources.get(&id) else {
+                    return Err(CommandError::Unavailable("Track contour unavailable.".into()));
+                };
+                if let Some(reason) = reserved.reason(&query.objects()[src]) {
+                    protected_reasons.insert(id, reason);
+                }
+            }
+        }
         let mut locked = Vec::new();
+        let mut skipped: BTreeMap<&'static str, Vec<Uuid>> = BTreeMap::new();
         let mut unlocked = BTreeSet::new();
         let mut original_tracks = BTreeMap::new();
         for (index, track) in view.tracks().iter().enumerate() {
@@ -1116,6 +1152,9 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
             }
             if track.locked {
                 locked.push(track.id);
+                skipped.entry("locked").or_default().push(track.id);
+            } else if let Some(&reason) = protected_reasons.get(&track.id) {
+                skipped.entry(reason).or_default().push(track.id);
             } else {
                 unlocked.insert(track.id);
                 original_tracks.insert(track.id, track.clone());
@@ -1130,7 +1169,7 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
             }
             corners_before = corners_before.saturating_add(chain.vertices.len().saturating_sub(2));
         }
-        (unlocked, locked, original_tracks, length_before_nm, corners_before)
+        (unlocked, locked, skipped, original_tracks, length_before_nm, corners_before)
     };
 
     let mut current = source.snapshot.clone();
@@ -1220,6 +1259,17 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
         }
         after_json.push(track.inspect());
     }
+    let mut skipped_json = Vec::with_capacity(skipped.len());
+    for (reason, tracks) in &skipped {
+        let mut ids = Vec::with_capacity(tracks.len());
+        for (index, id) in tracks.iter().enumerate() {
+            if index > 0 && index.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            ids.push(json!(id));
+        }
+        skipped_json.push(json!({"reason": reason, "tracks": ids}));
+    }
     let report = json!({
         "board": target.board,
         "scope": scope,
@@ -1229,6 +1279,7 @@ async fn prepare(source: Source, params: &Value, report_budget: usize, sweep_lim
         "removed": removed,
         "reshaped": reshaped_ids,
         "locked": locked,
+        "skipped": skipped_json,
         "length_before_nm": length_before_nm,
         "length_after_nm": length_after_nm,
         "corners_before": corners_before,
