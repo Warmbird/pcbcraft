@@ -695,6 +695,7 @@ enum ParamKind {
     DesignRuleId,
     LayerPolicyKind,
     PolicyIds,
+    PolicyLogicalLayers,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1192,6 +1193,7 @@ impl ParamKind {
             Self::DesignRuleDraft => design_rules::draft_schema(),
             Self::LayerPolicyKind => json!({"enum":["net","net_class","region"]}),
             Self::PolicyIds => json!({"type":"array","items":{"type":"string","format":"uuid"},"maxItems":64,"uniqueItems":true}),
+            Self::PolicyLogicalLayers => json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"maxItems":64,"uniqueItems":true}),
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
@@ -2032,6 +2034,9 @@ impl ParamKind {
                 _ => Err("must be net, net_class or region"),
             },
             Self::PolicyIds => design_rules::layers::parse_layers(value).map(|_| ()).ok_or("must list up to 64 distinct non-nil UUIDs"),
+            Self::PolicyLogicalLayers => {
+                design_rules::layers::parse_logical_layers(value).map(|_| ()).ok_or("must list up to 64 distinct non-empty logical layer names")
+            }
             Self::DesignRuleQuery => design_rules::parse_query(value).map(|_| ()).map_err(|_| "must identify a board, optional net, kind and mode"),
             Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
@@ -6638,10 +6643,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             EXPECTED_REVISION,
             Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
-            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param { name: "board", kind: ParamKind::DesignRuleId, required: false, summary: "Board UUID when mapping copper or regions" },
             Param { name: "kind", kind: ParamKind::LayerPolicyKind, required: true, summary: "Policy owner type" },
             Param { name: "owner", kind: ParamKind::DesignRuleId, required: true, summary: "Net, class or rule area UUID" },
-            Param { name: "layers", kind: ParamKind::PolicyIds, required: true, summary: "Allowed copper layer UUIDs; [] clears" },
+            Param { name: "layers", kind: ParamKind::PolicyIds, required: false, summary: "Allowed copper layer UUIDs; [] clears" },
+            Param {
+                name: "logical_layers",
+                kind: ParamKind::PolicyLogicalLayers,
+                required: false,
+                summary: "Logical layer targets before board mapping; [] clears",
+            },
         ],
     },
     Command {
@@ -6650,7 +6661,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Inspect routing layer policies. Intersect net, class and selected region sets.",
         params: &[
             Param { name: "project", kind: ParamKind::DesignRuleId, required: true, summary: "Project UUID" },
-            Param { name: "board", kind: ParamKind::DesignRuleId, required: true, summary: "Board UUID" },
+            Param { name: "board", kind: ParamKind::DesignRuleId, required: false, summary: "Board UUID when inspecting mapped layers or regions" },
             Param { name: "net", kind: ParamKind::DesignRuleId, required: false, summary: "Current persistent net UUID" },
             Param { name: "regions", kind: ParamKind::PolicyIds, required: false, summary: "Applicable rule area UUIDs" },
         ],

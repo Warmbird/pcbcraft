@@ -10,7 +10,10 @@ use pcbcraft_engine::{
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +160,7 @@ pub(super) struct Edit {
     classes: BTreeSet<Uuid>,
     original_classes: BTreeSet<Uuid>,
     bindings: Vec<ClassBinding>,
+    layer_regions: BTreeSet<Uuid>,
     scope: Value,
     owners: Vec<Owner>,
     references: Vec<(Uuid, String)>,
@@ -370,6 +374,7 @@ impl Edit {
             classes: BTreeSet::new(),
             original_classes: BTreeSet::new(),
             bindings: Vec::new(),
+            layer_regions: BTreeSet::new(),
             scope,
             owners,
             references,
@@ -751,6 +756,152 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
     });
 }
 
+/// Inspect allowed routing layers for the selected net and chosen rule areas using the shared
+/// engine inspector (`Project::inspect_routing_layers`), matching MCP `rules.inspect_layers`.
+fn routing_layers_inspection(ui: &mut egui::Ui, edit: &mut Edit, scope: &str, preview: bool) {
+    let persistent_net = match edit.target.as_ref() {
+        Some(ClassTarget::Persistent { net, .. }) => Some(*net),
+        _ => None,
+    };
+    let board_target = edit.project.board_target();
+    let board_id = board_target.map(|target| target.board);
+    let board_view = board_target.and_then(|target| edit.project.board_view(target));
+    let areas: Vec<(Uuid, String)> = board_view
+        .into_iter()
+        .flat_map(|view| view.authored_rules())
+        .flat_map(|rules| &rules.rule_areas)
+        .map(|area| (area.id, area.name.clone()))
+        .collect();
+    edit.layer_regions.retain(|id| areas.iter().any(|(area_id, _)| area_id == id));
+    let layer_names: BTreeMap<Uuid, String> = board_view.into_iter().flat_map(|view| view.layers()).map(|layer| (layer.id, layer.name)).collect();
+    let format_layers = |ids: &[Uuid]| {
+        ids.iter()
+            .map(|id| layer_names.get(id).cloned().unwrap_or_else(|| id.to_string()[..8].to_owned()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    form::section(ui, "Allowed routing layers", |ui| {
+        if preview {
+            ui.label(shell::dim("Showing saved routing layer policies"));
+        }
+        if !areas.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(shell::dim("Rule areas:"));
+                for (area_id, area_name) in &areas {
+                    let mut selected = edit.layer_regions.contains(area_id);
+                    let checkbox = ui
+                        .push_id(("layer_region", *area_id), |ui| controls::checkbox(ui, &mut selected, area_name))
+                        .inner
+                        .accessible_name(format!("Rule area {area_name}"));
+                    automation::publish(ui, &checkbox, format!("{scope}:layer_region:{area_id}"));
+                    if checkbox.changed() {
+                        if selected {
+                            edit.layer_regions.insert(*area_id);
+                        } else {
+                            edit.layer_regions.remove(area_id);
+                        }
+                    }
+                }
+            });
+        }
+        let regions: Vec<Uuid> = edit.layer_regions.iter().copied().collect();
+        let report = match edit.project.inspect_routing_layers(board_id, persistent_net, &regions) {
+            Ok(report) => report,
+            Err(error) => {
+                ui.label(shell::error(error.to_string()));
+                return;
+            }
+        };
+        let conflict = report["conflict"].as_bool() == Some(true);
+        let requires_review = report["requires_review"].as_bool() == Some(true);
+        let evaluation = report["evaluation"].as_str().unwrap_or("not_evaluated");
+        if conflict {
+            form::conflict(ui, |ui| {
+                ui.strong("Routing layer conflict");
+                ui.label("Applicable layer policies have no common copper layer.");
+            });
+        }
+        if requires_review {
+            form::conflict(ui, |ui| {
+                ui.strong("Routing layers need review");
+                ui.label("One or more applicable layer policies are unmapped or out of date.");
+            });
+        }
+        properties::field(ui, "Allowed layers", |ui| {
+            if let Some(allowed) = report["allowed_layers"].as_array() {
+                let ids: Vec<Uuid> = allowed.iter().filter_map(|v| v.as_str()).filter_map(|s| Uuid::parse_str(s).ok()).collect();
+                if ids.is_empty() {
+                    ui.label(shell::error("None (conflict)")).accessible_name("Allowed layers: None (conflict)");
+                } else {
+                    let names = format_layers(&ids);
+                    ui.label(&names).accessible_name(format!("Allowed layers: {names}"));
+                }
+            } else {
+                let text = if requires_review {
+                    "Unresolved (needs review)"
+                } else if board_id.is_none() {
+                    "Unresolved (no board)"
+                } else {
+                    "Unresolved"
+                };
+                let styled = if requires_review { shell::error(text) } else { shell::dim(text) };
+                ui.label(styled).accessible_name(format!("Allowed layers: {text}"));
+            }
+        });
+        let eval_text = if evaluation == "not_evaluated" { "Not evaluated (authoring target only)" } else { evaluation };
+        properties::field(ui, "Evaluation", |ui| {
+            ui.label(shell::dim(eval_text)).accessible_name(format!("Routing layer evaluation: {eval_text}"));
+        });
+        let applying: Vec<&Value> =
+            report["sources"].as_array().into_iter().flatten().filter(|source| source["applies"].as_bool() == Some(true)).collect();
+        if applying.is_empty() {
+            ui.label(shell::dim("No routing layer policies apply to this selection")).accessible_name("Routing layer sources: None");
+        } else {
+            let selected_net_label = edit.net_index.and_then(|i| edit.nets.get(i)).map_or("Net", |net| net.label.as_str());
+            for source in applying {
+                let kind = source["kind"].as_str().unwrap_or("");
+                let owner_id = source["owner"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+                let owner_label = match (kind, owner_id) {
+                    ("net", _) => format!("Net · {selected_net_label}"),
+                    ("net_class", Some(id)) => {
+                        let name = edit.project.net_classes().get(id).map_or_else(|| "Class".into(), |c| class_label(&edit.project, c));
+                        format!("Class · {name}")
+                    }
+                    ("region", Some(id)) => {
+                        let name = areas.iter().find(|(aid, _)| *aid == id).map_or("Region", |(_, n)| n.as_str());
+                        format!("Region · {name}")
+                    }
+                    _ => format!("{kind} · {}", source["owner"].as_str().unwrap_or("unknown")),
+                };
+                let mapped = source["mapped"].as_bool() == Some(true);
+                let phys_ids: Vec<Uuid> =
+                    source["layers"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter_map(|s| Uuid::parse_str(s).ok()).collect();
+                let logical: Vec<&str> = source["logical_layers"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let layers_text = if mapped {
+                    let phys = format_layers(&phys_ids);
+                    if logical.is_empty() { phys } else { format!("{phys} (logical: {})", logical.join(", ")) }
+                } else if logical.is_empty() {
+                    "Unmapped".to_owned()
+                } else {
+                    format!("Unmapped ({})", logical.join(", "))
+                };
+                let src_review = source["requires_review"].as_bool() == Some(true);
+                let status = if src_review {
+                    "Needs review"
+                } else if conflict {
+                    "Conflicting"
+                } else {
+                    "Active"
+                };
+                let line = format!("{owner_label}: {layers_text} · {status}");
+                ui.add(egui::Label::new(if src_review || conflict { shell::error(&line) } else { egui::RichText::new(&line) }).wrap())
+                    .accessible_name(format!("Routing layer source: {line}"));
+            }
+        }
+    });
+}
+
 /// Designer-facing wording for the engine's requirement report; unknown codes stay legible.
 fn review_reason(reason: &str) -> &str {
     match reason {
@@ -1085,12 +1236,14 @@ impl Edit {
                             }
                         }
                     });
+                    let preview = edit.classes != edit.original_classes;
                     match edit.project.resolve_net_classes(&edit.classes.iter().copied().collect::<Vec<_>>(), edit.project.board_target()) {
-                        Ok(result) => resolution(ui, &edit.project, &result, edit.unit, &edit.bindings, edit.classes != edit.original_classes),
+                        Ok(result) => resolution(ui, &edit.project, &result, edit.unit, &edit.bindings, preview),
                         Err(error) => {
                             ui.label(shell::error(error.to_string()));
                         }
                     }
+                    routing_layers_inspection(ui, edit, &scope, preview);
                 } else if edit.selection_error.is_none() {
                     ui.label(shell::dim("No supported net selected"));
                 }
@@ -1332,6 +1485,7 @@ impl PcbApp {
                             {
                                 refreshed.error = Some(error);
                             }
+                            refreshed.layer_regions = edit.layer_regions.clone();
                             *edit = refreshed;
                         }
                         Err(error) => edit.error = Some(error),

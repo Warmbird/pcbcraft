@@ -1,10 +1,11 @@
-//! Board-qualified allowed copper sets. An owner is a key, never a display name.
+//! Allowed routing layer policies: versioned logical intent before board mapping, and
+//! board-qualified copper layer sets once mapped. An owner is a key, never a display name.
 use super::{MAX_RULES, Project, Session, Uuid, Value, json};
 use crate::{CommandError, board::setup::LayerPurpose, nets::State};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Replace or clear one board-qualified layer policy.
+/// Replace or clear one owner's routing layer policy (logical or board-mapped).
 pub const SET: &str = "rules.set_layers";
 /// List policies and intersect the ones applicable to an explicit context.
 pub const INSPECT: &str = "rules.inspect_layers";
@@ -20,22 +21,30 @@ enum Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
-    board: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    board: Option<Uuid>,
     kind: Kind,
     owner: Uuid,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     layers: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    logical_layers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     endpoints: Option<[u8; 32]>,
 }
 
 impl Policy {
-    pub(crate) fn referenced_net(&self, board: Uuid) -> Option<Uuid> {
-        (self.board == board && self.kind == Kind::Net).then_some(self.owner)
+    pub(crate) fn referenced_net(&self, scope_id: Uuid) -> Option<Uuid> {
+        (self.kind == Kind::Net && (self.board.is_none() || self.board == Some(scope_id))).then_some(self.owner)
     }
 
-    fn key(&self) -> (Uuid, Kind, Uuid) {
+    fn key(&self) -> (Option<Uuid>, Kind, Uuid) {
         (self.board, self.kind, self.owner)
     }
+}
+
+fn valid_logical_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.trim() == name && !name.chars().any(char::is_control)
 }
 
 pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
@@ -46,12 +55,18 @@ pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
     let policies: Vec<Policy> = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if policies.windows(2).any(|pair| pair[0].key() >= pair[1].key())
         || policies.iter().any(|p| {
-            p.board.is_nil()
+            let board_invalid = match p.board {
+                Some(board) => board.is_nil() || p.layers.is_empty(),
+                None => p.kind == Kind::Region || !p.layers.is_empty() || p.logical_layers.is_empty(),
+            };
+            board_invalid
                 || p.owner.is_nil()
-                || p.layers.is_empty()
                 || p.layers.len() > 64
                 || p.layers.iter().any(Uuid::is_nil)
                 || p.layers.windows(2).any(|pair| pair[0] >= pair[1])
+                || p.logical_layers.len() > 64
+                || p.logical_layers.iter().any(|name| !valid_logical_name(name))
+                || p.logical_layers.windows(2).any(|pair| pair[0] >= pair[1])
                 || (p.kind == Kind::Net) != p.endpoints.is_some()
         })
     {
@@ -61,7 +76,10 @@ pub(crate) fn decode(value: Value) -> Result<Vec<Policy>, String> {
 }
 
 pub(crate) fn validate_boards(project: &Project, policies: &[Policy]) -> Result<(), String> {
-    if policies.iter().any(|policy| !project.boards().any(|view| view.target.board == policy.board)) {
+    if policies.iter().any(|policy| match policy.board {
+        Some(board) => !project.boards().any(|view| view.target.board == board),
+        None => policy.kind == Kind::Region,
+    }) {
         return Err("Routing policy names an unknown board.".into());
     }
     Ok(())
@@ -77,38 +95,139 @@ pub(crate) fn parse_layers(value: &Value) -> Option<Vec<Uuid>> {
     (!ids.iter().any(Uuid::is_nil) && !ids.windows(2).any(|pair| pair[0] == pair[1])).then_some(ids)
 }
 
+pub(crate) fn parse_logical_layers(value: &Value) -> Option<Vec<String>> {
+    let values = value.as_array()?;
+    if values.len() > 64 {
+        return None;
+    }
+    let mut names = Vec::with_capacity(values.len());
+    for entry in values {
+        let name = entry.as_str()?.trim();
+        if !valid_logical_name(name) {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    names.sort();
+    (!names.windows(2).any(|pair| pair[0] == pair[1])).then_some(names)
+}
+
 fn id(params: &Value, field: &str) -> Result<Uuid, CommandError> {
     serde_json::from_value(params[field].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))
 }
 
 struct Context<'a> {
     project: &'a Project,
-    board: Uuid,
+    board: Option<Uuid>,
     copper: BTreeSet<Uuid>,
     regions: BTreeSet<Uuid>,
 }
 
 impl<'a> Context<'a> {
+    fn for_board(project: &'a Project, board: Option<Uuid>) -> Result<Self, CommandError> {
+        if let Some(board) = board {
+            let view =
+                project.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
+            let copper = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+            let regions = view.authored_rules().into_iter().flat_map(|rules| &rules.rule_areas).map(|area| area.id).collect();
+            Ok(Self { project, board: Some(board), copper, regions })
+        } else {
+            Ok(Self { project, board: None, copper: BTreeSet::new(), regions: BTreeSet::new() })
+        }
+    }
+
     fn new(project: &'a Project, params: &Value) -> Result<Self, CommandError> {
-        let board = id(params, "board")?;
         if project.id() != id(params, "project")? {
             return Err(CommandError::InvalidParams("Foreign routing policy project.".into()));
         }
-        let view = project.boards().find(|view| view.target.board == board).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let copper = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
-        let regions = view.authored_rules().into_iter().flat_map(|rules| &rules.rule_areas).map(|area| area.id).collect();
-        Ok(Self { project, board, copper, regions })
+        let board = params.get("board").map(|_| id(params, "board")).transpose()?;
+        Self::for_board(project, board)
     }
 
     fn active(&self, kind: Kind, owner: Uuid) -> bool {
         match kind {
             Kind::Net => {
-                self.project.net_scope().id == self.board
+                self.board.is_none_or(|board| self.project.net_scope().id == board)
                     && self.project.net_registry.record(owner).is_some_and(|r| matches!(r.state, State::Active {}))
             }
             Kind::NetClass => self.project.net_classes().get(owner).is_some(),
-            Kind::Region => self.regions.contains(&owner),
+            Kind::Region => self.board.is_some() && self.regions.contains(&owner),
         }
+    }
+}
+
+impl Project {
+    /// Inspect routing layer policies for an optional board, persistent net, and rule areas.
+    /// Shared by engine/MCP `rules.inspect_layers` and the Rules editor UI.
+    pub fn inspect_routing_layers(&self, board: Option<Uuid>, net: Option<Uuid>, regions: &[Uuid]) -> Result<Value, CommandError> {
+        let context = Context::for_board(self, board)?;
+        let mut targets = BTreeSet::new();
+        let mut inherited = BTreeSet::new();
+        if let Some(net) = net {
+            if !context.active(Kind::Net, net) {
+                return Err(CommandError::InvalidParams("Unknown or inactive policy net.".into()));
+            }
+            targets.insert((Kind::Net, net));
+            if let Some(record) = self.net_registry.record(net) {
+                for binding in &record.class_bindings {
+                    targets.insert((Kind::NetClass, binding.class));
+                    if binding.origin != net {
+                        inherited.insert(binding.class);
+                    }
+                }
+            }
+        }
+        if !regions.is_empty() {
+            if context.board.is_none() {
+                return Err(CommandError::InvalidParams("Rule regions require a board.".into()));
+            }
+            for &region in regions {
+                if !context.regions.contains(&region) {
+                    return Err(CommandError::InvalidParams("Unknown rule region.".into()));
+                }
+                targets.insert((Kind::Region, region));
+            }
+        }
+        let rows = self.routing_layers.iter().filter(|p| p.board == context.board || p.board.is_none());
+        let endpoints = self.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
+        let mut allowed = context.copper.clone();
+        let mut sources = Vec::new();
+        let mut review_needed = false;
+        for p in rows {
+            let applies = targets.contains(&(p.kind, p.owner));
+            let mapped = p.board.is_some() && !p.layers.is_empty() && p.layers.iter().all(|layer| context.copper.contains(layer));
+            let review = !context.active(p.kind, p.owner)
+                || (p.kind == Kind::NetClass && inherited.contains(&p.owner))
+                || !mapped
+                || (p.kind == Kind::Net && endpoints.get(&p.owner) != p.endpoints.as_ref());
+            if applies {
+                review_needed |= review;
+                if !review {
+                    allowed.retain(|layer| p.layers.contains(layer));
+                }
+            }
+            sources.push(json!({
+                "kind": p.kind,
+                "owner": p.owner,
+                "layers": p.layers,
+                "logical_layers": p.logical_layers,
+                "mapped": mapped,
+                "applies": applies,
+                "requires_review": review,
+            }));
+        }
+        let resolved = !targets.is_empty() && !context.copper.is_empty() && !review_needed;
+        // An unresolved source cannot widen an already empty intersection of current policies.
+        let conflict = !targets.is_empty() && !context.copper.is_empty() && allowed.is_empty();
+        Ok(json!({
+            "project": self.id(),
+            "board": context.board,
+            "evaluation": "not_evaluated",
+            "sources": sources,
+            "allowed_layers": resolved.then_some(&allowed),
+            "conflict": conflict,
+            "requires_review": review_needed,
+        }))
     }
 }
 
@@ -117,15 +236,42 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let context = Context::new(project, params)?;
-        let board = context.board;
         let kind: Kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let owner = id(params, "owner")?;
-        let layers = parse_layers(&params["layers"]).ok_or_else(|| CommandError::InvalidParams("Invalid copper layer set.".into()))?;
+        let layers = params
+            .get("layers")
+            .map(|value| parse_layers(value).ok_or_else(|| CommandError::InvalidParams("Invalid copper layer set.".into())))
+            .transpose()?;
+        let logical_layers = params
+            .get("logical_layers")
+            .map(|value| parse_logical_layers(value).ok_or_else(|| CommandError::InvalidParams("Invalid logical layer set.".into())))
+            .transpose()?;
+        if layers.is_none() && logical_layers.is_none() {
+            return Err(CommandError::InvalidParams("Provide layers or logical_layers.".into()));
+        }
+        let layers_empty = layers.as_deref().unwrap_or(&[]).is_empty();
+        let logical_empty = logical_layers.as_deref().unwrap_or(&[]).is_empty();
         let mut policies = project.routing_layers.as_ref().clone();
-        let position = policies.binary_search_by_key(&(board, kind, owner), Policy::key);
-        if layers.is_empty() {
-            policies.remove(position.map_err(|_| CommandError::InvalidParams("No policy to clear.".into()))?);
-        } else {
+
+        if layers_empty && logical_empty {
+            if kind == Kind::Region && context.board.is_none() {
+                return Err(CommandError::InvalidParams("Region policies require a board.".into()));
+            }
+            if let Ok(position) = policies.binary_search_by_key(&(context.board, kind, owner), Policy::key) {
+                policies.remove(position);
+            } else if context.board.is_some()
+                && kind != Kind::Region
+                && let Ok(position) = policies.binary_search_by_key(&(None, kind, owner), Policy::key)
+            {
+                policies.remove(position);
+            } else {
+                return Err(CommandError::InvalidParams("No policy to clear.".into()));
+            }
+        } else if !layers_empty {
+            let Some(board) = context.board else {
+                return Err(CommandError::InvalidParams("Physical copper layers require a board.".into()));
+            };
+            let layers = layers.unwrap();
             if !context.active(kind, owner) || layers.iter().any(|layer| !context.copper.contains(layer)) {
                 return Err(CommandError::InvalidParams("Choose a current owner and copper layers on this board.".into()));
             }
@@ -134,9 +280,51 @@ impl Session {
             } else {
                 None
             };
-            let policy = Policy { board, kind, owner, layers, endpoints };
+            let mut promoted_logical = None;
+            let mut removed_unmapped = false;
+            if kind != Kind::Region
+                && let Ok(unmapped_pos) = policies.binary_search_by_key(&(None, kind, owner), Policy::key)
+            {
+                promoted_logical = Some(policies.remove(unmapped_pos).logical_layers);
+                removed_unmapped = true;
+            }
+            let position = policies.binary_search_by_key(&(Some(board), kind, owner), Policy::key);
+            let carried_logical = match logical_layers {
+                Some(explicit) => explicit,
+                None => match promoted_logical {
+                    Some(from_unmapped) => from_unmapped,
+                    None => position.ok().map(|i| policies[i].logical_layers.clone()).unwrap_or_default(),
+                },
+            };
+            let policy = Policy { board: Some(board), kind, owner, layers, logical_layers: carried_logical, endpoints };
             match position {
-                Ok(i) if policies[i] == policy => return Ok(()),
+                Ok(i) if !removed_unmapped && policies[i] == policy => return Ok(()),
+                Ok(i) => policies[i] = policy,
+                Err(i) if policies.len() < MAX_RULES => policies.insert(i, policy),
+                Err(_) => return Err(CommandError::InvalidParams("Routing policy limit reached.".into())),
+            }
+        } else {
+            if kind == Kind::Region {
+                return Err(CommandError::InvalidParams("Region policies require a board and copper layers.".into()));
+            }
+            if !context.active(kind, owner) {
+                return Err(CommandError::InvalidParams("Choose a current owner.".into()));
+            }
+            let endpoints = if kind == Kind::Net {
+                Some(project.routing_endpoints([owner])?.remove(&owner).ok_or_else(|| CommandError::Unavailable("Missing net endpoints.".into()))?)
+            } else {
+                None
+            };
+            let mut removed_mapped = false;
+            if let Some(board) = context.board.or_else(|| project.board_target().map(|target| target.board))
+                && let Ok(mapped_pos) = policies.binary_search_by_key(&(Some(board), kind, owner), Policy::key)
+            {
+                policies.remove(mapped_pos);
+                removed_mapped = true;
+            }
+            let policy = Policy { board: None, kind, owner, layers: Vec::new(), logical_layers: logical_layers.unwrap(), endpoints };
+            match policies.binary_search_by_key(&(None, kind, owner), Policy::key) {
+                Ok(i) if !removed_mapped && policies[i] == policy => return Ok(()),
                 Ok(i) => policies[i] = policy,
                 Err(i) if policies.len() < MAX_RULES => policies.insert(i, policy),
                 Err(_) => return Err(CommandError::InvalidParams("Routing policy limit reached.".into())),
@@ -150,55 +338,19 @@ impl Session {
 
     pub(crate) fn inspect_layers(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
-        let context = Context::new(project, params)?;
-        let mut targets = BTreeSet::new();
-        let mut inherited = BTreeSet::new();
-        if params.get("net").is_some() {
-            let net = id(params, "net")?;
-            if !context.active(Kind::Net, net) {
-                return Err(CommandError::InvalidParams("Unknown or inactive policy net.".into()));
-            }
-            targets.insert((Kind::Net, net));
-            if let Some(record) = project.net_registry.record(net) {
-                for binding in &record.class_bindings {
-                    targets.insert((Kind::NetClass, binding.class));
-                    if binding.origin != net {
-                        inherited.insert(binding.class);
-                    }
-                }
-            }
+        if project.id() != id(params, "project")? {
+            return Err(CommandError::InvalidParams("Foreign routing policy project.".into()));
         }
-        if let Some(regions) = params.get("regions") {
-            for region in parse_layers(regions).ok_or_else(|| CommandError::InvalidParams("Invalid region list.".into()))? {
-                if !context.regions.contains(&region) {
-                    return Err(CommandError::InvalidParams("Unknown rule region.".into()));
-                }
-                targets.insert((Kind::Region, region));
-            }
+        let board = params.get("board").map(|_| id(params, "board")).transpose()?;
+        let net = params.get("net").map(|_| id(params, "net")).transpose()?;
+        let regions = match params.get("regions") {
+            Some(value) => parse_layers(value).ok_or_else(|| CommandError::InvalidParams("Invalid region list.".into()))?,
+            None => Vec::new(),
+        };
+        let mut report = project.inspect_routing_layers(board, net, &regions)?;
+        if let Some(object) = report.as_object_mut() {
+            object.insert("revision".into(), json!(self.revision()));
         }
-        let rows = project.routing_layers.iter().filter(|p| p.board == context.board);
-        let endpoints = project.routing_endpoints(rows.clone().filter(|p| p.kind == Kind::Net).map(|p| p.owner))?;
-        let mut allowed = context.copper.clone();
-        let mut sources = Vec::new();
-        let mut unresolved = context.copper.is_empty() && !targets.is_empty();
-        for p in rows {
-            let applies = targets.contains(&(p.kind, p.owner));
-            let review = !context.active(p.kind, p.owner)
-                || (p.kind == Kind::NetClass && inherited.contains(&p.owner))
-                || p.layers.iter().any(|layer| !context.copper.contains(layer))
-                || (p.kind == Kind::Net && endpoints.get(&p.owner) != p.endpoints.as_ref());
-            if applies {
-                unresolved |= review;
-                if !review {
-                    allowed.retain(|layer| p.layers.contains(layer));
-                }
-            }
-            sources.push(json!({"kind":p.kind,"owner":p.owner,"layers":p.layers,"applies":applies,"requires_review":review}));
-        }
-        let resolved = !targets.is_empty() && !unresolved;
-        // An unresolved source cannot widen an already empty intersection of current policies.
-        let conflict = !targets.is_empty() && !context.copper.is_empty() && allowed.is_empty();
-        Ok(json!({"revision":self.revision(),"project":project.id(),"board":context.board,"evaluation":"not_evaluated",
-            "sources":sources,"allowed_layers":resolved.then_some(&allowed),"conflict":conflict,"requires_review":unresolved}))
+        Ok(report)
     }
 }

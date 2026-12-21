@@ -733,3 +733,131 @@ fn working_voltage_references_offer_only_named_nets() {
     assert!(edit.owners.iter().any(|owner| owner.net == Some(unnamed) && !owner.historical));
     assert_eq!(edit.references.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![named]);
 }
+
+/// Net Rules inspection displays routing-layer policies via the shared engine inspector, covering
+/// schematic-only unmapped intent as well as overlapping and contradictory board selections,
+/// matching MCP `rules.inspect_layers`.
+#[test]
+fn net_rules_ui_inspects_routing_layers_and_agrees_with_mcp() {
+    use pcbcraft_engine::{board::setup::LayerPurpose, design_rules::layers};
+    use pcbcraft_mcp::Backend;
+
+    let mut h = harness(1200.);
+    let app = h.state_mut();
+    for x in [0, 25_400_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    app.run(
+        pcbcraft_engine::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":app.session.revision()}),
+    );
+    app.run(net_classes::CREATE, &json!({"name":"OuterClass","rules":{},"expected_revision":app.session.revision()}));
+    let class_id = app.session.project().unwrap().net_classes().definitions[0].id;
+    let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = registry["nets"][0]["anchor"].clone();
+    app.run(
+        pcbcraft_engine::nets::SET_CLASSES,
+        &json!({"target":{"kind":"derived","anchor":anchor},"classes":[class_id],"expected_revision":app.session.revision()}),
+    );
+    let project_id = app.session.project().unwrap().id();
+    let net_id: Uuid = serde_json::from_value(app.session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["id"].clone()).unwrap();
+    let wire_id = app.session.project().unwrap().wires()[0].id();
+
+    // Schematic-only logical intent is explicitly unmapped and requires review in both UI and MCP.
+    app.run(
+        layers::SET,
+        &json!({"project":project_id,"kind":"net","owner":net_id,"logical_layers":["outer"],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+    app.views.active.schematic.selection.wires.insert(wire_id);
+    app.begin_net_rules();
+    h.run();
+
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_unmapped = headless
+        .call("engine.execute", json!({"command":layers::INSPECT,"params":{"project":project_id,"net":net_id},"inspect":false}))
+        .unwrap();
+    assert!(mcp_unmapped["allowed_layers"].is_null());
+    assert_eq!(mcp_unmapped["requires_review"], true);
+    assert_eq!(mcp_unmapped["evaluation"], "not_evaluated");
+    assert!(status_shown(&h, "Allowed layers: Unresolved (needs review)"));
+    assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
+    assert!(h.query_by_label("Routing layers need review").is_some());
+    click(&mut h, "Cancel");
+
+    // Create board, initialize 2 copper layers, add a rule area, and map overlapping + contradictory policies.
+    let app = h.state_mut();
+    app.run(pcbcraft_engine::board::identity::CREATE_BOARD, &json!({"expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":app.session.revision()}));
+    let board_target = app.session.project().unwrap().board_target().unwrap();
+    let board_id = board_target.board;
+    let copper: Vec<_> = app
+        .session
+        .project()
+        .unwrap()
+        .board_view(board_target)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == LayerPurpose::Copper)
+        .collect();
+    let copper_ids: Vec<Uuid> = copper.iter().map(|layer| layer.id).collect();
+    let area_id = Uuid::from_u128(77);
+    let region = json!({"id":area_id,"name":"Isolation","layers":copper_ids,"containment":"center",
+        "outline":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":2_000_000,"y_nm":2_000_000}},"clearance_nm":300_000});
+    app.run(
+        pcbcraft_engine::SET_RULES,
+        &json!({"board":board_id,"rules":pcbcraft_engine::board::rules::Values::default(),"rule_areas":[region],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET,
+        &json!({"project":project_id,"board":board_id,"kind":"net","owner":net_id,"layers":[copper_ids[0],copper_ids[1]],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET,
+        &json!({"project":project_id,"board":board_id,"kind":"net_class","owner":class_id,"layers":[copper_ids[0]],"expected_revision":app.session.revision()}),
+    );
+    app.run(
+        layers::SET,
+        &json!({"project":project_id,"board":board_id,"kind":"region","owner":area_id,"layers":[copper_ids[1]],"expected_revision":app.session.revision()}),
+    );
+    assert!(app.message.is_none());
+
+    app.begin_net_rules();
+    h.run();
+
+    // Overlapping selection (net + class): agrees with MCP on allowed copper layer and active sources.
+    let mut headless = pcbcraft_mcp::Headless::with_project(h.state().session.snapshot().unwrap());
+    let mcp_overlap = headless
+        .call("engine.execute", json!({"command":layers::INSPECT,"params":{"project":project_id,"board":board_id,"net":net_id},"inspect":false}))
+        .unwrap();
+    assert_eq!(mcp_overlap["allowed_layers"], json!([copper_ids[0]]));
+    assert_eq!(mcp_overlap["conflict"], false);
+    assert_eq!(mcp_overlap["requires_review"], false);
+    assert_eq!(mcp_overlap["evaluation"], "not_evaluated");
+    assert!(status_shown(&h, &format!("Allowed layers: {}", copper[0].name)));
+    assert!(status_shown(&h, "Routing layer evaluation: Not evaluated (authoring target only)"));
+    assert!(status_shown(&h, &format!("Routing layer source: Class · OuterClass: {} · Active", copper[0].name)));
+    assert!(h.query_by_label("Routing layer conflict").is_none());
+
+    // Contradictory selection (+ Isolation rule area): agrees with MCP on empty intersection and conflict state.
+    h.get_by_role_and_label(egui::Role::CheckBox, "Rule area Isolation").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::CheckBox, "Rule area Isolation").click();
+    h.run();
+    let mcp_conflict = headless
+        .call(
+            "engine.execute",
+            json!({"command":layers::INSPECT,"params":{"project":project_id,"board":board_id,"net":net_id,"regions":[area_id]},"inspect":false}),
+        )
+        .unwrap();
+    assert_eq!(mcp_conflict["allowed_layers"], json!([]));
+    assert_eq!(mcp_conflict["conflict"], true);
+    assert_eq!(mcp_conflict["requires_review"], false);
+    assert_eq!(mcp_conflict["evaluation"], "not_evaluated");
+    assert!(status_shown(&h, "Allowed layers: None (conflict)"));
+    assert!(h.query_by_label("Routing layer conflict").is_some());
+    assert!(status_shown(&h, &format!("Routing layer source: Region · Isolation: {} · Conflicting", copper[1].name)));
+    assert!(status_shown(&h, &format!("Routing layer source: Class · OuterClass: {} · Conflicting", copper[0].name)));
+}

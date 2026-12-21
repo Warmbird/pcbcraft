@@ -384,6 +384,102 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// Schematic-only projects record versioned logical net/class layer intent before any board exists,
+/// stay explicitly unmapped through save/reopen and board creation/update until board-owned copper
+/// mapping is supplied, keep region targets board-qualified, and restore unmapped intent on undo.
+#[test]
+fn routing_layers_schematic_only_logical_intent_survives_save_board_update_mapping_and_undo() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    assert!(s.project().unwrap().board_target().is_none());
+    for x in [0, 10_000_000] {
+        edit(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0})).unwrap();
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    edit(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}})).unwrap();
+    let class_id = class(&mut s, "Outer policy");
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let anchor = registry["nets"][0]["anchor"].clone();
+    let target = json!({"kind":"derived","anchor":anchor});
+    edit(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class_id]})).unwrap();
+    let project = s.project().unwrap().id();
+    let net: Uuid = serde_json::from_value(s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["id"].clone()).unwrap();
+
+    // Region targets and physical copper layers require a board.
+    assert!(edit(&mut s, layers::SET, json!({"project":project,"kind":"region","owner":Uuid::from_u128(1),"logical_layers":["outer"]})).is_err());
+    assert!(edit(&mut s, layers::SET, json!({"project":project,"kind":"net","owner":net,"layers":[Uuid::from_u128(2)]})).is_err());
+
+    // Author logical intent on both net and net_class before a board exists.
+    edit(&mut s, layers::SET, json!({"project":project,"kind":"net","owner":net,"logical_layers":["outer","inner_1"]})).unwrap();
+    edit(&mut s, layers::SET, json!({"project":project,"kind":"net_class","owner":class_id,"logical_layers":["outer"]})).unwrap();
+
+    let schematic_query = json!({"project":project,"net":net});
+    let before_board = s.execute(layers::INSPECT, &schematic_query).unwrap();
+    assert!(before_board["board"].is_null());
+    assert_eq!(before_board["evaluation"], "not_evaluated");
+    assert!(before_board["allowed_layers"].is_null());
+    assert_eq!(before_board["requires_review"], true);
+    assert_eq!(before_board["conflict"], false);
+    assert_eq!(before_board["sources"].as_array().unwrap().len(), 2);
+    assert!(before_board["sources"].as_array().unwrap().iter().all(|src| {
+        src["applies"] == true && src["mapped"] == false && src["requires_review"] == true && src["layers"] == json!([])
+    }));
+
+    // Deterministic split-document and packed save/reopen preserve unmapped logical intent.
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(docs, encode_documents(reopened.clone()).unwrap());
+    let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(decode_packed(&packed).unwrap().project);
+    let reopened_reply = reopened_session.execute(layers::INSPECT, &schematic_query).unwrap();
+    assert_eq!(reopened_reply["sources"], before_board["sources"]);
+    assert!(reopened_reply["allowed_layers"].is_null());
+    assert_eq!(reopened_reply["requires_review"], true);
+
+    // Create the physical board, initialize a 2-layer copper stack, and run board update; intent stays explicitly unmapped.
+    edit(&mut s, crate::board::identity::CREATE_BOARD, json!({})).unwrap();
+    edit(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    edit(&mut s, crate::APPLY_UPDATE, json!({"plan_token":preview["board_update_preview"]["plan_token"]})).unwrap();
+    let board = board_id(&s);
+    let copper = crate::board::track::tests::copper_layers(&s);
+    let board_query = json!({"project":project,"board":board,"net":net});
+    let after_update = s.execute(layers::INSPECT, &board_query).unwrap();
+    assert_eq!(after_update["board"], json!(board));
+    assert_eq!(after_update["evaluation"], "not_evaluated");
+    assert!(after_update["allowed_layers"].is_null());
+    assert_eq!(after_update["requires_review"], true);
+    assert_eq!(after_update["sources"].as_array().unwrap().len(), 2);
+    assert!(after_update["sources"].as_array().unwrap().iter().all(|src| src["mapped"] == false && src["applies"] == true));
+
+    // Supply board-owned copper mapping; owner and logical_layers are preserved and intersection resolves.
+    edit(&mut s, layers::SET, json!({"project":project,"board":board,"kind":"net","owner":net,"layers":[copper[0],copper[1]]})).unwrap();
+    edit(&mut s, layers::SET, json!({"project":project,"board":board,"kind":"net_class","owner":class_id,"layers":[copper[0]]})).unwrap();
+    let mapped = s.execute(layers::INSPECT, &board_query).unwrap();
+    assert_eq!(mapped["allowed_layers"], json!([copper[0]]));
+    assert_eq!(mapped["requires_review"], false);
+    assert_eq!(mapped["conflict"], false);
+    assert_eq!(mapped["evaluation"], "not_evaluated");
+    let net_src = mapped["sources"].as_array().unwrap().iter().find(|src| src["kind"] == "net").unwrap();
+    assert_eq!(net_src["mapped"], true);
+    assert_eq!(net_src["logical_layers"], json!(["inner_1", "outer"]));
+
+    // Undo reverts mapping back to explicitly unmapped logical intent.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let undone_class = s.execute(layers::INSPECT, &board_query).unwrap();
+    assert!(undone_class["allowed_layers"].is_null());
+    assert_eq!(undone_class["requires_review"], true);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let undone_both = s.execute(layers::INSPECT, &board_query).unwrap();
+    assert!(undone_both["allowed_layers"].is_null());
+    assert_eq!(undone_both["requires_review"], true);
+    assert!(undone_both["sources"].as_array().unwrap().iter().all(|src| src["mapped"] == false));
+    s.apply("edit.redo", &Value::Null).unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(s.execute(layers::INSPECT, &board_query).unwrap()["allowed_layers"], json!([copper[0]]));
+}
+
 #[test]
 fn routing_layers_retained_net_requires_review_after_endpoint_change() {
     let mut s = board_fixture();

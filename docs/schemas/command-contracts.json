@@ -34259,8 +34259,7 @@
           }
         },
         "required": [
-          "project",
-          "board"
+          "project"
         ],
         "type": "object"
       }
@@ -34360,6 +34359,16 @@
             "type": "array",
             "uniqueItems": true
           },
+          "logical_layers": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array",
+            "uniqueItems": true
+          },
           "owner": {
             "format": "uuid",
             "type": "string"
@@ -34372,10 +34381,8 @@
         "required": [
           "expected_revision",
           "project",
-          "board",
           "kind",
-          "owner",
-          "layers"
+          "owner"
         ],
         "type": "object"
       }

@@ -5733,7 +5733,7 @@ export interface CommandSignatures {
     };
   }): unknown;
   "rules.inspect_layers"(options: {
-    "board": string;
+    "board"?: string;
     "net"?: string;
     "project": string;
     "regions"?: Array<string>;
@@ -5754,10 +5754,11 @@ export interface CommandSignatures {
     "rule": string;
   }): unknown;
   "rules.set_layers"(options: {
-    "board": string;
+    "board"?: string;
     "expected_revision": number;
     "kind": ("net" | "net_class" | "region");
-    "layers": Array<string>;
+    "layers"?: Array<string>;
+    "logical_layers"?: Array<string>;
     "owner": string;
     "project": string;
   }): unknown;

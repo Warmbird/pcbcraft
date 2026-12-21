@@ -43,29 +43,43 @@ reference coverage. Use the owner's inspection command for actual records.
 
 ## Allowed routing layers
 
-With a board stack configured, call `rules.set_layers` from the shared engine
-or MCP with `expected_revision`, `project` and `board` UUIDs, `kind` (`net`,
-`net_class` or `region`), `owner` (a persistent net, class or board rule-area
-UUID) and `layers` (distinct copper layer UUIDs from that board). A call replaces
-one owner's set in one undo step. Send `[]` to remove it. Region identity comes
-from `pcb.set_rules`; its clearance layer filter does not specify routing intent.
+Before a physical board exists, call `rules.set_layers` from the shared engine
+or MCP with `expected_revision`, `project`, `kind` (`net` or `net_class`),
+`owner` (persistent net or class UUID) and `logical_layers` (up to 64 distinct
+logical layer names) to record versioned logical layer intent. That intent stays
+explicitly unmapped (`mapped: false`, `requires_review: true`,
+`allowed_layers: null`) through save/reopen and board creation/update until a
+board-owned copper mapping is supplied; logical layer names are never auto-mapped
+to physical copper.
 
-`rules.inspect_layers` takes `project` and `board` to list saved `sources`. Add
-`net` to include that net and its assigned classes, and/or `regions` to supply
-applicable area UUIDs. The query does not infer geometry. For example, a net
-allowing front and back copper and a class allowing only front resolve to front;
-adding a back-only region returns `conflict: true` and `allowed_layers: []`.
-Without a selection the command lists records, not a resolved set.
+Once a board stack is configured, call `rules.set_layers` with `board` and
+`layers` (distinct copper layer UUIDs from that board) for `net`, `net_class` or
+board-qualified `region` owners. Mapping a net or class adopts its prior
+`logical_layers` while replacing the owner's policy in one undo step. Send `[]`
+to remove a policy. Region identity comes from `pcb.set_rules`; its clearance
+layer filter does not specify routing intent.
 
-Check `requires_review` on individual sources. An inactive net, changed logical
-endpoints, inherited classification from another net, missing owner or missing
-layer is not silently retargeted. If an applicable source needs review, the
-result has `allowed_layers: null`. If other current sources already contradict
-each other, `conflict` remains true. A net policy on an unnamed network prevents
-its silent absorption into a named net: the merged net receives a fresh ID and
-the old policy stays on its original owner for review. Reapply the intended
-assignment or clear the old policy. These are authoring targets (`not_evaluated`),
-not router or DRC enforcement or proof of electrical performance.
+`rules.inspect_layers` takes `project` and optional `board` to list saved
+`sources`. Add `net` to include that net and its assigned classes, and/or
+`regions` (with `board`) to supply applicable area UUIDs. The query does not
+infer geometry. For example, a net allowing front and back copper and a class
+allowing only front resolve to front; adding a back-only region returns
+`conflict: true` and `allowed_layers: []`. Without a selection the command lists
+records, not a resolved set. The shared Rules modal (**Effective net rules**)
+displays the same inspector output—applicable net, class and selected rule-area
+sources, allowed copper layers, conflicts, review status and `not_evaluated`
+state—in both schematic and PCB editors.
+
+Check `requires_review` on individual sources. An unmapped logical policy,
+inactive net, changed logical endpoints, inherited classification from another
+net, missing owner or missing layer is not silently retargeted. If an applicable
+source needs review, the result has `allowed_layers: null`. If other current
+sources already contradict each other, `conflict` remains true. A net policy on
+an unnamed network prevents its silent absorption into a named net: the merged
+net receives a fresh ID and the old policy stays on its original owner for
+review. Reapply the intended assignment or clear the old policy. These are
+authoring targets (`not_evaluated`), not router or DRC enforcement or proof of
+electrical performance.
 
 ## The rule record
 
