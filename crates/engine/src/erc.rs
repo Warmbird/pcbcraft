@@ -94,17 +94,8 @@ pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, tit
 pub const DIFFERENTIAL_PAIR: Rule = Rule { id: "differential_pair", title: "Differential pairs", evaluate: differential_pair_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[
-    NO_CONNECT,
-    BUS,
-    HIERARCHY_PAIRING,
-    UNDRIVEN_INPUT,
-    MULTIPLY_DRIVEN,
-    PIN_CONFLICT,
-    VOLTAGE_RATING,
-    CAPACITOR_POLARITY,
-    DIFFERENTIAL_PAIR,
-];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, DIFFERENTIAL_PAIR];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
