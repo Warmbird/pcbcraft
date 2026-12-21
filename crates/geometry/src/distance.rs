@@ -113,6 +113,30 @@ pub fn horizontal_minimum(subject: Geometry<'_>, reference: Geometry<'_>) -> Res
 /// unavailable tessellation, or an operation failure for empty/degenerate meshes or exceeding the
 /// 2,000,000 triangle-pair budget.
 pub fn horizontal_minimum_within_vertical_gap(subject: Geometry<'_>, reference: Geometry<'_>, vertical_gap_nm: i64) -> Result<Option<Distance>> {
+    horizontal_within_vertical_gap(subject, reference, vertical_gap_nm, None)
+}
+
+/// Like [`horizontal_minimum_within_vertical_gap`], but when a tessellated violation's limiting
+/// minimum lies only on the excluded `|dz| = vertical_gap_nm` boundary, selects an interior
+/// violating witness strictly inside `|dz| < vertical_gap_nm` and below `min_clearance_nm`.
+pub fn horizontal_clearance_within_vertical_gap(
+    subject: Geometry<'_>,
+    reference: Geometry<'_>,
+    min_clearance_nm: i64,
+    vertical_gap_nm: i64,
+) -> Result<Option<Distance>> {
+    if min_clearance_nm < 0 {
+        return Err(GeometryError::new(ErrorCode::InvalidParams, "min_clearance_nm must be non-negative"));
+    }
+    horizontal_within_vertical_gap(subject, reference, vertical_gap_nm, Some(min_clearance_nm))
+}
+
+fn horizontal_within_vertical_gap(
+    subject: Geometry<'_>,
+    reference: Geometry<'_>,
+    vertical_gap_nm: i64,
+    min_clearance_nm: Option<i64>,
+) -> Result<Option<Distance>> {
     use Geometry::*;
     if vertical_gap_nm < 0 {
         return Err(GeometryError::new(ErrorCode::InvalidParams, "vertical_gap_nm must be non-negative"));
@@ -130,7 +154,7 @@ pub fn horizontal_minimum_within_vertical_gap(subject: Geometry<'_>, reference: 
             _ => {
                 let a = substrate::tessellate(a, 10_000)?;
                 let b = substrate::tessellate(b, 10_000)?;
-                mesh::estimate_horizontal_within_vertical_gap(&a, &b, vertical_gap_nm).map(|m| m.map(Distance::Approximate))
+                mesh::estimate_horizontal_within_vertical_gap(&a, &b, vertical_gap_nm, min_clearance_nm).map(|m| m.map(Distance::Approximate))
             }
         },
     }

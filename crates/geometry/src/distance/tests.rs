@@ -195,29 +195,43 @@ fn horizontal_within_vertical_gap_handles_hollow_enclosure_and_sloped_faces() {
     // Global horizontal distance is 0 (overlaps floor in XY).
     assert_eq!(mesh::estimate_horizontal(&board, &enclosure).unwrap().distance_nm, 0);
     // With vertical_gap_nm = 1.0 mm, the floor (1.4 mm below) is excluded and wall clearance is 3.0 mm.
-    let clear = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, MM).unwrap().unwrap();
+    let clear = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, MM, None).unwrap().unwrap();
     assert_eq!(clear.distance_nm, 3 * MM);
     // With vertical_gap_nm = 2.0 mm, the floor (1.4 mm below) enters the band -> horizontal distance 0.
-    let floor_hit = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, 2 * MM).unwrap().unwrap();
+    let floor_hit = mesh::estimate_horizontal_within_vertical_gap(&board, &enclosure, 2 * MM, None).unwrap().unwrap();
     assert_eq!(floor_hit.distance_nm, 0);
+    assert_eq!(floor_hit.on_subject_nm[2].abs_diff(floor_hit.on_reference_nm[2]), 1_400_000);
 
     // Component 0.2 mm from the left wall, 3.0 mm above the floor.
     let near_wall = rect_box_mesh([2_200_000, 10 * MM, 0], [5 * MM, 15 * MM, 2 * MM]);
-    let wall_hit = mesh::estimate_horizontal_within_vertical_gap(&near_wall, &enclosure, MM).unwrap().unwrap();
+    let wall_hit = mesh::estimate_horizontal_within_vertical_gap(&near_wall, &enclosure, MM, Some(500_000)).unwrap().unwrap();
     assert_eq!(wall_hit.distance_nm, 200_000);
+    assert_eq!(wall_hit.on_subject_nm[2].abs_diff(wall_hit.on_reference_nm[2]), 0);
 
-    // Parallel sloped triangles: T1 lies on z = x (x in [0..10 mm]), T2 lies on z = x + 2 mm (x in [0..10 mm]).
-    // At any single x their vertical separation is 2 mm, so with vertical_gap_nm = 1 mm,
-    // the minimum horizontal distance with |z1 - z2| <= 1 mm is 1 mm (e.g. x1=1,z1=1 vs x2=0,z2=2).
-    let slope_a = substrate::BoardMesh { positions_nm: vec![[0, 0, 0], [10 * MM, 0, 10 * MM], [0, MM, 0]], triangles: vec![[0, 1, 2]] };
-    let slope_b = substrate::BoardMesh { positions_nm: vec![[0, 0, 2 * MM], [10 * MM, 0, 12 * MM], [0, MM, 2 * MM]], triangles: vec![[0, 1, 2]] };
-    let sloped = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM).unwrap().unwrap();
-    assert_eq!(sloped.distance_nm, MM);
+    // Parallel sloped triangles: T1 lies on z = 0.5x, T2 lies on z = 0.5x + 2 mm (x in [0..10 mm]).
+    // With vertical_gap_nm = 1 mm, the closed-slab infimum is dx = 2 mm at the excluded boundary |dz| = 1 mm.
+    let slope_a = substrate::BoardMesh { positions_nm: vec![[0, 0, 0], [10 * MM, 0, 5 * MM], [0, MM, 0]], triangles: vec![[0, 1, 2]] };
+    let slope_b = substrate::BoardMesh { positions_nm: vec![[0, 0, 2 * MM], [10 * MM, 0, 7 * MM], [0, MM, 2 * MM]], triangles: vec![[0, 1, 2]] };
+    let sloped_inf = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM, None).unwrap().unwrap();
+    assert_eq!(sloped_inf.distance_nm, 2 * MM);
+    // Under a 2.1 mm horizontal rule, the returned witness must be strictly inside |dz| < 1 mm
+    // and strictly below 2.1 mm horizontally (reconstructed from the returned points).
+    let sloped_viol = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM, Some(2_100_000)).unwrap().unwrap();
+    let dx = (sloped_viol.on_subject_nm[0] - sloped_viol.on_reference_nm[0]) as f64;
+    let dy = (sloped_viol.on_subject_nm[1] - sloped_viol.on_reference_nm[1]) as f64;
+    let dz = sloped_viol.on_subject_nm[2].abs_diff(sloped_viol.on_reference_nm[2]) as i64;
+    let xy_from_pts = dx.hypot(dy).round() as i64;
+    assert_eq!(sloped_viol.distance_nm, xy_from_pts);
+    assert!(xy_from_pts > 2 * MM && xy_from_pts < 2_100_000, "expected interior violating XY in (2.0, 2.1) mm, got {xy_from_pts}");
+    assert!(dz < MM, "expected witness strictly inside |dz| < 1 mm, got dz={dz}");
+    // Under a 2.0 mm horizontal rule, the infimum clears (>= 2.0 mm).
+    let sloped_clear = mesh::estimate_horizontal_within_vertical_gap(&slope_a, &slope_b, MM, Some(2 * MM)).unwrap().unwrap();
+    assert_eq!(sloped_clear.distance_nm, 2 * MM);
 
     // Pair budget and empty mesh checks match estimate_horizontal.
     let mesh = |count| substrate::BoardMesh { positions_nm: vec![[0; 3], [MM, 0, 0], [0, MM, 0]], triangles: vec![[0, 1, 2]; count] };
-    let over = mesh::estimate_horizontal_within_vertical_gap(&mesh(1500), &mesh(1500), MM).unwrap_err();
+    let over = mesh::estimate_horizontal_within_vertical_gap(&mesh(1500), &mesh(1500), MM, None).unwrap_err();
     assert_eq!(over.code(), ErrorCode::OperationFailed);
     assert!(over.is_size_limit());
-    assert!(!mesh::estimate_horizontal_within_vertical_gap(&mesh(1), &mesh(0), MM).unwrap_err().is_size_limit());
+    assert!(!mesh::estimate_horizontal_within_vertical_gap(&mesh(1), &mesh(0), MM, None).unwrap_err().is_size_limit());
 }

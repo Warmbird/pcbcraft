@@ -202,24 +202,30 @@ struct BestHorizontal {
 impl BestHorizontal {
     fn consider(&mut self, a: Point, b: Point) {
         let squared = dist2_xy(a, b);
-        if squared < self.squared {
+        let dz = (a[2] - b[2]).abs();
+        let best_dz = (self.pair[0][2] - self.pair[1][2]).abs();
+        if squared < self.squared - 1e-6 || ((squared - self.squared).abs() <= 1e-6 && dz < best_dz) {
             self.squared = squared;
             self.pair = [a, b];
         }
     }
 
     fn scan(&mut self, first: Triangle, second: Triangle) {
+        let mut hit = false;
         for p in first {
             if let Some(q) = point_in_triangle_xy(p, second) {
                 self.consider(p, q);
-                return;
+                hit = true;
             }
         }
         for q in second {
             if let Some(p) = point_in_triangle_xy(q, first) {
                 self.consider(p, q);
-                return;
+                hit = true;
             }
+        }
+        if hit {
+            return;
         }
         for (a, b) in edges(first) {
             let u = [b[0] - a[0], b[1] - a[1]];
@@ -265,7 +271,12 @@ fn convex_hull_2d(samples: &mut [SlabSample]) -> Vec<SlabSample> {
     if samples.len() <= 1 {
         return samples.to_vec();
     }
-    samples.sort_by(|u, v| u.diff[0].total_cmp(&v.diff[0]).then_with(|| u.diff[1].total_cmp(&v.diff[1])));
+    samples.sort_by(|u, v| {
+        u.diff[0]
+            .total_cmp(&v.diff[0])
+            .then_with(|| u.diff[1].total_cmp(&v.diff[1]))
+            .then_with(|| (u.a[2] - u.b[2]).abs().total_cmp(&(v.a[2] - v.b[2]).abs()))
+    });
     let mut unique: Vec<SlabSample> = Vec::with_capacity(samples.len());
     for &p in samples.iter() {
         if unique.last().is_some_and(|prev| prev.diff == p.diff) {
@@ -308,10 +319,151 @@ fn convex_hull_2d(samples: &mut [SlabSample]) -> Vec<SlabSample> {
     lower
 }
 
+fn collect_slab_samples(verts: &[(f64, [f64; 2], Point, Point); 9], v: f64) -> Vec<SlabSample> {
+    let mut samples = Vec::with_capacity(45);
+    for &(dz, diff, a, b) in verts {
+        if (-v..=v).contains(&dz) {
+            samples.push(SlabSample { diff, a, b });
+        }
+    }
+    for &(dz_u, _, a_u, b_u) in verts {
+        if dz_u < -v {
+            for &(dz_w, _, a_w, b_w) in verts {
+                if dz_w >= -v {
+                    let t = (-v - dz_u) / (dz_w - dz_u);
+                    let a = lerp_point(a_u, a_w, t);
+                    let b = lerp_point(b_u, b_w, t);
+                    samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
+                }
+            }
+        }
+        if dz_u <= v {
+            for &(dz_w, _, a_w, b_w) in verts {
+                if dz_w > v {
+                    let t = (v - dz_u) / (dz_w - dz_u);
+                    let a = lerp_point(a_u, a_w, t);
+                    let b = lerp_point(b_u, b_w, t);
+                    samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
+                }
+            }
+        }
+    }
+    samples
+}
+
+fn best_from_slab_samples(samples: &mut [SlabSample]) -> BestHorizontal {
+    let mut local = BestHorizontal { squared: f64::INFINITY, pair: [[0.; 3]; 2] };
+    if samples.is_empty() {
+        return local;
+    }
+    let hull = convex_hull_2d(samples);
+    match hull.as_slice() {
+        [] => {}
+        [p] => local.consider(p.a, p.b),
+        [p, q] => {
+            let dx = q.diff[0] - p.diff[0];
+            let dy = q.diff[1] - p.diff[1];
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
+            local.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
+        }
+        poly => {
+            let origin_inside = (0..poly.len()).all(|i| {
+                let u = poly[i].diff;
+                let w = poly[(i + 1) % poly.len()].diff;
+                cross2([w[0] - u[0], w[1] - u[1]], [-u[0], -u[1]]) >= 0.
+            });
+            if origin_inside {
+                let h0 = poly[0];
+                for k in 1..(poly.len() - 1) {
+                    let h1 = poly[k];
+                    let h2 = poly[k + 1];
+                    let area2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [h2.diff[0] - h0.diff[0], h2.diff[1] - h0.diff[1]]);
+                    if area2 <= 0. {
+                        continue;
+                    }
+                    let w0 = cross2([h2.diff[0] - h1.diff[0], h2.diff[1] - h1.diff[1]], [-h1.diff[0], -h1.diff[1]]);
+                    let w1 = cross2([h0.diff[0] - h2.diff[0], h0.diff[1] - h2.diff[1]], [-h2.diff[0], -h2.diff[1]]);
+                    let w2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [-h0.diff[0], -h0.diff[1]]);
+                    if w0 >= -1e-9 * area2 && w1 >= -1e-9 * area2 && w2 >= -1e-9 * area2 {
+                        let l0 = (w0 / area2).clamp(0., 1.);
+                        let l1 = (w1 / area2).clamp(0., 1.);
+                        let l2 = (w2 / area2).clamp(0., 1.);
+                        let sum = l0 + l1 + l2;
+                        if sum > 0. {
+                            let (l0, l1, l2) = (l0 / sum, l1 / sum, l2 / sum);
+                            let a = std::array::from_fn(|i| l0 * h0.a[i] + l1 * h1.a[i] + l2 * h2.a[i]);
+                            let b = std::array::from_fn(|i| l0 * h0.b[i] + l1 * h1.b[i] + l2 * h2.b[i]);
+                            local.consider(a, b);
+                        }
+                    }
+                }
+            }
+            if local.squared > 1e-6 {
+                for i in 0..poly.len() {
+                    let p = poly[i];
+                    let q = poly[(i + 1) % poly.len()];
+                    let dx = q.diff[0] - p.diff[0];
+                    let dy = q.diff[1] - p.diff[1];
+                    let len2 = dx * dx + dy * dy;
+                    let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
+                    local.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
+                }
+            }
+        }
+    }
+    local
+}
+
+/// When a closed-slab minimum `(a0, b0)` lies on the excluded `|dz| = v` boundary while
+/// strictly violating `min_clearance`, interpolate toward an interior sample on the same
+/// triangle pair so the returned witness strictly satisfies `|dz| < v` and `dist_xy < min_clearance`.
+fn nudge_into_vertical_band(a0: Point, b0: Point, samples: &[SlabSample], v: f64, min_clearance: f64) -> Option<(Point, Point)> {
+    let dz0 = a0[2] - b0[2];
+    let u = [a0[0] - b0[0], a0[1] - b0[1]];
+    let u2 = u[0] * u[0] + u[1] * u[1];
+    let h2 = min_clearance * min_clearance;
+    let mut best_choice: Option<(f64, Point, Point)> = None;
+    for &s in samples {
+        let dz_s = s.a[2] - s.b[2];
+        let inward = if dz0 < 0. { dz_s > -v + 1e-6 } else { dz_s < v - 1e-6 };
+        if !inward {
+            continue;
+        }
+        let w = [s.diff[0] - u[0], s.diff[1] - u[1]];
+        let a_coeff = w[0] * w[0] + w[1] * w[1];
+        let b_coeff = u[0] * w[0] + u[1] * w[1];
+        let c_coeff = u2 - h2;
+        let end2 = s.diff[0] * s.diff[0] + s.diff[1] * s.diff[1];
+        let t_limit = if a_coeff <= 1e-12 || end2 < h2 {
+            1.0
+        } else {
+            let disc = (b_coeff * b_coeff - a_coeff * c_coeff).max(0.0);
+            ((-b_coeff + disc.sqrt()) / a_coeff).clamp(0.0, 1.0)
+        };
+        if t_limit <= 0.0 {
+            continue;
+        }
+        let delta_z = (dz_s - dz0).abs();
+        let score = t_limit * delta_z;
+        let t_z_min = if delta_z > 0.0 { 1.5 / delta_z } else { 0.5 };
+        let t_hi = if dz_s.abs() >= v - 0.5 { (0.9 * t_limit).min(0.5) } else { 0.9 * t_limit };
+        let t = (0.5 * t_limit).max(t_z_min.min(t_hi));
+        let a = lerp_point(a0, s.a, t);
+        let b = lerp_point(b0, s.b, t);
+        if best_choice.is_none_or(|(best_score, _, _)| score > best_score) {
+            best_choice = Some((score, a, b));
+        }
+    }
+    best_choice.map(|(_, a, b)| (a, b))
+}
+
 impl BestHorizontal {
     /// Exact minimum XY distance between `first` and `second` restricted to point pairs with
     /// `|p.z - q.z| <= v`, computed via the 2D XY projection of `(first - second) ∩ {|z| <= v}`.
-    fn scan_within_vertical_gap(&mut self, first: Triangle, second: Triangle, v: f64) {
+    /// When `min_clearance` is provided and `v > 0`, a violating witness whose limiting minimum
+    /// lies only on the excluded `|dz| = v` boundary is moved into the open band `|dz| < v`.
+    fn scan_within_vertical_gap(&mut self, first: Triangle, second: Triangle, v: f64, min_clearance: Option<f64>) {
         let mut verts = [(0.0_f64, [0.0_f64; 2], [0.0_f64; 3], [0.0_f64; 3]); 9];
         let mut idx = 0;
         for a in first {
@@ -320,92 +472,31 @@ impl BestHorizontal {
                 idx += 1;
             }
         }
-        let mut samples = Vec::with_capacity(45);
-        for &(dz, diff, a, b) in &verts {
-            if (-v..=v).contains(&dz) {
-                samples.push(SlabSample { diff, a, b });
-            }
-        }
-        for &(dz_u, _, a_u, b_u) in &verts {
-            if dz_u < -v {
-                for &(dz_w, _, a_w, b_w) in &verts {
-                    if dz_w >= -v {
-                        let t = (-v - dz_u) / (dz_w - dz_u);
-                        let a = lerp_point(a_u, a_w, t);
-                        let b = lerp_point(b_u, b_w, t);
-                        samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
-                    }
-                }
-            }
-            if dz_u <= v {
-                for &(dz_w, _, a_w, b_w) in &verts {
-                    if dz_w > v {
-                        let t = (v - dz_u) / (dz_w - dz_u);
-                        let a = lerp_point(a_u, a_w, t);
-                        let b = lerp_point(b_u, b_w, t);
-                        samples.push(SlabSample { diff: [a[0] - b[0], a[1] - b[1]], a, b });
-                    }
-                }
-            }
-        }
-        if samples.is_empty() {
+        let mut samples = collect_slab_samples(&verts, v);
+        let local = best_from_slab_samples(&mut samples);
+        if !local.squared.is_finite() {
             return;
         }
-        let hull = convex_hull_2d(&mut samples);
-        match hull.as_slice() {
-            [] => {}
-            [p] => self.consider(p.a, p.b),
-            [p, q] => {
-                let dx = q.diff[0] - p.diff[0];
-                let dy = q.diff[1] - p.diff[1];
-                let len2 = dx * dx + dy * dy;
-                let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
-                self.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
-            }
-            poly => {
-                let origin_inside = (0..poly.len()).all(|i| {
-                    let u = poly[i].diff;
-                    let w = poly[(i + 1) % poly.len()].diff;
-                    cross2([w[0] - u[0], w[1] - u[1]], [-u[0], -u[1]]) >= 0.
-                });
-                if origin_inside {
-                    let h0 = poly[0];
-                    for k in 1..(poly.len() - 1) {
-                        let h1 = poly[k];
-                        let h2 = poly[k + 1];
-                        let area2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [h2.diff[0] - h0.diff[0], h2.diff[1] - h0.diff[1]]);
-                        if area2 <= 0. {
-                            continue;
-                        }
-                        let w0 = cross2([h2.diff[0] - h1.diff[0], h2.diff[1] - h1.diff[1]], [-h1.diff[0], -h1.diff[1]]);
-                        let w1 = cross2([h0.diff[0] - h2.diff[0], h0.diff[1] - h2.diff[1]], [-h2.diff[0], -h2.diff[1]]);
-                        let w2 = cross2([h1.diff[0] - h0.diff[0], h1.diff[1] - h0.diff[1]], [-h0.diff[0], -h0.diff[1]]);
-                        if w0 >= -1e-9 * area2 && w1 >= -1e-9 * area2 && w2 >= -1e-9 * area2 {
-                            let l0 = (w0 / area2).clamp(0., 1.);
-                            let l1 = (w1 / area2).clamp(0., 1.);
-                            let l2 = (w2 / area2).clamp(0., 1.);
-                            let sum = l0 + l1 + l2;
-                            if sum > 0. {
-                                let (l0, l1, l2) = (l0 / sum, l1 / sum, l2 / sum);
-                                let a = std::array::from_fn(|i| l0 * h0.a[i] + l1 * h1.a[i] + l2 * h2.a[i]);
-                                let b = std::array::from_fn(|i| l0 * h0.b[i] + l1 * h1.b[i] + l2 * h2.b[i]);
-                                self.consider(a, b);
-                                return;
-                            }
-                        }
-                    }
+        let [a0, b0] = local.pair;
+        if let Some(h) = min_clearance
+            && v > 0.0
+            && (a0[2] - b0[2]).abs() >= v - 0.5
+        {
+            if h > 0.0 && local.squared < h * h {
+                if let Some((a, b)) = nudge_into_vertical_band(a0, b0, &samples, v, h) {
+                    self.consider(a, b);
+                    return;
                 }
-                for i in 0..poly.len() {
-                    let p = poly[i];
-                    let q = poly[(i + 1) % poly.len()];
-                    let dx = q.diff[0] - p.diff[0];
-                    let dy = q.diff[1] - p.diff[1];
-                    let len2 = dx * dx + dy * dy;
-                    let t = if len2 > 0. { (-(p.diff[0] * dx + p.diff[1] * dy) / len2).clamp(0., 1.) } else { 0. };
-                    self.consider(lerp_point(p.a, q.a, t), lerp_point(p.b, q.b, t));
+            } else if h == 0.0 && local.squared <= 1e-6 {
+                let mut inner_samples = collect_slab_samples(&verts, (v - 1.0).max(0.0));
+                let inner = best_from_slab_samples(&mut inner_samples);
+                if inner.squared.is_finite() {
+                    self.consider(inner.pair[0], inner.pair[1]);
                 }
+                return;
             }
         }
+        self.consider(a0, b0);
     }
 }
 
@@ -422,7 +513,7 @@ pub(super) fn estimate_horizontal(subject: &BoardMesh, reference: &BoardMesh) ->
     'pairs: for &first in &a {
         for &second in &b {
             best.scan(first, second);
-            if best.squared == 0. {
+            if best.squared == 0. && (best.pair[0][2] - best.pair[1][2]).abs() == 0. {
                 break 'pairs;
             }
         }
@@ -435,6 +526,7 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
     subject: &BoardMesh,
     reference: &BoardMesh,
     vertical_gap_nm: i64,
+    min_clearance_nm: Option<i64>,
 ) -> Result<Option<Measurement>> {
     let pairs = subject.triangles.len().saturating_mul(reference.triangles.len());
     if pairs == 0 {
@@ -447,6 +539,7 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
     let a_z: Vec<(f64, f64)> = a.iter().map(|&t| z_bounds(t)).collect();
     let b_z: Vec<(f64, f64)> = b.iter().map(|&t| z_bounds(t)).collect();
     let v = vertical_gap_nm as f64;
+    let min_clearance = min_clearance_nm.map(|h| h as f64);
     let mut best = BestHorizontal { squared: f64::INFINITY, pair: [[0.; 3]; 2] };
     'pairs: for (&first, &(z1_min, z1_max)) in a.iter().zip(&a_z) {
         for (&second, &(z2_min, z2_max)) in b.iter().zip(&b_z) {
@@ -463,9 +556,9 @@ pub(super) fn estimate_horizontal_within_vertical_gap(
             {
                 best.scan(first, second);
             } else {
-                best.scan_within_vertical_gap(first, second, v);
+                best.scan_within_vertical_gap(first, second, v, min_clearance);
             }
-            if best.squared == 0. {
+            if best.squared == 0. && (best.pair[0][2] - best.pair[1][2]).abs() == 0. {
                 break 'pairs;
             }
         }
