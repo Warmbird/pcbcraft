@@ -32718,6 +32718,8 @@
                   "annular_ring",
                   "hole_to_hole",
                   "hole_to_copper",
+                  "connection_width",
+                  "copper_sliver",
                   "unconnected",
                   "outside_board",
                   "edge_clearance",
