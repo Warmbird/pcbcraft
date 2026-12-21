@@ -908,15 +908,16 @@ fn castellated_pad_edit_rejects_moving_contact_onto_detached_lobe() {
         shape: PadShape::Compound { geometry: std::sync::Arc::new(u_shape), offset_nm: 0, paste_anchor_height_nm: None },
         corner_radius_nm: 0,
     };
-    let props = PadStack {
+    let mut properties = view(&s).pad_properties(&fp_id, "10").unwrap().effective.clone();
+    properties.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride {
             layer: CopperSelector::Mounting,
             feature: LayerFeature::Shape { land: OffsetLand { geometry: detached_override, offset: p(0, 0) } },
         }],
         ..Default::default()
-    };
+    }));
     let err = s
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp_id,"pad":"10","properties":props,"expected_revision":s.revision()}))
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":fp_id,"pad":"10","properties":properties,"expected_revision":s.revision()}))
         .unwrap_err()
         .to_string();
     assert!(err.contains("disconnect existing copper"), "expected lost-contact refusal, got: {err}");
@@ -944,11 +945,16 @@ fn castellated_net_join_joins_non_adjacent_barrel_lands_across_detached_lobe() {
     let item = module_with_pads(true, |pad| {
         pad.center.y_nm = (pad.center.y_nm / 1_270_000) * 1_900_000;
         if pad.number == "10" {
-            pad.shape = PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None };
-            let back_circle = LandGeometry { width_nm: 1_500_000, height_nm: 1_500_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+            let front_u = LandGeometry {
+                width_nm: 1_500_000,
+                height_nm: 1_500_000,
+                rotation: 0,
+                shape: PadShape::Compound { geometry: std::sync::Arc::new(u_shape.clone()), offset_nm: 0, paste_anchor_height_nm: None },
+                corner_radius_nm: 0,
+            };
             let copper = vec![CopperOverride {
-                layer: CopperSelector::Opposite,
-                feature: LayerFeature::Shape { land: OffsetLand { geometry: back_circle, offset: p(0, 0) } },
+                layer: CopperSelector::Mounting,
+                feature: LayerFeature::Shape { land: OffsetLand { geometry: front_u, offset: p(0, 0) } },
             }];
             pad.pad_stack = Some(Box::new(PadStack { copper, ..Default::default() }));
         }
@@ -1096,12 +1102,12 @@ fn castellated_route_quality_reports_dangling_stub_on_detached_lobe() {
         s.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     }
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), format!("component-{}", symbol.component))).collect();
-    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "10").map(|pad| &pad.number).collect();
+    let unused: Vec<_> = definition.pads.iter().filter(|pad| pad.number != "1" && pad.number != "10").map(|pad| &pad.number).collect();
     s.apply(
         ASSIGN_FOOTPRINT,
         &json!({
             "component":symbols[0].1,"library":definition.library,"definition":definition.id,
-            "definition_revision":definition.revision,"mapping":{"1":"10"},"unconnected_pads":unused,"expected_revision":s.revision()
+            "definition_revision":definition.revision,"mapping":{"1":"10","2":"1"},"unconnected_pads":unused,"expected_revision":s.revision()
         }),
     )
     .unwrap();
@@ -1215,11 +1221,15 @@ fn castellated_delete_footprints_and_drawing_prune_stale_bindings() {
     assert!(s.project().unwrap().board.castellations.is_empty());
     let inspected = s.inspect();
     assert!(inspected["project"]["boards"][0].get("castellations").is_none(), "{inspected}");
-    assert!(crate::persistence::encode(s.snapshot().unwrap()).is_ok());
+    let saved_after_fp = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(!saved_after_fp["board.json"].contains("pcbcraft-board/101"), "{}", saved_after_fp["board.json"]);
+    assert!(!saved_after_fp["board.json"].contains("\"castellations\""), "{}", saved_after_fp["board.json"]);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.castellations.len(), 10);
     let outline_id = view(&s).authored_outline()[0].id;
     s.apply(crate::DELETE_DRAWING, &json!({"drawing":outline_id,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.castellations.is_empty());
-    assert!(crate::persistence::encode(s.snapshot().unwrap()).is_ok());
+    let saved_after_outline = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(!saved_after_outline["board.json"].contains("pcbcraft-board/101"), "{}", saved_after_outline["board.json"]);
+    assert!(!saved_after_outline["board.json"].contains("\"castellations\""), "{}", saved_after_outline["board.json"]);
 }
