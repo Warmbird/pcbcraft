@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Part footprints"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Part footprints"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 4");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1012,7 +1012,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Part footprints"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Part footprints"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1159,6 +1159,56 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     h.get_by_label("Run again");
 }
 
+/// Verify the ERC dialog displays the reversed capacitor message, matches live MCP `erc.report`,
+/// and selects the affected symbol when Show is clicked.
+#[test]
+fn capacitor_polarity_dialog_and_live_report_navigate_to_the_part() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"capacitor-polarized","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbol = &app.session.project().unwrap().symbols()[0];
+    let (id, part_id, pins) = (symbol.id(), symbol.component_id(), symbol.pins());
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": part_id,
+            "library": "basic-components",
+            "definition": "capacitor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    assert!(app.message.is_none(), "{:?}", app.message);
+    for ((name, value), pin) in [("GND", "0"), ("VCC", "12")].into_iter().zip(pins) {
+        app.run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"name":name,"style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":app.session.revision()}),
+        );
+        let project = app.session.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        let address = json!({"project":project.id(),"scope":registry["scope"],"net":net["id"]});
+        let voltage = json!({"magnitude":{"value":value,"unit":"V"},"reference":{"kind":"earth"},"basis":"dc"});
+        app.run("electrical_intent.set", &json!({"expected_revision":app.session.revision(),"version":1,"target":{"kind":"net","address":address},"intent":{"working_voltage":voltage}}));
+    }
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let finding = &shown.capacitor_polarity().unwrap().findings[0];
+    h.get_by_label(&finding.message);
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read["erc_report"], json!(&*shown));
+    click(&mut h, &format!("Show {}", finding.reference));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(id.as_str()));
+}
+
 /// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
 /// the check or relaxing other modal refusals. An MCP rerun is what the dialog shows next;
 /// after an MCP edit both say the report is stale. `check_no_connects` is unchanged.
@@ -1185,7 +1235,7 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let titles = titles.map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
-    let footprint = &read["erc_report"]["rules"][7]["result"]["footprint_check"]["findings"][0];
+    let footprint = &read["erc_report"]["rules"][8]["result"]["footprint_check"]["findings"][0];
     assert_eq!(footprint["rule"], "missing_footprint");
     assert_eq!(footprint["target"]["reference"], "J1");
     assert_eq!(footprint["target"]["part"], h.state().session.project().unwrap().symbols()[0].component_id());
