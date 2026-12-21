@@ -3964,17 +3964,29 @@ fn read_versioned<T: serde::de::DeserializeOwned + Versioned>(path: &str, bytes:
 /// Read only the format tag of a document that failed its full parse, refusing it when reserved or
 /// newer. Unreadable JSON or a missing tag is left to the caller's own error.
 fn refuse_reserved_or_newer_tag<T: Versioned>(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(format) = read_format_tag(bytes) {
+        T::refuse_reserved(path, &format)?;
+        refuse_newer_format(path, &format, T::NEWEST)?;
+    }
+    Ok(())
+}
+
+/// Read only the format tag of a document that failed its full parse, refusing it when newer.
+/// Unreadable JSON or a missing tag is left to the caller's own error.
+fn refuse_newer_tag(path: &str, bytes: &[u8], newest: &str) -> Result<(), String> {
+    if let Some(format) = read_format_tag(bytes) {
+        refuse_newer_format(path, &format, newest)?;
+    }
+    Ok(())
+}
+
+/// Extract only the `format` string from a JSON object, ignoring malformed JSON or missing tags.
+fn read_format_tag(bytes: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct Tag {
         format: String,
     }
-    match serde_json::from_slice::<Tag>(bytes) {
-        Ok(tag) => {
-            T::refuse_reserved(path, &tag.format)?;
-            refuse_newer_format(path, &tag.format, T::NEWEST)
-        }
-        Err(_) => Ok(()),
-    }
+    serde_json::from_slice::<Tag>(bytes).ok().map(|tag| tag.format)
 }
 
 /// Refuse a format tag of the same family as `newest` with a higher number, naming both.
