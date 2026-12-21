@@ -1504,7 +1504,7 @@ impl BoardView<'_> {
             }
         }
         if include_jumpers {
-            self.check_jumper_nets(baseline, graph.as_ref(), short_nets, found);
+            self.check_jumper_nets(baseline, graph, short_nets, found);
         }
     }
 

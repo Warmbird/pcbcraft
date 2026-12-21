@@ -180,11 +180,6 @@ fn present_slot<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Opt
     super::slot::PlatedSlot::deserialize(deserializer).map(Some)
 }
 
-/// Omit the optional mark when there is no core contact.
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// An authored contact is present only as `true`; absent means no contact.
 fn read_core_contact<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<bool, D::Error> {
     if bool::deserialize(reader)? { Ok(true) } else { Err(serde::de::Error::custom("core_contact must be true or omitted")) }
